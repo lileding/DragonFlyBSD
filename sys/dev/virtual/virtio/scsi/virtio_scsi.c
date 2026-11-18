@@ -301,7 +301,12 @@ vtscsi_attach(device_t dev)
 	sc->vtscsi_max_channel = scsicfg.max_channel;
 	sc->vtscsi_max_target = scsicfg.max_target;
 	sc->vtscsi_max_lun = scsicfg.max_lun;
-	sc->vtscsi_event_buf_size = scsicfg.event_info_size;
+	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) &&
+	    scsicfg.event_info_size != sizeof(struct virtio_scsi_event)) {
+		device_printf(dev, "disabling hotplug: event size %u, expected %zu\n",
+		    scsicfg.event_info_size, sizeof(struct virtio_scsi_event));
+		sc->vtscsi_flags &= ~VTSCSI_FLAG_HOTPLUG;
+	}
 
 	vtscsi_write_device_config(sc);
 
@@ -360,12 +365,6 @@ vtscsi_attach(device_t dev)
 		}
 	}
 
-	error = vtscsi_init_event_vq(sc);
-	if (error) {
-		device_printf(dev, "cannot populate the eventvq\n");
-		goto fail;
-	}
-
 	error = vtscsi_alloc_requests(sc);
 	if (error) {
 		device_printf(dev, "cannot allocate requests\n");
@@ -401,10 +400,17 @@ vtscsi_attach(device_t dev)
 	 * notified of the probe responses.
 	 */
 	error = vtscsi_register_cam(sc);
-	if (error) {
-		device_printf(dev, "cannot register with CAM\n");
-		goto fail;
+	VTSCSI_LOCK(sc);
+	if (error)
+		device_printf(dev, "cannot register with CAM: %d\n", error);
+	else {
+		error = vtscsi_init_event_vq(sc);
+		if (error)
+			device_printf(dev, "cannot populate event queue: %d\n", error);
 	}
+	if (error)
+		vtscsi_stop(sc);
+	VTSCSI_UNLOCK(sc);
 
 fail:
 	if (error)
@@ -1892,16 +1898,15 @@ vtscsi_enqueue_event_buf(struct vtscsi_softc *sc,
 {
 	struct sglist *sg;
 	struct virtqueue *vq;
-	int size, error;
+	int error;
 
 	sg = sc->vtscsi_sglist;
 	vq = sc->vtscsi_event_vq;
-	size = sc->vtscsi_event_buf_size;
 
-	bzero(event, size);
+	bzero(event, sizeof(*event));
 
 	sglist_reset(sg);
-	error = sglist_append(sg, event, size);
+	error = sglist_append(sg, event, sizeof(*event));
 	if (error)
 		return (error);
 
@@ -1918,19 +1923,14 @@ static int
 vtscsi_init_event_vq(struct vtscsi_softc *sc)
 {
 	struct virtio_scsi_event *event;
-	int i, size, error;
+	int i, error;
 
 	/*
 	 * The first release of QEMU with VirtIO SCSI support would crash
 	 * when attempting to notify the event virtqueue. This was fixed
 	 * when hotplug support was added.
 	 */
-	if (sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG)
-		size = sc->vtscsi_event_buf_size;
-	else
-		size = 0;
-
-	if (size < sizeof(struct virtio_scsi_event))
+	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) == 0)
 		return (0);
 
 	for (i = 0; i < VTSCSI_NUM_EVENT_BUFS; i++) {
@@ -1957,8 +1957,7 @@ vtscsi_reinit_event_vq(struct vtscsi_softc *sc)
 	struct virtio_scsi_event *event;
 	int i, error;
 
-	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) == 0 ||
-	    sc->vtscsi_event_buf_size < sizeof(struct virtio_scsi_event))
+	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) == 0)
 		return;
 
 	for (i = 0; i < VTSCSI_NUM_EVENT_BUFS; i++) {

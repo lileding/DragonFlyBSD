@@ -310,7 +310,12 @@ vtscsi_v1_attach(device_t dev)
 	sc->vtscsi_max_channel = scsicfg.max_channel;
 	sc->vtscsi_max_target = scsicfg.max_target;
 	sc->vtscsi_max_lun = scsicfg.max_lun;
-	sc->vtscsi_event_buf_size = scsicfg.event_info_size;
+	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) &&
+	    scsicfg.event_info_size != sizeof(struct virtio_scsi_event)) {
+		device_printf(dev, "disabling hotplug: event size %u, expected %zu\n",
+		    scsicfg.event_info_size, sizeof(struct virtio_scsi_event));
+		sc->vtscsi_flags &= ~VTSCSI_FLAG_HOTPLUG;
+	}
 
 	vtscsi_v1_write_device_config(sc);
 
@@ -325,12 +330,6 @@ vtscsi_v1_attach(device_t dev)
 	error = vtscsi_v1_alloc_virtqueues(sc);
 	if (error) {
 		device_printf(dev, "cannot allocate virtqueues\n");
-		goto fail;
-	}
-
-	error = vtscsi_v1_init_event_vq(sc);
-	if (error) {
-		device_printf(dev, "cannot populate the eventvq\n");
 		goto fail;
 	}
 
@@ -365,22 +364,24 @@ static int
 vtscsi_v1_attach_completed(device_t dev)
 {
 	struct vtscsi_softc *sc;
+	int error;
 
 	sc = device_get_softc(dev);
 
-	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) != 0 &&
-	    sc->vtscsi_event_vq != NULL &&
-	    !virtio_v1_virtqueue_empty(sc->vtscsi_event_vq)) {
-		VTSCSI_LOCK(sc);
-		virtio_v1_virtqueue_notify(sc->vtscsi_event_vq);
-		VTSCSI_UNLOCK(sc);
+	error = vtscsi_v1_register_cam(sc);
+	if (error) {
+		device_printf(dev, "cannot register with CAM: %d\n", error);
+		return (error);
 	}
 
-	/*
-	 * Register with CAM after queues are enabled and DRIVER_OK is set
-	 * so that immediate CAM probe requests can be processed by the host.
-	 */
-	return (vtscsi_v1_register_cam(sc));
+	VTSCSI_LOCK(sc);
+	error = vtscsi_v1_init_event_vq(sc);
+	if (error)
+		device_printf(dev, "cannot populate event queue: %d\n", error);
+	else if (!virtio_v1_virtqueue_empty(sc->vtscsi_event_vq))
+		virtio_v1_virtqueue_notify(sc->vtscsi_event_vq);
+	VTSCSI_UNLOCK(sc);
+	return (error);
 }
 
 static int
@@ -1783,16 +1784,15 @@ vtscsi_v1_enqueue_event_buf(struct vtscsi_softc *sc,
 {
 	struct sglist *sg;
 	struct virtqueue *vq;
-	int size, error;
+	int error;
 
 	sg = sc->vtscsi_sglist;
 	vq = sc->vtscsi_event_vq;
-	size = sc->vtscsi_event_buf_size;
 
-	bzero(event, size);
+	bzero(event, sizeof(*event));
 
 	sglist_reset(sg);
-	error = sglist_append(sg, event, size);
+	error = sglist_append(sg, event, sizeof(*event));
 	if (error)
 		return (error);
 
@@ -1810,14 +1810,9 @@ static int
 vtscsi_v1_init_event_vq(struct vtscsi_softc *sc)
 {
 	struct virtio_scsi_event *event;
-	int i, size, error;
+	int i, error;
 
-	if (sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG)
-		size = sc->vtscsi_event_buf_size;
-	else
-		size = 0;
-
-	if (size < sizeof(struct virtio_scsi_event))
+	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) == 0)
 		return (0);
 
 	for (i = 0; i < VTSCSI_NUM_EVENT_BUFS; i++) {
@@ -1840,8 +1835,7 @@ vtscsi_v1_reinit_event_vq(struct vtscsi_softc *sc)
 	struct virtio_scsi_event *event;
 	int i, error;
 
-	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) == 0 ||
-	    sc->vtscsi_event_buf_size < sizeof(struct virtio_scsi_event))
+	if ((sc->vtscsi_flags & VTSCSI_FLAG_HOTPLUG) == 0)
 		return;
 
 	for (i = 0; i < VTSCSI_NUM_EVENT_BUFS; i++) {
