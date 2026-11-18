@@ -387,6 +387,13 @@ vtscsi_attach(device_t dev)
 	vtscsi_enable_vqs_intr(sc);
 
 	/*
+	 * The legacy transport sets DRIVER_OK only after attach returns, but
+	 * a bus scan started by vtscsi_register_cam() when !cold notifies the
+	 * request virtqueue synchronously.  Make the device live first.
+	 */
+	virtio_reinit_complete(dev);
+
+	/*
 	 * Register with CAM after interrupts are enabled so we will get
 	 * notified of the probe responses.
 	 */
@@ -649,6 +656,9 @@ vtscsi_register_cam(struct vtscsi_softc *sc)
 		device_printf(dev, "cannot register async callback\n");
 		goto fail;
 	}
+
+	if (!cold)
+		vtscsi_execute_rescan_bus(sc);
 
 	VTSCSI_UNLOCK(sc);
 
