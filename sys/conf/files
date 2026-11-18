@@ -3079,6 +3079,7 @@ dev/virtual/virtio/console/virtio_console_v1.c optional virtio_console virtio
 dev/virtual/virtio/random/virtio_random.c optional virtio_random virtio
 dev/virtual/virtio/random/virtio_random_v1.c optional virtio_random virtio
 dev/virtual/virtio/scsi/virtio_scsi.c	optional virtio_scsi virtio
+dev/virtual/virtio/scsi/virtio_scsi_v1.c optional virtio_scsi virtio
 dev/virtual/virtio/net/if_vtnet.c	optional vtnet virtio
 dev/virtual/virtio/net/if_vtnet_v1.c	optional vtnet virtio
 dev/virtual/virtio/pci/virtio_pci.c	optional virtio pci
