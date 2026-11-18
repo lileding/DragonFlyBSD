@@ -1654,7 +1654,7 @@ vtscsi_get_request_lun(uint8_t lun[], target_id_t *target_id, lun_id_t *lun_id)
 {
 
 	*target_id = lun[1];
-	*lun_id = (lun[2] << 8) | lun[3];
+	*lun_id = ((lun[2] & 0x3f) << 8) | lun[3];
 }
 
 static void
