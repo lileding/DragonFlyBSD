@@ -1786,7 +1786,7 @@ vtscsi_execute_rescan(struct vtscsi_softc *sc, target_id_t target_id,
 		return;
 	}
 
-	status = xpt_create_path(&ccb->ccb_h.path, NULL,
+	status = xpt_create_path(&ccb->ccb_h.path, xpt_periph,
 	    cam_sim_path(sc->vtscsi_sim), target_id, lun_id);
 	if (status != CAM_REQ_CMP) {
 		xpt_free_ccb(&ccb->ccb_h);
@@ -1812,7 +1812,7 @@ vtscsi_execute_rescan_bus(struct vtscsi_softc *sc)
 		return;
 	}
 
-	status = xpt_create_path(&ccb->ccb_h.path, NULL,
+	status = xpt_create_path(&ccb->ccb_h.path, xpt_periph,
 	    cam_sim_path(sc->vtscsi_sim),
 	    CAM_TARGET_WILDCARD, CAM_LUN_WILDCARD);
 	if (status != CAM_REQ_CMP) {
