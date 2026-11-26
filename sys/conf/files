@@ -3082,7 +3082,10 @@ dev/virtual/virtio/mmio/virtio_mmio.c	optional virtio_mmio virtio
 dev/virtual/virtio/mmio/virtio_mmio_kenv.c optional virtio_mmio virtio
 dev/virtual/virtio/virtio/virtio.c	optional virtio
 dev/virtual/virtio/virtio/virtio_bus_if.m optional virtio
+dev/virtual/virtio/virtio/virtio_v1_bus_if.m optional virtio
+dev/virtual/virtio/virtio/virtio_v1_if.m optional virtio
 dev/virtual/virtio/virtio/virtqueue.c	optional virtio
+dev/virtual/virtio/virtio/virtio_v1_core.c optional virtio
 
 #
 # VMware support
