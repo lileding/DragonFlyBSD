@@ -29,7 +29,7 @@ MFILES+= dev/virtual/virtio/virtio/virtio_bus_if.m
 MFILES+= dev/virtual/virtio/virtio/virtio_v1_bus_if.m
 MFILES+= dev/virtual/virtio/virtio/virtio_v1_if.m
 MFILES+= dev/virtual/virtio/pci/virtio_pci_v1_if.m
-SRCS= virtio_pci.c virtio_pci_v1_core.c
+SRCS= virtio_pci.c virtio_pci_v1_core.c virtio_pci_v1_modern.c
 SRCS+= virtio_bus_if.h virtio_v1_bus_if.h virtio_v1_if.h virtio_pci_v1_if.h virtio_pci_v1_if.c
 SRCS+=	bus_if.h device_if.h pci_if.h
 
