@@ -3086,6 +3086,7 @@ dev/virtual/virtio/virtio/virtio_v1_bus_if.m optional virtio
 dev/virtual/virtio/virtio/virtio_v1_if.m optional virtio
 dev/virtual/virtio/virtio/virtqueue.c	optional virtio
 dev/virtual/virtio/virtio/virtio_v1_core.c optional virtio
+dev/virtual/virtio/virtio/virtqueue_v1.c optional virtio
 
 #
 # VMware support
