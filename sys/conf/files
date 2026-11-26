@@ -3081,6 +3081,7 @@ dev/virtual/virtio/pci/virtio_pci.c	optional virtio pci
 dev/virtual/virtio/pci/virtio_pci_v1_core.c optional virtio pci
 dev/virtual/virtio/pci/virtio_pci_v1_modern.c optional virtio pci
 dev/virtual/virtio/mmio/virtio_mmio.c	optional virtio_mmio virtio
+dev/virtual/virtio/mmio/virtio_mmio_modern.c optional virtio_mmio virtio
 dev/virtual/virtio/mmio/virtio_mmio_kenv.c optional virtio_mmio virtio
 dev/virtual/virtio/virtio/virtio.c	optional virtio
 dev/virtual/virtio/virtio/virtio_bus_if.m optional virtio
