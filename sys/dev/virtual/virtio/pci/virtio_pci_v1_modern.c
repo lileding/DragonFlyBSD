@@ -90,13 +90,36 @@ static int	vtpci_v1_modern_suspend(device_t);
 static int	vtpci_v1_modern_resume(device_t);
 static int	vtpci_v1_modern_shutdown(device_t);
 
+static void	vtpci_v1_modern_driver_added(device_t, driver_t *);
+static void	vtpci_v1_modern_child_detached(device_t, device_t);
 static int	vtpci_v1_modern_read_ivar(device_t, device_t, int, uintptr_t *);
 static int	vtpci_v1_modern_write_ivar(device_t, device_t, int, uintptr_t);
 
 static uint8_t	vtpci_v1_modern_read_isr(device_t);
+static uint16_t	vtpci_v1_modern_get_vq_size(device_t, int);
+static bus_size_t vtpci_v1_modern_get_vq_notify_off(device_t, int);
+static void	vtpci_v1_modern_set_vq(device_t, struct virtqueue *);
+static void	vtpci_v1_modern_disable_vq(device_t, int);
+static int	vtpci_v1_modern_register_msix(struct vtpci_v1_modern_softc *, int,
+		    struct vtpci_interrupt *);
+static int	vtpci_v1_modern_register_cfg_msix(device_t,
+		    struct vtpci_interrupt *);
+static int	vtpci_v1_modern_register_vq_msix(device_t, int idx,
+		    struct vtpci_interrupt *);
 
+static uint64_t	vtpci_v1_modern_negotiate_features(device_t, uint64_t);
+static int	vtpci_v1_modern_finalize_features(device_t);
+static bool	vtpci_v1_modern_with_feature(device_t, uint64_t);
+static int	vtpci_v1_modern_alloc_virtqueues(device_t, int,
+		    struct vq_alloc_info *);
+static int	vtpci_v1_modern_setup_interrupts(device_t, int);
 static void	vtpci_v1_modern_stop(device_t);
+static int	vtpci_v1_modern_reinit(device_t, uint64_t);
+static void	vtpci_v1_modern_reinit_complete(device_t);
 static void	vtpci_v1_modern_notify_vq(device_t, uint16_t, bus_size_t);
+static int	vtpci_v1_modern_config_generation(device_t);
+static void	vtpci_v1_modern_read_dev_config(device_t, bus_size_t, void *, int);
+static void	vtpci_v1_modern_write_dev_config(device_t, bus_size_t, const void *, int);
 
 static int	vtpci_v1_modern_probe_configs(device_t);
 static int	vtpci_v1_modern_find_cap(device_t, uint8_t, int *);
@@ -114,19 +137,53 @@ static int	vtpci_v1_modern_alloc_resource_map(struct vtpci_v1_modern_softc *,
 		    struct vtpci_v1_modern_resource_map *);
 static void	vtpci_v1_modern_free_resource_map(struct vtpci_v1_modern_softc *,
 		    struct vtpci_v1_modern_resource_map *);
+static void	vtpci_v1_modern_alloc_msix_resource(struct vtpci_v1_modern_softc *);
 
+static void	vtpci_v1_modern_probe_and_attach_child(struct vtpci_v1_modern_softc *);
+
+static uint64_t vtpci_v1_modern_read_features(struct vtpci_v1_modern_softc *);
+static void	vtpci_v1_modern_write_features(struct vtpci_v1_modern_softc *,
+		    uint64_t);
+static void	vtpci_v1_modern_select_virtqueue(struct vtpci_v1_modern_softc *, int);
 static uint8_t	vtpci_v1_modern_get_status(struct vtpci_v1_modern_softc *);
 static void	vtpci_v1_modern_set_status(struct vtpci_v1_modern_softc *, uint8_t);
 static void	vtpci_v1_modern_reset(struct vtpci_v1_modern_softc *);
+static void	vtpci_v1_modern_enable_virtqueues(struct vtpci_v1_modern_softc *);
 
 static uint8_t	vtpci_v1_modern_read_common_1(struct vtpci_v1_modern_softc *,
 		    bus_size_t);
+static uint16_t vtpci_v1_modern_read_common_2(struct vtpci_v1_modern_softc *,
+		    bus_size_t);
+static uint32_t vtpci_v1_modern_read_common_4(struct vtpci_v1_modern_softc *,
+		    bus_size_t);
 static void	vtpci_v1_modern_write_common_1(struct vtpci_v1_modern_softc *,
 		     bus_size_t, uint8_t);
+static void	vtpci_v1_modern_write_common_2(struct vtpci_v1_modern_softc *,
+		     bus_size_t, uint16_t);
+static void	vtpci_v1_modern_write_common_4(struct vtpci_v1_modern_softc *,
+		    bus_size_t, uint32_t);
+static void	vtpci_v1_modern_write_common_8(struct vtpci_v1_modern_softc *,
+		    bus_size_t, uint64_t);
 static void	vtpci_v1_modern_write_notify_2(struct vtpci_v1_modern_softc *,
 		    bus_size_t, uint16_t);
 static uint8_t  vtpci_v1_modern_read_isr_1(struct vtpci_v1_modern_softc *,
 		    bus_size_t);
+static uint8_t	vtpci_v1_modern_read_device_1(struct vtpci_v1_modern_softc *,
+		    bus_size_t);
+static uint16_t vtpci_v1_modern_read_device_2(struct vtpci_v1_modern_softc *,
+		    bus_size_t);
+static uint32_t vtpci_v1_modern_read_device_4(struct vtpci_v1_modern_softc *,
+		    bus_size_t);
+static uint64_t vtpci_v1_modern_read_device_8(struct vtpci_v1_modern_softc *,
+		    bus_size_t);
+static void	vtpci_v1_modern_write_device_1(struct vtpci_v1_modern_softc *,
+		    bus_size_t, uint8_t);
+static void	vtpci_v1_modern_write_device_2(struct vtpci_v1_modern_softc *,
+		    bus_size_t, uint16_t);
+static void	vtpci_v1_modern_write_device_4(struct vtpci_v1_modern_softc *,
+		    bus_size_t, uint32_t);
+static void	vtpci_v1_modern_write_device_8(struct vtpci_v1_modern_softc *,
+		    bus_size_t, uint64_t);
 
 /* This parent intentionally accepts modern PCI IDs only. */
 
@@ -140,15 +197,33 @@ static device_method_t vtpci_v1_modern_methods[] = {
 	DEVMETHOD(device_shutdown,		vtpci_v1_modern_shutdown),
 
 	/* Bus interface. */
+	DEVMETHOD(bus_driver_added,		vtpci_v1_modern_driver_added),
+	DEVMETHOD(bus_child_detached,		vtpci_v1_modern_child_detached),
 	DEVMETHOD(bus_read_ivar,		vtpci_v1_modern_read_ivar),
 	DEVMETHOD(bus_write_ivar,		vtpci_v1_modern_write_ivar),
 
 	/* VirtIO PCI interface. */
 	DEVMETHOD(virtio_pci_v1_read_isr,		 vtpci_v1_modern_read_isr),
+	DEVMETHOD(virtio_pci_v1_get_vq_size,	 vtpci_v1_modern_get_vq_size),
+	DEVMETHOD(virtio_pci_v1_get_vq_notify_off,	 vtpci_v1_modern_get_vq_notify_off),
+	DEVMETHOD(virtio_pci_v1_set_vq,		 vtpci_v1_modern_set_vq),
+	DEVMETHOD(virtio_pci_v1_disable_vq,	 vtpci_v1_modern_disable_vq),
+	DEVMETHOD(virtio_pci_v1_register_cfg_msix,	 vtpci_v1_modern_register_cfg_msix),
+	DEVMETHOD(virtio_pci_v1_register_vq_msix,	 vtpci_v1_modern_register_vq_msix),
 
 	/* VirtIO bus interface. */
+	DEVMETHOD(virtio_v1_bus_negotiate_features,  vtpci_v1_modern_negotiate_features),
+	DEVMETHOD(virtio_v1_bus_finalize_features,	  vtpci_v1_modern_finalize_features),
+	DEVMETHOD(virtio_v1_bus_with_feature,	  vtpci_v1_modern_with_feature),
+	DEVMETHOD(virtio_v1_bus_alloc_virtqueues,	  vtpci_v1_modern_alloc_virtqueues),
+	DEVMETHOD(virtio_v1_bus_setup_intr,	  vtpci_v1_modern_setup_interrupts),
 	DEVMETHOD(virtio_v1_bus_stop,		  vtpci_v1_modern_stop),
+	DEVMETHOD(virtio_v1_bus_reinit,		  vtpci_v1_modern_reinit),
+	DEVMETHOD(virtio_v1_bus_reinit_complete,	  vtpci_v1_modern_reinit_complete),
 	DEVMETHOD(virtio_v1_bus_notify_vq,		  vtpci_v1_modern_notify_vq),
+	DEVMETHOD(virtio_v1_bus_config_generation,	  vtpci_v1_modern_config_generation),
+	DEVMETHOD(virtio_v1_bus_read_device_config,  vtpci_v1_modern_read_dev_config),
+	DEVMETHOD(virtio_v1_bus_write_device_config, vtpci_v1_modern_write_dev_config),
 
 	DEVMETHOD_END
 };
@@ -223,6 +298,8 @@ vtpci_v1_modern_attach(device_t dev)
 	if (error)
 		goto fail;
 
+	vtpci_v1_modern_probe_and_attach_child(sc);
+
 	return (0);
 
 fail:
@@ -272,6 +349,26 @@ vtpci_v1_modern_shutdown(device_t dev)
 	return (0);
 }
 
+static void
+vtpci_v1_modern_driver_added(device_t dev, driver_t *driver)
+{
+	vtpci_v1_modern_probe_and_attach_child(device_get_softc(dev));
+}
+
+static void
+vtpci_v1_modern_child_detached(device_t dev, device_t child)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_reset(sc);
+	vtpci_v1_child_detached(&sc->vtpci_v1_common);
+
+	/* After the reset, retell the host we've noticed this device. */
+	vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_ACK);
+}
+
 static int
 vtpci_v1_modern_read_ivar(device_t dev, device_t child, int index,
     uintptr_t *result)
@@ -317,10 +414,199 @@ vtpci_v1_modern_write_ivar(device_t dev, device_t child, int index,
 	return (0);
 }
 
+static uint64_t
+vtpci_v1_modern_negotiate_features(device_t dev, uint64_t child_features)
+{
+	struct vtpci_v1_modern_softc *sc;
+	uint64_t host_features, features;
+
+	sc = device_get_softc(dev);
+	host_features = vtpci_v1_modern_read_features(sc);
+
+	/*
+	 * Since the driver was added as a child of the modern PCI bus,
+	 * always add the V1 flag.
+	 */
+	child_features |= VIRTIO_F_VERSION_1;
+
+	/*
+	 * Accept per-virtqueue reset if the device offers it: negotiating
+	 * the feature carries no obligation for a driver that never uses
+	 * it, while declining capability-only transport features can make
+	 * strict devices refuse the entire feature set.
+	 */
+	child_features |= host_features & VIRTIO_F_RING_RESET;
+
+	features = vtpci_v1_negotiate_features(&sc->vtpci_v1_common,
+	    child_features, host_features);
+	vtpci_v1_modern_write_features(sc, features);
+
+	return (features);
+}
+
+static int
+vtpci_v1_modern_finalize_features(device_t dev)
+{
+	struct vtpci_v1_modern_softc *sc;
+	uint8_t status;
+
+	sc = device_get_softc(dev);
+
+	/*
+	 * Must re-read the status after setting it to verify the negotiated
+	 * features were accepted by the device.
+	 */
+	vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_S_FEATURES_OK);
+
+	status = vtpci_v1_modern_get_status(sc);
+	if ((status & VIRTIO_CONFIG_S_FEATURES_OK) == 0) {
+		device_printf(dev, "desired features were not accepted "
+		    "(host %#jx, written %#jx)\n",
+		    (uintmax_t)sc->vtpci_v1_common.vtpci_v1_host_features,
+		    (uintmax_t)sc->vtpci_v1_common.vtpci_v1_features);
+		return (ENOTSUP);
+	}
+
+	return (0);
+}
+
+static bool
+vtpci_v1_modern_with_feature(device_t dev, uint64_t feature)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	return (vtpci_v1_with_feature(&sc->vtpci_v1_common, feature));
+}
+
+static uint64_t
+vtpci_v1_modern_read_features(struct vtpci_v1_modern_softc *sc)
+{
+	uint32_t features0, features1;
+
+	vtpci_v1_modern_write_common_4(sc, VIRTIO_PCI_COMMON_DFSELECT, 0);
+	features0 = vtpci_v1_modern_read_common_4(sc, VIRTIO_PCI_COMMON_DF);
+	vtpci_v1_modern_write_common_4(sc, VIRTIO_PCI_COMMON_DFSELECT, 1);
+	features1 = vtpci_v1_modern_read_common_4(sc, VIRTIO_PCI_COMMON_DF);
+
+	return (((uint64_t) features1 << 32) | features0);
+}
+
+static void
+vtpci_v1_modern_write_features(struct vtpci_v1_modern_softc *sc, uint64_t features)
+{
+	uint32_t features0, features1;
+
+	features0 = features;
+	features1 = features >> 32;
+
+	vtpci_v1_modern_write_common_4(sc, VIRTIO_PCI_COMMON_GFSELECT, 0);
+	vtpci_v1_modern_write_common_4(sc, VIRTIO_PCI_COMMON_GF, features0);
+	vtpci_v1_modern_write_common_4(sc, VIRTIO_PCI_COMMON_GFSELECT, 1);
+	vtpci_v1_modern_write_common_4(sc, VIRTIO_PCI_COMMON_GF, features1);
+}
+
+static int
+vtpci_v1_modern_alloc_virtqueues(device_t dev, int nvqs,
+    struct vq_alloc_info *vq_info)
+{
+	struct vtpci_v1_modern_softc *sc;
+	struct vtpci_v1_common *cn;
+	uint16_t max_nvqs;
+
+	sc = device_get_softc(dev);
+	cn = &sc->vtpci_v1_common;
+
+	max_nvqs = vtpci_v1_modern_read_common_2(sc, VIRTIO_PCI_COMMON_NUMQ);
+	if (nvqs > max_nvqs) {
+		device_printf(sc->vtpci_v1_dev, "requested virtqueue count %d "
+		    "exceeds max %d\n", nvqs, max_nvqs);
+		return (E2BIG);
+	}
+
+	return (vtpci_v1_alloc_virtqueues(cn, nvqs, vq_info));
+}
+
+static int
+vtpci_v1_modern_setup_interrupts(device_t dev, int type)
+{
+	struct vtpci_v1_modern_softc *sc;
+	int error;
+
+	sc = device_get_softc(dev);
+
+	error = vtpci_v1_setup_interrupts(&sc->vtpci_v1_common, type);
+	if (error == 0)
+		vtpci_v1_modern_enable_virtqueues(sc);
+
+	return (error);
+}
+
 static void
 vtpci_v1_modern_stop(device_t dev)
 {
 	vtpci_v1_modern_reset(device_get_softc(dev));
+}
+
+static int
+vtpci_v1_modern_reinit(device_t dev, uint64_t features)
+{
+	struct vtpci_v1_modern_softc *sc;
+	struct vtpci_v1_common *cn;
+	int error;
+
+	sc = device_get_softc(dev);
+	cn = &sc->vtpci_v1_common;
+
+	/*
+	 * Redrive the device initialization. This is a bit of an abuse of
+	 * the specification, but VirtualBox, QEMU/KVM, and BHyVe seem to
+	 * play nice.
+	 *
+	 * We do not allow the host device to change from what was originally
+	 * negotiated beyond what the guest driver changed. MSIX state should
+	 * not change, number of virtqueues and their size remain the same, etc.
+	 * This will need to be rethought when we want to support migration.
+	 */
+
+	if (vtpci_v1_modern_get_status(sc) != VIRTIO_CONFIG_STATUS_RESET)
+		vtpci_v1_modern_stop(dev);
+
+	/*
+	 * Quickly drive the status through ACK and DRIVER. The device does
+	 * not become usable again until DRIVER_OK in reinit complete.
+	 */
+	vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_ACK);
+	vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_DRIVER);
+
+	/*
+	 * TODO: Check that features are not added as to what was
+	 * originally negotiated.
+	 */
+	vtpci_v1_modern_negotiate_features(dev, features);
+	error = vtpci_v1_modern_finalize_features(dev);
+	if (error) {
+		device_printf(dev, "cannot finalize features during reinit\n");
+		return (error);
+	}
+
+	error = vtpci_v1_reinit(cn);
+	if (error)
+		return (error);
+
+	return (0);
+}
+
+static void
+vtpci_v1_modern_reinit_complete(device_t dev)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_enable_virtqueues(sc);
+	vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_DRIVER_OK);
 }
 
 static void
@@ -346,6 +632,88 @@ vtpci_v1_modern_set_status(struct vtpci_v1_modern_softc *sc, uint8_t status)
 		status |= vtpci_v1_modern_get_status(sc);
 
 	vtpci_v1_modern_write_common_1(sc, VIRTIO_PCI_COMMON_STATUS, status);
+}
+
+static int
+vtpci_v1_modern_config_generation(device_t dev)
+{
+	struct vtpci_v1_modern_softc *sc;
+	uint8_t gen;
+
+	sc = device_get_softc(dev);
+	gen = vtpci_v1_modern_read_common_1(sc, VIRTIO_PCI_COMMON_CFGGENERATION);
+
+	return (gen);
+}
+
+static void
+vtpci_v1_modern_read_dev_config(device_t dev, bus_size_t offset, void *dst,
+    int length)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	if (sc->vtpci_v1_device_res_map.vtrm_res == NULL) {
+		panic("%s: attempt to read dev config but not present",
+		    __func__);
+	}
+
+	switch (length) {
+	case 1:
+		*(uint8_t *) dst = vtpci_v1_modern_read_device_1(sc, offset);
+		break;
+	case 2:
+		*(uint16_t *) dst = vtpci_v1_modern_read_device_2(sc, offset);
+		break;
+	case 4:
+		*(uint32_t *) dst = vtpci_v1_modern_read_device_4(sc, offset);
+		break;
+	case 8:
+		*(uint64_t *) dst = vtpci_v1_modern_read_device_8(sc, offset);
+		break;
+	default:
+		panic("%s: device %s invalid device read length %d offset %d",
+		    __func__, device_get_nameunit(dev), length, (int) offset);
+	}
+}
+
+static void
+vtpci_v1_modern_write_dev_config(device_t dev, bus_size_t offset, const void *src,
+    int length)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	if (sc->vtpci_v1_device_res_map.vtrm_res == NULL) {
+		panic("%s: attempt to write dev config but not present",
+		    __func__);
+	}
+
+	switch (length) {
+	case 1:
+		vtpci_v1_modern_write_device_1(sc, offset, *(const uint8_t *) src);
+		break;
+	case 2: {
+		uint16_t val = *(const uint16_t *) src;
+		vtpci_v1_modern_write_device_2(sc, offset, val);
+		break;
+	}
+	case 4: {
+		uint32_t val = *(const uint32_t *) src;
+		vtpci_v1_modern_write_device_4(sc, offset, val);
+		break;
+	}
+	case 8: {
+		uint64_t val = *(const uint64_t *) src;
+		vtpci_v1_modern_write_device_8(sc, offset, val);
+		break;
+	}
+	default:
+		panic("%s: device %s invalid device write length %d offset %d",
+		    __func__, device_get_nameunit(dev), length, (int) offset);
+	}
 }
 
 static int
@@ -533,6 +901,8 @@ vtpci_v1_modern_map_configs(struct vtpci_v1_modern_softc *sc)
 	if (error)
 		return (error);
 
+	vtpci_v1_modern_alloc_msix_resource(sc);
+
 	return (0);
 }
 
@@ -712,6 +1082,126 @@ vtpci_v1_modern_free_resource_map(struct vtpci_v1_modern_softc *sc,
 }
 
 static void
+vtpci_v1_modern_alloc_msix_resource(struct vtpci_v1_modern_softc *sc)
+{
+	device_t dev;
+	int capability, bar, error;
+	uint32_t table, pba;
+
+	dev = sc->vtpci_v1_dev;
+	if (!vtpci_v1_is_msix_available(&sc->vtpci_v1_common))
+		return;
+
+	error = pci_find_extcap(dev, PCIY_MSIX, &capability);
+	if (error != 0) {
+		device_printf(dev, "cannot find MSI-X capability: %d\n", error);
+		goto unavailable;
+	}
+	table = pci_read_config(dev, capability + PCIR_MSIX_TABLE, 4);
+	pba = pci_read_config(dev, capability + PCIR_MSIX_PBA, 4);
+	bar = table & PCIM_MSIX_BIR_MASK;
+	if (bar >= VTPCI_MODERN_MAX_BARS ||
+	    vtpci_v1_modern_alloc_bar_resource(sc, bar, SYS_RES_MEMORY) == NULL)
+		goto unavailable;
+	bar = pba & PCIM_MSIX_BIR_MASK;
+	if (bar >= VTPCI_MODERN_MAX_BARS ||
+	    vtpci_v1_modern_alloc_bar_resource(sc, bar, SYS_RES_MEMORY) == NULL)
+		goto unavailable;
+	return;
+
+unavailable:
+	device_printf(dev, "cannot map MSI-X table or PBA BAR\n");
+	sc->vtpci_v1_common.vtpci_v1_flags |= VTPCI_FLAG_NO_MSIX;
+}
+
+static void
+vtpci_v1_modern_probe_and_attach_child(struct vtpci_v1_modern_softc *sc)
+{
+	device_t dev, child;
+	int error;
+
+	dev = sc->vtpci_v1_dev;
+	child = vtpci_v1_child_device(&sc->vtpci_v1_common);
+
+	if (child == NULL || device_get_state(child) != DS_NOTPRESENT)
+		return;
+
+	vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_DRIVER);
+
+	error = device_probe_and_attach(child);
+	if (error != 0 || device_get_state(child) == DS_NOTPRESENT) {
+		vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_FAILED);
+		/* Reset state for later attempt. */
+		vtpci_v1_modern_child_detached(dev, child);
+	} else {
+		/* Polling drivers do not call setup_interrupts(). */
+		vtpci_v1_modern_enable_virtqueues(sc);
+		vtpci_v1_modern_set_status(sc, VIRTIO_CONFIG_STATUS_DRIVER_OK);
+		error = VIRTIO_V1_ATTACH_COMPLETED(child);
+		if (error != 0) {
+			device_printf(child, "attach completion failed: %d\n", error);
+			error = device_detach(child);
+			if (error != 0)
+				device_printf(child, "detach failed: %d\n", error);
+		}
+	}
+}
+
+static int
+vtpci_v1_modern_register_msix(struct vtpci_v1_modern_softc *sc, int offset,
+    struct vtpci_interrupt *intr)
+{
+	uint16_t vector;
+
+	if (intr != NULL) {
+		/* Map from guest rid to host vector. */
+		vector = intr->vti_rid - 1;
+	} else
+		vector = VIRTIO_MSI_NO_VECTOR;
+
+	vtpci_v1_modern_write_common_2(sc, offset, vector);
+	return (vtpci_v1_modern_read_common_2(sc, offset) == vector ? 0 : ENODEV);
+}
+
+static int
+vtpci_v1_modern_register_cfg_msix(device_t dev, struct vtpci_interrupt *intr)
+{
+	struct vtpci_v1_modern_softc *sc;
+	int error;
+
+	sc = device_get_softc(dev);
+
+	error = vtpci_v1_modern_register_msix(sc, VIRTIO_PCI_COMMON_MSIX, intr);
+	if (error) {
+		device_printf(dev,
+		    "unable to register config MSIX interrupt\n");
+		return (error);
+	}
+
+	return (0);
+}
+
+static int
+vtpci_v1_modern_register_vq_msix(device_t dev, int idx,
+    struct vtpci_interrupt *intr)
+{
+	struct vtpci_v1_modern_softc *sc;
+	int error;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_select_virtqueue(sc, idx);
+	error = vtpci_v1_modern_register_msix(sc, VIRTIO_PCI_COMMON_Q_MSIX, intr);
+	if (error) {
+		device_printf(dev,
+		    "unable to register virtqueue MSIX interrupt\n");
+		return (error);
+	}
+
+	return (0);
+}
+
+static void
 vtpci_v1_modern_reset(struct vtpci_v1_modern_softc *sc)
 {
 	/*
@@ -725,10 +1215,89 @@ vtpci_v1_modern_reset(struct vtpci_v1_modern_softc *sc)
 		cpu_pause();
 }
 
+static void
+vtpci_v1_modern_select_virtqueue(struct vtpci_v1_modern_softc *sc, int idx)
+{
+	vtpci_v1_modern_write_common_2(sc, VIRTIO_PCI_COMMON_Q_SELECT, idx);
+}
+
 static uint8_t
 vtpci_v1_modern_read_isr(device_t dev)
 {
 	return (vtpci_v1_modern_read_isr_1(device_get_softc(dev), 0));
+}
+
+static uint16_t
+vtpci_v1_modern_get_vq_size(device_t dev, int idx)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_select_virtqueue(sc, idx);
+	return (vtpci_v1_modern_read_common_2(sc, VIRTIO_PCI_COMMON_Q_SIZE));
+}
+
+static bus_size_t
+vtpci_v1_modern_get_vq_notify_off(device_t dev, int idx)
+{
+	struct vtpci_v1_modern_softc *sc;
+	uint16_t q_notify_off;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_select_virtqueue(sc, idx);
+	q_notify_off = vtpci_v1_modern_read_common_2(sc, VIRTIO_PCI_COMMON_Q_NOFF);
+
+	return (q_notify_off * sc->vtpci_v1_notify_offset_multiplier);
+}
+
+static void
+vtpci_v1_modern_set_vq(device_t dev, struct virtqueue *vq)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_select_virtqueue(sc, virtio_v1_virtqueue_index(vq));
+
+	/* BMV: Currently we never adjust the device's proposed VQ size. */
+	vtpci_v1_modern_write_common_2(sc,
+	    VIRTIO_PCI_COMMON_Q_SIZE, virtio_v1_virtqueue_size(vq));
+
+	vtpci_v1_modern_write_common_8(sc,
+	    VIRTIO_PCI_COMMON_Q_DESCLO, virtio_v1_virtqueue_desc_paddr(vq));
+	vtpci_v1_modern_write_common_8(sc,
+	    VIRTIO_PCI_COMMON_Q_AVAILLO, virtio_v1_virtqueue_avail_paddr(vq));
+        vtpci_v1_modern_write_common_8(sc,
+	    VIRTIO_PCI_COMMON_Q_USEDLO, virtio_v1_virtqueue_used_paddr(vq));
+}
+
+static void
+vtpci_v1_modern_disable_vq(device_t dev, int idx)
+{
+	struct vtpci_v1_modern_softc *sc;
+
+	sc = device_get_softc(dev);
+
+	vtpci_v1_modern_select_virtqueue(sc, idx);
+	vtpci_v1_modern_write_common_8(sc, VIRTIO_PCI_COMMON_Q_DESCLO, 0ULL);
+	vtpci_v1_modern_write_common_8(sc, VIRTIO_PCI_COMMON_Q_AVAILLO, 0ULL);
+	vtpci_v1_modern_write_common_8(sc, VIRTIO_PCI_COMMON_Q_USEDLO, 0ULL);
+}
+
+static void
+vtpci_v1_modern_enable_virtqueues(struct vtpci_v1_modern_softc *sc)
+{
+	int idx;
+
+	for (idx = 0; idx < sc->vtpci_v1_common.vtpci_v1_nvqs; idx++) {
+		vtpci_v1_modern_select_virtqueue(sc, idx);
+		if (vtpci_v1_modern_read_common_2(sc,
+		    VIRTIO_PCI_COMMON_Q_ENABLE) != 0)
+			continue;
+		vtpci_v1_modern_write_common_2(sc, VIRTIO_PCI_COMMON_Q_ENABLE, 1);
+	}
 }
 
 static uint8_t
@@ -738,12 +1307,55 @@ vtpci_v1_modern_read_common_1(struct vtpci_v1_modern_softc *sc, bus_size_t off)
 	    sc->vtpci_v1_common_res_map.vtrm_offset + off));
 }
 
+static uint16_t
+vtpci_v1_modern_read_common_2(struct vtpci_v1_modern_softc *sc, bus_size_t off)
+{
+	return bus_read_2(sc->vtpci_v1_common_res_map.vtrm_res,
+	    sc->vtpci_v1_common_res_map.vtrm_offset + off);
+}
+
+static uint32_t
+vtpci_v1_modern_read_common_4(struct vtpci_v1_modern_softc *sc, bus_size_t off)
+{
+	return bus_read_4(sc->vtpci_v1_common_res_map.vtrm_res,
+	    sc->vtpci_v1_common_res_map.vtrm_offset + off);
+}
+
 static void
 vtpci_v1_modern_write_common_1(struct vtpci_v1_modern_softc *sc, bus_size_t off,
     uint8_t val)
 {
 	bus_write_1(sc->vtpci_v1_common_res_map.vtrm_res,
 	    sc->vtpci_v1_common_res_map.vtrm_offset + off, val);
+}
+
+static void
+vtpci_v1_modern_write_common_2(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint16_t val)
+{
+	bus_write_2(sc->vtpci_v1_common_res_map.vtrm_res,
+	    sc->vtpci_v1_common_res_map.vtrm_offset + off, val);
+}
+
+static void
+vtpci_v1_modern_write_common_4(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint32_t val)
+{
+	bus_write_4(sc->vtpci_v1_common_res_map.vtrm_res,
+	    sc->vtpci_v1_common_res_map.vtrm_offset + off, val);
+}
+
+static void
+vtpci_v1_modern_write_common_8(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint64_t val)
+{
+	uint32_t val0, val1;
+
+	val0 = (uint32_t) val;
+	val1 = val >> 32;
+
+	vtpci_v1_modern_write_common_4(sc, off, val0);
+	vtpci_v1_modern_write_common_4(sc, off + 4, val1);
 }
 
 static void
@@ -759,4 +1371,84 @@ vtpci_v1_modern_read_isr_1(struct vtpci_v1_modern_softc *sc, bus_size_t off)
 {
 	return (bus_read_1(sc->vtpci_v1_isr_res_map.vtrm_res,
 	    sc->vtpci_v1_isr_res_map.vtrm_offset + off));
+}
+
+static uint8_t
+vtpci_v1_modern_read_device_1(struct vtpci_v1_modern_softc *sc, bus_size_t off)
+{
+	return (bus_read_1(sc->vtpci_v1_device_res_map.vtrm_res,
+	    sc->vtpci_v1_device_res_map.vtrm_offset + off));
+}
+
+static uint16_t
+vtpci_v1_modern_read_device_2(struct vtpci_v1_modern_softc *sc, bus_size_t off)
+{
+	return (bus_read_2(sc->vtpci_v1_device_res_map.vtrm_res,
+	    sc->vtpci_v1_device_res_map.vtrm_offset + off));
+}
+
+static uint32_t
+vtpci_v1_modern_read_device_4(struct vtpci_v1_modern_softc *sc, bus_size_t off)
+{
+	return (bus_read_4(sc->vtpci_v1_device_res_map.vtrm_res,
+	    sc->vtpci_v1_device_res_map.vtrm_offset + off));
+}
+
+static uint64_t
+vtpci_v1_modern_read_device_8(struct vtpci_v1_modern_softc *sc, bus_size_t off)
+{
+	device_t dev;
+	int gen;
+	uint32_t val0, val1;
+
+	dev = sc->vtpci_v1_dev;
+
+	/*
+	 * Treat the 64-bit field as two 32-bit fields. Use the generation
+	 * to ensure a consistent read.
+	 */
+	do {
+		gen = vtpci_v1_modern_config_generation(dev);
+		val0 = vtpci_v1_modern_read_device_4(sc, off);
+		val1 = vtpci_v1_modern_read_device_4(sc, off + 4);
+	} while (gen != vtpci_v1_modern_config_generation(dev));
+
+	return (((uint64_t) val1 << 32) | val0);
+}
+
+static void
+vtpci_v1_modern_write_device_1(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint8_t val)
+{
+	bus_write_1(sc->vtpci_v1_device_res_map.vtrm_res,
+	    sc->vtpci_v1_device_res_map.vtrm_offset + off, val);
+}
+
+static void
+vtpci_v1_modern_write_device_2(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint16_t val)
+{
+	bus_write_2(sc->vtpci_v1_device_res_map.vtrm_res,
+	    sc->vtpci_v1_device_res_map.vtrm_offset + off, val);
+}
+
+static void
+vtpci_v1_modern_write_device_4(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint32_t val)
+{
+	bus_write_4(sc->vtpci_v1_device_res_map.vtrm_res,
+	    sc->vtpci_v1_device_res_map.vtrm_offset + off, val);
+}
+
+static void
+vtpci_v1_modern_write_device_8(struct vtpci_v1_modern_softc *sc, bus_size_t off,
+    uint64_t val)
+{
+	uint32_t val0, val1;
+
+	val0 = (uint32_t) val;
+	val1 = val >> 32;
+
+	vtpci_v1_modern_write_device_4(sc, off, val0);
+	vtpci_v1_modern_write_device_4(sc, off + 4, val1);
 }
