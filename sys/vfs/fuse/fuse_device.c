@@ -50,10 +50,8 @@ fuse_device_open(struct dev_open_args *ap)
 	struct fuse_mount *fmp;
 	struct file *fp = ap->a_fpp ? *ap->a_fpp : NULL;
 
-	fmp = kmalloc(sizeof(*fmp), M_TEMP, M_WAITOK | M_ZERO);
+	fmp = fuse_mount_alloc(&fuse_dev_transport_ops, NULL);
 	KKASSERT(fmp);
-
-	refcount_init(&fmp->refcnt, 1);
 	devfs_set_cdevpriv(fp, fmp, fuse_cdevpriv_dtor);
 	fuse_dbg("open %s\n", ap->a_head.a_dev->si_name);
 
@@ -95,6 +93,32 @@ fuse_cdevpriv_close(struct fuse_mount *fmp)
 
 	return 0;
 }
+
+static void
+fuse_dev_transport_kill(struct fuse_mount *fmp)
+{
+	wakeup(fmp);
+	KNOTE(&fmp->kq.ki_note, 0);
+}
+
+static void
+fuse_dev_transport_destroy(struct fuse_mount *fmp)
+{
+	if (fmp->devvp != NULL) {
+		vn_lock(fmp->devvp, LK_EXCLUSIVE | LK_RETRY);
+		VOP_CLOSE(fmp->devvp, FREAD | FWRITE, NULL);
+		vn_unlock(fmp->devvp);
+		vrele(fmp->devvp);
+		fmp->devvp = NULL;
+	}
+}
+
+const struct fuse_transport_ops fuse_dev_transport_ops = {
+	.tx = fuse_dev_ipc_tx,
+	.tx_noreply = fuse_dev_ipc_tx_noreply,
+	.kill = fuse_dev_transport_kill,
+	.destroy = fuse_dev_transport_destroy,
+};
 
 /* Call with ->ipc_lock held. */
 static void

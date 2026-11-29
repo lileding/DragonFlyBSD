@@ -76,10 +76,21 @@ extern struct vop_ops fuse_vnode_vops;
 extern struct vop_ops fuse_spec_vops;
 
 struct fuse_node;
+struct fuse_ipc;
+struct fuse_mount;
+
+struct fuse_transport_ops {
+	int	(*tx)(struct fuse_mount *fmp, struct fuse_ipc *fip);
+	int	(*tx_noreply)(struct fuse_mount *fmp, struct fuse_ipc *fip);
+	void	(*kill)(struct fuse_mount *fmp);
+	void	(*destroy)(struct fuse_mount *fmp);
+};
 
 RB_HEAD(fuse_node_tree, fuse_node);
 
 struct fuse_mount {
+	const struct fuse_transport_ops *transport_ops;
+	void *transport_priv;
 	struct mount *mp;
 	struct vnode *devvp;
 	struct ucred *cred;
@@ -145,8 +156,17 @@ struct fuse_ipc {
 };
 
 int fuse_cmp_version(struct fuse_mount*, uint32_t, uint32_t);
+struct fuse_mount *fuse_mount_alloc(const struct fuse_transport_ops*, void*);
+int fuse_mount_common_init(struct mount*, struct fuse_mount*, struct ucred*);
+int fuse_mount_common_unmount(struct mount*, int);
+int fuse_vfs_sync(struct mount*, int);
+int fuse_vfs_root(struct mount*, struct vnode**);
+int fuse_vfs_statfs(struct mount*, struct statfs*, struct ucred*);
+int fuse_vfs_statvfs(struct mount*, struct statvfs*, struct ucred*);
 int fuse_mount_kill(struct fuse_mount*);
 int fuse_mount_free(struct fuse_mount*);
+
+extern const struct fuse_transport_ops fuse_dev_transport_ops;
 
 int fuse_device_init(void);
 void fuse_device_cleanup(void);
@@ -166,6 +186,8 @@ void fuse_buf_free(struct fuse_buf*);
 struct fuse_ipc *fuse_ipc_get(struct fuse_mount*, size_t);
 void fuse_ipc_put(struct fuse_ipc*);
 void *fuse_ipc_fill(struct fuse_ipc*, int, uint64_t, struct ucred*);
+int fuse_dev_ipc_tx(struct fuse_mount*, struct fuse_ipc*);
+int fuse_dev_ipc_tx_noreply(struct fuse_mount*, struct fuse_ipc*);
 int fuse_ipc_tx(struct fuse_ipc*);
 int fuse_ipc_tx_noreply(struct fuse_ipc*);
 void fuse_ipc_init(void);

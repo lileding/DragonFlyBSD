@@ -244,16 +244,9 @@ fuse_ipc_wait_sent(struct fuse_ipc *fip)
 }
 
 int
-fuse_ipc_tx(struct fuse_ipc *fip)
+fuse_dev_ipc_tx(struct fuse_mount *fmp, struct fuse_ipc *fip)
 {
-	struct fuse_mount *fmp = fip->fmp;
-	struct fuse_out_header *ohd;
 	int error;
-
-	if (fuse_test_dead(fmp)) {
-		fuse_ipc_put(fip);
-		return ENOTCONN;
-	}
 
 	mtx_lock(&fmp->ipc_lock);
 	TAILQ_INSERT_TAIL(&fmp->reply_head, fip, reply_entry);
@@ -265,15 +258,62 @@ fuse_ipc_tx(struct fuse_ipc *fip)
 
 	error = fuse_ipc_wait(fip);
 	KKASSERT(fuse_ipc_test_replied(fip));
-	if (error) {
+	if (error)
 		fuse_dbgipc(fip, error, "ipc_wait");
+
+	return error;
+}
+
+int
+fuse_dev_ipc_tx_noreply(struct fuse_mount *fmp, struct fuse_ipc *fip)
+{
+	int error;
+
+	mtx_lock(&fmp->ipc_lock);
+	TAILQ_INSERT_TAIL(&fmp->request_head, fip, request_entry);
+	mtx_unlock(&fmp->ipc_lock);
+
+	wakeup(fmp);
+	KNOTE(&fmp->kq.ki_note, 0);
+
+	error = fuse_ipc_wait_sent(fip);
+	if (error)
+		fuse_ipc_put(fip);
+	return error;
+}
+
+int
+fuse_ipc_tx(struct fuse_ipc *fip)
+{
+	struct fuse_mount *fmp = fip->fmp;
+	struct fuse_in_header *ihd;
+	struct fuse_out_header *ohd;
+	int error;
+
+	if (fuse_test_dead(fmp)) {
+		fuse_ipc_put(fip);
+		return ENOTCONN;
+	}
+
+	KKASSERT(fmp->transport_ops && fmp->transport_ops->tx);
+	error = fmp->transport_ops->tx(fmp, fip);
+	if (error) {
 		fuse_ipc_put(fip);
 		return error;
 	}
 
+	ihd = fuse_in(fip);
 	ohd = fuse_out(fip);
-	KKASSERT(ohd);
+	KKASSERT(ihd && ohd);
 	error = ohd->error;
+	if (error == -ENOSYS) {
+		fuse_set_nosys(fmp, ihd->opcode);
+		fuse_dbgipc(fip, error, "ENOSYS");
+	} else if (!error && fuse_audit_length(ihd, ohd)) {
+		fuse_dbgipc(fip, EPROTO, "audit");
+		fuse_ipc_put(fip);
+		return EPROTO;
+	}
 	if (error) {
 		fuse_dbgipc(fip, error, "ipc_error");
 		fuse_ipc_put(fip);
@@ -290,24 +330,14 @@ int
 fuse_ipc_tx_noreply(struct fuse_ipc *fip)
 {
 	struct fuse_mount *fmp = fip->fmp;
-	int error;
 
 	if (fuse_test_dead(fmp)) {
 		fuse_ipc_put(fip);
 		return ENOTCONN;
 	}
 
-	mtx_lock(&fmp->ipc_lock);
-	TAILQ_INSERT_TAIL(&fmp->request_head, fip, request_entry);
-	mtx_unlock(&fmp->ipc_lock);
-
-	wakeup(fmp);
-	KNOTE(&fmp->kq.ki_note, 0);
-
-	error = fuse_ipc_wait_sent(fip);
-	if (error)
-		fuse_ipc_put(fip);
-	return error;
+	KKASSERT(fmp->transport_ops && fmp->transport_ops->tx_noreply);
+	return fmp->transport_ops->tx_noreply(fmp, fip);
 }
 
 void

@@ -62,13 +62,34 @@ fuse_cmp_version(struct fuse_mount *fmp, uint32_t major, uint32_t minor)
 	return -1;
 }
 
+struct fuse_mount *
+fuse_mount_alloc(const struct fuse_transport_ops *ops, void *priv)
+{
+	struct fuse_mount *fmp;
+
+	fmp = kmalloc(sizeof(*fmp), M_TEMP, M_WAITOK | M_ZERO);
+	KKASSERT(fmp);
+
+	refcount_init(&fmp->refcnt, 1);
+	mtx_init(&fmp->mnt_lock, "fuse_mnt_lock");
+	mtx_init(&fmp->ipc_lock, "fuse_ipc_lock");
+	mtx_init(&fmp->ino_lock, "fuse_ino_lock");
+	TAILQ_INIT(&fmp->request_head);
+	TAILQ_INIT(&fmp->reply_head);
+	RB_INIT(&fmp->node_head);
+	fmp->transport_ops = ops;
+	fmp->transport_priv = priv;
+
+	return fmp;
+}
+
 int
 fuse_mount_kill(struct fuse_mount *fmp)
 {
 	if (!fuse_test_dead(fmp)) {
 		fuse_set_dead(fmp);
-		wakeup(fmp);
-		KNOTE(&fmp->kq.ki_note, 0);
+		if (fmp->transport_ops && fmp->transport_ops->kill)
+			fmp->transport_ops->kill(fmp);
 		return 0;
 	}
 
@@ -83,7 +104,8 @@ fuse_mount_free(struct fuse_mount *fmp)
 		mtx_uninit(&fmp->ipc_lock);
 		mtx_uninit(&fmp->mnt_lock);
 		mtx_uninit(&fmp->ino_lock);
-		crfree(fmp->cred);
+		if (fmp->cred != NULL)
+			crfree(fmp->cred);
 		kfree(fmp, M_TEMP);
 		return 0;
 	}
@@ -101,9 +123,6 @@ fuse_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 	struct nlookupdata nd;
 	struct fuse_mount_info args;
 	struct fuse_mount *fmp;
-	struct fuse_ipc *fip;
-	struct fuse_init_in *fii;
-	struct fuse_init_out *fio;
 	char subtype[512];
 	int error;
 
@@ -173,18 +192,33 @@ fuse_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 	}
 	KKASSERT(fmp);
 
-	fmp->mp = mp;
-	fmp->dead = false;
-	mtx_init(&fmp->mnt_lock, "fuse_mnt_lock");
-	mtx_init(&fmp->ipc_lock, "fuse_ipc_lock");
-	mtx_init(&fmp->ino_lock, "fuse_ino_lock");
-	TAILQ_INIT(&fmp->request_head);
-	TAILQ_INIT(&fmp->reply_head);
-	RB_INIT(&fmp->node_head);
 	fmp->devvp = devvp;
-	fmp->cred = crhold(cred);
 	KKASSERT(fmp->refcnt > 0);
 	refcount_acquire(&fmp->refcnt);
+
+	error = fuse_mount_common_init(mp, fmp, cred);
+	if (error) {
+		fmp->devvp = NULL;
+		vrele(devvp);
+		fuse_mount_free(fmp);
+		return error;
+	}
+
+	return 0;
+}
+
+int
+fuse_mount_common_init(struct mount *mp, struct fuse_mount *fmp,
+    struct ucred *cred)
+{
+	struct fuse_ipc *fip;
+	struct fuse_init_in *fii;
+	struct fuse_init_out *fio;
+	int error;
+
+	fmp->mp = mp;
+	fmp->dead = false;
+	fmp->cred = crhold(cred);
 
 	mp->mnt_flag |= MNT_LOCAL;
 	mp->mnt_kern_flag |= MNTK_ALL_MPSAFE;
@@ -204,33 +238,41 @@ fuse_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 	fii->major = FUSE_KERNEL_VERSION;
 	fii->minor = FUSE_KERNEL_MINOR_VERSION;
 	fii->max_readahead = FUSE_BLKSIZE;
-	/* unused */
-	//fii->flags = ...;
+	fii->flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES;
 
 	error = fuse_ipc_tx(fip);
 	if (error) {
-		vrele(devvp);
+		fuse_node_free(fmp, fmp->rfnp);
+		fmp->rfnp = NULL;
+		fmp->mp = NULL;
+		mp->mnt_data = NULL;
+		mp->mnt_flag &= ~MNT_LOCAL;
+		if (fmp->cred != NULL) {
+			crfree(fmp->cred);
+			fmp->cred = NULL;
+		}
 		return error;
 	}
 
 	fio = fuse_out_data(fip);
 	fmp->abi_major = fio->major;
 	fmp->abi_minor = fio->minor;
-	fmp->max_write = fio->max_write;
+	fmp->max_write = fio->max_write ? fio->max_write : FUSE_BLKSIZE;
 
 	if (fuse_cmp_version(fmp, 7, 0) < 0) {
 		fuse_ipc_put(fip);
-		vrele(devvp);
+		fuse_node_free(fmp, fmp->rfnp);
+		fmp->rfnp = NULL;
+		fmp->mp = NULL;
+		mp->mnt_data = NULL;
+		mp->mnt_flag &= ~MNT_LOCAL;
+		if (fmp->cred != NULL) {
+			crfree(fmp->cred);
+			fmp->cred = NULL;
+		}
 		return EPROTONOSUPPORT;
 	}
 
-	/* unused */
-	//fio->max_readahead
-	//fio->flags
-	//fio->max_background
-	//fio->congestion_threshold
-	//fio->time_gran
-	//fio->max_pages
 	fuse_print("FUSE UABI %d.%d\n", fmp->abi_major, fmp->abi_minor);
 
 	fuse_ipc_put(fip);
@@ -245,8 +287,8 @@ fuse_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 	return 0;
 }
 
-static int
-fuse_unmount(struct mount *mp, int mntflags)
+int
+fuse_mount_common_unmount(struct mount *mp, int mntflags)
 {
 	struct fuse_mount *fmp = VFSTOFUSE(mp);
 	struct fuse_ipc *fip;
@@ -282,12 +324,9 @@ fuse_unmount(struct mount *mp, int mntflags)
 	fuse_node_free(fmp, fmp->rfnp);
 	fmp->rfnp = NULL;
 
-	/* The userspace fs will exit anyway after FUSE_DESTROY. */
-	vn_lock(fmp->devvp, LK_EXCLUSIVE | LK_RETRY);
-	VOP_CLOSE(fmp->devvp, FREAD | FWRITE, NULL);
-	vn_unlock(fmp->devvp);
+	if (fmp->transport_ops && fmp->transport_ops->destroy)
+		fmp->transport_ops->destroy(fmp);
 
-	vrele(fmp->devvp);
 	mtx_unlock(&fmp->mnt_lock);
 
 	fuse_mount_free(fmp);
@@ -322,8 +361,8 @@ struct scaninfo {
 };
 
 
-static int
-fuse_sync(struct mount *mp, int waitfor)
+int
+fuse_vfs_sync(struct mount *mp, int waitfor)
 {
 	struct scaninfo scaninfo;
 
@@ -363,8 +402,8 @@ fuse_sync_scan2(struct mount *mp, struct vnode *vp, void *data)
 	return 0;
 }
 
-static int
-fuse_root(struct mount *mp, struct vnode **vpp)
+int
+fuse_vfs_root(struct mount *mp, struct vnode **vpp)
 {
 	struct fuse_mount *fmp = VFSTOFUSE(mp);
 	int error;
@@ -382,8 +421,8 @@ fuse_root(struct mount *mp, struct vnode **vpp)
 	return error;
 }
 
-static int
-fuse_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
+int
+fuse_vfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
 {
 	struct fuse_mount *fmp = VFSTOFUSE(mp);
 	struct fuse_ipc *fip;
@@ -413,8 +452,8 @@ fuse_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
 	return 0;
 }
 
-static int
-fuse_statvfs(struct mount *mp, struct statvfs *sbp, struct ucred *cred)
+int
+fuse_vfs_statvfs(struct mount *mp, struct statvfs *sbp, struct ucred *cred)
 {
 	struct fuse_mount *fmp = VFSTOFUSE(mp);
 	struct fuse_ipc *fip;
@@ -480,11 +519,11 @@ static struct vfsops fuse_vfsops = {
 	.vfs_init = fuse_init,
 	.vfs_uninit = fuse_uninit,
 	.vfs_mount = fuse_mount,
-	.vfs_unmount = fuse_unmount,
-	.vfs_sync = fuse_sync,
-	.vfs_root = fuse_root,
-	.vfs_statfs = fuse_statfs,
-	.vfs_statvfs = fuse_statvfs,
+	.vfs_unmount = fuse_mount_common_unmount,
+	.vfs_sync = fuse_vfs_sync,
+	.vfs_root = fuse_vfs_root,
+	.vfs_statfs = fuse_vfs_statfs,
+	.vfs_statvfs = fuse_vfs_statvfs,
 };
 
 VFS_SET(fuse_vfsops, fuse, VFCF_SYNTHETIC | VFCF_MPSAFE);
