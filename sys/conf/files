@@ -3102,6 +3102,7 @@ dev/virtual/virtio/virtio/virtqueue_v1.c optional virtio
 dev/virtual/virtio/fs/virtio_fs.c		optional virtio_fs virtio fuse
 dev/virtual/virtio/fs/virtiofs_abi.c		optional virtio_fs virtio fuse
 dev/virtual/virtio/fs/virtiofs_vfsops.c		optional virtio_fs virtio fuse
+dev/virtual/virtio/vsock/virtio_vsock.c	optional virtio_vsock virtio vsock
 
 #
 # VMware support
