@@ -1867,6 +1867,9 @@ netproto/mpls/mpls_demux.c	optional mpls
 netproto/mpls/mpls_input.c	optional mpls
 netproto/mpls/mpls_output.c	optional mpls
 netproto/mpls/mpls_proto.c	optional mpls
+netproto/vsock/vsock_loopback.c	optional vsock
+netproto/vsock/vsock_proto.c	optional vsock
+netproto/vsock/vsock_usrreq.c	optional vsock
 kern/md4c.c			optional netsmb
 netproto/smb/smb_conn.c		optional netsmb
 netproto/smb/smb_crypt.c	optional netsmb
