@@ -88,6 +88,7 @@ struct pcb {
 	uint32_t	pcb_flags;
 #define	PCB_SINGLE_STEP_SHIFT	0
 #define	PCB_SINGLE_STEP		(1 << PCB_SINGLE_STEP_SHIFT)
+#define	PCB_EXECED		(1 << 1)	/* exec_setregs() ran */
 
 	/*
 	 * User context switched by cpu_heavy_switch()/cpu_heavy_restore():
