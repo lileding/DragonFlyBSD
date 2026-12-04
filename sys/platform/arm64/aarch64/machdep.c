@@ -1019,7 +1019,7 @@ cpu_sanitize_tls(struct savetls *tls __unused)
 /*
  * SMP related stubs
  */
-cpumask_t smp_active_mask;
+cpumask_t smp_active_mask = CPUMASK_INITIALIZER_ONLYONE;
 int naps;	/* Number of application processors (non-boot CPUs) */
 
 /*
