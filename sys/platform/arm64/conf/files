@@ -15,6 +15,7 @@ platform/arm64/aarch64/support.c	standard
 platform/arm64/aarch64/busdma_machdep.c	standard
 platform/arm64/aarch64/gic.c		standard
 platform/arm64/aarch64/generic_timer.c	standard
+cpu/aarch64/misc/elf_machdep.c		standard
 cpu/aarch64/misc/in_cksum2.c		optional	inet
 cpu/aarch64/misc/in_cksum2.c		optional	inet6
 dev/serial/pl011/pl011_cons.c	optional	pl011

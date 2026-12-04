@@ -37,9 +37,13 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
+#include <sys/kerneldump.h>
 #include <sys/proc.h>
+#include <sys/resourcevar.h>
+#include <sys/signal2.h>
 #include <sys/signalvar.h>
 #include <sys/thread.h>
+#include <sys/usched.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -54,10 +58,159 @@
 #include <machine/md_var.h>
 #include <machine/pcb.h>
 
+#include <sys/thread2.h>
+#include <sys/spinlock2.h>
+
 void	do_el1h_sync(struct thread *td, struct trapframe *frame);
 void	do_el0_sync(struct thread *td, struct trapframe *frame);
 void	do_serror(struct trapframe *frame);
 void	unhandled_exception(struct trapframe *frame);
+void	arm64_ast(struct trapframe *frame);
+
+/*
+ * Returning to user mode, from pc64's trap.c.
+ *
+ * userenter() installs the passive release function on entry to the
+ * kernel from user mode, so that the current-process designation is
+ * released if the thread blocks, and picks up a changed p_ucred.
+ */
+static __inline void
+userenter(struct thread *curtd, struct proc *curp)
+{
+	struct ucred *ocred;
+	struct ucred *ncred;
+
+	curtd->td_release = lwkt_passive_release;
+
+	if (__predict_false(curtd->td_ucred != curp->p_ucred)) {
+		spin_lock(&curp->p_spin);
+		ncred = crhold(curp->p_ucred);
+		spin_unlock(&curp->p_spin);
+		ocred = curtd->td_ucred;
+		curtd->td_ucred = ncred;
+		if (ocred)
+			crfree(ocred);
+	}
+}
+
+/*
+ * Handle signals, upcalls, profiling, and other AST's and/or tasks that
+ * must be completed before we can return to or try to return to userland.
+ */
+static void
+userret(struct lwp *lp, struct trapframe *frame, int sticks)
+{
+	struct proc *p = lp->lwp_proc;
+	int sig;
+	int ptok;
+
+	/*
+	 * Charge system time if profiling.  Note: times are in microseconds.
+	 * This may do a copyout and block, so do it first even though it
+	 * means some system time will be charged as user time.
+	 */
+	if (__predict_false(p->p_flags & P_PROFIL)) {
+		addupc_task(p, frame->tf_elr,
+			(u_int)((int)lp->lwp_thread->td_sticks - sticks));
+	}
+
+recheck:
+	/*
+	 * Specific on-return-to-usermode checks (LWP_MP_WEXIT,
+	 * LWP_MP_VNLRU, etc).
+	 */
+	if (lp->lwp_mpflags & LWP_MP_URETMASK)
+		lwpuserret(lp);
+
+	/*
+	 * Block here if we are in a stopped state.
+	 */
+	if (__predict_false(STOPLWP(p, lp))) {
+		lwkt_gettoken(&p->p_token);
+		tstop();
+		lwkt_reltoken(&p->p_token);
+		goto recheck;
+	}
+	while (__predict_false(dump_stop_usertds)) {
+		tsleep(&dump_stop_usertds, 0, "dumpstp", 0);
+	}
+
+	/*
+	 * Post any pending upcalls.
+	 */
+	if (__predict_false(p->p_flags & (P_SIGVTALRM | P_SIGPROF))) {
+		lwkt_gettoken(&p->p_token);
+		if (p->p_flags & P_SIGVTALRM) {
+			p->p_flags &= ~P_SIGVTALRM;
+			ksignal(p, SIGVTALRM);
+		}
+		if (p->p_flags & P_SIGPROF) {
+			p->p_flags &= ~P_SIGPROF;
+			ksignal(p, SIGPROF);
+		}
+		lwkt_reltoken(&p->p_token);
+		goto recheck;
+	}
+
+	/*
+	 * Post any pending signals.
+	 *
+	 * WARNING!  postsig() can exit and not return.
+	 */
+	if (__predict_false((sig = CURSIG_LCK_TRACE(lp, &ptok)) != 0)) {
+		postsig(sig, ptok);
+		goto recheck;
+	}
+
+	/*
+	 * In a multi-threaded program it is possible for a thread to change
+	 * signal state during a system call which temporarily changes the
+	 * signal mask.  In this case postsig() might not be run and we
+	 * have to restore the mask ourselves.
+	 */
+	if (__predict_false(lp->lwp_flags & LWP_OLDMASK)) {
+		lp->lwp_flags &= ~LWP_OLDMASK;
+		lp->lwp_sigmask = lp->lwp_oldsigmask;
+		goto recheck;
+	}
+}
+
+/*
+ * Cleanup from userenter and any passive release that might have occured.
+ * We must reclaim the current-process designation before we can return
+ * to usermode.  We also handle both LWKT and USER reschedule requests.
+ */
+static __inline void
+userexit(struct lwp *lp)
+{
+	struct thread *td = lp->lwp_thread;
+
+	/*
+	 * Handle stop requests at kernel priority.  Any requests queued
+	 * after this loop will generate another AST.
+	 */
+	while (__predict_false(STOPLWP(lp->lwp_proc, lp))) {
+		lwkt_gettoken(&lp->lwp_proc->p_token);
+		tstop();
+		lwkt_reltoken(&lp->lwp_proc->p_token);
+	}
+
+	/*
+	 * Reduce our priority in preparation for a return to userland.  If
+	 * our passive release function was still in place, our priority was
+	 * never raised and does not need to be reduced.
+	 */
+	lwkt_passive_recover(td);
+
+	/*
+	 * Become the current user scheduled process if we aren't already,
+	 * and deal with reschedule requests and other factors.
+	 */
+	if (lp->lwp_proc->p_usched == &usched_dfly)
+		dfly_acquire_curproc(lp);
+	else
+		lp->lwp_proc->p_usched->acquire_curproc(lp);
+}
 
 static const char *
 exception_name(uint32_t ec)
@@ -296,6 +449,17 @@ do_el1h_sync(struct thread *td, struct trapframe *frame)
 void
 do_el0_sync(struct thread *td, struct trapframe *frame)
 {
+	struct lwp *lp = td->td_lwp;
+	int sticks;
+
+	/* User mode always runs with interrupts enabled */
+	cpu_enable_intr();
+
+	userenter(td, td->td_proc);
+	sticks = (int)td->td_sticks;
+	KASSERT(lp->lwp_md.md_regs == frame,
+	    ("Frame mismatch %p %p", lp->lwp_md.md_regs, frame));
+
 	switch (ESR_ELx_EXCEPTION(frame->tf_esr)) {
 	case EXCP_INSN_ABORT_L:
 	case EXCP_DATA_ABORT_L:
@@ -304,6 +468,35 @@ do_el0_sync(struct thread *td, struct trapframe *frame)
 	default:
 		trap_fatal(frame, "user");
 	}
+
+	userret(lp, frame, sticks);
+	userexit(lp);
+}
+
+/*
+ * ASTs pending on the way back to user mode (from exception.S, with
+ * interrupts enabled): rescheduling, signals, profiling ticks.  This is
+ * pc64's T_ASTFLT trap.
+ */
+void
+arm64_ast(struct trapframe *frame)
+{
+	globaldata_t gd = mycpu;
+	struct thread *td = gd->gd_curthread;
+	struct lwp *lp = td->td_lwp;
+	struct proc *p = td->td_proc;
+	int sticks;
+
+	atomic_clear_int(&gd->gd_reqflags, RQF_AST_SIGNAL);
+	userenter(td, p);
+	sticks = (int)td->td_sticks;
+	gd->gd_cnt.v_soft++;
+	if (gd->gd_reqflags & RQF_AST_OWEUPC) {
+		atomic_clear_int(&gd->gd_reqflags, RQF_AST_OWEUPC);
+		addupc_task(p, p->p_prof.pr_addr, p->p_prof.pr_ticks);
+	}
+	userret(lp, frame, sticks);
+	userexit(lp);
 }
 
 void
@@ -340,10 +533,36 @@ fork_return(struct lwp *lp, struct trapframe *frame)
 }
 
 /*
- * Return to user mode of a new lwp.  Needs the user return path.
+ * First return to user mode of a new lwp (fork, lwp_create).
  */
 void
-generic_lwp_return(struct lwp *lp __unused, struct trapframe *frame __unused)
+generic_lwp_return(struct lwp *lp, struct trapframe *frame)
 {
-	panic("generic_lwp_return: no user mode return yet");
+	struct proc *p = lp->lwp_proc;
+
+	/*
+	 * Check for exit-race.  If one lwp exits the process concurrent with
+	 * another lwp creating a new thread, the two operations may cross
+	 * each other resulting in the newly-created lwp not receiving a
+	 * KILL signal.
+	 */
+	if (p->p_flags & P_WEXIT) {
+		lwpsignal(p, lp, SIGKILL);
+	}
+
+	/*
+	 * Newly forked processes are given a kernel priority.  We have to
+	 * adjust the priority to a normal user priority and fake entry
+	 * into the kernel (call userenter()) to install a passive release
+	 * function just in case userret() decides to stop the process.  This
+	 * can occur when ^Z races a fork.  If we do not install the passive
+	 * release function the current process designation will not be
+	 * released when the thread goes to sleep.
+	 */
+	lwkt_setpri_self(TDPRI_USER_NORM);
+	userenter(lp->lwp_thread, p);
+	userret(lp, frame, 0);
+	lp->lwp_flags |= LWP_PASSIVE_ACQ;
+	userexit(lp);
+	lp->lwp_flags &= ~LWP_PASSIVE_ACQ;
 }

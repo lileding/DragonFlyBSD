@@ -58,6 +58,7 @@
 #include <vm/vm_kern.h>
 #include <vm/vm_pager.h>
 #include <vm/pmap.h>
+#include <machine/armreg.h>
 #include <machine/gic.h>
 #include <net/if.h>
 #include <net/if_var.h>
@@ -1723,9 +1724,32 @@ setdelayed(void)
  * exec_setregs - set registers for new process after exec
  */
 void
-exec_setregs(u_long entry __unused, u_long stack __unused,
-    u_long ps_strings __unused)
+exec_setregs(u_long entry, u_long stack, u_long ps_strings)
 {
+	struct thread *td = curthread;
+	struct lwp *lp = td->td_lwp;
+	struct pcb *pcb = td->td_pcb;
+	struct trapframe *regs = lp->lwp_md.md_regs;
+
+	/*
+	 * Start at the entry point in EL0 with interrupts enabled, the
+	 * stack 16-byte aligned, x0 pointing at argc as on FreeBSD and
+	 * x1 at ps_strings.
+	 */
+	bzero(regs, sizeof(*regs));
+	regs->tf_elr = entry;
+	regs->tf_sp = stack & ~0xFUL;
+	regs->tf_x[0] = stack;
+	regs->tf_x[1] = ps_strings;
+	regs->tf_spsr = PSR_M_EL0t;
+
+	pcb->pcb_flags &= ~PCB_SINGLE_STEP;
+
+	/* No TLS area yet */
+	crit_enter();
+	pcb->pcb_tpidr_el0 = 0;
+	__asm __volatile("msr tpidr_el0, xzr");
+	crit_exit();
 }
 
 /*
