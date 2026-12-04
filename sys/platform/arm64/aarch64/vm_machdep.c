@@ -74,6 +74,15 @@ cpu_fork(struct lwp *lp1, struct lwp *lp2, int flags)
 	pcb2 = lp2->lwp_thread->td_pcb;
 	bcopy(pcb1, pcb2, sizeof(*pcb2));
 
+	/*
+	 * The parent is running: its TLS register is live, not in its pcb
+	 * (user code may also have written TPIDR_EL0 itself).  The child
+	 * starts with a copy.
+	 */
+	if (lp1->lwp_thread == curthread)
+		__asm __volatile("mrs %0, tpidr_el0"
+		    : "=r" (pcb2->pcb_tpidr_el0));
+
 	lp2->lwp_md.md_regs = (struct trapframe *)pcb2 - 1;
 	bcopy(lp1->lwp_md.md_regs, lp2->lwp_md.md_regs,
 	    sizeof(*lp2->lwp_md.md_regs));

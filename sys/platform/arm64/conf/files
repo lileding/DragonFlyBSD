@@ -10,6 +10,7 @@ platform/arm64/aarch64/pmap.c	standard
 platform/arm64/aarch64/swtch.s	standard
 platform/arm64/aarch64/exception.S	standard
 platform/arm64/aarch64/trap.c	standard
+platform/arm64/aarch64/tls.c	standard
 platform/arm64/aarch64/vm_machdep.c	standard
 platform/arm64/aarch64/support.c	standard
 platform/arm64/aarch64/copyinout.S	standard
