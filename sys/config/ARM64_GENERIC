@@ -8,6 +8,7 @@ ident		ARM64_GENERIC
 
 options		PL011
 options		INET
+options		FFS
 device		virtio
 device		virtio_mmio
 device		virtio_blk
