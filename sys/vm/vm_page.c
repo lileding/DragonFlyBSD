@@ -351,13 +351,13 @@ vm_page_startup(void)
 	vm_paddr_t page_range;
 	vm_paddr_t new_end;
 	int i;
-	vm_paddr_t pa __unused;
-	vm_paddr_t last_pa __unused;
+	vm_paddr_t pa;
+	vm_paddr_t last_pa;
 	vm_paddr_t end;
 	vm_paddr_t biggestone, biggestsize;
 	vm_paddr_t total;
 	vm_page_t m;
-	int badcount __unused;
+	int badcount;
 
 	total = 0;
 	badcount = 0;
@@ -564,9 +564,13 @@ vm_page_startup(void)
 	vmstats.v_page_count = 0;
 	vmstats.v_free_count = 0;
 
-	for (i = 0; phys_avail[i].phys_end; ++i) {
+	for (i = 0; phys_avail[i].phys_end && npages > 0; ++i) {
 		pa = phys_avail[i].phys_beg;
-		while (pa < phys_avail[i].phys_end) {
+		if (i == biggestone)
+			last_pa = new_end;
+		else
+			last_pa = phys_avail[i].phys_end;
+		while (pa < last_pa && npages-- > 0) {
 			vm_add_new_page(pa, &badcount);
 			pa += PAGE_SIZE;
 		}
