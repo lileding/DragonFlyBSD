@@ -186,9 +186,23 @@ ENTRY(handle_el0_irq)
 END(handle_el0_irq)
 
 /*
- * Return to EL0 through the trap frame at sp.
+ * Return to EL0 through the trap frame at sp.  Pending ASTs (reschedule,
+ * signals, profiling) are handled first: the flags are tested with
+ * interrupts masked, so none can be posted unseen between the test and
+ * the eret.
  */
 LENTRY(return_to_user)
+1:
+	msr	daifset, #(DAIF_INTR)
+	ldr	w1, [x18, #GD_REQFLAGS]
+	ldr	w2, =RQF_AST_MASK
+	tst	w1, w2
+	b.eq	2f
+	msr	daifclr, #(DAIF_INTR)
+	mov	x0, sp
+	bl	arm64_ast
+	b	1b
+2:
 	restore_registers 0
 	eret
 LEND(return_to_user)

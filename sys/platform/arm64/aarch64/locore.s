@@ -41,7 +41,14 @@
 .equ	SCTLR_I, 0x00001000
 .equ	SCTLR_RES1, 0x30d00900
 .equ	SCTLR_MMU_OFF, SCTLR_RES1
-.equ	SCTLR_MMU_ON, 0x30d01905
+/*
+ * MMU, caches and alignment checks as before, plus the EL0 controls:
+ * DZE (14), UCT (15), nTWI (16), nTWE (18) and UCI (26) let user mode
+ * use DC ZVA, read CTR_EL0, run WFI/WFE and clean/invalidate caches by
+ * VA without trapping.
+ */
+.equ	SCTLR_MMU_ON, 0x30d01905 | (1 << 14) | (1 << 15) | (1 << 16) | \
+	(1 << 18) | (1 << 26)
 
 .equ	TCR_VALUE, 0xb5103510
 
