@@ -1,0 +1,15 @@
+# Minimal ARM64 kernel config for bring-up
+
+platform	arm64
+machine		arm64
+machine_arch	aarch64
+cpu		AARCH64
+ident		ARM64_GENERIC
+
+options		PL011
+options		INET
+device		virtio
+device		virtio_mmio
+device		virtio_blk
+
+makeoptions	DEBUG=-g

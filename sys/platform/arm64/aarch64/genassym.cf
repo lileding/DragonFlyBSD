@@ -1,0 +1,77 @@
+#
+# Copyright (c) 2004 Olivier Houchard
+# Copyright (c) 2014 Andrew Turner
+# Copyright (c) 2026 The DragonFly Project
+# All rights reserved.
+#
+# Redistribution and use in source and binary forms, with or without
+# modification, are permitted provided that the following conditions
+# are met:
+# 1. Redistributions of source code must retain the above copyright
+#    notice, this list of conditions and the following disclaimer.
+# 2. Redistributions in binary form must reproduce the above copyright
+#    notice, this list of conditions and the following disclaimer in the
+#    documentation and/or other materials provided with the distribution.
+#
+# THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+# ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+# IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+# ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+# FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+# DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+# OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+# HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+# LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+# OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+# SUCH DAMAGE.
+#
+# Derived from FreeBSD: /sys/arm64/arm64/genassym.c
+#
+
+include <sys/param.h>
+include <sys/systm.h>
+include <sys/proc.h>
+include <sys/globaldata.h>
+
+include <machine/frame.h>
+include <machine/globaldata.h>
+include <machine/pcb.h>
+
+# Thread structure offsets (DragonFly LWKT)
+define TD_PCB offsetof(struct thread, td_pcb)
+define TD_SP offsetof(struct thread, td_sp)
+define TD_PRI offsetof(struct thread, td_pri)
+define TD_CRITCOUNT offsetof(struct thread, td_critcount)
+define TD_FLAGS offsetof(struct thread, td_flags)
+define TD_WCHAN offsetof(struct thread, td_wchan)
+define TD_NEST_COUNT offsetof(struct thread, td_nest_count)
+define TD_LWP offsetof(struct thread, td_lwp)
+define TD_PROC offsetof(struct thread, td_proc)
+define TD_GD offsetof(struct thread, td_gd)
+
+define TDF_RUNNING TDF_RUNNING
+
+# Globaldata structure offsets
+# Note: DragonFly uses mdglobaldata which embeds globaldata as 'mi'
+define GD_CURTHREAD offsetof(struct mdglobaldata, mi.gd_curthread)
+define GD_CPUID offsetof(struct mdglobaldata, mi.gd_cpuid)
+define GD_CNT offsetof(struct mdglobaldata, mi.gd_cnt)
+define GD_INTR_NESTING_LEVEL offsetof(struct mdglobaldata, mi.gd_intr_nesting_level)
+
+# PCB structure offsets (callee-saved registers for context switch)
+define PCB_X19 offsetof(struct pcb, pcb_x19)
+define PCB_X20 offsetof(struct pcb, pcb_x20)
+define PCB_X21 offsetof(struct pcb, pcb_x21)
+define PCB_X22 offsetof(struct pcb, pcb_x22)
+define PCB_X23 offsetof(struct pcb, pcb_x23)
+define PCB_X24 offsetof(struct pcb, pcb_x24)
+define PCB_X25 offsetof(struct pcb, pcb_x25)
+define PCB_X26 offsetof(struct pcb, pcb_x26)
+define PCB_X27 offsetof(struct pcb, pcb_x27)
+define PCB_X28 offsetof(struct pcb, pcb_x28)
+define PCB_X29 offsetof(struct pcb, pcb_x29)
+define PCB_LR offsetof(struct pcb, pcb_lr)
+define PCB_SP offsetof(struct pcb, pcb_sp)
+define PCB_ONFAULT offsetof(struct pcb, pcb_onfault)
+define PCB_FLAGS offsetof(struct pcb, pcb_flags)
+define PCB_SIZE sizeof(struct pcb)
