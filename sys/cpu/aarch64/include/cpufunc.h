@@ -91,6 +91,27 @@ cpu_disable_intr(void)
 	__asm __volatile("msr daifset, #3" ::: "memory");
 }
 
+/*
+ * Mask IRQ and FIQ, returning the previous DAIF value for intr_restore().
+ */
+static __inline register_t
+intr_disable(void)
+{
+	register_t daif;
+
+	__asm __volatile(
+	    "mrs %0, daif\n"
+	    "msr daifset, #3"	/* DAIF_I | DAIF_F */
+	    : "=&r" (daif) : : "memory");
+	return (daif);
+}
+
+static __inline void
+intr_restore(register_t daif)
+{
+	__asm __volatile("msr daif, %0" : : "r" (daif) : "memory");
+}
+
 static __inline void
 cpu_halt(void)
 {

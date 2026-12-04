@@ -127,7 +127,9 @@ void	gic_enable_irq(int irq);
 void	gic_disable_irq(int irq);
 int	gic_get_irq(void);
 void	gic_eoi(int irq);
-void	arm64_irq_handler(void);
+struct trapframe;
+void	arm64_irq_handler(struct trapframe *frame);
+void	gic_splz(void);
 
 /*
  * Interrupt registration interface (for nexus bus_setup_intr)

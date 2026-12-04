@@ -40,20 +40,41 @@
 
 #include <sys/types.h>
 
+/*
+ * Exception frame, built by the vector code in exception.S.  The layout
+ * is FreeBSD's: x30 is tf_lr, tf_x[] holds x0-x29.  tf_sp is the stack
+ * pointer of the interrupted context (SP_EL0 for a trap from EL0).
+ */
 struct trapframe {
-	register_t	regs[31];
-	register_t	sp;
-	register_t	elr;
-	register_t	spsr;
-	register_t	tf_trapno;
+	uint64_t	tf_sp;
+	uint64_t	tf_lr;
+	uint64_t	tf_elr;
+	uint64_t	tf_spsr;
+	uint64_t	tf_esr;
+	uint64_t	tf_far;
+	uint64_t	tf_x[30];
+	uint64_t	tf_trapno;	/* MI vkernel code clears it */
+	uint64_t	tf_pad;		/* keeps the frame 16-byte aligned */
 };
 
+/*
+ * Interrupt frame for the MI interrupt and clock code.  It starts with
+ * the trapframe layout, so the IRQ path hands the systimer code its trap
+ * frame cast to an intrframe; if_vec (the interrupt number read by
+ * ithread_fast_handler()) is not part of that frame and only valid in an
+ * intrframe built in full.
+ */
 struct intrframe {
-	register_t	if_vec;
-	register_t	regs[31];
-	register_t	sp;
-	register_t	elr;
-	register_t	spsr;
+	uint64_t	tf_sp;
+	uint64_t	tf_lr;
+	uint64_t	tf_elr;
+	uint64_t	tf_spsr;
+	uint64_t	tf_esr;
+	uint64_t	tf_far;
+	uint64_t	tf_x[30];
+	uint64_t	tf_trapno;
+	uint64_t	tf_pad;
+	uint64_t	if_vec;
 };
 
 int	kdb_trap(int, int, struct trapframe *);
