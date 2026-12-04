@@ -1662,6 +1662,12 @@ exec_setregs(u_long entry, u_long stack, u_long ps_strings)
 	pcb->pcb_flags &= ~PCB_SINGLE_STEP;
 
 	/*
+	 * x0 is the new program's argument pointer: tell arm64_syscall()
+	 * not to store execve(2)'s return value over it.
+	 */
+	pcb->pcb_flags |= PCB_EXECED;
+
+	/*
 	 * No TLS area yet, and clear FP/SIMD state.  The registers are
 	 * live while the thread runs (the pcb copy is only used while it
 	 * is switched out).
