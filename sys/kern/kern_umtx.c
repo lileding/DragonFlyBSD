@@ -236,7 +236,10 @@ retry_on_discontinuity:
     } else {
 	error = EBUSY;
     }
-	return(error);
+#ifdef _RDTSC_SUPPORTED_
+done:
+#endif
+    return(error);
 }
 
 /*
