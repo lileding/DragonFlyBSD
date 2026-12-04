@@ -77,6 +77,14 @@ struct pcb {
 	uint32_t	pcb_flags;
 #define	PCB_SINGLE_STEP_SHIFT	0
 #define	PCB_SINGLE_STEP		(1 << PCB_SINGLE_STEP_SHIFT)
+
+	/*
+	 * User context switched by cpu_heavy_switch()/cpu_heavy_restore():
+	 * the TLS register, and TTBR0 for the process's address space
+	 * (0 for none, which leaves the kernel's TTBR0 loaded).
+	 */
+	register_t	pcb_tpidr_el0;
+	register_t	pcb_ttbr0;
 };
 
 #ifdef _KERNEL

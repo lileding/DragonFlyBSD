@@ -51,6 +51,11 @@ extern vm_offset_t vm_page_dump_size;
 
 #define	pagezero(addr)	bzero((addr), PAGE_SIZE)
 
+/* TTBR0 loaded while no process address space is: see swtch.s */
+extern uint64_t arm64_kernel_ttbr0;
+
+void cpu_heavy_restore(void);
+struct thread *cpu_exit_switch(struct thread *next);
 void cpu_gdinit(struct mdglobaldata *gd, int cpu);
 void cpu_idle(void);
 void cpu_setregs(void);

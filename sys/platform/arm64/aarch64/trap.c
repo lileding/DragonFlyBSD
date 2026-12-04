@@ -41,6 +41,7 @@
 #include <sys/thread.h>
 
 #include <machine/armreg.h>
+#include <machine/cpu.h>
 #include <machine/frame.h>
 #include <machine/md_var.h>
 
@@ -198,4 +199,26 @@ unhandled_exception(struct trapframe *frame)
 	    (uintmax_t)frame->tf_spsr);
 	print_trapframe(frame);
 	panic("unhandled exception at pc 0x%jx", (uintmax_t)frame->tf_elr);
+}
+
+/*
+ * A new lwp's first return to user mode, from fork_trampoline: fork()
+ * returns 0 in the child.
+ */
+void
+fork_return(struct lwp *lp, struct trapframe *frame)
+{
+	frame->tf_x[0] = 0;
+	frame->tf_x[1] = 1;
+	frame->tf_spsr &= ~PSR_C;
+	generic_lwp_return(lp, frame);
+}
+
+/*
+ * Return to user mode of a new lwp.  Needs the user return path.
+ */
+void
+generic_lwp_return(struct lwp *lp __unused, struct trapframe *frame __unused)
+{
+	panic("generic_lwp_return: no user mode return yet");
 }
