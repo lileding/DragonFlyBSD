@@ -253,6 +253,13 @@ arm64_init_globaldata(void)
 	__asm __volatile("msr tpidr_el1, %0" :: "r" (gd));
 
 	__asm __volatile("mrs %0, ttbr0_el1" : "=r" (arm64_kernel_ttbr0));
+
+	/*
+	 * Let EL0 and EL1 use the FP/SIMD registers (CPACR_EL1.FPEN = 3).
+	 * The kernel is built with -mgeneral-regs-only: only the switch
+	 * and save/restore code touches them, for user state.
+	 */
+	__asm __volatile("msr cpacr_el1, %0; isb" : : "r" (3UL << 20));
 }
 
 /*
@@ -1719,12 +1726,17 @@ exec_setregs(u_long entry, u_long stack, u_long ps_strings)
 
 	pcb->pcb_flags &= ~PCB_SINGLE_STEP;
 
-	/* No TLS area yet */
+	/*
+	 * No TLS area yet, and clear FP/SIMD state.  The registers are
+	 * live while the thread runs (the pcb copy is only used while it
+	 * is switched out).
+	 */
 	crit_enter();
 	td->td_tls.tls_base = NULL;
 	td->td_tls.tls_size = 0;
 	pcb->pcb_tpidr_el0 = 0;
 	__asm __volatile("msr tpidr_el0, xzr");
+	fpu_zero();
 	crit_exit();
 }
 
