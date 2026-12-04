@@ -1610,6 +1610,17 @@ cpu_idle(void)
  * This is called on non-BSP CPUs when they boot up in SMP mode.
  * For now this is a stub since we don't support SMP yet.
  */
+/*
+ * The per-cpu setup that pc64's mp_start_aps() does for the boot cpu.
+ * There are no application processors to start yet.
+ */
+static void
+arm64_start_aps(void *dummy __unused)
+{
+	arc4_init_pcpu(0);
+}
+SYSINIT(startaps, SI_BOOT2_START_APS, SI_ORDER_FIRST, arm64_start_aps, NULL);
+
 void
 ap_init(void)
 {
