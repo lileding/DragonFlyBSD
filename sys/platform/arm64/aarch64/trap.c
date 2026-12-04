@@ -376,10 +376,16 @@ abort_handler(struct thread *td, struct trapframe *frame, int usermode)
 	int fault_flags;
 	int rv = KERN_FAILURE;
 
-	if (!abort_is_vm_fault(esr & ISS_DATA_DFSC_MASK) ||
-	    td->td_gd->gd_intr_nesting_level != 0) {
+	if (!abort_is_vm_fault(esr & ISS_DATA_DFSC_MASK)) {
+		/* e.g. an alignment fault */
+		if (usermode) {
+			trapsignal(lp, SIGBUS, BUS_ADRALN);
+			return;
+		}
 		goto fatal;
 	}
+	if (td->td_gd->gd_intr_nesting_level != 0)
+		goto fatal;
 
 	if (ec == EXCP_INSN_ABORT || ec == EXCP_INSN_ABORT_L)
 		ftype = VM_PROT_EXECUTE;
@@ -435,8 +441,8 @@ nogo:
 		}
 		goto fatal;
 	}
-	trapsignal(lp, (ftype & VM_PROT_WRITE) && rv == KERN_PROTECTION_FAILURE ?
-	    SIGBUS : SIGSEGV, 0);
+	trapsignal(lp, SIGSEGV,
+	    rv == KERN_PROTECTION_FAILURE ? SEGV_ACCERR : SEGV_MAPERR);
 	return;
 
 fatal:
@@ -480,13 +486,46 @@ do_el0_sync(struct thread *td, struct trapframe *frame)
 	KASSERT(lp->lwp_md.md_regs == frame,
 	    ("Frame mismatch %p %p", lp->lwp_md.md_regs, frame));
 
+	/*
+	 * Exceptions other than aborts have no fault address: give the
+	 * signal handler the pc (sendsig() takes it from tf_far).
+	 */
 	switch (ESR_ELx_EXCEPTION(frame->tf_esr)) {
 	case EXCP_INSN_ABORT_L:
 	case EXCP_DATA_ABORT_L:
 		abort_handler(td, frame, 1);
 		break;
+	case EXCP_PC_ALIGN:
+		frame->tf_far = frame->tf_elr;
+		trapsignal(lp, SIGBUS, BUS_ADRALN);
+		break;
+	case EXCP_SP_ALIGN:
+		frame->tf_far = frame->tf_sp;
+		trapsignal(lp, SIGBUS, BUS_ADRALN);
+		break;
+	case EXCP_BRK:
+	case EXCP_BRKPT_EL0:
+	case EXCP_WATCHPT_EL0:
+		frame->tf_far = frame->tf_elr;
+		trapsignal(lp, SIGTRAP, TRAP_BRKPT);
+		break;
+	case EXCP_SOFTSTP_EL0:
+		frame->tf_far = frame->tf_elr;
+		trapsignal(lp, SIGTRAP, TRAP_TRACE);
+		break;
+	case EXCP_TRAP_FP:
+		frame->tf_far = frame->tf_elr;
+		trapsignal(lp, SIGFPE, FPE_FLTINV);
+		break;
 	default:
-		trap_fatal(frame, "user");
+		/*
+		 * Undefined instructions, trapped system register
+		 * accesses, illegal execution state and anything else
+		 * user mode should not do.
+		 */
+		frame->tf_far = frame->tf_elr;
+		trapsignal(lp, SIGILL, ILL_ILLOPC);
+		break;
 	}
 
 	userret(lp, frame, sticks);
