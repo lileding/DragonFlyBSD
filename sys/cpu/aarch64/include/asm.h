@@ -30,8 +30,8 @@
 #include <arm/asm.h>
 #else /* !__arm__ */
 
-#ifndef _MACHINE_ASM_H_
-#define	_MACHINE_ASM_H_
+#ifndef _CPU_ASM_H_
+#define	_CPU_ASM_H_
 
 #undef __FBSDID
 #if !defined(lint) && !defined(STRIP_FBSDID)
@@ -79,6 +79,6 @@
 	dsb	sy;						\
 	isb
 
-#endif /* _MACHINE_ASM_H_ */
+#endif /* _CPU_ASM_H_ */
 
 #endif /* !__arm__ */
