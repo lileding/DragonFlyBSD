@@ -43,16 +43,29 @@ typedef int sig_atomic_t;
 
 #include <sys/_sigset.h>
 
+/*
+ * The context given to old style handlers as their third argument.  It
+ * has the layout of the start of a ucontext_t: the signal mask, then
+ * mcontext_t (<machine/ucontext.h>).
+ */
 struct	sigcontext {
-	sigset_t	sc_mask;
+	sigset_t	sc_mask;	/* signal mask to restore */
 
-	long		sc_onstack;
+	long		sc_onstack;	/* sigstack state to restore */
+	long		sc_pad0;
+	long		sc_x[30];
+	long		sc_lr;
 	long		sc_sp;
-	long		sc_pc;
-	long		sc_x[31];
+	long		sc_elr;
 	long		sc_spsr;
-	long		sc_esr;
-	long		sc_far;
+	__uint128_t	sc_q[32];
+	unsigned int	sc_fpsr;
+	unsigned int	sc_fpcr;
+	int		sc_fpflags;
+	int		sc_fppad;
+	int		sc_flags;
+	unsigned int	sc_len;
+	long		sc_spare[8];
 };
 
 #endif /* __BSD_VISIBLE */
