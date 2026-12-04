@@ -45,6 +45,9 @@
 #ifndef _MACHINE_TYPES_H_
 #include <machine/types.h>
 #endif
+#ifndef _CPU_CPUMASK_H_
+#include <machine/cpumask.h>
+#endif
 #include <machine/stdarg.h>
 #include <machine/atomic.h>
 #include <machine/cpufunc.h>
@@ -364,7 +367,7 @@ typedef void timeout_t (void *);	/* timeout function type */
  * For the alpha arch, some of these functions are static __inline, and
  * the others should be.
  */
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 void		setdelayed (void);
 void		setsoftcambio (void);
 void		setsoftcamnet (void);

@@ -277,7 +277,7 @@ lwkt_send_ipiq3(globaldata_t target, ipifunc3_t func, void *arg1, int arg2)
 	}
 	atomic_swap_int(&ip->ip_drain, olimit);
 	DEBUG_POP_INFO();
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 	write_rflags(rflags);
 #else
 #error "no write_*flags"
@@ -464,7 +464,7 @@ lwkt_wait_ipiq(globaldata_t target, int seq)
     if (target != mycpu) {
 	ip = &mycpu->gd_ipiq[target->gd_cpuid];
 	if ((int)(ip->ip_xindex - seq) < 0) {
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 	    unsigned long rflags = read_rflags();
 #else
 #error "no read_*flags"
@@ -510,7 +510,7 @@ lwkt_wait_ipiq(globaldata_t target, int seq)
 		cpu_lfence();
 	    }
 	    DEBUG_POP_INFO();
-#if defined(__x86_64__)
+#if defined(__x86_64__) || defined(__aarch64__)
 	    write_rflags(rflags);
 #else
 #error "no write_*flags"

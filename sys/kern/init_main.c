@@ -65,6 +65,7 @@
 #include <sys/spinlock2.h>
 
 #include <machine/cpu.h>
+#include <machine/md_var.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
