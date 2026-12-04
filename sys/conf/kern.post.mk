@@ -85,7 +85,7 @@ kernel-depend: assym.h ${BEFORE_DEPEND} \
 .else
 	rm -f .newdep
 	${MAKE} -V CFILES -V SYSTEM_CFILES | \
-	    xargs mkdep -a -f .newdep ${CFLAGS}
+	    xargs env CC="${CC}" mkdep -a -f .newdep ${CFLAGS}
 	${MAKE} -V SFILES -V SYSTEM_SFILES | \
 	    xargs env MKDEP_CPP="${CC} -E" mkdep -a -f .newdep ${ASM_CFLAGS}
 	rm -f .depend

@@ -128,7 +128,7 @@ sys_read(struct sysmsg *sysmsg, const struct read_args *uap)
 	int error;
 
 	if ((ssize_t)uap->nbyte < 0)
-		error = EINVAL;
+		return (EINVAL);
 
 	aiov.iov_base = uap->buf;
 	aiov.iov_len = uap->nbyte;
@@ -334,7 +334,7 @@ sys_write(struct sysmsg *sysmsg, const struct write_args *uap)
 	int error;
 
 	if ((ssize_t)uap->nbyte < 0)
-		error = EINVAL;
+		return (EINVAL);
 
 	aiov.iov_base = (void *)(uintptr_t)uap->buf;
 	aiov.iov_len = uap->nbyte;
@@ -366,7 +366,7 @@ sys_extpwrite(struct sysmsg *sysmsg, const struct extpwrite_args *uap)
 	int flags;
 
 	if ((ssize_t)uap->nbyte < 0)
-		error = EINVAL;
+		return (EINVAL);
 
 	aiov.iov_base = (void *)(uintptr_t)uap->buf;
 	aiov.iov_len = uap->nbyte;
