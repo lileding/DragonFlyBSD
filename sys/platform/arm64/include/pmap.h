@@ -35,6 +35,9 @@
 #ifndef _SYS_TYPES_H_
 #include <sys/types.h>
 #endif
+#ifndef _SYS_SPINLOCK_H_
+#include <sys/spinlock.h>
+#endif
 #ifndef _MACHINE_PTE_H_
 #include <machine/pte.h>
 #endif
@@ -87,6 +90,7 @@ struct pmap {
 	struct pmap_statistics pm_stats;
 	pd_entry_t *pm_l0;                  /* L0 page table (kernel VA) */
 	vm_paddr_t pm_l0_paddr;             /* L0 page table (physical) */
+	struct spinlock pm_spin;            /* user pmaps: page tables */
 	uint64_t pmap_bits[PG_BITS_SIZE];
 	uint64_t pmap_cache_bits_pte[PAT_INDEX_SIZE];
 	uint64_t protection_codes[PROTECTION_CODES_SIZE];

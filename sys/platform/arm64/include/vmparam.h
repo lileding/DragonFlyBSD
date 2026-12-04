@@ -57,8 +57,13 @@
 
 #define	MAXSLP		20
 
+/*
+ * User addresses: all of TTBR0's 48-bit range.  VM_MAX_USER_ADDRESS is
+ * the exclusive, page aligned end, which is also where the user stack
+ * starts.
+ */
 #define VM_MIN_USER_ADDRESS	((vm_offset_t)0)
-#define VM_MAX_USER_ADDRESS	((vm_offset_t)0x0000ffffffffffffUL)
+#define VM_MAX_USER_ADDRESS	((vm_offset_t)0x0001000000000000UL)
 
 #define USRSTACK		VM_MAX_USER_ADDRESS
 

@@ -38,12 +38,21 @@
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
+#include <sys/signalvar.h>
 #include <sys/thread.h>
+
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_map.h>
+#include <vm/vm_param.h>
 
 #include <machine/armreg.h>
 #include <machine/cpu.h>
 #include <machine/frame.h>
 #include <machine/md_var.h>
+#include <machine/pcb.h>
 
 void	do_el1h_sync(struct thread *td, struct trapframe *frame);
 void	do_el0_sync(struct thread *td, struct trapframe *frame);
@@ -164,21 +173,137 @@ trap_fatal(struct trapframe *frame, const char *where)
 }
 
 /*
+ * Abort status codes that vm_fault() can resolve.
+ */
+static int
+abort_is_vm_fault(uint32_t fsc)
+{
+	switch (fsc) {
+	case ISS_DATA_DFSC_TF_L0:
+	case ISS_DATA_DFSC_TF_L1:
+	case ISS_DATA_DFSC_TF_L2:
+	case ISS_DATA_DFSC_TF_L3:
+	case ISS_DATA_DFSC_AFF_L1:
+	case ISS_DATA_DFSC_AFF_L2:
+	case ISS_DATA_DFSC_AFF_L3:
+	case ISS_DATA_DFSC_PF_L1:
+	case ISS_DATA_DFSC_PF_L2:
+	case ISS_DATA_DFSC_PF_L3:
+		return (1);
+	default:
+		return (0);
+	}
+}
+
+/*
+ * Instruction and data aborts, from EL0 (usermode) or EL1: resolve the
+ * fault with vm_fault().  A kernel access to a user address uses the
+ * current lwp's map; if the fault cannot be resolved, the access is
+ * failed with EFAULT through pcb_onfault when the copy routine set one.
+ */
+static void
+abort_handler(struct thread *td, struct trapframe *frame, int usermode)
+{
+	uint64_t esr = frame->tf_esr;
+	uint32_t ec = ESR_ELx_EXCEPTION(esr);
+	vm_offset_t va = trunc_page(frame->tf_far);
+	struct lwp *lp = td->td_lwp;
+	struct vmspace *vm;
+	vm_map_t map;
+	vm_prot_t ftype;
+	int fault_flags;
+	int rv = KERN_FAILURE;
+
+	if (!abort_is_vm_fault(esr & ISS_DATA_DFSC_MASK) ||
+	    td->td_gd->gd_intr_nesting_level != 0) {
+		goto fatal;
+	}
+
+	if (ec == EXCP_INSN_ABORT || ec == EXCP_INSN_ABORT_L)
+		ftype = VM_PROT_EXECUTE;
+	else if ((esr & ISS_DATA_WnR) && (esr & ISS_DATA_CM) == 0)
+		ftype = VM_PROT_WRITE;
+	else
+		ftype = VM_PROT_READ;
+
+	if (frame->tf_far >= VM_MAX_USER_ADDRESS) {
+		if (usermode)
+			goto nogo;
+		map = kernel_map;
+	} else {
+		vm = (lp != NULL) ? lp->lwp_vmspace : NULL;
+		if (vm == NULL)
+			goto nogo;
+		map = &vm->vm_map;
+	}
+
+	/* vm_fault() may block: allow interrupts if the context did */
+	if ((frame->tf_spsr & PSR_I) == 0)
+		cpu_enable_intr();
+
+	if (map != kernel_map) {
+		PHOLD(lp->lwp_proc);
+		fault_flags = 0;
+		if (usermode)
+			fault_flags |= VM_FAULT_BURST | VM_FAULT_USERMODE;
+		if (ftype & VM_PROT_WRITE)
+			fault_flags |= VM_FAULT_DIRTY;
+		else
+			fault_flags |= VM_FAULT_NORMAL;
+		rv = vm_fault(map, va, ftype, fault_flags);
+		PRELE(lp->lwp_proc);
+	} else {
+		rv = vm_fault(map, va, ftype, VM_FAULT_NORMAL);
+	}
+	if (rv == KERN_SUCCESS)
+		return;
+
+nogo:
+	if (!usermode) {
+		if (td->td_pcb->pcb_onfault != 0) {
+			frame->tf_elr = td->td_pcb->pcb_onfault;
+			frame->tf_x[0] = EFAULT;
+			return;
+		}
+		goto fatal;
+	}
+	trapsignal(lp, (ftype & VM_PROT_WRITE) && rv == KERN_PROTECTION_FAILURE ?
+	    SIGBUS : SIGSEGV, 0);
+	return;
+
+fatal:
+	trap_fatal(frame, usermode ? "user" : "kernel");
+}
+
+/*
  * Synchronous exception taken from EL1.
  */
 void
-do_el1h_sync(struct thread *td __unused, struct trapframe *frame)
+do_el1h_sync(struct thread *td, struct trapframe *frame)
 {
-	trap_fatal(frame, "kernel");
+	switch (ESR_ELx_EXCEPTION(frame->tf_esr)) {
+	case EXCP_DATA_ABORT:
+		abort_handler(td, frame, 0);
+		break;
+	default:
+		trap_fatal(frame, "kernel");
+	}
 }
 
 /*
  * Synchronous exception taken from EL0.
  */
 void
-do_el0_sync(struct thread *td __unused, struct trapframe *frame)
+do_el0_sync(struct thread *td, struct trapframe *frame)
 {
-	trap_fatal(frame, "user");
+	switch (ESR_ELx_EXCEPTION(frame->tf_esr)) {
+	case EXCP_INSN_ABORT_L:
+	case EXCP_DATA_ABORT_L:
+		abort_handler(td, frame, 1);
+		break;
+	default:
+		trap_fatal(frame, "user");
+	}
 }
 
 void
