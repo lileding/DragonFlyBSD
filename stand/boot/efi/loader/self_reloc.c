@@ -32,6 +32,12 @@
 #include <stddef.h>
 
 #if defined(__aarch64__)
+#ifndef R_AARCH64_NONE
+#define R_AARCH64_NONE 0
+#endif
+#ifndef R_AARCH64_RELATIVE
+#define R_AARCH64_RELATIVE 1027
+#endif
 #define	ElfW_Rel	Elf64_Rela
 #define	ElfW_Dyn	Elf64_Dyn
 #define	ELFW_R_TYPE	ELF64_R_TYPE
@@ -100,10 +106,17 @@ self_reloc(Elf_Addr baseaddr, ElfW_Dyn *dynamic)
 		case RELOC_TYPE_RELATIVE:
 			/* Address relative to the base address. */
 			newaddr = (Elf_Addr *)(rel->r_offset + baseaddr);
-			*newaddr += baseaddr;
-			/* Add the addend when the ABI uses them */ 
 #ifdef ELF_RELA
-			*newaddr += rel->r_addend;
+			/*
+			 * For RELA, the addend is in the relocation entry,
+			 * not at the target location. The linker may also
+			 * store the addend at the target, so we must not
+			 * add the existing value - just overwrite it.
+			 */
+			*newaddr = baseaddr + rel->r_addend;
+#else
+			/* For REL, the addend is stored at the target. */
+			*newaddr += baseaddr;
 #endif
 			break;
 		default:

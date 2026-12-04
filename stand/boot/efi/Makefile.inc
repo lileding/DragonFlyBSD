@@ -7,11 +7,13 @@ BINDIR?=	/boot
 CFLAGS+=	-O
 CFLAGS+=	-D_STANDALONE
 CFLAGS+=	-ffreestanding -Wformat
-CFLAGS+=	-mno-mmx -mno-sse -msoft-float -mno-fp-ret-in-387
 
 .if ${MACHINE_ARCH} == "x86_64"
+CFLAGS+=	-mno-mmx -mno-sse -msoft-float -mno-fp-ret-in-387
 CFLAGS+=	-fshort-wchar
 CFLAGS+=	-mno-red-zone
+.elif ${MACHINE_ARCH} == "aarch64"
+CFLAGS+=	-fshort-wchar
 .endif
 
 LDFLAGS+=	-nostdlib

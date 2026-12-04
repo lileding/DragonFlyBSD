@@ -14,7 +14,6 @@ SRCS=	autoload.c \
 	copy.c \
 	devicename.c \
 	efi_main.c \
-	i386_module.c \
 	main.c \
 	self_reloc.c \
 	smbios.c \
@@ -25,6 +24,10 @@ SRCS=	autoload.c \
 .PATH: ${.CURDIR}/../../pc32/libi386
 .include "${.CURDIR}/arch/${MACHINE}/Makefile.inc"
 
+.if ${MACHINE_ARCH} == "x86_64"
+SRCS+=	i386_module.c
+.endif
+
 BOOT_DLOADER=	yes
 
 # DO NOT USE -static, this is a special case
@@ -33,6 +36,9 @@ BOOT_DLOADER=	yes
 CFLAGS+=	-I${.CURDIR}
 CFLAGS+=	-I${.CURDIR}/arch/${MACHINE}
 CFLAGS+=	-I${.CURDIR}/../include
+.if ${MACHINE_ARCH} == "aarch64"
+CFLAGS+=	-I${.CURDIR}/../../../lib/aarch64
+.endif
 CFLAGS+=	-I${DF.SRCTOP}/sys/contrib/dev/acpica/source/include
 CFLAGS+=	-I${DF.SRCTOP}/sys
 CFLAGS+=	-I${.CURDIR}/../../pc32/libi386
@@ -73,6 +79,9 @@ OBJCOPY?=	objcopy
 
 .if ${MACHINE_ARCH} == "x86_64"
 EFI_TARGET=	pei-x86-64
+.elif ${MACHINE_ARCH} == "aarch64"
+# arm64 uses embedded PE header in start.S, so we output raw binary
+EFI_TARGET=	binary
 .else
 EFI_TARGET=	binary
 .endif
