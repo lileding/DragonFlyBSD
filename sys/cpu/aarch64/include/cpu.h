@@ -68,7 +68,8 @@
 	atomic_set_int(&mycpu->gd_reqflags, RQF_AST_SIGNAL)
 
 #define	CLKF_INTR(intr_nest)	((intr_nest) > 1)
-#define	CLKF_USERMODE(framep)	((framep)->spsr & (1U << 4))
-#define	CLKF_PC(framep)		((framep)->elr)
+/* SPSR.M[3:0] == 0 is EL0t */
+#define	CLKF_USERMODE(framep)	(((framep)->tf_spsr & 0xf) == 0)
+#define	CLKF_PC(framep)		((framep)->tf_elr)
 
 #endif /* _CPU_CPU_H_ */

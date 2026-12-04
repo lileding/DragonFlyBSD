@@ -237,6 +237,12 @@ arm64_init_globaldata(void)
 	 * This is the ARM64 convention for per-CPU data (like GS base on x86).
 	 */
 	__asm __volatile("mov x18, %0" :: "r" (gd) : "x18");
+
+	/*
+	 * TPIDR_EL1 keeps a copy: exception entry from EL0 reloads x18
+	 * from it, since user code may change x18.
+	 */
+	__asm __volatile("msr tpidr_el1, %0" :: "r" (gd));
 }
 
 /*
@@ -1237,14 +1243,12 @@ set_vkernel_fp(struct trapframe *frame __unused)
 }
 
 /*
- * splz - process software interrupts when lowering SPL
- *
- * On arm64 this is a stub for now. Full implementation will need to
- * process pending software interrupts.
+ * splz - run the interrupts deferred while in a critical section
  */
 void
 splz(void)
 {
+	gic_splz();
 }
 
 /*

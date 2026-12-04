@@ -46,6 +46,11 @@
 #include <sys/malloc.h>
 #include <sys/serialize.h>
 
+#include <sys/thread.h>
+
+#include <machine/atomic.h>
+#include <machine/cpufunc.h>
+#include <machine/frame.h>
 #include <machine/gic.h>
 #include <machine/vmparam.h>
 
@@ -263,36 +268,25 @@ gic_unregister_irq(struct gic_irq_entry *entry)
 }
 
 /*
- * IRQ dispatch handler - called from assembly exception_irq.
- *
- * This function:
- * 1. Acknowledges the IRQ via GICC_IAR
- * 2. Dispatches to the appropriate handler
- * 3. Signals EOI via GICC_EOIR
+ * Interrupts taken while the current thread is in a critical section
+ * cannot run their handler there.  As on x86 the source is masked and
+ * marked pending (RQF_INTPEND), and splz() runs it when the critical
+ * section ends.  One cpu for now, so one pending set.
  */
-void
-arm64_irq_handler(void)
+static uint64_t gic_ipending[howmany(GIC_MAX_IRQS, 64)];
+
+/*
+ * Run the handler for an acknowledged interrupt.  Called in a critical
+ * section with interrupts masked; frame is NULL when splz() replays a
+ * deferred interrupt.
+ */
+static void
+gic_dispatch(int irq, struct trapframe *frame)
 {
 	struct gic_irq_entry *entry;
-	int irq;
 
-	/*
-	 * Acknowledge interrupt and get IRQ number.
-	 * Reading GICC_IAR also acknowledges the interrupt.
-	 */
-	irq = gic_get_irq();
-
-	/* Check for spurious interrupt */
-	if (irq == GIC_SPURIOUS_IRQ)
-		return;
-
-	/*
-	 * Dispatch based on IRQ number.
-	 * First check for timer (special case), then registered handlers.
-	 */
 	if (irq == GIC_VIRT_TIMER_IRQ) {
-		/* Call the timer interrupt handler */
-		arm64_timer_intr(NULL);
+		arm64_timer_intr(frame);
 	} else if (irq < GIC_MAX_IRQS && gic_handlers[irq].in_use) {
 		entry = &gic_handlers[irq];
 		if (entry->serializer)
@@ -301,10 +295,76 @@ arm64_irq_handler(void)
 		if (entry->serializer)
 			lwkt_serialize_exit(entry->serializer);
 	} else {
-		/* Unknown IRQ - just print a message for debugging */
 		kprintf("GIC: unexpected IRQ %d\n", irq);
 	}
+}
 
-	/* Signal End of Interrupt */
+/*
+ * IRQ exception, from exception.S with the interrupted context's frame
+ * and interrupts masked.
+ */
+void
+arm64_irq_handler(struct trapframe *frame)
+{
+	globaldata_t gd = mycpu;
+	thread_t td = gd->gd_curthread;
+	int irq;
+
+	/* Reading GICC_IAR acknowledges the interrupt */
+	irq = gic_get_irq();
+	if (irq == GIC_SPURIOUS_IRQ)
+		return;
+	if (irq >= GIC_MAX_IRQS) {
+		kprintf("GIC: IRQ %d out of range\n", irq);
+		gic_eoi(irq);
+		return;
+	}
+
+	if (td->td_critcount || td->td_nest_count) {
+		gic_disable_irq(irq);
+		gic_ipending[irq / 64] |= 1UL << (irq % 64);
+		atomic_set_int(&gd->gd_reqflags, RQF_INTPEND);
+		gic_eoi(irq);
+		return;
+	}
+
+	++td->td_critcount;
+	++gd->gd_intr_nesting_level;
+	gic_dispatch(irq, frame);
+	--gd->gd_intr_nesting_level;
+	--td->td_critcount;
 	gic_eoi(irq);
+}
+
+/*
+ * Run the interrupts deferred by arm64_irq_handler(), then unmask them.
+ * Called by splz() outside of critical sections.
+ */
+void
+gic_splz(void)
+{
+	globaldata_t gd = mycpu;
+	thread_t td = gd->gd_curthread;
+	register_t daif;
+	int bit, i, irq;
+
+	daif = intr_disable();
+	while (gd->gd_reqflags & RQF_INTPEND) {
+		atomic_clear_int(&gd->gd_reqflags, RQF_INTPEND);
+		for (i = 0; i < (int)nitems(gic_ipending); ++i) {
+			while (gic_ipending[i] != 0) {
+				bit = __builtin_ctzl(gic_ipending[i]);
+				gic_ipending[i] &= ~(1UL << bit);
+				irq = i * 64 + bit;
+
+				++td->td_critcount;
+				++gd->gd_intr_nesting_level;
+				gic_dispatch(irq, NULL);
+				--gd->gd_intr_nesting_level;
+				--td->td_critcount;
+				gic_enable_irq(irq);
+			}
+		}
+	}
+	intr_restore(daif);
 }
