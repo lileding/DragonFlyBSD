@@ -350,9 +350,10 @@ abort_is_vm_fault(uint32_t fsc)
 
 /*
  * Instruction and data aborts, from EL0 (usermode) or EL1: resolve the
- * fault with vm_fault().  A kernel access to a user address uses the
- * current lwp's map; if the fault cannot be resolved, the access is
- * failed with EFAULT through pcb_onfault when the copy routine set one.
+ * fault with vm_fault().  The kernel only touches user memory through the
+ * routines in copyinout.S, which set pcb_onfault: a kernel fault on a user
+ * address without it is a bug and fatal, as on pc64.  If such a fault
+ * cannot be resolved, the access fails with EFAULT through pcb_onfault.
  */
 static void
 abort_handler(struct thread *td, struct trapframe *frame, int usermode)
@@ -387,6 +388,12 @@ abort_handler(struct thread *td, struct trapframe *frame, int usermode)
 		vm = (lp != NULL) ? lp->lwp_vmspace : NULL;
 		if (vm == NULL)
 			goto nogo;
+		if (!usermode && td->td_pcb->pcb_onfault == 0) {
+			kprintf("Fatal user address access from kernel mode "
+			    "from %s at 0x%016jx\n",
+			    td->td_comm, (uintmax_t)frame->tf_elr);
+			goto fatal;
+		}
 		map = &vm->vm_map;
 	}
 

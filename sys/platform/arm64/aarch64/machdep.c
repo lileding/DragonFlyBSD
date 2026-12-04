@@ -1487,18 +1487,19 @@ kvm_access_check(vm_offset_t saddr __unused, vm_offset_t eaddr __unused,
 }
 
 /*
- * User memory access stubs
+ * Physical address of a user address of the current process, or -1.
+ * (The copy and word access functions are in copyinout.S.)
  */
-uint32_t
-fuwordadd32(volatile uint32_t *base __unused, uint32_t v __unused)
-{
-	return ((uint32_t)-1);	/* Fail */
-}
-
 vm_paddr_t
-uservtophys(vm_offset_t va __unused)
+uservtophys(vm_offset_t va)
 {
-	return ((vm_paddr_t)-1);	/* Invalid */
+	struct lwp *lp = curthread->td_lwp;
+	vm_paddr_t pa;
+
+	if (lp == NULL || va >= VM_MAX_USER_ADDRESS)
+		return ((vm_paddr_t)-1);
+	pa = pmap_extract(vmspace_pmap(lp->lwp_vmspace), va, NULL);
+	return (pa != 0 ? pa : (vm_paddr_t)-1);
 }
 
 /*
