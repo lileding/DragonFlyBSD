@@ -98,6 +98,7 @@
 #include <machine/bus_dma.h>
 
 #include <vm/vm_page2.h>
+#include <vm/vm_phys.h>
 #include <sys/spinlock2.h>
 
 /*
@@ -223,7 +224,7 @@ vm_set_page_size(void)
 }
 
 /*
- * (low level boot)
+ * (low level boot only - single CPU, no SMP)
  *
  * Add a new page to the freelist for use by the system.  New pages
  * are added to both the head and tail of the associated free page
@@ -232,6 +233,11 @@ vm_set_page_size(void)
  *
  * Beware that the page zeroing daemon will also be running soon after
  * boot, moving pages from the head to the tail of the PQ_FREE queues.
+ *
+ * This function uses non-atomic counter updates because it is only
+ * called during early boot when a single CPU is running.  This provides
+ * a significant performance improvement on architectures where atomic
+ * operations are expensive (e.g., ARM64 under emulation).
  *
  * Must be called in a critical section.
  */
@@ -242,6 +248,19 @@ vm_add_new_page(vm_paddr_t pa, int *badcountp)
 	vm_page_t m;
 
 	m = PHYS_TO_VM_PAGE(pa);
+
+	/*
+	 * For VM_PHYSSEG_SPARSE, PHYS_TO_VM_PAGE can return NULL for
+	 * addresses in gaps.  This should not happen if phys_avail[]
+	 * is consistent with vm_phys_segs[], but check just in case.
+	 */
+#ifdef VM_PHYSSEG_SPARSE
+	if (m == NULL) {
+		kprintf("vm_add_new_page: PHYS_TO_VM_PAGE returned NULL "
+		    "for pa=%016jx\n", (intmax_t)pa);
+		return;
+	}
+#endif
 
 	/*
 	 * Make sure it isn't a duplicate (due to BIOS page range overlaps,
@@ -332,13 +351,13 @@ vm_page_startup(void)
 	vm_paddr_t page_range;
 	vm_paddr_t new_end;
 	int i;
-	vm_paddr_t pa;
-	vm_paddr_t last_pa;
+	vm_paddr_t pa __unused;
+	vm_paddr_t last_pa __unused;
 	vm_paddr_t end;
 	vm_paddr_t biggestone, biggestsize;
 	vm_paddr_t total;
 	vm_page_t m;
-	int badcount;
+	int badcount __unused;
 
 	total = 0;
 	badcount = 0;
@@ -406,9 +425,38 @@ vm_page_startup(void)
 	 * Compute the number of pages of memory that will be available for
 	 * use (taking into account the overhead of a page structure per
 	 * page).
+	 *
+	 * For VM_PHYSSEG_SPARSE (arm64), we only allocate vm_page structures
+	 * for actual physical pages - no wasted entries for gaps between
+	 * memory regions.  This requires registering each phys_avail range
+	 * as a separate segment.
+	 *
+	 * For VM_PHYSSEG_DENSE (x86_64), we allocate vm_page structures for
+	 * the entire range from first to last physical page, including gaps.
 	 */
 	first_page = phys_avail[0].phys_beg / PAGE_SIZE;
+
+#ifdef VM_PHYSSEG_SPARSE
+	/*
+	 * For sparse configurations, page_range is the sum of pages in all
+	 * segments (no gaps).  Register each segment with vm_phys.
+	 */
+	page_range = 0;
+	for (int j = 0; phys_avail[j].phys_end; ++j) {
+		vm_paddr_t seg_pages;
+		seg_pages = (phys_avail[j].phys_end - phys_avail[j].phys_beg) /
+			    PAGE_SIZE;
+		page_range += seg_pages;
+		vm_phys_add_seg(phys_avail[j].phys_beg, phys_avail[j].phys_end);
+	}
+#else
+	/*
+	 * For dense configurations, page_range spans from first to last
+	 * physical page (may include gaps).
+	 */
 	page_range = phys_avail[i].phys_end / PAGE_SIZE - first_page;
+#endif
+
 	npages = (total - (page_range * sizeof(struct vm_page))) / PAGE_SIZE;
 
 #ifndef _KERNEL_VIRTUAL
@@ -466,8 +514,37 @@ vm_page_startup(void)
 	bzero((caddr_t) vm_page_array, page_range * sizeof(struct vm_page));
 	vm_page_array_size = page_range;
 	if (bootverbose && ctob(physmem) >= 400LL*1024*1024*1024)
-		kprintf("size = 0x%zx\n", vm_page_array_size);
+		kprintf("vm_page_array_size = 0x%zx\n", vm_page_array_size);
 
+#ifdef VM_PHYSSEG_SPARSE
+	/*
+	 * For sparse configurations, initialize first_page pointers in
+	 * each segment.  This must be done before we can use PHYS_TO_VM_PAGE().
+	 */
+	vm_phys_init();
+
+	/*
+	 * Initialize page structures per-segment.  Each segment's pages
+	 * are stored contiguously in vm_page_array with no gaps.
+	 */
+	{
+		u_long page_idx = 0;
+		for (int j = 0; phys_avail[j].phys_end; ++j) {
+			vm_paddr_t seg_pa = phys_avail[j].phys_beg;
+			while (seg_pa < phys_avail[j].phys_end) {
+				m = &vm_page_array[page_idx];
+				spin_init(&m->spin, "vm_page");
+				m->phys_addr = seg_pa;
+				seg_pa += PAGE_SIZE;
+				++page_idx;
+			}
+		}
+	}
+#else
+	/*
+	 * For dense configurations, initialize pages assuming contiguous
+	 * physical addresses from first_page.
+	 */
 	m = &vm_page_array[0];
 	pa = ptoa(first_page);
 	for (i = 0; i < page_range; ++i) {
@@ -476,6 +553,7 @@ vm_page_startup(void)
 		pa += PAGE_SIZE;
 		++m;
 	}
+#endif
 
 	/*
 	 * Construct the free queue(s) in ascending order (by physical
@@ -485,17 +563,15 @@ vm_page_startup(void)
 	 */
 	vmstats.v_page_count = 0;
 	vmstats.v_free_count = 0;
-	for (i = 0; phys_avail[i].phys_end && npages > 0; ++i) {
+
+	for (i = 0; phys_avail[i].phys_end; ++i) {
 		pa = phys_avail[i].phys_beg;
-		if (i == biggestone)
-			last_pa = new_end;
-		else
-			last_pa = phys_avail[i].phys_end;
-		while (pa < last_pa && npages-- > 0) {
+		while (pa < phys_avail[i].phys_end) {
 			vm_add_new_page(pa, &badcount);
 			pa += PAGE_SIZE;
 		}
 	}
+
 	if (virtual2_start)
 		virtual2_start = vaddr;
 	else
