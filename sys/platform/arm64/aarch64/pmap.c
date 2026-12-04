@@ -35,6 +35,8 @@
 #include <sys/msgbuf.h>
 #include <sys/sysctl.h>
 #include <sys/vmmeter.h>
+#include <sys/spinlock2.h>
+#include <sys/thread2.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -268,6 +270,213 @@ pmap_vtopte(pmap_t pmap, vm_offset_t va)
 }
 
 /*
+ * User address spaces.
+ *
+ * A user pmap has its own L0 table, loaded in TTBR0, and allocates L1-L3
+ * tables on demand from VM pages (vm_page_alloczwq()).  The tables are
+ * walked and changed under pm_spin; a missing table is allocated with the
+ * spinlock dropped, as the allocation may block.  User mappings are
+ * non-global, always PXN, and UXN unless executable.  There are no ASIDs
+ * yet: switching TTBR0 invalidates the whole TLB.
+ *
+ * There are no pv entries: the pmap cannot find the mappings of a page,
+ * so pmap_page_protect() and the referenced/modified functions are still
+ * stubs.  Pages are wired by the VM system, not by the pmap (only the
+ * kernel pmap wires the pages it maps wired).
+ */
+
+/*
+ * vmspace0's L0 table.  It maps nothing and is what TTBR0 holds while no
+ * process address space is loaded (arm64_kernel_ttbr0).
+ */
+static pd_entry_t pmap0_l0[L0_ENTRIES] __aligned(PAGE_SIZE);
+static vm_paddr_t pmap0_l0_paddr;
+
+static vm_page_t
+pmap_ptp_alloc(void)
+{
+	return (vm_page_alloczwq(0, VM_ALLOC_NORMAL | VM_ALLOC_SYSTEM |
+	    VM_ALLOC_ZERO | VM_ALLOC_RETRY));
+}
+
+static void
+pmap_ptp_free(vm_paddr_t pa)
+{
+	vm_page_freezwq(PHYS_TO_VM_PAGE(pa));
+}
+
+static __inline int
+pmap_is_table(pd_entry_t e)
+{
+	return ((e & ATTR_DESCR_MASK) == L0_TABLE);
+}
+
+static __inline pd_entry_t *
+pmap_table_of(pd_entry_t e)
+{
+	return ((pd_entry_t *)PHYS_TO_DMAP(e & ATTR_ADDR));
+}
+
+/*
+ * Return the L3 entry for va in a user pmap, called with pm_spin held.
+ * A missing table level is filled with the zeroed page in *ptpp, which
+ * the caller allocated; NULL is returned if one is needed and *ptpp is
+ * empty.
+ */
+static pt_entry_t *
+pmap_user_l3(pmap_t pmap, vm_offset_t va, vm_page_t *ptpp)
+{
+	static const int shifts[3] = { L0_SHIFT, L1_SHIFT, L2_SHIFT };
+	pd_entry_t *tbl = pmap->pm_l0;
+	pd_entry_t *e;
+	int i;
+
+	for (i = 0; i < 3; ++i) {
+		e = &tbl[(va >> shifts[i]) & Ln_ADDR_MASK];
+		if (!pmap_is_table(*e)) {
+			if (*ptpp == NULL)
+				return (NULL);
+			/* the zeroed table must be visible to the walker */
+			__asm __volatile("dsb ishst" ::: "memory");
+			*e = VM_PAGE_TO_PHYS(*ptpp) | L0_TABLE;
+			*ptpp = NULL;
+		}
+		tbl = pmap_table_of(*e);
+	}
+	return (&tbl[pmap_l3_index(va)]);
+}
+
+/*
+ * Make the instruction cache coherent with data written to [va, va+len)
+ * (a DMAP alias): clean the data cache to the point of unification, then
+ * invalidate the instruction cache.
+ */
+static void
+pmap_sync_icache(vm_offset_t va, vm_size_t len)
+{
+	uint64_t ctr;
+	vm_offset_t a;
+	vm_size_t line;
+
+	__asm __volatile("mrs %0, ctr_el0" : "=r" (ctr));
+	line = 4UL << ((ctr >> 16) & 0xf);		/* DminLine */
+	for (a = va & ~(line - 1); a < va + len; a += line)
+		__asm __volatile("dc cvau, %0" : : "r" (a) : "memory");
+	__asm __volatile(
+	    "dsb ish\n"
+	    "ic ialluis\n"
+	    "dsb ish\n"
+	    "isb" ::: "memory");
+}
+
+/*
+ * Load TTBR0.  Without ASIDs the previous address space's TLB entries
+ * have to go.  Must match cpu_heavy_restore in swtch.s.
+ */
+static void
+pmap_load_ttbr0(vm_paddr_t ttbr0)
+{
+	uint64_t cur;
+
+	__asm __volatile("mrs %0, ttbr0_el1" : "=r" (cur));
+	if (cur == ttbr0)
+		return;
+	__asm __volatile(
+	    "msr ttbr0_el1, %0\n"
+	    "isb\n"
+	    "dsb ishst\n"
+	    "tlbi vmalle1\n"
+	    "dsb nsh\n"
+	    "isb" : : "r" (ttbr0) : "memory");
+}
+
+static void
+pmap_init_user_bits(pmap_t pmap)
+{
+	bcopy(kernel_pmap->pmap_bits, pmap->pmap_bits,
+	    sizeof(pmap->pmap_bits));
+	bcopy(kernel_pmap->pmap_cache_bits_pte, pmap->pmap_cache_bits_pte,
+	    sizeof(pmap->pmap_cache_bits_pte));
+	bcopy(kernel_pmap->protection_codes, pmap->protection_codes,
+	    sizeof(pmap->protection_codes));
+}
+
+/*
+ * Invalidate the TLB entries of a few pages, or of everything.
+ */
+#define	PMAP_INVAL_MAX	16
+
+struct pmap_inval {
+	int		count;
+	vm_offset_t	va[PMAP_INVAL_MAX];
+};
+
+static __inline void
+pmap_inval_add(struct pmap_inval *inv, vm_offset_t va)
+{
+	if (inv->count < PMAP_INVAL_MAX)
+		inv->va[inv->count] = va;
+	inv->count++;
+}
+
+static void
+pmap_inval_done(struct pmap_inval *inv)
+{
+	int i;
+
+	if (inv->count == 0)
+		return;
+	__asm __volatile("dsb ishst" ::: "memory");
+	if (inv->count > PMAP_INVAL_MAX) {
+		__asm __volatile("tlbi vmalle1is" ::: "memory");
+	} else {
+		for (i = 0; i < inv->count; ++i) {
+			__asm __volatile("tlbi vaae1is, %0"
+			    : : "r" (inv->va[i] >> PAGE_SHIFT) : "memory");
+		}
+	}
+	__asm __volatile("dsb ish\nisb" ::: "memory");
+}
+
+/*
+ * Walk the L3 entries of [sva, eva), skipping unmapped L0-L2 ranges, and
+ * call func on each valid one.  Block mappings (the DMAP) are skipped.
+ */
+static void
+pmap_walk_l3(pmap_t pmap, vm_offset_t sva, vm_offset_t eva,
+    void (*func)(pmap_t, vm_offset_t, pt_entry_t *, void *), void *arg)
+{
+	pd_entry_t *l0, *l1, *l2;
+	pt_entry_t *l3;
+	vm_offset_t va, next;
+
+	for (va = sva; va < eva; va = next) {
+		l0 = &pmap->pm_l0[pmap_l0_index(va)];
+		if (!pmap_is_table(*l0)) {
+			next = (va + L0_SIZE) & ~L0_OFFSET;
+			goto skip;
+		}
+		l1 = &pmap_table_of(*l0)[pmap_l1_index(va)];
+		if (!pmap_is_table(*l1)) {
+			next = (va + L1_SIZE) & ~L1_OFFSET;
+			goto skip;
+		}
+		l2 = &pmap_table_of(*l1)[pmap_l2_index(va)];
+		if (!pmap_is_table(*l2)) {
+			next = (va + L2_SIZE) & ~L2_OFFSET;
+			goto skip;
+		}
+		l3 = &pmap_table_of(*l2)[pmap_l3_index(va)];
+		next = va + PAGE_SIZE;
+		if (*l3 & ATTR_DESCR_VALID)
+			func(pmap, va, l3, arg);
+skip:
+		if (next <= va)		/* wrapped at the top of the space */
+			break;
+	}
+}
+
+/*
  * Initialize the pmap module.
  */
 void
@@ -284,23 +493,40 @@ pmap_init2(void)
 }
 
 /*
- * Initialize a pmap for a new process.
+ * Initialize vmspace0's pmap (proc0).  It maps nothing; its L0 table also
+ * becomes the TTBR0 used when no process address space is loaded.
  */
 void
 pmap_pinit0(struct pmap *pmap)
 {
+	pmap0_l0_paddr = pmap_kextract((vm_offset_t)pmap0_l0);
+	pmap->pm_l0 = (pd_entry_t *)PHYS_TO_DMAP(pmap0_l0_paddr);
+	pmap->pm_l0_paddr = pmap0_l0_paddr;
 	pmap->pm_stats.resident_count = 0;
 	pmap->pm_stats.wired_count = 0;
+	spin_init(&pmap->pm_spin, "pmap0");
+	pmap_init_user_bits(pmap);
+	arm64_kernel_ttbr0 = pmap0_l0_paddr;
 }
 
 /*
- * Initialize a pmap structure.
+ * Initialize a user pmap.  vmspaces are cached, so the pmap may still
+ * have the (empty) L0 table of a previous use.
  */
 void
 pmap_pinit(struct pmap *pmap)
 {
+	vm_page_t m;
+
+	if (pmap->pm_l0 == NULL) {
+		m = pmap_ptp_alloc();
+		pmap->pm_l0_paddr = VM_PAGE_TO_PHYS(m);
+		pmap->pm_l0 = (pd_entry_t *)PHYS_TO_DMAP(pmap->pm_l0_paddr);
+	}
 	pmap->pm_stats.resident_count = 0;
 	pmap->pm_stats.wired_count = 0;
+	spin_init(&pmap->pm_spin, "pmap");
+	pmap_init_user_bits(pmap);
 }
 
 /*
@@ -312,19 +538,54 @@ pmap_pinit2(struct pmap *pmap)
 }
 
 /*
- * Release any resources held by the pmap structure.
+ * Free the L0 table of a user pmap whose vmspace is being destroyed.
  */
 void
-pmap_puninit(struct pmap *pmap __unused)
+pmap_puninit(struct pmap *pmap)
 {
+	if (pmap->pm_l0 == NULL || pmap == kernel_pmap ||
+	    pmap->pm_l0_paddr == pmap0_l0_paddr)
+		return;
+	pmap_ptp_free(pmap->pm_l0_paddr);
+	pmap->pm_l0 = NULL;
+	pmap->pm_l0_paddr = 0;
 }
 
 /*
- * Release reference to the pmap.
+ * Free the L1-L3 tables of a user pmap that maps nothing any more,
+ * leaving an empty L0 table for pmap_pinit() to reuse.
  */
 void
-pmap_release(struct pmap *pmap __unused)
+pmap_release(struct pmap *pmap)
 {
+	pd_entry_t *l1, *l2;
+	int i, j, k;
+
+	if (pmap->pm_l0 == NULL || pmap == kernel_pmap ||
+	    pmap->pm_l0_paddr == pmap0_l0_paddr)
+		return;
+	if (pmap->pm_stats.resident_count != 0) {
+		kprintf("pmap_release: pmap %p still has %ld pages\n",
+		    pmap, pmap->pm_stats.resident_count);
+	}
+	for (i = 0; i < L0_ENTRIES; ++i) {
+		if (!pmap_is_table(pmap->pm_l0[i]))
+			continue;
+		l1 = pmap_table_of(pmap->pm_l0[i]);
+		for (j = 0; j < Ln_ENTRIES; ++j) {
+			if (!pmap_is_table(l1[j]))
+				continue;
+			l2 = pmap_table_of(l1[j]);
+			for (k = 0; k < Ln_ENTRIES; ++k) {
+				if (pmap_is_table(l2[k]))
+					pmap_ptp_free(l2[k] & ATTR_ADDR);
+			}
+			pmap_ptp_free(l1[j] & ATTR_ADDR);
+		}
+		pmap_ptp_free(pmap->pm_l0[i] & ATTR_ADDR);
+		pmap->pm_l0[i] = 0;
+	}
+	__asm __volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
 }
 
 /*
@@ -372,6 +633,103 @@ pmap_init_proc(struct proc *p __unused)
  * Maps a physical page into the given pmap's address space with the
  * specified protection. Updates vm_page flags and pmap statistics.
  */
+static void pmap_removed_pte(pmap_t pmap, vm_page_t m, pt_entry_t pte);
+
+/*
+ * Mark a page mapped (and writeable) in its flags.
+ */
+static void
+pmap_page_mapped(vm_page_t m, vm_prot_t prot)
+{
+	int flags, nflags;
+
+	flags = m->flags;
+	for (;;) {
+		nflags = PG_MAPPED;
+		if (prot & VM_PROT_WRITE)
+			nflags |= PG_WRITEABLE;
+		if (flags & PG_MAPPED)
+			nflags |= PG_MAPPEDMULTI;
+		if (flags == (flags | nflags))
+			break;
+		if (atomic_fcmpset_int(&m->flags, &flags, flags | nflags))
+			break;
+	}
+}
+
+/*
+ * pmap_enter() for a user pmap.
+ */
+static void
+pmap_enter_user(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
+    boolean_t wired)
+{
+	pt_entry_t *ptep;
+	pt_entry_t newpte, oldpte;
+	vm_page_t ptp = NULL;
+	vm_page_t om;
+	vm_paddr_t pa;
+
+	KASSERT(va < VM_MAX_USER_ADDRESS,
+	    ("pmap_enter: kernel address 0x%lx in a user pmap", va));
+	pa = VM_PAGE_TO_PHYS(m);
+
+	newpte = pa | L3_PAGE | ATTR_AF | ATTR_SH(ATTR_SH_IS) |
+	    ATTR_S1_IDX(MAIR_IDX_WRITE_BACK) | ATTR_S1_nG |
+	    ATTR_S1_AP(ATTR_S1_AP_USER) | ATTR_S1_PXN;
+	if ((prot & VM_PROT_WRITE) == 0)
+		newpte |= ATTR_S1_AP(ATTR_S1_AP_RO);
+	if ((prot & VM_PROT_EXECUTE) == 0)
+		newpte |= ATTR_S1_UXN;
+	if (wired)
+		newpte |= pmap->pmap_bits[PG_W_IDX];
+	if ((m->flags & PG_FICTITIOUS) == 0)
+		newpte |= pmap->pmap_bits[PG_MANAGED_IDX];
+
+	/* The instruction cache has to see what was written to the page */
+	if (prot & VM_PROT_EXECUTE)
+		pmap_sync_icache(PHYS_TO_DMAP(pa), PAGE_SIZE);
+
+	pmap_page_mapped(m, prot);
+
+	for (;;) {
+		spin_lock(&pmap->pm_spin);
+		ptep = pmap_user_l3(pmap, va, &ptp);
+		if (ptep != NULL)
+			break;
+		spin_unlock(&pmap->pm_spin);
+		ptp = pmap_ptp_alloc();
+	}
+	oldpte = *ptep;
+	if (oldpte & ATTR_DESCR_VALID) {
+		/* break-before-make: invalidate the old entry first */
+		*ptep = 0;
+		__asm __volatile(
+		    "dsb ishst\n"
+		    "tlbi vaae1is, %0\n"
+		    "dsb ish" : : "r" (va >> PAGE_SHIFT) : "memory");
+	} else {
+		pmap->pm_stats.resident_count++;
+	}
+	*ptep = newpte;
+	__asm __volatile("dsb ishst\nisb" ::: "memory");
+	if ((oldpte & pmap->pmap_bits[PG_W_IDX]) && !wired)
+		pmap->pm_stats.wired_count--;
+	else if (wired && (oldpte & pmap->pmap_bits[PG_W_IDX]) == 0)
+		pmap->pm_stats.wired_count++;
+	spin_unlock(&pmap->pm_spin);
+
+	/* A different page was mapped here before */
+	if ((oldpte & ATTR_DESCR_VALID) && (oldpte & ATTR_ADDR) != pa &&
+	    (oldpte & pmap->pmap_bits[PG_MANAGED_IDX])) {
+		om = PHYS_TO_VM_PAGE(oldpte & ATTR_ADDR);
+		if (om != NULL)
+			pmap_removed_pte(pmap, om, oldpte);
+	}
+	if (ptp != NULL)
+		pmap_ptp_free(VM_PAGE_TO_PHYS(ptp));
+}
+
 void
 pmap_enter(pmap_t pmap, vm_offset_t va, struct vm_page *m, vm_prot_t prot,
     boolean_t wired, struct vm_map_entry *entry __unused)
@@ -383,6 +741,10 @@ pmap_enter(pmap_t pmap, vm_offset_t va, struct vm_page *m, vm_prot_t prot,
 
 	if (pmap == NULL)
 		return;
+	if (pmap != kernel_pmap) {
+		pmap_enter_user(pmap, trunc_page(va), m, prot, wired);
+		return;
+	}
 
 	va = trunc_page(va);
 	pa = VM_PAGE_TO_PHYS(m);
@@ -455,7 +817,7 @@ pmap_enter(pmap_t pmap, vm_offset_t va, struct vm_page *m, vm_prot_t prot,
  * Handle a removed PTE for a managed page.
  * Clear PG_MAPPED/PG_WRITEABLE flags and unwire if necessary.
  */
-static __inline void
+static void
 pmap_removed_pte(pmap_t pmap, vm_page_t m, pt_entry_t pte)
 {
 	int flags;
@@ -474,122 +836,100 @@ pmap_removed_pte(pmap_t pmap, vm_page_t m, pt_entry_t pte)
 	}
 
 	/*
-	 * If the page was wired, unwire it now.
+	 * If the kernel pmap wired the page (pmap_enter()), unwire it now.
+	 * User pages are wired by the VM system.
 	 */
-	if (pte & pmap->pmap_bits[PG_W_IDX])
+	if (pmap == kernel_pmap && (pte & pmap->pmap_bits[PG_W_IDX]))
 		vm_page_unwire(m, -1);
 }
 
+static void
+pmap_remove_l3(pmap_t pmap, vm_offset_t va, pt_entry_t *l3, void *arg)
+{
+	struct pmap_inval *inv = arg;
+	pt_entry_t oldpte;
+	vm_page_t m;
+
+	oldpte = *l3;
+	*l3 = 0;
+	pmap->pm_stats.resident_count--;
+	if (oldpte & pmap->pmap_bits[PG_W_IDX])
+		pmap->pm_stats.wired_count--;
+	if (oldpte & pmap->pmap_bits[PG_MANAGED_IDX]) {
+		m = PHYS_TO_VM_PAGE(oldpte & ATTR_ADDR);
+		if (m != NULL)
+			pmap_removed_pte(pmap, m, oldpte);
+	}
+	pmap_inval_add(inv, va);
+}
+
 /*
- * Remove a range of mappings from the pmap.
- *
- * Iterates through the virtual address range, clearing PTEs and
- * invalidating TLB entries. Updates pmap statistics.
+ * Remove the mappings of [sva, eva).
  */
 void
 pmap_remove(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 {
-	pt_entry_t *ptep;
-	pt_entry_t oldpte;
-	vm_offset_t va;
-	vm_page_t m;
-	vm_paddr_t pa;
+	struct pmap_inval inv;
 
-	if (pmap == NULL)
+	if (pmap == NULL || pmap->pm_l0 == NULL)
 		return;
+	inv.count = 0;
+	if (pmap != kernel_pmap)
+		spin_lock(&pmap->pm_spin);
+	pmap_walk_l3(pmap, trunc_page(sva), eva, pmap_remove_l3, &inv);
+	pmap_inval_done(&inv);
+	if (pmap != kernel_pmap)
+		spin_unlock(&pmap->pm_spin);
+}
 
-	for (va = sva; va < eva; va += PAGE_SIZE) {
-		ptep = pmap_pte(pmap, va);
-		if (ptep == NULL)
-			continue;
+struct pmap_protect_arg {
+	struct pmap_inval inv;
+	vm_prot_t	prot;
+};
 
-		oldpte = *ptep;
-		if ((oldpte & ATTR_DESCR_VALID) == 0)
-			continue;
+static void
+pmap_protect_l3(pmap_t pmap, vm_offset_t va, pt_entry_t *l3, void *arg)
+{
+	struct pmap_protect_arg *pa = arg;
+	pt_entry_t oldpte, newpte;
 
-		/* Clear the PTE */
-		*ptep = 0;
-
-		/* Update statistics */
-		pmap->pm_stats.resident_count--;
-		if (oldpte & pmap->pmap_bits[PG_W_IDX])
-			pmap->pm_stats.wired_count--;
-
-		/* Handle managed page removal */
-		if (oldpte & pmap->pmap_bits[PG_MANAGED_IDX]) {
-			pa = oldpte & ATTR_ADDR;
-			m = PHYS_TO_VM_PAGE(pa);
-			if (m != NULL)
-				pmap_removed_pte(pmap, m, oldpte);
-		}
+	oldpte = *l3;
+	newpte = oldpte | ATTR_S1_AP(ATTR_S1_AP_RO);
+	if ((pa->prot & VM_PROT_EXECUTE) == 0) {
+		newpte |= (pmap == kernel_pmap) ? ATTR_S1_XN : ATTR_S1_UXN;
 	}
-
-	/* TLB invalidate the range */
-	if (sva < eva) {
-		__asm __volatile("dsb ishst" ::: "memory");
-		for (va = sva; va < eva; va += PAGE_SIZE) {
-			__asm __volatile("tlbi vaae1is, %0" : : "r"(va >> 12));
-		}
-		__asm __volatile("dsb ish; isb" ::: "memory");
+	if (newpte != oldpte) {
+		*l3 = newpte;
+		pmap_inval_add(&pa->inv, va);
 	}
 }
 
 /*
- * Protect mappings in a range.
- *
- * Update the access permission bits for all valid PTEs in the range.
+ * Lower the protection of the mappings in [sva, eva).  Write access is
+ * only ever removed here, it comes back through faults.
  */
 void
 pmap_protect(pmap_t pmap, vm_offset_t sva, vm_offset_t eva, vm_prot_t prot)
 {
-	pt_entry_t *ptep;
-	pt_entry_t oldpte, newpte;
-	vm_offset_t va;
+	struct pmap_protect_arg arg;
 
-	if (pmap == NULL)
+	if (pmap == NULL || pmap->pm_l0 == NULL)
 		return;
-
-	/* If removing all permissions, use pmap_remove instead */
-	if ((prot & VM_PROT_READ) == 0) {
+	if ((prot & (VM_PROT_READ | VM_PROT_EXECUTE)) == VM_PROT_NONE) {
 		pmap_remove(pmap, sva, eva);
 		return;
 	}
+	if (prot & VM_PROT_WRITE)
+		return;
 
-	for (va = sva; va < eva; va += PAGE_SIZE) {
-		ptep = pmap_pte(pmap, va);
-		if (ptep == NULL)
-			continue;
-
-		oldpte = *ptep;
-		if ((oldpte & ATTR_DESCR_VALID) == 0)
-			continue;
-
-		/* Build new PTE with updated protection */
-		newpte = oldpte;
-
-		/* Clear and reset AP bits */
-		newpte &= ~(ATTR_S1_AP_MASK);
-		if (!(prot & VM_PROT_WRITE))
-			newpte |= ATTR_S1_AP(ATTR_S1_AP_RO);
-
-		/* Handle execute permission */
-		if (!(prot & VM_PROT_EXECUTE))
-			newpte |= ATTR_S1_XN;
-		else
-			newpte &= ~ATTR_S1_XN;
-
-		if (newpte != oldpte)
-			*ptep = newpte;
-	}
-
-	/* TLB invalidate the range */
-	if (sva < eva) {
-		__asm __volatile("dsb ishst" ::: "memory");
-		for (va = sva; va < eva; va += PAGE_SIZE) {
-			__asm __volatile("tlbi vaae1is, %0" : : "r"(va >> 12));
-		}
-		__asm __volatile("dsb ish; isb" ::: "memory");
-	}
+	arg.inv.count = 0;
+	arg.prot = prot;
+	if (pmap != kernel_pmap)
+		spin_lock(&pmap->pm_spin);
+	pmap_walk_l3(pmap, trunc_page(sva), eva, pmap_protect_l3, &arg);
+	pmap_inval_done(&arg.inv);
+	if (pmap != kernel_pmap)
+		spin_unlock(&pmap->pm_spin);
 }
 
 /*
@@ -620,15 +960,17 @@ pmap_unwire(pmap_t pmap, vm_offset_t *vap)
 
 	if (pmap == NULL)
 		return (NULL);
+	if (pmap != kernel_pmap)
+		spin_lock(&pmap->pm_spin);
 
 	/* Try to find the PTE */
 	ptep = pmap_pte(pmap, va);
-	if (ptep == NULL)
+	pte = (ptep != NULL) ? *ptep : 0;
+	if ((pte & ATTR_DESCR_VALID) == 0) {
+		if (pmap != kernel_pmap)
+			spin_unlock(&pmap->pm_spin);
 		return (NULL);
-
-	pte = *ptep;
-	if ((pte & ATTR_DESCR_VALID) == 0)
-		return (NULL);
+	}
 
 	/* Check if page is wired */
 	if (pte & pmap->pmap_bits[PG_W_IDX]) {
@@ -651,6 +993,8 @@ pmap_unwire(pmap_t pmap, vm_offset_t *vap)
 			m = PHYS_TO_VM_PAGE(pa);
 		}
 	}
+	if (pmap != kernel_pmap)
+		spin_unlock(&pmap->pm_spin);
 
 	return (m);
 }
@@ -669,11 +1013,24 @@ pmap_copy(pmap_t dst_pmap __unused, pmap_t src_pmap __unused,
  * Extract the physical address for a virtual address.
  */
 vm_paddr_t
-pmap_extract(pmap_t pmap __unused, vm_offset_t va __unused, void **handlep)
+pmap_extract(pmap_t pmap, vm_offset_t va, void **handlep)
 {
+	pt_entry_t *ptep;
+	vm_paddr_t pa = 0;
+
 	if (handlep)
 		*handlep = NULL;
-	return (0);
+	if (pmap == NULL || pmap->pm_l0 == NULL)
+		return (0);
+	if (pmap == kernel_pmap)
+		return (pmap_kextract(va));
+
+	spin_lock(&pmap->pm_spin);
+	ptep = pmap_pte(pmap, va);
+	if (ptep != NULL && (*ptep & ATTR_DESCR_VALID))
+		pa = (*ptep & ATTR_ADDR) | (va & PAGE_MASK);
+	spin_unlock(&pmap->pm_spin);
+	return (pa);
 }
 
 /*
@@ -960,9 +1317,9 @@ pmap_page_protect(struct vm_page *m __unused, vm_prot_t prot __unused)
  * Synchronize mapped state.
  */
 int
-pmap_mapped_sync(struct vm_page *m __unused)
+pmap_mapped_sync(struct vm_page *m)
 {
-	return (0);
+	return (m->flags);
 }
 
 /*
@@ -977,9 +1334,9 @@ pmap_collect(void)
  * Remove all pages from a pmap.
  */
 void
-pmap_remove_pages(pmap_t pmap __unused, vm_offset_t sva __unused,
-    vm_offset_t eva __unused)
+pmap_remove_pages(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 {
+	pmap_remove(pmap, sva, eva);
 }
 
 /*
@@ -1106,17 +1463,42 @@ pmap_addr_hint(struct vm_object *obj __unused, vm_offset_t addr,
  * Replace VM in LWP.
  */
 void
-pmap_replacevm(struct proc *p __unused, struct vmspace *newvm __unused,
-    int flags __unused)
+pmap_replacevm(struct proc *p, struct vmspace *newvm, int adjrefs)
 {
+	struct vmspace *oldvm;
+	struct lwp *lp;
+
+	oldvm = p->p_vmspace;
+	if (oldvm != newvm) {
+		if (adjrefs)
+			vmspace_ref(newvm);
+		p->p_vmspace = newvm;
+		KKASSERT(p->p_nthreads == 1);
+		lp = RB_ROOT(&p->p_lwp_tree);
+		pmap_setlwpvm(lp, newvm);
+		if (adjrefs)
+			vmspace_rel(oldvm);
+	}
 }
 
 /*
- * Set LWP vmspace.
+ * Switch an lwp to another vmspace: its pcb's TTBR0, which
+ * cpu_heavy_restore loads, and TTBR0 itself if it is the current lwp.
  */
 void
-pmap_setlwpvm(struct lwp *lp __unused, struct vmspace *newvm __unused)
+pmap_setlwpvm(struct lwp *lp, struct vmspace *newvm)
 {
+	struct pcb *pcb;
+
+	if (lp->lwp_vmspace == newvm)
+		return;
+	crit_enter();
+	lp->lwp_vmspace = newvm;
+	pcb = lp->lwp_thread->td_pcb;
+	pcb->pcb_ttbr0 = vmspace_pmap(newvm)->pm_l0_paddr;
+	if (curthread->td_lwp == lp)
+		pmap_load_ttbr0(pcb->pcb_ttbr0);
+	crit_exit();
 }
 
 /*
