@@ -210,7 +210,8 @@ pmap_alloc_l3(pmap_t pmap __unused, pd_entry_t *l2, vm_offset_t va)
 	vm_paddr_t l3_pa;
 
 	if (kern_l3_next >= NKERN_L3_PAGES)
-		panic("pmap_alloc_l3: out of pre-allocated L3 pages");
+		panic("pmap_alloc_l3: no L3 table for va 0x%lx: early pool used "
+		    "up, or pmap_growkernel() did not cover it", va);
 
 	/* Get BSS address for zeroing */
 	l3_bss = kern_l3_pages[kern_l3_next++];
@@ -1348,11 +1349,59 @@ pmap_remove_specific(pmap_t pmap __unused, struct vm_page *m __unused)
 }
 
 /*
- * Grow kernel VA.
+ * Give a kernel L0-L2 entry a new, zeroed table from a VM page.
+ */
+static void
+pmap_kernel_ptp_alloc(pd_entry_t *e)
+{
+	vm_page_t m;
+
+	m = vm_page_alloczwq(0, VM_ALLOC_NORMAL | VM_ALLOC_SYSTEM |
+	    VM_ALLOC_INTERRUPT | VM_ALLOC_ZERO);
+	if (m == NULL)
+		panic("pmap_growkernel: no memory to grow kernel");
+	__asm __volatile("dsb ishst" ::: "memory");
+	*e = VM_PAGE_TO_PHYS(m) | L0_TABLE;
+	__asm __volatile("dsb ishst" ::: "memory");
+}
+
+/*
+ * Make sure [kstart, kend) has kernel page tables down to L3, so that
+ * pmap_kenter() and friends never have to allocate one.  Called by
+ * vm_map_findspace() with the kernel_map locked whenever the kernel_map
+ * grows past kernel_vm_end.  As on pc64, a gap above kernel_vm_end is
+ * filled too.  Tables come from VM pages; existing tables and block
+ * mappings (the kernel image) are left alone.
  */
 void
-pmap_growkernel(vm_offset_t kstart __unused, vm_offset_t kend __unused)
+pmap_growkernel(vm_offset_t kstart, vm_offset_t kend)
 {
+	pd_entry_t *l0, *l1, *l2;
+	vm_offset_t va;
+
+	if (kstart > kernel_vm_end)
+		kstart = kernel_vm_end;
+	kstart = rounddown2(kstart, L2_SIZE);
+	if (kend > rounddown2(VM_MAX_KERNEL_ADDRESS, L2_SIZE))
+		kend = rounddown2(VM_MAX_KERNEL_ADDRESS, L2_SIZE);
+	else
+		kend = roundup2(kend, L2_SIZE);
+
+	for (va = kstart; va < kend; va += L2_SIZE) {
+		l0 = &kernel_pmap->pm_l0[pmap_l0_index(va)];
+		if (!pmap_is_table(*l0))
+			pmap_kernel_ptp_alloc(l0);
+		l1 = &pmap_table_of(*l0)[pmap_l1_index(va)];
+		if ((*l1 & ATTR_DESCR_VALID) == 0)
+			pmap_kernel_ptp_alloc(l1);
+		else if (!pmap_is_table(*l1))
+			continue;		/* 1GB block */
+		l2 = &pmap_table_of(*l1)[pmap_l2_index(va)];
+		if ((*l2 & ATTR_DESCR_VALID) == 0)
+			pmap_kernel_ptp_alloc(l2);
+	}
+	if (kend > kernel_vm_end)
+		kernel_vm_end = kend;
 }
 
 /*
