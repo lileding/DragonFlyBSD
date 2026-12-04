@@ -38,6 +38,9 @@ include <vm/vm_param.h>
 include <machine/frame.h>
 include <machine/globaldata.h>
 include <machine/pcb.h>
+include <machine/sigframe.h>
+include <sys/signal.h>
+include <sys/ucontext.h>
 
 # Thread structure offsets (DragonFly LWKT)
 define TD_PCB offsetof(struct thread, td_pcb)
@@ -82,6 +85,9 @@ define PCB_FPU offsetof(struct pcb, pcb_fpu)
 define FPU_FPCR offsetof(struct pcb_fpu, fp_fpcr)
 define FPU_FPSR offsetof(struct pcb_fpu, fp_fpsr)
 define PCB_SIZE sizeof(struct pcb)
+
+# Signal frame (sigcode)
+define SF_UC offsetof(struct sigframe, sf_uc)
 
 # Trapframe offsets (exception.S)
 define TF_SIZE sizeof(struct trapframe)
