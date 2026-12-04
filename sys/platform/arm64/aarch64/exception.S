@@ -175,17 +175,50 @@ ENTRY(handle_el0_sync)
 	ldr	x0, [x18, #GD_CURTHREAD]
 	mov	x1, sp
 	bl	do_el0_sync
-	restore_registers 0
-	eret
+	b	return_to_user
 END(handle_el0_sync)
 
 ENTRY(handle_el0_irq)
 	save_registers 0
 	mov	x0, sp
 	bl	arm64_irq_handler
+	b	return_to_user
+END(handle_el0_irq)
+
+/*
+ * Return to EL0 through the trap frame at sp.
+ */
+LENTRY(return_to_user)
 	restore_registers 0
 	eret
-END(handle_el0_irq)
+LEND(return_to_user)
+
+/*
+ * fork_trampoline()
+ *
+ *	Where a new lwp starts: cpu_fork() makes cpu_heavy_restore return
+ *	here, with the lwp's trap frame at the top of its kernel stack.  As
+ *	for any thread being switched in, the old thread has to be handed
+ *	to lwkt_switch_return() and the critical section the switch was
+ *	made in has to be left.  Then func(arg, frame) runs: fork_return(),
+ *	or the handler set by cpu_set_fork_handler(), e.g. start_init().
+ *	When it returns, the thread goes to user mode through the frame.
+ *
+ *	Entry: x0 = old thread, x19 = func, x20 = arg, sp = trap frame.
+ */
+ENTRY(fork_trampoline)
+	mov	x29, #0
+	bl	lwkt_switch_return
+	ldr	x1, [x18, #GD_CURTHREAD]
+	ldr	w2, [x1, #TD_CRITCOUNT]
+	sub	w2, w2, #1
+	str	w2, [x1, #TD_CRITCOUNT]
+
+	mov	x0, x20
+	mov	x1, sp
+	blr	x19
+	b	return_to_user
+END(fork_trampoline)
 
 ENTRY(handle_el0_serror)
 	save_registers 0

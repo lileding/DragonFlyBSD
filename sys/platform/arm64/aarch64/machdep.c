@@ -175,6 +175,13 @@ static struct arm64_privatespace arm64_prvspace0 __attribute__((aligned(PAGE_SIZ
  */
 char proc0paddr_buff[LWKT_THREAD_STACK] __attribute__((aligned(PAGE_SIZE)));
 struct user *proc0paddr;
+static struct trapframe proc0_tf;
+
+/*
+ * TTBR0 while no process address space is loaded: the boot page table
+ * for now.  See cpu_heavy_restore and cpu_exit_switch.
+ */
+uint64_t arm64_kernel_ttbr0;
 
 /*
  * Early message buffer - statically allocated.
@@ -243,6 +250,8 @@ arm64_init_globaldata(void)
 	 * from it, since user code may change x18.
 	 */
 	__asm __volatile("msr tpidr_el1, %0" :: "r" (gd));
+
+	__asm __volatile("mrs %0, ttbr0_el1" : "=r" (arm64_kernel_ttbr0));
 }
 
 /*
@@ -275,6 +284,12 @@ arm64_gdinit_full(void)
 	 */
 	proc0paddr = (struct user *)proc0paddr_buff;
 	mi_proc0init(&gd->mi, proc0paddr);
+
+	/*
+	 * lwp0 never runs in user mode, but fork copies the parent's trap
+	 * frame: give it one (it is what init starts with).
+	 */
+	lwp0.lwp_md.md_regs = &proc0_tf;
 }
 
 static void uart_puts(const char *str);
@@ -1050,7 +1065,6 @@ globaldata_find(int cpu)
  */
 extern void cpu_idle_restore(void);
 extern void cpu_kthread_restore(void);
-extern void cpu_heavy_restore(void);
 
 /*
  * cpu_gdinit - Initialize machine-dependent portions of globaldata.
@@ -1084,14 +1098,6 @@ cpu_gdinit(struct mdglobaldata *gd, int cpu)
 	 */
 	gd->mi.gd_idlethread.td_sp -= sizeof(void *);
 	*(void **)gd->mi.gd_idlethread.td_sp = cpu_idle_restore;
-}
-
-/*
- * cpu_fork - machine-dependent fork handling
- */
-void
-cpu_fork(struct lwp *lp1 __unused, struct lwp *lp2 __unused, int flags __unused)
-{
 }
 
 /*
@@ -1498,14 +1504,6 @@ uservtophys(vm_offset_t va __unused)
  * Thread/CPU support stubs
  */
 void
-cpu_thread_exit(void)
-{
-	/* Function is __dead2 (noreturn) - loop forever */
-	for (;;)
-		;
-}
-
-void
 cpu_set_thread_handler(thread_t td, void (*rfunc)(void), void *func, void *arg)
 {
 	/*
@@ -1618,12 +1616,6 @@ ap_init(void)
 	panic("ap_init: SMP not implemented for ARM64");
 }
 
-void
-cpu_set_fork_handler(struct lwp *lp __unused,
-    void (*func)(void *, struct trapframe *) __unused, void *arg __unused)
-{
-}
-
 /*
  * Signal handling
  */
@@ -1728,12 +1720,6 @@ exec_setregs(u_long entry __unused, u_long stack __unused,
 /*
  * LWP support functions
  */
-void
-cpu_lwp_exit(void)
-{
-	panic("cpu_lwp_exit: not implemented");
-}
-
 int
 cpu_prepare_lwp(struct lwp *lp __unused, struct lwp_params *params __unused)
 {

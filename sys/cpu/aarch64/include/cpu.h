@@ -72,4 +72,13 @@
 #define	CLKF_USERMODE(framep)	(((framep)->tf_spsr & 0xf) == 0)
 #define	CLKF_PC(framep)		((framep)->tf_elr)
 
+#ifdef _KERNEL
+struct lwp;
+struct trapframe;
+
+void	fork_trampoline(void);
+void	generic_lwp_return(struct lwp *, struct trapframe *);
+void	fork_return(struct lwp *, struct trapframe *);
+#endif
+
 #endif /* _CPU_CPU_H_ */

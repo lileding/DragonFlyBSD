@@ -74,6 +74,8 @@ define PCB_LR offsetof(struct pcb, pcb_lr)
 define PCB_SP offsetof(struct pcb, pcb_sp)
 define PCB_ONFAULT offsetof(struct pcb, pcb_onfault)
 define PCB_FLAGS offsetof(struct pcb, pcb_flags)
+define PCB_TPIDR_EL0 offsetof(struct pcb, pcb_tpidr_el0)
+define PCB_TTBR0 offsetof(struct pcb, pcb_ttbr0)
 define PCB_SIZE sizeof(struct pcb)
 
 # Trapframe offsets (exception.S)
