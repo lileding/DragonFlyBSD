@@ -1,0 +1,201 @@
+/*
+ * Copyright (c) 2026 The DragonFly Project.  All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ *
+ * 1. Redistributions of source code must retain the above copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in
+ *    the documentation and/or other materials provided with the
+ *    distribution.
+ * 3. Neither the name of The DragonFly Project nor the names of its
+ *    contributors may be used to endorse or promote products derived
+ *    from this software without specific, prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS
+ * FOR A PARTICULAR PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE
+ * COPYRIGHT HOLDERS OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT,
+ * INCIDENTAL, SPECIAL, EXEMPLARY OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED
+ * AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+ * OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT
+ * OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ */
+
+/*
+ * Synchronous exception handling for arm64, called from exception.S with
+ * the trap frame of the interrupted context.
+ */
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kernel.h>
+#include <sys/proc.h>
+#include <sys/thread.h>
+
+#include <machine/armreg.h>
+#include <machine/frame.h>
+#include <machine/md_var.h>
+
+void	do_el1h_sync(struct thread *td, struct trapframe *frame);
+void	do_el0_sync(struct thread *td, struct trapframe *frame);
+void	do_serror(struct trapframe *frame);
+void	unhandled_exception(struct trapframe *frame);
+
+static const char *
+exception_name(uint32_t ec)
+{
+	switch (ec) {
+	case EXCP_UNKNOWN:	return ("unknown instruction");
+	case EXCP_TRAP_WFI_WFE:	return ("trapped WFI/WFE");
+	case EXCP_FP_SIMD:	return ("FP/SIMD access");
+	case EXCP_BTI:		return ("branch target");
+	case EXCP_ILL_STATE:	return ("illegal execution state");
+	case EXCP_SVC32:	return ("svc (AArch32)");
+	case EXCP_SVC64:	return ("svc");
+	case EXCP_HVC:		return ("hvc");
+	case EXCP_MSR:		return ("trapped msr/mrs");
+	case EXCP_SVE:		return ("SVE access");
+	case EXCP_FPAC:		return ("pointer authentication");
+	case EXCP_INSN_ABORT_L:	return ("instruction abort (EL0)");
+	case EXCP_INSN_ABORT:	return ("instruction abort");
+	case EXCP_PC_ALIGN:	return ("PC alignment");
+	case EXCP_DATA_ABORT_L:	return ("data abort (EL0)");
+	case EXCP_DATA_ABORT:	return ("data abort");
+	case EXCP_SP_ALIGN:	return ("SP alignment");
+	case EXCP_TRAP_FP:	return ("FP exception");
+	case EXCP_SERROR:	return ("SError");
+	case EXCP_BRKPT_EL0:
+	case EXCP_BRKPT_EL1:	return ("hardware breakpoint");
+	case EXCP_SOFTSTP_EL0:
+	case EXCP_SOFTSTP_EL1:	return ("software step");
+	case EXCP_WATCHPT_EL0:
+	case EXCP_WATCHPT_EL1:	return ("watchpoint");
+	case EXCP_BRK:		return ("brk");
+	default:		return ("reserved");
+	}
+}
+
+/*
+ * Fault status of an instruction or data abort (the DFSC/IFSC field).
+ */
+static const char *
+fault_status_name(uint32_t fsc)
+{
+	switch (fsc) {
+	case ISS_DATA_DFSC_ASF_L0:
+	case ISS_DATA_DFSC_ASF_L1:
+	case ISS_DATA_DFSC_ASF_L2:
+	case ISS_DATA_DFSC_ASF_L3:	return ("address size fault");
+	case ISS_DATA_DFSC_TF_L0:
+	case ISS_DATA_DFSC_TF_L1:
+	case ISS_DATA_DFSC_TF_L2:
+	case ISS_DATA_DFSC_TF_L3:	return ("translation fault");
+	case ISS_DATA_DFSC_AFF_L1:
+	case ISS_DATA_DFSC_AFF_L2:
+	case ISS_DATA_DFSC_AFF_L3:	return ("access flag fault");
+	case ISS_DATA_DFSC_PF_L1:
+	case ISS_DATA_DFSC_PF_L2:
+	case ISS_DATA_DFSC_PF_L3:	return ("permission fault");
+	case ISS_DATA_DFSC_EXT:		return ("synchronous external abort");
+	case ISS_DATA_DFSC_ALIGN:	return ("alignment fault");
+	case ISS_DATA_DFSC_TLB_CONFLICT: return ("TLB conflict");
+	default:			return ("other fault");
+	}
+}
+
+static void
+print_trapframe(struct trapframe *frame)
+{
+	int i;
+
+	for (i = 0; i < 30; i += 2) {
+		kprintf(" x%-2d 0x%016jx  x%-2d 0x%016jx\n",
+		    i, (uintmax_t)frame->tf_x[i],
+		    i + 1, (uintmax_t)frame->tf_x[i + 1]);
+	}
+	kprintf(" lr  0x%016jx  sp  0x%016jx\n",
+	    (uintmax_t)frame->tf_lr, (uintmax_t)frame->tf_sp);
+	kprintf(" elr 0x%016jx  spsr 0x%08jx\n",
+	    (uintmax_t)frame->tf_elr, (uintmax_t)frame->tf_spsr);
+	kprintf(" esr 0x%08jx  far 0x%016jx\n",
+	    (uintmax_t)frame->tf_esr, (uintmax_t)frame->tf_far);
+}
+
+/*
+ * An exception nothing handles: report it and panic.
+ */
+static void __dead2
+trap_fatal(struct trapframe *frame, const char *where)
+{
+	thread_t td = curthread;
+	uint32_t esr = frame->tf_esr;
+	uint32_t ec = ESR_ELx_EXCEPTION(esr);
+
+	kprintf("\nFatal %s exception: %s (EC 0x%02x)\n",
+	    where, exception_name(ec), ec);
+	switch (ec) {
+	case EXCP_INSN_ABORT_L:
+	case EXCP_INSN_ABORT:
+	case EXCP_DATA_ABORT_L:
+	case EXCP_DATA_ABORT:
+		kprintf("%s%s at address 0x%016jx\n",
+		    fault_status_name(esr & ISS_DATA_DFSC_MASK),
+		    (ec == EXCP_DATA_ABORT_L || ec == EXCP_DATA_ABORT) ?
+		    ((esr & ISS_DATA_WnR) ? " on write" : " on read") : "",
+		    (uintmax_t)frame->tf_far);
+		break;
+	default:
+		break;
+	}
+	kprintf("thread %p (%s), pc 0x%016jx\n",
+	    td, (td != NULL) ? td->td_comm : "?", (uintmax_t)frame->tf_elr);
+	print_trapframe(frame);
+	panic("%s %s at pc 0x%jx", where, exception_name(ec),
+	    (uintmax_t)frame->tf_elr);
+}
+
+/*
+ * Synchronous exception taken from EL1.
+ */
+void
+do_el1h_sync(struct thread *td __unused, struct trapframe *frame)
+{
+	trap_fatal(frame, "kernel");
+}
+
+/*
+ * Synchronous exception taken from EL0.
+ */
+void
+do_el0_sync(struct thread *td __unused, struct trapframe *frame)
+{
+	trap_fatal(frame, "user");
+}
+
+void
+do_serror(struct trapframe *frame)
+{
+	kprintf("\nSError interrupt\n");
+	print_trapframe(frame);
+	panic("SError interrupt at pc 0x%jx", (uintmax_t)frame->tf_elr);
+}
+
+/*
+ * EL1t vectors, FIQs and AArch32 exceptions: not used.
+ */
+void
+unhandled_exception(struct trapframe *frame)
+{
+	kprintf("\nUnhandled exception (spsr 0x%08jx)\n",
+	    (uintmax_t)frame->tf_spsr);
+	print_trapframe(frame);
+	panic("unhandled exception at pc 0x%jx", (uintmax_t)frame->tf_elr);
+}
