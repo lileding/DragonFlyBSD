@@ -848,6 +848,23 @@ initarm(uintptr_t modulep)
 		phys_avail[arm64_physmem_count < 15 ? arm64_physmem_count : 15].phys_end = 0;
 
 		arm64_pmap_bootstrap(arm64_physmem, arm64_physmem_count);
+
+		/*
+		 * arm64_pmap_bootstrap() built the kernel page tables (the
+		 * DMAP and the new TTBR1 tables) from pages taken off the
+		 * start of the largest range.  Take them out of phys_avail[]
+		 * too, or the VM system hands them out as free pages and
+		 * the page tables get overwritten.
+		 */
+		for (int i = 0; phys_avail[i].phys_end != 0; i++) {
+			if (phys_avail[i].phys_beg <= arm64_boot_alloc_base &&
+			    arm64_boot_alloc_base < phys_avail[i].phys_end) {
+				phys_avail[i].phys_beg =
+				    round_page(arm64_boot_alloc_next);
+				break;
+			}
+		}
+
 		arm64_ttbr1_switch();
 
 		/*
