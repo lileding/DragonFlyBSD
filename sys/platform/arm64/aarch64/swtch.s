@@ -270,11 +270,122 @@ ENTRY(cpu_idle_restore)
 END(cpu_idle_restore)
 
 /*
+ * Save and load the FP/SIMD registers (struct pcb_fpu at \base).
+ * \tmp is a scratch general register.
+ */
+.macro	fpu_save_regs base, tmp
+	stp	q0,  q1,  [\base, #(0  * 16)]
+	stp	q2,  q3,  [\base, #(2  * 16)]
+	stp	q4,  q5,  [\base, #(4  * 16)]
+	stp	q6,  q7,  [\base, #(6  * 16)]
+	stp	q8,  q9,  [\base, #(8  * 16)]
+	stp	q10, q11, [\base, #(10 * 16)]
+	stp	q12, q13, [\base, #(12 * 16)]
+	stp	q14, q15, [\base, #(14 * 16)]
+	stp	q16, q17, [\base, #(16 * 16)]
+	stp	q18, q19, [\base, #(18 * 16)]
+	stp	q20, q21, [\base, #(20 * 16)]
+	stp	q22, q23, [\base, #(22 * 16)]
+	stp	q24, q25, [\base, #(24 * 16)]
+	stp	q26, q27, [\base, #(26 * 16)]
+	stp	q28, q29, [\base, #(28 * 16)]
+	stp	q30, q31, [\base, #(30 * 16)]
+	mrs	x\tmp, fpcr
+	str	w\tmp, [\base, #FPU_FPCR]
+	mrs	x\tmp, fpsr
+	str	w\tmp, [\base, #FPU_FPSR]
+.endm
+
+.macro	fpu_load_regs base, tmp
+	ldp	q0,  q1,  [\base, #(0  * 16)]
+	ldp	q2,  q3,  [\base, #(2  * 16)]
+	ldp	q4,  q5,  [\base, #(4  * 16)]
+	ldp	q6,  q7,  [\base, #(6  * 16)]
+	ldp	q8,  q9,  [\base, #(8  * 16)]
+	ldp	q10, q11, [\base, #(10 * 16)]
+	ldp	q12, q13, [\base, #(12 * 16)]
+	ldp	q14, q15, [\base, #(14 * 16)]
+	ldp	q16, q17, [\base, #(16 * 16)]
+	ldp	q18, q19, [\base, #(18 * 16)]
+	ldp	q20, q21, [\base, #(20 * 16)]
+	ldp	q22, q23, [\base, #(22 * 16)]
+	ldp	q24, q25, [\base, #(24 * 16)]
+	ldp	q26, q27, [\base, #(26 * 16)]
+	ldp	q28, q29, [\base, #(28 * 16)]
+	ldp	q30, q31, [\base, #(30 * 16)]
+	ldr	w\tmp, [\base, #FPU_FPCR]
+	msr	fpcr, x\tmp
+	ldr	w\tmp, [\base, #FPU_FPSR]
+	msr	fpsr, x\tmp
+.endm
+
+/*
+ * void fpu_save(struct pcb_fpu *)
+ * void fpu_restore(struct pcb_fpu *)
+ *
+ *	Save the current FP/SIMD registers to, or load them from, a save
+ *	area: for fork, signal frames and sigreturn.
+ */
+ENTRY(fpu_save)
+	fpu_save_regs x0, 1
+	ret
+END(fpu_save)
+
+ENTRY(fpu_restore)
+	fpu_load_regs x0, 1
+	ret
+END(fpu_restore)
+
+/*
+ * void fpu_zero(void)
+ *
+ *	Clear the FP/SIMD registers, FPCR and FPSR (exec).
+ */
+ENTRY(fpu_zero)
+	movi	v0.2d, #0
+	movi	v1.2d, #0
+	movi	v2.2d, #0
+	movi	v3.2d, #0
+	movi	v4.2d, #0
+	movi	v5.2d, #0
+	movi	v6.2d, #0
+	movi	v7.2d, #0
+	movi	v8.2d, #0
+	movi	v9.2d, #0
+	movi	v10.2d, #0
+	movi	v11.2d, #0
+	movi	v12.2d, #0
+	movi	v13.2d, #0
+	movi	v14.2d, #0
+	movi	v15.2d, #0
+	movi	v16.2d, #0
+	movi	v17.2d, #0
+	movi	v18.2d, #0
+	movi	v19.2d, #0
+	movi	v20.2d, #0
+	movi	v21.2d, #0
+	movi	v22.2d, #0
+	movi	v23.2d, #0
+	movi	v24.2d, #0
+	movi	v25.2d, #0
+	movi	v26.2d, #0
+	movi	v27.2d, #0
+	movi	v28.2d, #0
+	movi	v29.2d, #0
+	movi	v30.2d, #0
+	movi	v31.2d, #0
+	msr	fpcr, xzr
+	msr	fpsr, xzr
+	ret
+END(fpu_zero)
+
+/*
  * cpu_heavy_switch(struct thread *ntd)
  *
  *	Switch away from a heavy weight thread (one with a user context).
- *	The callee-saved registers, sp, the return address and the user
- *	TLS register go to the pcb, and cpu_heavy_restore is pushed as the
+ *	The callee-saved registers, sp, the return address, the user TLS
+ *	register and the FP/SIMD registers go to the pcb, and
+ *	cpu_heavy_restore is pushed as the
  *	LWKT restore function, so whatever thread runs next can switch
  *	back to us with a plain td_sp/ret.
  *
@@ -295,6 +406,8 @@ ENTRY(cpu_heavy_switch)
 	str	x3, [x2, #PCB_SP]
 	mrs	x3, tpidr_el0
 	str	x3, [x2, #PCB_TPIDR_EL0]
+	add	x4, x2, #PCB_FPU
+	fpu_save_regs x4, 3
 
 	/* Push the LWKT restore function and save td_sp */
 	adrp	x3, cpu_heavy_restore
@@ -316,8 +429,9 @@ END(cpu_heavy_switch)
  * cpu_heavy_restore()
  *
  *	LWKT restore function of a heavy weight thread.  Loads the
- *	thread's address space (TTBR0) and user TLS register, then the
- *	registers saved in its pcb, and returns to pcb_lr with the old
+ *	thread's address space (TTBR0), user TLS register and FP/SIMD
+ *	registers, then the registers saved in its pcb, and returns to
+ *	pcb_lr with the old
  *	thread in x0: into lwkt_switch(), or into fork_trampoline for a
  *	new lwp (cpu_fork()).
  *
@@ -349,6 +463,8 @@ ENTRY(cpu_heavy_restore)
 2:
 	ldr	x3, [x2, #PCB_TPIDR_EL0]
 	msr	tpidr_el0, x3
+	add	x4, x2, #PCB_FPU
+	fpu_load_regs x4, 3
 
 	ldp	x19, x20, [x2, #PCB_X19]
 	ldp	x21, x22, [x2, #PCB_X21]

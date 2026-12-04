@@ -75,13 +75,15 @@ cpu_fork(struct lwp *lp1, struct lwp *lp2, int flags)
 	bcopy(pcb1, pcb2, sizeof(*pcb2));
 
 	/*
-	 * The parent is running: its TLS register is live, not in its pcb
-	 * (user code may also have written TPIDR_EL0 itself).  The child
-	 * starts with a copy.
+	 * The parent is running: its FP/SIMD registers and TLS register
+	 * are live, not in its pcb (user code may also have written
+	 * TPIDR_EL0 itself).  The child starts with copies.
 	 */
-	if (lp1->lwp_thread == curthread)
+	if (lp1->lwp_thread == curthread) {
+		fpu_save(&pcb2->pcb_fpu);
 		__asm __volatile("mrs %0, tpidr_el0"
 		    : "=r" (pcb2->pcb_tpidr_el0));
+	}
 
 	lp2->lwp_md.md_regs = (struct trapframe *)pcb2 - 1;
 	bcopy(lp1->lwp_md.md_regs, lp2->lwp_md.md_regs,
