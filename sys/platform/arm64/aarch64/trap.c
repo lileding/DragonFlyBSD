@@ -34,14 +34,21 @@
  * the trap frame of the interrupted context.
  */
 
+#include "opt_ktrace.h"
+
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/kernel.h>
 #include <sys/kerneldump.h>
+#include <sys/ktrace.h>
+#include <sys/pioctl.h>
 #include <sys/proc.h>
 #include <sys/resourcevar.h>
 #include <sys/signal2.h>
 #include <sys/signalvar.h>
+#include <sys/syscall.h>
+#include <sys/sysent.h>
+#include <sys/sysmsg.h>
 #include <sys/thread.h>
 #include <sys/usched.h>
 
@@ -66,6 +73,7 @@ void	do_el0_sync(struct thread *td, struct trapframe *frame);
 void	do_serror(struct trapframe *frame);
 void	unhandled_exception(struct trapframe *frame);
 void	arm64_ast(struct trapframe *frame);
+static void arm64_syscall(struct thread *td, struct trapframe *frame);
 
 /*
  * Returning to user mode, from pc64's trap.c.
@@ -462,6 +470,11 @@ do_el0_sync(struct thread *td, struct trapframe *frame)
 	/* User mode always runs with interrupts enabled */
 	cpu_enable_intr();
 
+	if (ESR_ELx_EXCEPTION(frame->tf_esr) == EXCP_SVC64) {
+		arm64_syscall(td, frame);
+		return;
+	}
+
 	userenter(td, td->td_proc);
 	sticks = (int)td->td_sticks;
 	KASSERT(lp->lwp_md.md_regs == frame,
@@ -478,6 +491,129 @@ do_el0_sync(struct thread *td, struct trapframe *frame)
 
 	userret(lp, frame, sticks);
 	userexit(lp);
+}
+
+/*
+ * System call, from svc #0 in EL0; pc64's syscall2().
+ *
+ * The convention is FreeBSD arm64's: the number in x8, arguments in
+ * x0-x7 (more on the user stack), results in x0 and x1 with PSTATE.C
+ * clear, or the errno in x0 with PSTATE.C set.  ELR already points past
+ * the svc instruction.
+ */
+static void
+arm64_syscall(struct thread *td, struct trapframe *frame)
+{
+	struct proc *p = td->td_proc;
+	struct lwp *lp = td->td_lwp;
+	struct sysent *callp;
+	struct sysmsg sysmsg;
+	union sysunion *argp;
+	int sticks;
+	int error;
+	int narg;
+	u_int code;
+	const int regcnt __unused = 8;	/* args passed in registers */
+#ifdef INVARIANTS
+	int crit_count = td->td_critcount;
+#endif
+
+	mycpu->gd_cnt.v_syscall++;
+
+	userenter(td, p);	/* lazy raise our priority */
+
+	sticks = (int)td->td_sticks;
+	KASSERT(lp->lwp_md.md_regs == frame,
+	    ("Frame mismatch %p %p", lp->lwp_md.md_regs, frame));
+
+	code = (u_int)frame->tf_x[8];
+	if (code >= p->p_sysent->sv_size)
+		code = SYS___nosys;
+
+	/* x0-x7 are consecutive in the frame, in argument order */
+	argp = (union sysunion *)&frame->tf_x[0];
+	callp = &p->p_sysent->sv_table[code];
+
+	/*
+	 * No system call takes more arguments than there are argument
+	 * registers (union sysunion holds at most 7), so unlike on x86_64
+	 * nothing comes from the user stack.
+	 */
+	narg = callp->sy_narg;
+	KASSERT(narg <= regcnt, ("syscall %u: %d arguments", code, narg));
+
+#ifdef KTRACE
+	if (KTRPOINTP(p, td, KTR_SYSCALL))
+		ktrsyscall(lp, code, narg, argp);
+#endif
+
+	/*
+	 * Default return value is 0 (copied to x0).  Double-value returns
+	 * use x0 and x1; x1 is left unchanged for system calls which return
+	 * only one result.
+	 */
+	sysmsg.sysmsg_fds[0] = 0;
+	sysmsg.sysmsg_fds[1] = frame->tf_x[1];
+
+	/*
+	 * The syscall might manipulate the trap frame.  If it does it
+	 * will probably return EJUSTRETURN.
+	 */
+	sysmsg.sysmsg_frame = frame;
+
+	STOPEVENT(p, S_SCE, narg);	/* MP aware */
+
+	error = (*callp->sy_call)(&sysmsg, argp);
+
+	if (__predict_true(error == 0)) {
+		/*
+		 * Reinitialize proc pointer `p' as it may be different
+		 * if this is a child returning from fork syscall.
+		 */
+		p = curproc;
+		lp = curthread->td_lwp;
+		frame->tf_x[0] = sysmsg.sysmsg_fds[0];
+		frame->tf_x[1] = sysmsg.sysmsg_fds[1];
+		frame->tf_spsr &= ~PSR_C;
+	} else if (error == ERESTART) {
+		/* Run the svc again: x8 and the arguments are unchanged */
+		frame->tf_elr -= INSN_SIZE;
+	} else if (error == EJUSTRETURN) {
+		/* do nothing */
+	} else if (error == EASYNC) {
+		panic("Unexpected EASYNC return value (for now)");
+	} else {
+		if (p->p_sysent->sv_errsize) {
+			if (error >= p->p_sysent->sv_errsize)
+				error = -1;	/* XXX */
+			else
+				error = p->p_sysent->sv_errtbl[error];
+		}
+		frame->tf_x[0] = error;
+		frame->tf_spsr |= PSR_C;
+	}
+
+	/*
+	 * Handle reschedule and other end-of-syscall issues
+	 */
+	userret(lp, frame, sticks);
+
+#ifdef KTRACE
+	if (KTRPOINTP(p, td, KTR_SYSRET))
+		ktrsysret(lp, code, error, sysmsg.sysmsg_result);
+#endif
+
+	STOPEVENT(p, S_SCX, code);
+
+	userexit(lp);
+#ifdef INVARIANTS
+	KASSERT(crit_count == td->td_critcount,
+	    ("syscall: critical section count mismatch! %d/%d in %s sysno=%d",
+	    crit_count, td->td_critcount, td->td_comm, code));
+	KASSERT(&td->td_toks_base == td->td_toks_stop,
+	    ("syscall: %ld extra tokens held after trap! syscall %p",
+	    td->td_toks_stop - &td->td_toks_base, callp->sy_call));
+#endif
 }
 
 /*
