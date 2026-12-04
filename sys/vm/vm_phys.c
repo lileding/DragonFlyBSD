@@ -166,6 +166,7 @@ vm_phys_seg_paddr_to_vm_page(struct vm_phys_seg *seg, vm_paddr_t pa)
  *
  * This is the core of PHYS_TO_VM_PAGE() for VM_PHYSSEG_SPARSE.
  */
+#ifdef VM_PHYSSEG_SPARSE
 vm_page_t
 vm_phys_paddr_to_vm_page(vm_paddr_t pa)
 {
@@ -176,3 +177,4 @@ vm_phys_paddr_to_vm_page(vm_paddr_t pa)
 		return (vm_phys_seg_paddr_to_vm_page(seg, pa));
 	return (NULL);
 }
+#endif
