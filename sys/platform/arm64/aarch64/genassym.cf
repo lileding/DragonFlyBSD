@@ -32,6 +32,8 @@ include <sys/param.h>
 include <sys/systm.h>
 include <sys/proc.h>
 include <sys/globaldata.h>
+include <sys/errno.h>
+include <vm/vm_param.h>
 
 include <machine/frame.h>
 include <machine/globaldata.h>
@@ -91,3 +93,8 @@ define TF_X offsetof(struct trapframe, tf_x)
 # Return to user mode: pending AST check (exception.S)
 define GD_REQFLAGS offsetof(struct mdglobaldata, mi.gd_reqflags)
 define RQF_AST_MASK RQF_AST_MASK
+
+# User memory access (copyinout.S)
+define VM_MAX_USER_ADDRESS VM_MAX_USER_ADDRESS
+define EFAULT EFAULT
+define ENAMETOOLONG ENAMETOOLONG
