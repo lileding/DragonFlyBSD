@@ -46,6 +46,7 @@
 #include <sys/malloc.h>
 #include <sys/serialize.h>
 
+#include <sys/interrupt.h>
 #include <sys/thread.h>
 
 #include <machine/atomic.h>
@@ -65,23 +66,11 @@ static volatile uint32_t *gic_cpu;
 static int gic_initialized;
 
 /*
- * Interrupt handler registration.
- * Simple array-based storage for registered handlers.
- * Maximum 128 SPIs (IRQs 32-159) plus 32 SGI/PPI (0-31).
+ * IRQ numbers handled: 32 SGI/PPI plus 128 SPIs.
  */
 #define GIC_MAX_IRQS	160
 
-struct gic_irq_entry {
-	gic_intr_handler_t	handler;
-	void			*arg;
-	lwkt_serialize_t	serializer;
-	int			irq;
-	int			in_use;
-};
-
-static struct gic_irq_entry gic_handlers[GIC_MAX_IRQS];
-
-static MALLOC_DEFINE(M_GIC, "gic", "GIC interrupt handlers");
+int	ithread_fast_handler(struct intrframe *frame);	/* kern_intr.c */
 
 /*
  * Register access functions
@@ -215,56 +204,19 @@ gic_eoi(int irq)
 }
 
 /*
- * Register an interrupt handler for the given IRQ.
- * Returns a handle that must be passed to gic_unregister_irq().
- */
-struct gic_irq_entry *
-gic_register_irq(int irq, gic_intr_handler_t handler, void *arg,
-    lwkt_serialize_t serializer)
-{
-	struct gic_irq_entry *entry;
-
-	if (irq < 0 || irq >= GIC_MAX_IRQS)
-		return NULL;
-
-	entry = &gic_handlers[irq];
-
-	if (entry->in_use) {
-		kprintf("GIC: IRQ %d already registered\n", irq);
-		return NULL;
-	}
-
-	entry->handler = handler;
-	entry->arg = arg;
-	entry->serializer = serializer;
-	entry->irq = irq;
-	entry->in_use = 1;
-
-	/* Enable the IRQ in the GIC */
-	gic_enable_irq(irq);
-
-	kprintf("GIC: registered handler for IRQ %d\n", irq);
-	return entry;
-}
-
-/*
- * Unregister an interrupt handler.
+ * MachIntrABI hooks: kern_intr.c enables a source when the first handler
+ * is registered and re-enables it when its interrupt thread is done.
  */
 void
-gic_unregister_irq(struct gic_irq_entry *entry)
+gic_intr_setup(int irq, int flags __unused)
 {
-	if (entry == NULL || !entry->in_use)
-		return;
+	gic_enable_irq(irq);
+}
 
-	/* Disable the IRQ in the GIC */
-	gic_disable_irq(entry->irq);
-
-	kprintf("GIC: unregistered handler for IRQ %d\n", entry->irq);
-
-	entry->handler = NULL;
-	entry->arg = NULL;
-	entry->serializer = NULL;
-	entry->in_use = 0;
+void
+gic_intr_teardown(int irq)
+{
+	gic_disable_irq(irq);
 }
 
 /*
@@ -276,32 +228,44 @@ gic_unregister_irq(struct gic_irq_entry *entry)
 static uint64_t gic_ipending[howmany(GIC_MAX_IRQS, 64)];
 
 /*
- * Run the handler for an acknowledged interrupt.  Called in a critical
- * section with interrupts masked; frame is NULL when splz() replays a
- * deferred interrupt.
+ * Run an acknowledged, masked interrupt, in a critical section with
+ * interrupts masked; frame is NULL when splz() replays a deferred one.
+ *
+ * The timer is handled here.  Device interrupts go to kern_intr.c, as on
+ * x86: ithread_fast_handler() runs fast handlers and schedules the
+ * interrupt thread for the others, since driver handlers may take tokens
+ * or block and must not run in interrupt context.  The source stays
+ * masked while an interrupt thread owns it; the thread unmasks it through
+ * machintr_intr_enable() when done.
  */
 static void
-gic_dispatch(int irq, struct trapframe *frame)
+gic_run_intr(int irq, struct trapframe *frame)
 {
-	struct gic_irq_entry *entry;
+	globaldata_t gd = mycpu;
+	struct intrframe ifr;
 
 	if (irq == GIC_VIRT_TIMER_IRQ) {
+		++gd->gd_intr_nesting_level;
 		arm64_timer_intr(frame);
-	} else if (irq < GIC_MAX_IRQS && gic_handlers[irq].in_use) {
-		entry = &gic_handlers[irq];
-		if (entry->serializer)
-			lwkt_serialize_enter(entry->serializer);
-		entry->handler(entry->arg);
-		if (entry->serializer)
-			lwkt_serialize_exit(entry->serializer);
-	} else {
-		kprintf("GIC: unexpected IRQ %d\n", irq);
+		--gd->gd_intr_nesting_level;
+		gic_enable_irq(irq);
+		return;
 	}
+
+	if (frame != NULL)
+		bcopy(frame, &ifr, sizeof(*frame));
+	else
+		bzero(&ifr, sizeof(ifr));
+	ifr.if_vec = irq;
+	if (ithread_fast_handler(&ifr) == 0)
+		gic_enable_irq(irq);
 }
 
 /*
  * IRQ exception, from exception.S with the interrupted context's frame
- * and interrupts masked.
+ * and interrupts masked.  The source is masked and the interrupt
+ * acknowledged first; if the current thread is in a critical section it
+ * is left pending for splz().
  */
 void
 arm64_irq_handler(struct trapframe *frame)
@@ -319,26 +283,23 @@ arm64_irq_handler(struct trapframe *frame)
 		gic_eoi(irq);
 		return;
 	}
+	gic_disable_irq(irq);
+	gic_eoi(irq);
 
 	if (td->td_critcount || td->td_nest_count) {
-		gic_disable_irq(irq);
 		gic_ipending[irq / 64] |= 1UL << (irq % 64);
 		atomic_set_int(&gd->gd_reqflags, RQF_INTPEND);
-		gic_eoi(irq);
 		return;
 	}
 
 	++td->td_critcount;
-	++gd->gd_intr_nesting_level;
-	gic_dispatch(irq, frame);
-	--gd->gd_intr_nesting_level;
+	gic_run_intr(irq, frame);
 	--td->td_critcount;
-	gic_eoi(irq);
 }
 
 /*
- * Run the interrupts deferred by arm64_irq_handler(), then unmask them.
- * Called by splz() outside of critical sections.
+ * Run the interrupts deferred by arm64_irq_handler().  Called by splz()
+ * outside of critical sections.
  */
 void
 gic_splz(void)
@@ -358,11 +319,8 @@ gic_splz(void)
 				irq = i * 64 + bit;
 
 				++td->td_critcount;
-				++gd->gd_intr_nesting_level;
-				gic_dispatch(irq, NULL);
-				--gd->gd_intr_nesting_level;
+				gic_run_intr(irq, NULL);
 				--td->td_critcount;
-				gic_enable_irq(irq);
 			}
 		}
 	}
