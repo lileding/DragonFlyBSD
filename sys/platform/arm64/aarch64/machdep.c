@@ -1277,13 +1277,9 @@ resettodr(void)
 /*
  * MachIntrABI - machine interrupt ABI
  *
- * Stub implementation with NULL function pointers. The kernel will
- * need proper interrupt controller support (GIC) before this works.
+ * Interrupt sources are GIC interrupt numbers; the GIC masks and unmasks
+ * them.  No legacy (ISA) interrupts, MSI or MSI-X yet.
  */
-static void machintr_stub_intr_disable(int intr __unused) {}
-static void machintr_stub_intr_enable(int intr __unused) {}
-static void machintr_stub_intr_setup(int intr __unused, int flags __unused) {}
-static void machintr_stub_intr_teardown(int intr __unused) {}
 static void machintr_stub_legacy_intr_config(int intr __unused,
     enum intr_trigger trig __unused, enum intr_polarity pola __unused) {}
 static int machintr_stub_legacy_intr_cpuid(int intr __unused) { return 0; }
@@ -1311,10 +1307,10 @@ static void machintr_stub_rman_setup(struct rman *rm __unused) {}
 
 struct machintr_abi MachIntrABI = {
 	.type = MACHINTR_GENERIC,
-	.intr_disable = machintr_stub_intr_disable,
-	.intr_enable = machintr_stub_intr_enable,
-	.intr_setup = machintr_stub_intr_setup,
-	.intr_teardown = machintr_stub_intr_teardown,
+	.intr_disable = gic_disable_irq,
+	.intr_enable = gic_enable_irq,
+	.intr_setup = gic_intr_setup,
+	.intr_teardown = gic_intr_teardown,
 	.legacy_intr_config = machintr_stub_legacy_intr_config,
 	.legacy_intr_cpuid = machintr_stub_legacy_intr_cpuid,
 	.legacy_intr_find = machintr_stub_legacy_intr_find,

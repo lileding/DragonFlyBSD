@@ -48,6 +48,7 @@
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/rman.h>
+#include <sys/interrupt.h>
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -375,37 +376,36 @@ nexus_setup_intr(device_t bus, device_t child, struct resource *irq,
     int flags, void (*ihand)(void *), void *arg, void **cookiep,
     lwkt_serialize_t serializer, const char *desc)
 {
-	struct gic_irq_entry *entry;
-	int irqnum;
+	int error, icflags, cpuid;
 
 	if (irq == NULL)
 		panic("%s: NULL irq resource!", __func__);
 
 	*cookiep = NULL;
+	icflags = flags;
+	if ((irq->r_flags & RF_SHAREABLE) == 0)
+		icflags |= INTR_EXCL;
+
+	/* rman_activate_resource() is idempotent */
+	error = rman_activate_resource(irq);
+	if (error)
+		return (error);
+
+	if (desc == NULL)
+		desc = device_get_nameunit(child);
+	cpuid = rman_get_cpuid(irq);
+	if (cpuid < 0)
+		cpuid = 0;
 
 	/*
-	 * Get the IRQ number from the resource.
+	 * Handlers run in an interrupt thread (kern_intr.c), as on pc64.
+	 * The interrupt handler type takes an additional frame argument.
 	 */
-	irqnum = rman_get_start(irq);
-
-	/*
-	 * Activate the resource if needed.
-	 */
-	if ((rman_get_flags(irq) & RF_ACTIVE) == 0) {
-		int error = rman_activate_resource(irq);
-		if (error)
-			return error;
-	}
-
-	/*
-	 * Register with the GIC.
-	 */
-	entry = gic_register_irq(irqnum, ihand, arg, serializer);
-	if (entry == NULL)
-		return ENXIO;
-
-	*cookiep = entry;
-	return 0;
+	*cookiep = register_int(rman_get_start(irq), (inthand2_t *)ihand,
+	    arg, desc, serializer, icflags, cpuid);
+	if (*cookiep == NULL)
+		error = EINVAL;
+	return (error);
 }
 
 /*
@@ -415,9 +415,13 @@ static int
 nexus_teardown_intr(device_t bus, device_t child, struct resource *irq,
     void *cookie)
 {
-	if (cookie != NULL) {
-		gic_unregister_irq((struct gic_irq_entry *)cookie);
-		return 0;
-	}
-	return EINVAL;
+	int cpuid;
+
+	if (cookie == NULL)
+		return (EINVAL);
+	cpuid = rman_get_cpuid(irq);
+	if (cpuid < 0)
+		cpuid = 0;
+	unregister_int(cookie, cpuid);
+	return (0);
 }
