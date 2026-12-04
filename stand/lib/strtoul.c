@@ -38,6 +38,10 @@
 #include "stand.h"
 #include <limits.h>
 
+#ifndef ULONG_MAX
+#define ULONG_MAX (~0UL)
+#endif
+
 /*
  * Convert a string to an unsigned long integer.
  *
