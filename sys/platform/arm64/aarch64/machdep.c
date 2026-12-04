@@ -1357,15 +1357,6 @@ ffs(int mask)
 }
 
 /*
- * ptrace_set_pc - set program counter for ptrace
- */
-int
-ptrace_set_pc(struct lwp *lp __unused, unsigned long addr __unused)
-{
-	return (EOPNOTSUPP);
-}
-
-/*
  * ptrace_single_step - enable single-stepping for ptrace
  */
 int
@@ -1540,35 +1531,6 @@ cpu_smp_stopped(void)
 }
 
 /*
- * Register access functions for ptrace/core dumps
- */
-int
-fill_regs(struct lwp *lp __unused, struct reg *regs)
-{
-	bzero(regs, sizeof(*regs));
-	return (0);
-}
-
-int
-set_regs(struct lwp *lp __unused, struct reg *regs __unused)
-{
-	return (0);
-}
-
-int
-fill_fpregs(struct lwp *lp __unused, struct fpreg *fpregs)
-{
-	bzero(fpregs, sizeof(*fpregs));
-	return (0);
-}
-
-int
-set_fpregs(struct lwp *lp __unused, struct fpreg *fpregs __unused)
-{
-	return (0);
-}
-
-/*
  * cpu_lwkt_switch and cpu_heavy_switch are now implemented in swtch.s
  */
 
@@ -1631,38 +1593,11 @@ ap_init(void)
 }
 
 /*
- * Signal handling
- */
-void
-sendsig(sig_t catcher __unused, int sig __unused, sigset_t *mask __unused,
-    u_long code __unused)
-{
-	panic("sendsig: not implemented");
-}
-
-/*
- * sigcode - signal trampoline code
- * This is machine code that gets copied to user stack for signal return.
- * On ARM64, this will be ARM64 instructions for sigreturn syscall.
- */
-char sigcode[] = {
-	0x00, 0x00, 0x00, 0x00	/* placeholder - needs real signal trampoline */
-};
-int szsigcode = sizeof(sigcode);
-
-/*
  * Syscall stubs
  */
 int
 sys_sysarch(struct sysmsg *sysmsg __unused,
     const struct sysarch_args *uap __unused)
-{
-	return (EOPNOTSUPP);
-}
-
-int
-sys_sigreturn(struct sysmsg *sysmsg __unused,
-    const struct sigreturn_args *uap __unused)
 {
 	return (EOPNOTSUPP);
 }

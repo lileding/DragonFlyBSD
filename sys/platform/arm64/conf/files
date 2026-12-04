@@ -8,6 +8,8 @@ platform/arm64/aarch64/machdep.c	standard
 platform/arm64/aarch64/nexus.c		standard
 platform/arm64/aarch64/pmap.c	standard
 platform/arm64/aarch64/swtch.s	standard
+platform/arm64/aarch64/sigtramp.S	standard
+platform/arm64/aarch64/sig_machdep.c	standard
 platform/arm64/aarch64/exception.S	standard
 platform/arm64/aarch64/trap.c	standard
 platform/arm64/aarch64/tls.c	standard
