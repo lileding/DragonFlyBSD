@@ -569,6 +569,9 @@ arm64_syscall(struct thread *td, struct trapframe *frame)
 	if (code >= p->p_sysent->sv_size)
 		code = SYS___nosys;
 
+	/* set by exec_setregs() during this call only (see below) */
+	td->td_pcb->pcb_flags &= ~PCB_EXECED;
+
 	/* x0-x7 are consecutive in the frame, in argument order */
 	argp = (union sysunion *)&frame->tf_x[0];
 	callp = &p->p_sysent->sv_table[code];
@@ -603,6 +606,18 @@ arm64_syscall(struct thread *td, struct trapframe *frame)
 	STOPEVENT(p, S_SCE, narg);	/* MP aware */
 
 	error = (*callp->sy_call)(&sysmsg, argp);
+
+	/*
+	 * A successful execve(2) has set the registers of the new program
+	 * (exec_setregs()), and x0 is its argument pointer, not a return
+	 * value.  On x86 the result and argument registers differ, so the
+	 * MI code returns 0 here.
+	 */
+	if (__predict_false(td->td_pcb->pcb_flags & PCB_EXECED)) {
+		td->td_pcb->pcb_flags &= ~PCB_EXECED;
+		if (error == 0)
+			error = EJUSTRETURN;
+	}
 
 	if (__predict_true(error == 0)) {
 		/*
