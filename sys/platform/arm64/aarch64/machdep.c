@@ -1045,17 +1045,6 @@ cpu_sniff(int dcpu)
 }
 
 /*
- * TLS sanitization stub for arm64.
- * ARM64 uses TPIDR_EL0 register for TLS, no segment descriptor
- * validation needed like x86.
- */
-int
-cpu_sanitize_tls(struct savetls *tls __unused)
-{
-	return (0);
-}
-
-/*
  * SMP related stubs
  */
 cpumask_t smp_active_mask = CPUMASK_INITIALIZER_ONLYONE;
@@ -1131,14 +1120,6 @@ cpu_vmspace_alloc(struct vmspace *vm __unused)
  */
 void
 cpu_vmspace_free(struct vmspace *vm __unused)
-{
-}
-
-/*
- * set_user_TLS - set user TLS
- */
-void
-set_user_TLS(void)
 {
 }
 
@@ -1679,20 +1660,6 @@ sys_sigreturn(struct sysmsg *sysmsg __unused,
 	return (EOPNOTSUPP);
 }
 
-int
-sys_set_tls_area(struct sysmsg *sysmsg __unused,
-    const struct set_tls_area_args *uap __unused)
-{
-	return (EOPNOTSUPP);
-}
-
-int
-sys_get_tls_area(struct sysmsg *sysmsg __unused,
-    const struct get_tls_area_args *uap __unused)
-{
-	return (EOPNOTSUPP);
-}
-
 /*
  * ELF relocation stubs
  * These are needed for kernel module loading.
@@ -1754,6 +1721,8 @@ exec_setregs(u_long entry, u_long stack, u_long ps_strings)
 
 	/* No TLS area yet */
 	crit_enter();
+	td->td_tls.tls_base = NULL;
+	td->td_tls.tls_size = 0;
 	pcb->pcb_tpidr_el0 = 0;
 	__asm __volatile("msr tpidr_el0, xzr");
 	crit_exit();
