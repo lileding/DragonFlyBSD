@@ -37,6 +37,8 @@
 #include <sys/vmmeter.h>
 #include <sys/spinlock2.h>
 #include <sys/thread2.h>
+#include <sys/lock.h>
+#include <sys/mman.h>
 
 #include <vm/vm.h>
 #include <vm/vm_param.h>
@@ -46,6 +48,7 @@
 #include <vm/vm_object.h>
 #include <vm/vm_extern.h>
 #include <vm/vm_pager.h>
+#include <vm/vm_page2.h>
 #include <machine/pmap.h>
 #include <machine/pte.h>
 #include <machine/md_var.h>
@@ -687,6 +690,20 @@ pmap_enter_user(pmap_t pmap, vm_offset_t va, vm_page_t m, vm_prot_t prot,
 	if ((m->flags & PG_FICTITIOUS) == 0)
 		newpte |= pmap->pmap_bits[PG_MANAGED_IDX];
 
+	/*
+	 * There is no hardware dirty bit (ARMv8.0).  A managed page is only
+	 * mapped writable once it is dirty: vm_fault() dirties it before
+	 * entering it for a write fault, and a write to a clean page that
+	 * was mapped for reading faults and comes back here dirty.  So a
+	 * writable mapping always means a modified page, which is what
+	 * pmap_is_modified() and pmap_clear_modify() rely on.
+	 */
+	if ((prot & VM_PROT_WRITE) && (m->flags & PG_FICTITIOUS) == 0 &&
+	    m->dirty != VM_PAGE_BITS_ALL) {
+		prot &= ~VM_PROT_WRITE;
+		newpte |= ATTR_S1_AP(ATTR_S1_AP_RO);
+	}
+
 	/* The instruction cache has to see what was written to the page */
 	if (prot & VM_PROT_EXECUTE)
 		pmap_sync_icache(PHYS_TO_DMAP(pa), PAGE_SIZE);
@@ -1273,45 +1290,218 @@ pmap_copy_page(vm_paddr_t src, vm_paddr_t dst)
 }
 
 /*
- * Page is modified?
+ * Reverse lookups.  As on pc64 there are no per-page pv lists: the
+ * mappings of a page are found through the vm_map_backing entries of
+ * its object (object->backing_list), each of which gives a pmap and the
+ * address range the object is mapped at, so the page can only be
+ * mapped at one address in each.  The L3 entry is looked at and changed
+ * with the pmap's spinlock held, which orders it against pmap_enter()
+ * and pmap_remove(); the callbacks must not block.
+ *
+ * Software dirty and referenced bits (no hardware management on
+ * ARMv8.0): a writable mapping means a modified page (see
+ * pmap_enter_user()), and the access flag is cleared to see whether a
+ * page is used again; the access flag fault goes through vm_fault(),
+ * which enters the page again.
+ */
+typedef void (*pmap_backing_fn)(pmap_t, vm_offset_t, pt_entry_t *,
+    vm_page_t, void *);
+
+static void
+pmap_page_backing_scan(vm_page_t m, pmap_t match, pmap_backing_fn func,
+    void *arg)
+{
+	vm_object_t obj = m->object;
+	vm_map_backing_t ba;
+	vm_pindex_t start, end;
+	vm_paddr_t pa = VM_PAGE_TO_PHYS(m);
+	pt_entry_t *ptep;
+	vm_offset_t va;
+	pmap_t pmap;
+
+	if (obj == NULL)
+		return;
+	lockmgr(&obj->backing_lk, LK_SHARED);
+	TAILQ_FOREACH(ba, &obj->backing_list, entry) {
+		if (ba->flags & VM_MAP_BACK_VPAGETABLE)
+			continue;
+		pmap = ba->pmap;
+		if (pmap == NULL || (match != NULL && pmap != match))
+			continue;
+		start = ba->offset >> PAGE_SHIFT;
+		end = start + ((ba->end - ba->start) >> PAGE_SHIFT);
+		if (m->pindex < start || m->pindex >= end)
+			continue;
+		va = ba->start + ((m->pindex - start) << PAGE_SHIFT);
+		if (pmap != kernel_pmap)
+			spin_lock(&pmap->pm_spin);
+		ptep = pmap_pte(pmap, va);
+		if (ptep != NULL && (*ptep & ATTR_DESCR_VALID) &&
+		    (*ptep & ATTR_ADDR) == pa)
+			func(pmap, va, ptep, m, arg);
+		if (pmap != kernel_pmap)
+			spin_unlock(&pmap->pm_spin);
+	}
+	lockmgr(&obj->backing_lk, LK_RELEASE);
+}
+
+static __inline void
+pmap_inval_page(vm_offset_t va)
+{
+	__asm __volatile(
+	    "dsb ishst\n"
+	    "tlbi vaae1is, %0\n"
+	    "dsb ish\n"
+	    "isb" : : "r" (va >> PAGE_SHIFT) : "memory");
+}
+
+static __inline int
+pmap_pte_writable(pt_entry_t pte)
+{
+	return ((pte & ATTR_S1_AP(ATTR_S1_AP_RO)) == 0);
+}
+
+/* Remove the mapping */
+static void
+pmap_backing_remove(pmap_t pmap, vm_offset_t va, pt_entry_t *ptep,
+    vm_page_t m, void *arg __unused)
+{
+	pt_entry_t pte = *ptep;
+
+	*ptep = 0;
+	pmap_inval_page(va);
+	pmap->pm_stats.resident_count--;
+	if (pte & pmap->pmap_bits[PG_W_IDX])
+		pmap->pm_stats.wired_count--;
+	if (pte & pmap->pmap_bits[PG_MANAGED_IDX]) {
+		if (pmap_pte_writable(pte))
+			vm_page_dirty(m);
+		if (pte & ATTR_AF)
+			vm_page_flag_set(m, PG_REFERENCED);
+		pmap_removed_pte(pmap, m, pte);
+	}
+}
+
+/* Make the mapping read only; *arg != 0: the page was written to */
+static void
+pmap_backing_write_protect(pmap_t pmap __unused, vm_offset_t va,
+    pt_entry_t *ptep, vm_page_t m, void *arg)
+{
+	pt_entry_t pte = *ptep;
+
+	if (!pmap_pte_writable(pte))
+		return;
+	if (*(int *)arg)
+		vm_page_dirty(m);
+	*ptep = pte | ATTR_S1_AP(ATTR_S1_AP_RO);
+	pmap_inval_page(va);
+}
+
+/* Is the mapping writable (the page modified)? */
+static void
+pmap_backing_test_writable(pmap_t pmap __unused, vm_offset_t va __unused,
+    pt_entry_t *ptep, vm_page_t m __unused, void *arg)
+{
+	if (pmap_pte_writable(*ptep))
+		*(int *)arg = 1;
+}
+
+/* Clear the access flag, counting the mappings that had it */
+static void
+pmap_backing_clear_af(pmap_t pmap, vm_offset_t va, pt_entry_t *ptep,
+    vm_page_t m __unused, void *arg)
+{
+	pt_entry_t pte = *ptep;
+
+	/* kernel mappings are left alone, kernel accesses must not fault */
+	if ((pte & ATTR_AF) == 0 || pmap == kernel_pmap)
+		return;
+	*ptep = pte & ~ATTR_AF;
+	pmap_inval_page(va);
+	++*(int *)arg;
+}
+
+/*
+ * Has the page been modified through a mapping?
  */
 boolean_t
-pmap_is_modified(struct vm_page *m __unused)
+pmap_is_modified(struct vm_page *m)
 {
-	return (FALSE);
+	int found = 0;
+
+	if ((m->flags & (PG_FICTITIOUS | PG_WRITEABLE)) != PG_WRITEABLE)
+		return (FALSE);
+	pmap_page_backing_scan(m, NULL, pmap_backing_test_writable, &found);
+	return (found ? TRUE : FALSE);
 }
 
 /*
- * Clear modify bit.
+ * Clear the modified state: make the mappings read only, so that the
+ * next write faults and dirties the page again.
  */
 void
-pmap_clear_modify(struct vm_page *m __unused)
+pmap_clear_modify(struct vm_page *m)
 {
+	int dirty = 0;
+
+	if ((m->flags & (PG_FICTITIOUS | PG_WRITEABLE)) != PG_WRITEABLE)
+		return;
+	pmap_page_backing_scan(m, NULL, pmap_backing_write_protect, &dirty);
+	vm_page_flag_clear(m, PG_WRITEABLE);
 }
 
 /*
- * Clear reference bit.
+ * Clear the referenced state of the mappings.
  */
 void
-pmap_clear_reference(struct vm_page *m __unused)
+pmap_clear_reference(struct vm_page *m)
 {
+	int count = 0;
+
+	if ((m->flags & (PG_FICTITIOUS | PG_MAPPED)) != PG_MAPPED)
+		return;
+	pmap_page_backing_scan(m, NULL, pmap_backing_clear_af, &count);
 }
 
 /*
- * Test reference.
+ * Return how many mappings referenced the page since the last call
+ * (up to a few) and clear their referenced state.
  */
 int
-pmap_ts_referenced(struct vm_page *m __unused)
+pmap_ts_referenced(struct vm_page *m)
 {
-	return (0);
+	int count = 0;
+
+	if ((m->flags & (PG_FICTITIOUS | PG_MAPPED)) != PG_MAPPED)
+		return (0);
+	pmap_page_backing_scan(m, NULL, pmap_backing_clear_af, &count);
+	return (count > 4 ? 4 : count);
 }
 
 /*
- * Remove all mappings from a page.
+ * Lower the protection of all mappings of a page: read only (keeping
+ * the modification in the page's dirty bits) or no access at all.
  */
 void
-pmap_page_protect(struct vm_page *m __unused, vm_prot_t prot __unused)
+pmap_page_protect(struct vm_page *m, vm_prot_t prot)
 {
+	int dirty = 1;
+
+	if (prot & VM_PROT_WRITE)
+		return;
+	if (prot & (VM_PROT_READ | VM_PROT_EXECUTE)) {
+		if ((m->flags & PG_WRITEABLE) == 0)
+			return;
+		pmap_page_backing_scan(m, NULL, pmap_backing_write_protect,
+		    &dirty);
+		vm_page_flag_clear(m, PG_WRITEABLE);
+	} else {
+		if ((m->flags & PG_MAPPED) == 0)
+			return;
+		pmap_page_backing_scan(m, NULL, pmap_backing_remove, NULL);
+		vm_page_flag_clear(m, PG_MAPPED | PG_MAPPEDMULTI |
+		    PG_WRITEABLE);
+	}
 }
 
 /*
@@ -1341,11 +1531,14 @@ pmap_remove_pages(pmap_t pmap, vm_offset_t sva, vm_offset_t eva)
 }
 
 /*
- * Remove specific mapping.
+ * Remove the mapping of a page in one pmap.
  */
 void
-pmap_remove_specific(pmap_t pmap __unused, struct vm_page *m __unused)
+pmap_remove_specific(pmap_t pmap, struct vm_page *m)
 {
+	if ((m->flags & PG_MAPPED) == 0)
+		return;
+	pmap_page_backing_scan(m, pmap, pmap_backing_remove, NULL);
 }
 
 /*
@@ -1464,12 +1657,45 @@ pmap_prefault_ok(pmap_t pmap __unused, vm_offset_t addr __unused)
 }
 
 /*
- * Mincore - determine if page is in memory.
+ * mincore(2) state of a user address, as pc64 reports it.
  */
 int
-pmap_mincore(pmap_t pmap __unused, vm_offset_t addr __unused)
+pmap_mincore(pmap_t pmap, vm_offset_t addr)
 {
-	return (0);
+	pt_entry_t *ptep, pte;
+	vm_page_t m;
+	int val;
+
+	if (pmap == NULL || pmap == kernel_pmap)
+		return (0);
+	spin_lock(&pmap->pm_spin);
+	ptep = pmap_pte(pmap, addr);
+	pte = (ptep != NULL) ? *ptep : 0;
+	spin_unlock(&pmap->pm_spin);
+	if ((pte & ATTR_DESCR_VALID) == 0)
+		return (0);
+
+	val = MINCORE_INCORE;
+	if (pte & pmap->pmap_bits[PG_MANAGED_IDX])
+		m = PHYS_TO_VM_PAGE(pte & ATTR_ADDR);
+	else
+		m = NULL;
+
+	/* Modified by us, or someone */
+	if (pmap_pte_writable(pte))
+		val |= MINCORE_MODIFIED | MINCORE_MODIFIED_OTHER;
+	else if (m && (m->dirty || pmap_is_modified(m)))
+		val |= MINCORE_MODIFIED_OTHER;
+
+	/* Referenced by us, or someone */
+	if (pte & ATTR_AF) {
+		val |= MINCORE_REFERENCED | MINCORE_REFERENCED_OTHER;
+	} else if (m && ((m->flags & PG_REFERENCED) ||
+	    pmap_ts_referenced(m))) {
+		val |= MINCORE_REFERENCED_OTHER;
+		vm_page_flag_set(m, PG_REFERENCED);
+	}
+	return (val);
 }
 
 /*
