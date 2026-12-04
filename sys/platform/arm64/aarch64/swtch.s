@@ -272,32 +272,127 @@ END(cpu_idle_restore)
 /*
  * cpu_heavy_switch(struct thread *ntd)
  *
- *	Switch from the current thread to a new thread.  This entry
- *	is used when the current thread is a heavy weight process
- *	(i.e., has user context).
+ *	Switch away from a heavy weight thread (one with a user context).
+ *	The callee-saved registers, sp, the return address and the user
+ *	TLS register go to the pcb, and cpu_heavy_restore is pushed as the
+ *	LWKT restore function, so whatever thread runs next can switch
+ *	back to us with a plain td_sp/ret.
  *
- *	For now, this is a stub that panics - we don't support user
- *	processes yet.
+ *	Entry: x0 = new thread, x18 = globaldata.  Called in a critical
+ *	section; the restore function gets x0 = new and x1 = old thread.
  */
 ENTRY(cpu_heavy_switch)
-	adrp	x0, heavy_switch_panic_msg
-	add	x0, x0, :lo12:heavy_switch_panic_msg
-	bl	panic
-	/* NOT REACHED */
+	ldr	x1, [x18, #GD_CURTHREAD]	/* x1 = old thread */
+	ldr	x2, [x1, #TD_PCB]
+	stp	x19, x20, [x2, #PCB_X19]
+	stp	x21, x22, [x2, #PCB_X21]
+	stp	x23, x24, [x2, #PCB_X23]
+	stp	x25, x26, [x2, #PCB_X25]
+	stp	x27, x28, [x2, #PCB_X27]
+	str	x29, [x2, #PCB_X29]
+	str	x30, [x2, #PCB_LR]
+	mov	x3, sp
+	str	x3, [x2, #PCB_SP]
+	mrs	x3, tpidr_el0
+	str	x3, [x2, #PCB_TPIDR_EL0]
+
+	/* Push the LWKT restore function and save td_sp */
+	adrp	x3, cpu_heavy_restore
+	add	x3, x3, :lo12:cpu_heavy_restore
+	sub	sp, sp, #16
+	str	x3, [sp]
+	mov	x3, sp
+	str	x3, [x1, #TD_SP]
+
+	/* curthread = new thread, switch stacks, ret into its restore */
+	str	x0, [x18, #GD_CURTHREAD]
+	ldr	x3, [x0, #TD_SP]
+	mov	sp, x3
+	ldr	x30, [sp]
+	ret
 END(cpu_heavy_switch)
 
 /*
  * cpu_heavy_restore()
  *
- *	Restore function for heavy weight processes.
- *	Stub that panics for now.
+ *	LWKT restore function of a heavy weight thread.  Loads the
+ *	thread's address space (TTBR0) and user TLS register, then the
+ *	registers saved in its pcb, and returns to pcb_lr with the old
+ *	thread in x0: into lwkt_switch(), or into fork_trampoline for a
+ *	new lwp (cpu_fork()).
+ *
+ *	Entry: x0 = new thread (curthread), x1 = old thread,
+ *	       sp = new thread's td_sp (the restore function slot).
  */
 ENTRY(cpu_heavy_restore)
-	adrp	x0, heavy_restore_panic_msg
-	add	x0, x0, :lo12:heavy_restore_panic_msg
-	bl	panic
-	/* NOT REACHED */
+	add	sp, sp, #16			/* drop the restore slot */
+	ldr	x2, [x0, #TD_PCB]
+
+	/*
+	 * Load the address space.  No ASIDs yet: the TLB entries of the
+	 * previous TTBR0 have to go.
+	 */
+	ldr	x3, [x2, #PCB_TTBR0]
+	cbnz	x3, 1f
+	adrp	x3, arm64_kernel_ttbr0
+	ldr	x3, [x3, :lo12:arm64_kernel_ttbr0]
+1:
+	mrs	x4, ttbr0_el1
+	cmp	x3, x4
+	b.eq	2f
+	msr	ttbr0_el1, x3
+	isb
+	dsb	ishst
+	tlbi	vmalle1
+	dsb	nsh
+	isb
+2:
+	ldr	x3, [x2, #PCB_TPIDR_EL0]
+	msr	tpidr_el0, x3
+
+	ldp	x19, x20, [x2, #PCB_X19]
+	ldp	x21, x22, [x2, #PCB_X21]
+	ldp	x23, x24, [x2, #PCB_X23]
+	ldp	x25, x26, [x2, #PCB_X25]
+	ldp	x27, x28, [x2, #PCB_X27]
+	ldr	x29, [x2, #PCB_X29]
+	ldr	x30, [x2, #PCB_LR]
+	ldr	x3, [x2, #PCB_SP]
+	mov	sp, x3
+	mov	x0, x1				/* return the old thread */
+	ret
 END(cpu_heavy_restore)
+
+/*
+ * cpu_exit_switch(struct thread *ntd)
+ *
+ *	Switch away from an exiting thread for good: nothing is saved.
+ *	Its address space may be freed once it is gone, so first load
+ *	the kernel's TTBR0.
+ *
+ *	Entry: x0 = new thread.  The restore function gets x0 = new and
+ *	x1 = old thread.
+ */
+ENTRY(cpu_exit_switch)
+	adrp	x3, arm64_kernel_ttbr0
+	ldr	x3, [x3, :lo12:arm64_kernel_ttbr0]
+	mrs	x4, ttbr0_el1
+	cmp	x3, x4
+	b.eq	1f
+	msr	ttbr0_el1, x3
+	isb
+	dsb	ishst
+	tlbi	vmalle1
+	dsb	nsh
+	isb
+1:
+	ldr	x1, [x18, #GD_CURTHREAD]	/* x1 = old thread */
+	str	x0, [x18, #GD_CURTHREAD]
+	ldr	x3, [x0, #TD_SP]
+	mov	sp, x3
+	ldr	x30, [sp]
+	ret
+END(cpu_exit_switch)
 
 /*
  * cpu_kthread_restore()
@@ -389,12 +484,3 @@ ENTRY(savectx)
 
 	ret
 END(savectx)
-
-/*
- * Panic messages
- */
-	.section .rodata
-heavy_switch_panic_msg:
-	.asciz	"cpu_heavy_switch: user process switching not implemented"
-heavy_restore_panic_msg:
-	.asciz	"cpu_heavy_restore: user process restore not implemented"
