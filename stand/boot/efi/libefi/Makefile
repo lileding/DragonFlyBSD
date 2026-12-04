@@ -4,12 +4,15 @@ LIB=	efi
 INTERNALLIB=
 WARNS?=	2
 
-SRCS=	delay.c devpath.c efi_console.c efinet.c efipart.c errno.c handles.c \
-	libefi.c time.c
+SRCS=	delay.c devpath.c efi_console.c eficom.c eficonsole_select.c efinet.c \
+	efipart.c errno.c handles.c libefi.c time.c
 
 .if ${MACHINE_ARCH} == "x86_64"
 CFLAGS+= -fPIC -mno-red-zone
 CFLAGS+= -I${.CURDIR}/../../../contrib/edk2/MdePkg/Include/X64
+.elif ${MACHINE_ARCH} == "aarch64"
+CFLAGS+= -fPIC
+CFLAGS+= -I${.CURDIR}/../../../contrib/edk2/MdePkg/Include/AArch64
 .endif
 CFLAGS+= -I${.CURDIR}/../include
 CFLAGS+= -I${.CURDIR}/../../../contrib/edk2/MdePkg/Include

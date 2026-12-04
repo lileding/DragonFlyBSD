@@ -44,6 +44,20 @@
 
 #include "loader_efi.h"
 
+int efi_console_preferred(void);
+
+#if defined(__aarch64__) && defined(LOADER_DEBUG_UART)
+static inline void debug_putc(char c)
+{
+	volatile unsigned int *uart = (volatile unsigned int *)0x09000000;
+	while (uart[0x18/4] & 0x20)
+		;
+	uart[0] = c;
+}
+#else
+#define debug_putc(c) ((void)0)
+#endif
+
 extern char bootprog_name[];
 extern char bootprog_rev[];
 extern char bootprog_date[];
@@ -68,6 +82,25 @@ EFI_GUID inputid = SIMPLE_INPUT_PROTOCOL;
 EFI_GUID esrt = EFI_SYSTEM_RESOURCE_TABLE_GUID;
 EFI_GUID lzmadecomp = LZMA_CUSTOM_DECOMPRESS_GUID;
 EFI_GUID amiromlayout = AMI_ROM_LAYOUT_GUID;
+
+static void
+efi_parse_early_console(int argc, CHAR16 *argv[])
+{
+	char var[128];
+	int i, j;
+
+	for (i = 1; i < argc; i++) {
+		if (argv[i][0] == '-')
+			continue;
+		for (j = 0; j < (int)sizeof(var) - 1 && argv[i][j] != 0; j++)
+			var[j] = (char)argv[i][j];
+		var[j] = 0;
+		if (strncmp(var, "console=", 8) == 0) {
+			setenv("console", var + 8, 1);
+			return;
+		}
+	}
+}
 
 /*
  * Need this because EFI uses UTF-16 unicode string constants, but we
@@ -107,7 +140,7 @@ cp16to8(const CHAR16 *src, char *dst, size_t len)
 		dst[i] = (char)src[i];
 }
 
-static int
+static int __attribute__((unused))
 has_keyboard(void)
 {
 	EFI_STATUS status;
@@ -116,22 +149,31 @@ has_keyboard(void)
 	UINTN sz;
 	int retval = 0;
 
+	debug_putc('K');  /* entered has_keyboard */
+
 	/*
 	 * Find all the handles that support the SIMPLE_TEXT_INPUT_PROTOCOL and
 	 * do the typical dance to get the right sized buffer.
 	 */
 	sz = 0;
 	hin = NULL;
+	debug_putc('L');  /* about to call LocateHandle */
 	status = BS->LocateHandle(ByProtocol, &inputid, 0, &sz, 0);
+	debug_putc('M');  /* LocateHandle returned */
 	if (status == EFI_BUFFER_TOO_SMALL) {
+		debug_putc('N');  /* need to allocate */
 		hin = (EFI_HANDLE *)malloc(sz);
+		debug_putc('O');  /* malloc done */
 		status = BS->LocateHandle(ByProtocol, &inputid, 0, &sz,
 		    hin);
+		debug_putc('P');  /* second LocateHandle done */
 		if (EFI_ERROR(status))
 			free(hin);
 	}
 	if (EFI_ERROR(status))
 		return retval;
+
+	debug_putc('Q');  /* about to iterate */
 
 	/*
 	 * Look at each of the handles. If it supports the device path protocol,
@@ -140,12 +182,16 @@ has_keyboard(void)
 	 * legacy device path for keyboards.
 	 */
 	hin_end = &hin[sz / sizeof(*hin)];
+	debug_putc('R');  /* calculated hin_end */
 	for (walker = hin; walker < hin_end; walker++) {
+		debug_putc('.');  /* handle iteration */
 		status = OpenProtocolByHandle(*walker, &devid, (VOID **)&path);
 		if (EFI_ERROR(status))
 			continue;
 
+		debug_putc(':');  /* got device path */
 		while (!IsDevicePathEnd(path)) {
+			debug_putc('-');  /* path iteration */
 			/*
 			 * Check for the ACPI keyboard node. All PNP3xx nodes
 			 * are keyboards of different flavors. Note: It is
@@ -184,8 +230,11 @@ has_keyboard(void)
 			path = NextDevicePathNode(path);
 		}
 	}
+	debug_putc('S');  /* iteration done */
 out:
+	debug_putc('T');  /* about to free */
 	free(hin);
+	debug_putc('U');  /* returning */
 	return retval;
 }
 
@@ -248,13 +297,31 @@ main(int argc, CHAR16 *argv[])
 	UINTN k;
 	int has_kbd;
 
+	debug_putc('a');  /* Entered main */
+
 	archsw.arch_autoload = efi_autoload;
 	archsw.arch_getdev = efi_getdev;
 	archsw.arch_copyin = efi_copyin;
 	archsw.arch_copyout = efi_copyout;
 	archsw.arch_readin = efi_readin;
 
-	has_kbd = has_keyboard();
+	debug_putc('b');  /* archsw set up */
+
+	/* Skip has_keyboard() for now - it seems to have issues with free() */
+	has_kbd = 0;
+	/* has_kbd = has_keyboard(); */
+
+	debug_putc('c');  /* has_keyboard done */
+
+	efi_parse_early_console(argc, argv);
+
+	if (getenv("console") == NULL) {
+		int pref = efi_console_preferred();
+		if (pref & 1)
+			setenv("console", "eficom", 1);
+		else if (pref & 2)
+			setenv("console", "efi", 1);
+	}
 
 	/*
 	 * XXX Chicken-and-egg problem; we want to have console output
@@ -263,6 +330,10 @@ main(int argc, CHAR16 *argv[])
 	 * printf() etc. once this is done.
 	 */
 	cons_probe();
+	if (strstr(getenv("console") ? getenv("console") : "", "eficom") != NULL)
+		printf("\033[2J\033[H");
+
+	debug_putc('d');  /* cons_probe done */
 
 	/*
 	 * Parse the args to set the console settings, etc
@@ -373,10 +444,14 @@ main(int argc, CHAR16 *argv[])
 		setenv("console", "comconsole" , 1);
 	}
 
+	debug_putc('e');  /* args parsed */
+
 	if (efi_copy_init()) {
 		printf("failed to allocate staging area\n");
 		return (EFI_BUFFER_TOO_SMALL);
 	}
+
+	debug_putc('f');  /* efi_copy_init done */
 
 	/*
 	 * March through the device switch probing for things.
@@ -385,8 +460,12 @@ main(int argc, CHAR16 *argv[])
 		if (devsw[i]->dv_init != NULL)
 			(devsw[i]->dv_init)();
 
+	debug_putc('g');  /* device probe done */
+
 	/* Get our loaded image protocol interface structure. */
 	OpenProtocolByHandle(IH, &imgid, (VOID**)&img);
+
+	debug_putc('h');  /* about to print */
 
 	printf("Command line arguments:");
 	for (i = 0; i < argc; i++) {
@@ -398,11 +477,17 @@ main(int argc, CHAR16 *argv[])
 	printf("Image base: 0x%lx\n", (u_long)img->ImageBase);
 	printf("EFI version: %d.%02d\n", ST->Hdr.Revision >> 16,
 	    ST->Hdr.Revision & 0xffff);
-	printf("EFI Firmware: ");
-	/* printf doesn't understand EFI Unicode */
-	ST->ConOut->OutputString(ST->ConOut, ST->FirmwareVendor);
-	printf(" (rev %d.%02d)\n", ST->FirmwareRevision >> 16,
-	    ST->FirmwareRevision & 0xffff);
+	if (strstr(getenv("console") ? getenv("console") : "", "eficom") != NULL) {
+		printf("EFI Firmware: (eficom) (rev %d.%02d)\n",
+		    ST->FirmwareRevision >> 16,
+		    ST->FirmwareRevision & 0xffff);
+	} else {
+		printf("EFI Firmware: ");
+		/* printf doesn't understand EFI Unicode */
+		ST->ConOut->OutputString(ST->ConOut, ST->FirmwareVendor);
+		printf(" (rev %d.%02d)\n", ST->FirmwareRevision >> 16,
+		    ST->FirmwareRevision & 0xffff);
+	}
 
 	printf("\n");
 	printf("%s, Revision %s\n", bootprog_name, bootprog_rev);
@@ -479,6 +564,39 @@ main(int argc, CHAR16 *argv[])
 	    efi_get_table(&acpi) != NULL) {
 		setenv("acpi_load", "YES", 1);
 	}
+
+#ifdef __aarch64__
+	/*
+	 * QEMU -M virt provides 32 VirtIO MMIO device slots at fixed addresses.
+	 * Each slot is 0x200 bytes starting at 0x0a000000.
+	 * IRQs are 48-79 (SPI 16-47 in GIC terminology).
+	 *
+	 * QEMU assigns devices to slots from the HIGHEST slot downward, so
+	 * with one virtio-blk-device, it will be at slot 31 (0x0a003e00, IRQ 79).
+	 *
+	 * We register all 32 slots and let the kernel probe each one.
+	 * Empty slots will have device_id=0 and probe will skip them.
+	 *
+	 * Format: <size>@<baseaddr>:<irq>
+	 */
+	{
+		char varname[40];
+		char varval[40];
+		int i;
+		
+		/* First device uses hw.virtio.mmio.device */
+		setenv("hw.virtio.mmio.device", "0x200@0x0a000000:48", 1);
+		
+		/* Remaining devices use hw.virtio.mmio.device_N */
+		for (i = 1; i < 32; i++) {
+			snprintf(varname, sizeof(varname),
+			    "hw.virtio.mmio.device_%d", i);
+			snprintf(varval, sizeof(varval),
+			    "0x200@0x%x:%d", 0x0a000000 + (i * 0x200), 48 + i);
+			setenv(varname, varval, 1);
+		}
+	}
+#endif
 
 	setenv("LINES", "24", 1);	/* optional */
 
