@@ -173,33 +173,11 @@ typedef __cpumask_t cpumask_t;
 		(mask).ary[3] |= (val).ary[3];		\
 	} while (0)
 
-#define CPUMASK_XORMASK(mask, val)			\
-	do {							\
-		(mask).ary[0] ^= (val).ary[0];		\
-		(mask).ary[1] ^= (val).ary[1];		\
-		(mask).ary[2] ^= (val).ary[2];		\
-		(mask).ary[3] ^= (val).ary[3];		\
-	} while (0)
-
 #define CPUMASK_INVMASK(mask)		do { \
 					(mask).ary[0] ^= -1L; \
 					(mask).ary[1] ^= -1L; \
 					(mask).ary[2] ^= -1L; \
 					(mask).ary[3] ^= -1L; \
 					} while (0)
-
-#define	__CPU_SETSIZE		((int)(sizeof(cpumask_t) * 8))
-
-#define	__CPU_COUNT(set)	(					\
-				__builtin_popcountl((set)->ary[0]) +	\
-				__builtin_popcountl((set)->ary[1]) +	\
-				__builtin_popcountl((set)->ary[2]) +	\
-				__builtin_popcountl((set)->ary[3]))
-
-#define __CPU_CLR(cpu, set)	CPUMASK_NANDBIT(*set, cpu)
-#define __CPU_EQUAL(a, b)	CPUMASK_CMPMASKEQ(*a, *b)
-#define __CPU_ISSET(cpu, set)	CPUMASK_TESTBIT(*set, cpu)
-#define __CPU_SET(cpu, set)	CPUMASK_ORBIT(*set, cpu)
-#define __CPU_ZERO(set)		CPUMASK_ASSZERO(*set)
 
 #endif /* !_CPU_CPUMASK_H_ */

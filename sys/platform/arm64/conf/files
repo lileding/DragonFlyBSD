@@ -1,0 +1,17 @@
+# files marked standard are always included.
+#
+# NOTE: genassym.cf and locore.s are handled specially by kern.post.mk
+# and should NOT be listed here to avoid duplicate object file linkage.
+#
+platform/arm64/aarch64/autoconf.c	standard
+platform/arm64/aarch64/machdep.c	standard
+platform/arm64/aarch64/nexus.c		standard
+platform/arm64/aarch64/pmap.c	standard
+platform/arm64/aarch64/swtch.s	standard
+platform/arm64/aarch64/support.c	standard
+platform/arm64/aarch64/busdma_machdep.c	standard
+platform/arm64/aarch64/gic.c		standard
+platform/arm64/aarch64/generic_timer.c	standard
+cpu/aarch64/misc/in_cksum2.c		optional	inet
+cpu/aarch64/misc/in_cksum2.c		optional	inet6
+dev/serial/pl011/pl011_cons.c	optional	pl011
