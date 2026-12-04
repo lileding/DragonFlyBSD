@@ -72,7 +72,8 @@ struct tls_dtv {
  * ARM64 uses TPIDR_EL0 for TLS, no descriptor tables needed.
  */
 struct savetls {
-	void	*tls_base;	/* TLS base pointer (from TPIDR_EL0) */
+	void	*tls_base;	/* TLS base pointer (TPIDR_EL0) */
+	long	tls_size;	/* as set by set_tls_area(2) */
 };
 
 #ifndef _KERNEL
