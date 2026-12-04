@@ -59,59 +59,101 @@ atomic_subtract_int(volatile u_int *p, u_int v)
 	__atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST);
 }
 
+/*
+ * Interrupt interlock, the basis of LWKT serializers.  The same 32 bit
+ * word as on x86_64:
+ *
+ *	bit 0-29	interrupt handler wait counter
+ *	bit 30		interrupt handler disabled bit
+ *	bit 31		interrupt handler currently running bit (1 = run)
+ *
+ * atomic_intr_cond_try() sets bit 31, returning 0 on success and 1 if it
+ * was already set; atomic_intr_cond_enter() calls func(arg) until it gets
+ * it, counting itself as a waiter meanwhile; atomic_intr_cond_exit()
+ * clears it and calls func(arg) once if there are waiters.  See the
+ * x86_64 <machine/atomic.h> for the full description.
+ */
+#define	ATOMIC_INTR_RUN		0x80000000U
+#define	ATOMIC_INTR_DISABLED	0x40000000U
+#define	ATOMIC_INTR_WAITMASK	0x3FFFFFFFU
+
 static __inline void
 atomic_intr_init(__atomic_intr_t *p)
 {
 	*p = 0;
 }
 
-static __inline void
-atomic_intr_cond_enter(__atomic_intr_t *p, void (*func)(void *), void *arg)
-{
-}
-
-static __inline int
-atomic_intr_cond_try(__atomic_intr_t *p)
-{
-	return (0);
-}
-
-static __inline int
-atomic_intr_cond_test(__atomic_intr_t *p)
-{
-	return (0);
-}
-
-static __inline void
-atomic_intr_cond_exit(__atomic_intr_t *p, void (*func)(void *), void *arg)
-{
-}
-
-static __inline void
-atomic_intr_cond_inc(__atomic_intr_t *p)
-{
-}
-
-static __inline void
-atomic_intr_cond_dec(__atomic_intr_t *p)
-{
-}
-
 static __inline int
 atomic_intr_handler_disable(__atomic_intr_t *p)
 {
-	return (0);
+	u_int v;
+
+	v = __atomic_fetch_or((volatile u_int *)p, ATOMIC_INTR_DISABLED,
+	    __ATOMIC_SEQ_CST);
+	return ((v & ATOMIC_INTR_RUN) != 0);
 }
 
 static __inline void
 atomic_intr_handler_enable(__atomic_intr_t *p)
 {
+	__atomic_fetch_and((volatile u_int *)p, ~ATOMIC_INTR_DISABLED,
+	    __ATOMIC_SEQ_CST);
 }
 
 static __inline int
 atomic_intr_handler_is_enabled(__atomic_intr_t *p)
 {
-	return (0);
+	return ((*(volatile u_int *)p & ATOMIC_INTR_DISABLED) != 0);
+}
+
+static __inline void
+atomic_intr_cond_inc(__atomic_intr_t *p)
+{
+	__atomic_fetch_add((volatile u_int *)p, 1, __ATOMIC_SEQ_CST);
+}
+
+static __inline void
+atomic_intr_cond_dec(__atomic_intr_t *p)
+{
+	__atomic_fetch_sub((volatile u_int *)p, 1, __ATOMIC_SEQ_CST);
+}
+
+static __inline int
+atomic_intr_cond_try(__atomic_intr_t *p)
+{
+	u_int v;
+
+	v = __atomic_fetch_or((volatile u_int *)p, ATOMIC_INTR_RUN,
+	    __ATOMIC_SEQ_CST);
+	return ((v & ATOMIC_INTR_RUN) ? 1 : 0);
+}
+
+static __inline void
+atomic_intr_cond_enter(__atomic_intr_t *p, void (*func)(void *), void *arg)
+{
+	if (atomic_intr_cond_try(p) == 0)
+		return;
+	atomic_intr_cond_inc(p);
+	while (atomic_intr_cond_try(p) != 0)
+		func(arg);
+	atomic_intr_cond_dec(p);
+}
+
+static __inline int
+atomic_intr_cond_test(__atomic_intr_t *p)
+{
+	return ((*(volatile u_int *)p & ATOMIC_INTR_RUN) != 0);
+}
+
+static __inline void
+atomic_intr_cond_exit(__atomic_intr_t *p, void (*func)(void *), void *arg)
+{
+	u_int v;
+
+	v = __atomic_fetch_and((volatile u_int *)p, ~ATOMIC_INTR_RUN,
+	    __ATOMIC_SEQ_CST);
+	if (v & ATOMIC_INTR_WAITMASK)
+		func(arg);
 }
 
 static __inline void
