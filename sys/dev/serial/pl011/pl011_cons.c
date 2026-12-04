@@ -32,6 +32,7 @@
 #include <sys/tty.h>
 #include <sys/devfs.h>
 #include <sys/ucred.h>
+#include <sys/uio.h>
 #include <sys/cons.h>
 #include <sys/device.h>
 #include <machine/vmparam.h>
@@ -39,6 +40,8 @@
 #include "pl011_reg.h"
 
 #define	PL011_QEMU_BASE	0x09000000
+
+static void pl011_cnputc(void *arg, int c);
 
 /*
  * Minimal device operation stubs for Phase 1 console driver.
@@ -62,10 +65,32 @@ pl011_read(struct dev_read_args *ap)
 	return 0;
 }
 
+/*
+ * Writes to the console device (/dev/console forwards here): polled
+ * output through the console putc, with \n turned into \r\n as a tty's
+ * ONLCR would.  There is no tty behind this device yet.
+ */
 static int
 pl011_write(struct dev_write_args *ap)
 {
-	return 0;
+	struct uio *uio = ap->a_uio;
+	void *base = (void *)PHYS_TO_DMAP(PL011_QEMU_BASE);
+	char buf[64];
+	size_t i, n;
+	int error = 0;
+
+	while (uio->uio_resid > 0) {
+		n = MIN((size_t)uio->uio_resid, sizeof(buf));
+		error = uiomove(buf, n, uio);
+		if (error)
+			break;
+		for (i = 0; i < n; ++i) {
+			if (buf[i] == '\n')
+				pl011_cnputc(base, '\r');
+			pl011_cnputc(base, buf[i]);
+		}
+	}
+	return (error);
 }
 
 static int
