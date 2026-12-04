@@ -1666,13 +1666,6 @@ int szsigcode = sizeof(sigcode);
  * Syscall stubs
  */
 int
-sys_xsyscall(struct sysmsg *sysmsg __unused,
-    const struct nosys_args *uap __unused)
-{
-	return (ENOSYS);
-}
-
-int
 sys_sysarch(struct sysmsg *sysmsg __unused,
     const struct sysarch_args *uap __unused)
 {

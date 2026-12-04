@@ -617,6 +617,56 @@ arm64_syscall(struct thread *td, struct trapframe *frame)
 }
 
 /*
+ * syscall(2)/__syscall(2): the system call number is the first argument,
+ * x0, and its arguments follow in x1-x7.  From pc64's trap.c.  At most
+ * seven arguments are possible this way, which is enough for every
+ * system call.
+ */
+int
+sys_xsyscall(struct sysmsg *sysmsg, const struct nosys_args *uap __unused)
+{
+	struct trapframe *frame;
+	struct sysent *callp;
+	union sysunion *argp;
+	struct thread *td;
+	struct proc *p;
+	u_int code;
+	int error;
+	int narg;
+
+	td = curthread;
+	p = td->td_proc;
+	frame = sysmsg->sysmsg_frame;
+	code = (u_int)frame->tf_x[0];
+	if (code >= p->p_sysent->sv_size)
+		code = SYS___nosys;
+	argp = (union sysunion *)&frame->tf_x[1];
+	callp = &p->p_sysent->sv_table[code];
+	narg = callp->sy_narg;
+	if (__predict_false(narg > 7))
+		return (EINVAL);
+
+#ifdef KTRACE
+	if (KTRPOINTP(p, td, KTR_SYSCALL))
+		ktrsyscall(td->td_lwp, code, narg, argp);
+#endif
+
+	error = (*callp->sy_call)(sysmsg, argp);
+
+#ifdef KTRACE
+	if (KTRPOINTP(p, td, KTR_SYSRET)) {
+		register_t rval;
+
+		rval = (callp->sy_rsize <= 4) ? sysmsg->sysmsg_result :
+						sysmsg->sysmsg_lresult;
+		ktrsysret(td->td_lwp, code, error, rval);
+	}
+#endif
+
+	return error;
+}
+
+/*
  * ASTs pending on the way back to user mode (from exception.S, with
  * interrupts enabled): rescheduling, signals, profiling ticks.  This is
  * pc64's T_ASTFLT trap.
