@@ -13,9 +13,11 @@
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
+#include <sys/proc.h>
 #include <sys/sbuf.h>
 #include <sys/spinlock2.h>
 #include <sys/tree.h>
+#include <sys/ucred.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
@@ -66,6 +68,13 @@ struct jailfs_open {
 	struct jail_ns		*ns;		/* held */
 	u_int			 index;
 	struct sbuf		*rsbuf;		/* finished load snapshot */
+	char			*wbuf;
+	size_t			 wlen;
+	size_t			 wcap;
+	bool			 dirty;
+	struct ucred		*wcred;		/* held */
+	pid_t			 wpid;
+	uint64_t		 wforkid;
 };
 
 static struct lock jailfs_mounts_lock =
@@ -338,6 +347,10 @@ jailfs_open_free(struct jailfs_open *jo)
 {
 	if (jo->rsbuf != NULL)
 		sbuf_delete(jo->rsbuf);
+	if (jo->wbuf != NULL)
+		kfree(jo->wbuf, M_JAILFS);
+	if (jo->wcred != NULL)
+		crfree(jo->wcred);
 	jailns_drop(jo->ns);
 	lockuninit(&jo->lock);
 	kfree(jo, M_JAILFS);
@@ -723,8 +736,9 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 {
 	struct jailfs_mount *kmp = entry->mount;
 	struct jailfs_open *jo;
+	struct ucred *cred;
+	int error = 0;
 
-	(void)vp;
 	if (fp == NULL)
 		return (0);
 	spin_lock(&kmp->entry_spin);
@@ -733,8 +747,43 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 	if (jo != NULL)
 		LIST_REMOVE(jo, link);
 	spin_unlock(&kmp->entry_spin);
-	if (jo != NULL)
-		jailfs_open_free(jo);
+	if (jo == NULL)
+		return (0);
+	if (jo->dirty) {
+		if ((vp->v_mount->mnt_kern_flag & MNTK_UNMOUNTF) != 0 ||
+		    jailns_is_dead(jo->ns)) {
+			error = ENOENT;
+		} else {
+			cred = jo->wcred != NULL ? jo->wcred : fp->f_cred;
+			error = jailfs_ctrl_store(jo->index, jo->ns,
+			    jo->wbuf != NULL ? jo->wbuf : "", jo->wlen,
+			    cred, jo->wpid, jo->wforkid);
+		}
+	}
+	jailfs_open_free(jo);
+	return (error);
+}
+
+int
+jailfs_entry_truncate(struct jailfs_entry *entry, struct file *fp)
+{
+	struct jailfs_open *jo;
+	u_int index = JAILFS_SLOT_CTRL(entry->slot);
+
+	if (!jailfs_ctrl_writable(index))
+		return (EPERM);
+	if (fp == NULL || fp->f_data1 == NULL)
+		return (0);
+	jo = (struct jailfs_open *)fp->f_data1;
+	lockmgr(&jo->lock, LK_EXCLUSIVE);
+	jo->wlen = 0;
+	jo->dirty = true;
+	jo->wpid = curproc->p_pid;
+	jo->wforkid = curproc->p_forkid;
+	if (jo->wcred != NULL)
+		crfree(jo->wcred);
+	jo->wcred = crhold(curthread->td_ucred);
+	lockmgr(&jo->lock, LK_RELEASE);
 	return (0);
 }
 
@@ -806,4 +855,77 @@ jailfs_entry_read(struct jailfs_entry *entry, struct uio *uio, struct file *fp)
 		    (size_t)(length - uio->uio_offset), uio);
 	lockmgr(&jo->lock, LK_RELEASE);
 	return (error);
+}
+
+int
+jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
+    struct file *fp)
+{
+	struct jail_ns *ns = entry->ns;
+	struct jailfs_open *jo;
+	char stackbuf[128];
+	char *tmp;
+	u_int index = JAILFS_SLOT_CTRL(entry->slot);
+	size_t limit, offset, len, end;
+	int error;
+
+	if (!jailfs_ctrl_writable(index))
+		return (EPERM);
+	if (jailns_is_dead(ns))
+		return (ENOENT);
+	if (fp == NULL || fp->f_data1 == NULL)
+		return (EINVAL);
+
+	limit = jailfs_ctrl_store_limit(index);
+	if (limit > JAILFS_STORE_LIMIT_MAX)
+		limit = JAILFS_STORE_LIMIT_MAX;
+
+	jo = (struct jailfs_open *)fp->f_data1;
+	lockmgr(&jo->lock, LK_EXCLUSIVE);
+	if ((ioflag & IO_APPEND) != 0)
+		uio->uio_offset = (off_t)jo->wlen;
+	if (uio->uio_offset < 0) {
+		lockmgr(&jo->lock, LK_RELEASE);
+		return (EINVAL);
+	}
+	offset = (size_t)uio->uio_offset;
+	len = (size_t)uio->uio_resid;
+	if (offset > limit || len > limit - offset) {
+		lockmgr(&jo->lock, LK_RELEASE);
+		return (EINVAL);
+	}
+	end = offset + len;
+	tmp = NULL;
+	if (len > 0) {
+		tmp = len <= sizeof(stackbuf) ? stackbuf :
+		    kmalloc(len, M_JAILFS, M_WAITOK);
+		error = uiomove(tmp, len, uio);
+		if (error != 0) {
+			if (tmp != stackbuf)
+				kfree(tmp, M_JAILFS);
+			lockmgr(&jo->lock, LK_RELEASE);
+			return (error);
+		}
+	}
+	if (end > jo->wcap) {
+		jo->wbuf = kmalloc(limit, M_JAILFS, M_WAITOK | M_ZERO);
+		jo->wcap = limit;
+	}
+	if (offset > jo->wlen)
+		bzero(jo->wbuf + jo->wlen, offset - jo->wlen);
+	if (len > 0) {
+		bcopy(tmp, jo->wbuf + offset, len);
+		if (tmp != stackbuf)
+			kfree(tmp, M_JAILFS);
+	}
+	if (end > jo->wlen)
+		jo->wlen = end;
+	jo->dirty = true;
+	jo->wpid = curproc->p_pid;
+	jo->wforkid = curproc->p_forkid;
+	if (jo->wcred != NULL)
+		crfree(jo->wcred);
+	jo->wcred = crhold(curthread->td_ucred);
+	lockmgr(&jo->lock, LK_RELEASE);
+	return (0);
 }

@@ -73,7 +73,10 @@ void	jailfs_vnode_finalize(struct vnode *);
 int	jailfs_entry_open(struct jailfs_entry *, struct file *);
 int	jailfs_entry_close(struct jailfs_entry *, struct vnode *,
 	    struct file *);
+int	jailfs_entry_truncate(struct jailfs_entry *, struct file *);
 int	jailfs_entry_read(struct jailfs_entry *, struct uio *, struct file *);
+int	jailfs_entry_write(struct jailfs_entry *, struct uio *, int,
+	    struct file *);
 
 
 /* Controller interface table (jailfs_ctrl.c). */

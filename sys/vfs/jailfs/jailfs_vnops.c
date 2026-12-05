@@ -47,6 +47,15 @@ jailfs_vop_read(struct vop_read_args *ap)
 }
 
 static int
+jailfs_vop_write(struct vop_write_args *ap)
+{
+	if (ap->a_vp->v_type == VDIR)
+		return (EISDIR);
+	return (jailfs_entry_write(ap->a_vp->v_data, ap->a_uio,
+	    ap->a_ioflag, ap->a_fp));
+}
+
+static int
 jailfs_vop_access(struct vop_access_args *ap)
 {
 	struct jailns_attr attr;
@@ -97,8 +106,15 @@ jailfs_vop_setattr(struct vop_setattr_args *ap)
 		if (error != 0)
 			return (error);
 	}
-	if (vap->va_size != (u_quad_t)VNOVAL)
-		return (vp->v_type == VDIR ? EISDIR : EINVAL);
+	if (vap->va_size != (u_quad_t)VNOVAL) {
+		if (vp->v_type == VDIR)
+			return (EISDIR);
+		if (vap->va_size != 0)
+			return (EINVAL);
+		error = jailfs_entry_truncate(vp->v_data, ap->a_fp);
+		if (error != 0)
+			return (error);
+	}
 	return (0);
 }
 
@@ -236,4 +252,5 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_readdir =		jailfs_vop_readdir,
 	.vop_reclaim =		jailfs_vop_reclaim,
 	.vop_setattr =		jailfs_vop_setattr,
+	.vop_write =		jailfs_vop_write,
 };
