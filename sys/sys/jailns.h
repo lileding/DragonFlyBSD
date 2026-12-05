@@ -59,6 +59,10 @@ int		jailns_create(struct jail_ns *, const char *, size_t,
 int		jailns_destroy(struct jail_ns *, const char *, size_t,
 		    struct jail_ns *, struct jail_ns **);
 
+/* Resolves an absolute path in the namespace tree and pins the target. */
+int		jailns_lookup_and_pin(const char *, struct jail_ns **);
+void		jailns_unpin(struct jail_ns *);
+
 
 /*
  * Attributes (uid/gid/mode) live on the kernel namespace so all mount views

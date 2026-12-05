@@ -22,6 +22,8 @@ struct jail_ns {
 	RB_ENTRY(jail_ns)	sibling;
 	struct jailns_children	children;
 	u_int			refs;
+	/* Active mounts keeping this node alive; hierarchy lock. */
+	u_int			pins;
 	/* Bumped on child create/destroy; hierarchy lock. */
 	uint64_t		dirgen;
 	/* Directory and controller permissions, protected by hierarchy lock. */
@@ -244,7 +246,7 @@ jailns_destroy(struct jail_ns *parent, const char *name, size_t namelen,
 	} else if ((child = jailns_child_find(parent, name, namelen)) == NULL ||
 	    (expected != NULL && child != expected)) {
 		error = ENOENT;
-	} else if (!RB_EMPTY(&child->children)) {
+	} else if (!RB_EMPTY(&child->children) || child->pins != 0) {
 		error = EBUSY;
 	} else {
 		RB_REMOVE(jailns_children, &parent->children, child);
@@ -257,6 +259,62 @@ jailns_destroy(struct jail_ns *parent, const char *name, size_t namelen,
 	if (error == 0)
 		*childp = child;
 	return (error);
+}
+
+int
+jailns_lookup_and_pin(const char *path, struct jail_ns **nsp)
+{
+	struct jail_ns *cur;
+	const char *p;
+	const char *end;
+	size_t len;
+	int error;
+
+	if (path == NULL || path[0] != '/')
+		return (EINVAL);
+
+	jailns_lock_exclusive();
+	cur = &jailns_root_node;
+	p = path;
+	error = 0;
+	while (*p != '\0') {
+		while (*p == '/')
+			++p;
+		if (*p == '\0')
+			break;
+		end = p;
+		while (*end != '\0' && *end != '/')
+			++end;
+		len = (size_t)(end - p);
+		if ((len == 1 && p[0] == '.') ||
+		    (len == 2 && p[0] == '.' && p[1] == '.')) {
+			error = EINVAL;
+			break;
+		}
+		cur = jailns_child_find(cur, p, len);
+		if (cur == NULL || cur->dead) {
+			error = ENOENT;
+			break;
+		}
+		p = end;
+	}
+	if (error == 0) {
+		jailns_hold(cur);
+		++cur->pins;
+		*nsp = cur;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+void
+jailns_unpin(struct jail_ns *ns)
+{
+	jailns_lock_exclusive();
+	KKASSERT(ns->pins > 0);
+	--ns->pins;
+	jailns_unlock();
+	jailns_drop(ns);
 }
 
 int
