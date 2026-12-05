@@ -34,8 +34,17 @@ struct jailfs_ctrl_desc {
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
 	struct ucred *, pid_t, uint64_t);
+static int jailfs_store_kill(struct jail_ns *, const char *, size_t,
+	struct ucred *, pid_t, uint64_t);
 
 static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
+	{
+		.name = "jail.kill",
+		.attr_slot = JAILNS_ATTR_KILL,
+		.store_limit = 128,
+		.nonroot = true,
+		.store = jailfs_store_kill,
+	},
 	{
 		.name = "jail.pids",
 		.attr_slot = JAILNS_ATTR_PIDS,
@@ -213,4 +222,20 @@ jailfs_store_pids(struct jail_ns *ns, const char *buffer, size_t length,
 		return (EINVAL);
 	return (jailns_proc_migrate(ns, (pid_t)value, cred, caller_pid,
 	    caller_forkid));
+}
+
+static int
+jailfs_store_kill(struct jail_ns *ns, const char *buffer, size_t length,
+    struct ucred *cred, pid_t caller_pid, uint64_t caller_forkid)
+{
+	uint64_t value;
+	int error;
+
+	(void)cred;
+	(void)caller_pid;
+	(void)caller_forkid;
+	error = jailfs_parse_uint(buffer, length, 1, &value);
+	if (error != 0 || value != 1)
+		return (EINVAL);
+	return (jailns_kill(ns));
 }
