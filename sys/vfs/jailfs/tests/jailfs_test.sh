@@ -205,6 +205,63 @@ unmount_checked "${submnt}"
 unmount_checked "${other}"
 mkdir "${root}/a/b"
 
+echo "--- 4. chown and chmod (delegated permissions across views)"
+mount -t jailfs /a "${submnt}"
+chown 65534:65534 "${root}/a"
+chmod 0750 "${root}/a"
+expect_eq "a uid in root view" "$(stat -f %u "${root}/a")" "65534"
+expect_eq "a gid in root view" "$(stat -f %g "${root}/a")" "65534"
+expect_eq "a mode in root view" "$(stat -f %Lp "${root}/a")" "750"
+expect_eq "a uid in subns view" "$(stat -f %u "${submnt}")" "65534"
+expect_eq "a mode in subns view" "$(stat -f %Lp "${submnt}")" "750"
+
+chown 65534:65534 "${root}/a/jail.pids"
+chmod 0660 "${root}/a/jail.pids"
+expect_eq "jail.pids uid in subns" "$(stat -f %u "${submnt}/jail.pids")" "65534"
+expect_eq "jail.pids mode in subns" "$(stat -f %Lp "${submnt}/jail.pids")" "660"
+
+su -m nobody -c "mkdir '${submnt}/sub'"
+expect_eq "delegated child uid" "$(stat -f %u "${root}/a/sub")" "65534"
+expect_eq "delegated child jail.pids uid" "$(stat -f %u "${root}/a/sub/jail.pids")" "65534"
+expect_eq "delegated child jail.kill uid" "$(stat -f %u "${root}/a/sub/jail.kill")" "65534"
+su -m nobody -c "ls '${submnt}/sub' >/dev/null"
+chown 0:0 "${root}/a"
+chmod 0700 "${root}/a"
+expect_error "cross-view chmod invalidates traversal cache" "Permission denied" \
+    su -m nobody -c "ls '${submnt}/sub'"
+chown 65534:65534 "${root}/a"
+chmod 0750 "${root}/a"
+su -m nobody -c "echo 0 > '${submnt}/sub/jail.pids' && grep -qx \$\$ '${submnt}/sub/jail.pids'"
+su -m nobody -c "echo \$\$ > '${submnt}/sub/jail.pids' && grep -qx \$\$ '${submnt}/sub/jail.pids'"
+expect_error "nobody external migrate from root ns" "Operation not permitted" \
+    su -m nobody -c "'${JFTEST}' write '${submnt}/sub/jail.pids' \"\$\$\""
+su -m nobody -c "/bin/sh -e -c 'mkdir \"${submnt}/sub2\"; echo \$\$ > \"${submnt}/sub/jail.pids\"; sleep 30 & p=\$!; \"${JFTEST}\" write \"${submnt}/sub2/jail.pids\" \"\$p\"; grep -qx \"\$p\" \"${submnt}/sub2/jail.pids\"; \"${JFTEST}\" write \"${submnt}/sub2/jail.kill\" 1; wait \"\$p\" 2>/dev/null || true'"
+wait_populated "${root}/a/sub2" 0
+su -m nobody -c "rmdir '${submnt}/sub2'"
+su -m nobody -c "chmod 0700 '${submnt}/sub'"
+expect_eq "delegated chmod" "$(stat -f %Lp "${root}/a/sub")" "700"
+su -m nobody -c "rmdir '${submnt}/sub'"
+expect_absent "${root}/a/sub"
+
+expect_error "nobody mkdir under root" "Permission denied" \
+    su -m nobody -c "mkdir '${root}/unpriv'"
+expect_error "nobody chmod root dir" "Operation not permitted" \
+    su -m nobody -c "chmod 0777 '${root}'"
+expect_error "nobody write root jail.pids" "Permission denied" \
+    su -m nobody -c "'${JFTEST}' write '${root}/jail.pids' \"\$\$\""
+
+sleep 60 &
+root_sleeper=$!
+expect_error "nobody migrate root process" "Operation not permitted" \
+    su -m nobody -c "'${JFTEST}' write '${submnt}/jail.pids' '${root_sleeper}'"
+kill "${root_sleeper}" 2>/dev/null || true
+wait "${root_sleeper}" 2>/dev/null || true
+
+unmount_checked "${submnt}"
+chown 0:0 "${root}/a" "${root}/a/jail.pids"
+chmod 0755 "${root}/a"
+chmod 0644 "${root}/a/jail.pids"
+
 echo "--- 8. unmount"
 unmount_checked "${root}"
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
