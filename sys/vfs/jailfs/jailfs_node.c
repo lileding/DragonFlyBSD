@@ -25,7 +25,11 @@
 #define JAILFS_ROOT_INODE	2
 #define JAILFS_SLOT_DIR		0
 #define JAILFS_SLOT_ALL		(-1)
-#define JAILFS_ENTRY_CHILDREN	2
+#define JAILFS_CTRL_SLOT(idx)	((u_int)((idx) + 1))
+#define JAILFS_SLOT_CTRL(slot)	((u_int)((slot) - 1))
+#define JAILFS_SLOT_COUNT	(1 + JAILFS_CTRL_COUNT)
+#define JAILFS_ENTRY_CTRLS	2
+#define JAILFS_ENTRY_CHILDREN	(JAILFS_ENTRY_CTRLS + JAILFS_CTRL_COUNT)
 #define JAILFS_READDIR_BATCH	16
 
 struct jailfs_entry {
@@ -89,7 +93,15 @@ jailfs_entry_find_locked(struct jailfs_mount *kmp, uint64_t ns_id, u_int slot)
 static ino_t
 jailfs_inode(const struct jail_ns *ns, u_int slot)
 {
-	return (JAILFS_ROOT_INODE + jailns_id(ns) + slot);
+	return (JAILFS_ROOT_INODE + jailns_id(ns) * JAILFS_SLOT_COUNT + slot);
+}
+
+static u_int
+jailfs_entry_attr_slot(const struct jailfs_entry *entry)
+{
+	if (entry->slot == JAILFS_SLOT_DIR)
+		return (JAILNS_ATTR_DIR);
+	return (jailfs_ctrl_attr_slot(JAILFS_SLOT_CTRL(entry->slot)));
 }
 
 static int
@@ -222,21 +234,33 @@ jailfs_views_collect_vnodes(struct jail_ns *ns, int slot_filter, u_int *countp)
 	struct jailfs_entry *entry;
 	struct jailfs_held *held;
 	uint64_t ns_id = jailns_id(ns);
-	u_int nmounts = 0, count = 0;
+	u_int nmounts = 0, count = 0, per_mount, slot, first, last;
 
-	(void)slot_filter;
+	if (slot_filter == JAILFS_SLOT_ALL) {
+		first = JAILFS_SLOT_DIR;
+		last = JAILFS_CTRL_COUNT;
+		per_mount = JAILFS_SLOT_COUNT;
+	} else {
+		first = (u_int)slot_filter;
+		last = (u_int)slot_filter;
+		per_mount = 1;
+	}
+
 	lockmgr(&jailfs_mounts_lock, LK_SHARED);
 	LIST_FOREACH(kmp, &jailfs_mounts, entry)
 		++nmounts;
-	held = kmalloc(sizeof(*held) * (nmounts + 1), M_JAILFS, M_WAITOK);
+	held = kmalloc(sizeof(*held) * (nmounts * per_mount + 1),
+	    M_JAILFS, M_WAITOK);
 	LIST_FOREACH(kmp, &jailfs_mounts, entry) {
 		spin_lock(&kmp->entry_spin);
-		entry = jailfs_entry_find_locked(kmp, ns_id, JAILFS_SLOT_DIR);
-		if (entry != NULL) {
+		for (slot = first; slot <= last; ++slot) {
+			entry = jailfs_entry_find_locked(kmp, ns_id, slot);
+			if (entry == NULL)
+				continue;
 			vhold(entry->vnode);
 			held[count].vnode = entry->vnode;
 			held[count].mount = kmp;
-			held[count].dir = true;
+			held[count].dir = (slot == JAILFS_SLOT_DIR);
 			++count;
 		}
 		spin_unlock(&kmp->entry_spin);
@@ -277,15 +301,16 @@ jailfs_entry_inode(const struct jailfs_entry *entry)
 int
 jailfs_entry_getattr(struct jailfs_entry *entry, struct jailns_attr *attrp)
 {
-	return (jailns_getattr(entry->ns, JAILNS_ATTR_DIR, attrp));
+	return (jailns_getattr(entry->ns, jailfs_entry_attr_slot(entry),
+	    attrp));
 }
 
 int
 jailfs_entry_setattr(struct jailfs_entry *entry, struct vnode *vp, uid_t uid,
     gid_t gid, mode_t mode, struct ucred *cred)
 {
-	return (jailns_setattr(entry->ns, JAILNS_ATTR_DIR, vp, uid, gid,
-	    mode, cred));
+	return (jailns_setattr(entry->ns, jailfs_entry_attr_slot(entry), vp,
+	    uid, gid, mode, cred));
 }
 
 bool
@@ -308,19 +333,31 @@ jailfs_entry_reclaim(struct jailfs_entry *entry, struct vnode *vp)
 	jailns_drop(ns);
 }
 
+/* Caller holds jailns_lock_shared() or exclusive. */
+static bool
+jailfs_file_visible_locked(struct jail_ns *ns, u_int index)
+{
+	if (jailns_is_dead(ns))
+		return (false);
+	return (jailfs_ctrl_present(index, ns));
+}
+
 int
 jailfs_entry_resolve(struct jailfs_entry *dir, struct nchandle *nch)
 {
 	struct jail_ns *ns = dir->ns;
-	struct jail_ns *child;
+	struct jail_ns *child, *target;
 	struct vnode *vp;
 	const char *name = nch->ncp->nc_name;
 	size_t namelen = nch->ncp->nc_nlen;
 	uint64_t gen;
-	int error;
+	u_int slot;
+	int index, error;
 	bool valid;
 
 	for (;;) {
+		child = NULL;
+		slot = JAILFS_SLOT_DIR;
 		jailns_lock_shared();
 		if (jailns_is_dead(ns)) {
 			cache_setvp(nch, NULL);
@@ -328,35 +365,48 @@ jailfs_entry_resolve(struct jailfs_entry *dir, struct nchandle *nch)
 			return (ENOENT);
 		}
 		gen = jailns_dirgen(ns);
-		child = jailns_child_find(ns, name, namelen);
-		if (child == NULL) {
+		index = jailfs_ctrl_find(name, namelen);
+		if (index >= 0 && jailfs_file_visible_locked(ns, (u_int)index)) {
+			slot = JAILFS_CTRL_SLOT(index);
+			target = ns;
+			jailns_hold(target);
+		} else if ((child = jailns_child_find(ns, name, namelen)) !=
+		    NULL) {
+			target = child;
+			jailns_hold(target);
+		} else {
 			cache_setvp(nch, NULL);
 			jailns_unlock();
 			return (ENOENT);
 		}
-		jailns_hold(child);
 		jailns_unlock();
 
-		error = jailfs_vnode_get(dir->mount, child, JAILFS_SLOT_DIR, &vp);
+		error = jailfs_vnode_get(dir->mount, target, slot, &vp);
 		if (error == ENOENT) {
-			jailns_drop(child);
+			jailns_drop(target);
 			continue;
 		}
 		if (error != 0) {
-			jailns_drop(child);
+			jailns_drop(target);
 			return (error);
 		}
 
 		jailns_lock_shared();
-		valid = !jailns_is_dead(ns) && !jailns_is_dead(child) &&
-		    (jailns_dirgen(ns) == gen ||
-		    jailns_child_find(ns, name, namelen) == child);
+		if (jailns_is_dead(ns) || jailns_is_dead(target)) {
+			valid = false;
+		} else if (slot == JAILFS_SLOT_DIR) {
+			valid = (jailns_dirgen(ns) == gen ||
+			    jailns_child_find(ns, name, namelen) == target);
+		} else {
+			valid = jailfs_file_visible_locked(ns,
+			    JAILFS_SLOT_CTRL(slot));
+		}
 		if (valid)
 			cache_setvp(nch, vp);
 		jailns_unlock();
 
 		vrele(vp);
-		jailns_drop(child);
+		jailns_drop(target);
 		if (valid)
 			return (0);
 	}
@@ -392,8 +442,9 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 	struct jailfs_dirent *batch;
 	const char *name;
 	ino_t inode;
+	uint8_t type;
 	off_t offset, rank;
-	u_int count, i;
+	u_int count, i, index;
 	bool hit_eof;
 	int error;
 
@@ -415,13 +466,21 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 			while (count < JAILFS_READDIR_BATCH) {
 				if (offset == 0) {
 					inode = jailfs_inode(ns, JAILFS_SLOT_DIR);
+					type = DT_DIR;
 					name = ".";
 				} else if (offset == 1) {
 					inode = jailfs_inode(
 					    ns == entry->mount->view_root ?
 					    ns : jailns_parent(ns),
 					    JAILFS_SLOT_DIR);
+					type = DT_DIR;
 					name = "..";
+				} else if (offset < JAILFS_ENTRY_CHILDREN) {
+					index = (u_int)(offset - JAILFS_ENTRY_CTRLS);
+					inode = jailfs_inode(ns, JAILFS_CTRL_SLOT(index));
+					type = DT_REG;
+					name = jailfs_file_visible_locked(ns, index) ?
+					    jailfs_ctrl_name(index) : NULL;
 				} else {
 					if (child == NULL) {
 						child = jailns_child_first(ns);
@@ -436,11 +495,14 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 						break;
 					}
 					inode = jailfs_inode(child, JAILFS_SLOT_DIR);
+					type = DT_DIR;
 					name = jailns_name(child);
 				}
 				++offset;
+				if (name == NULL)
+					continue;
 				batch[count].inode = inode;
-				batch[count].type = DT_DIR;
+				batch[count].type = type;
 				batch[count].namelen = (uint8_t)strlen(name);
 				batch[count].next_offset = offset;
 				bcopy(name, batch[count].name,
@@ -477,8 +539,18 @@ jailfs_entry_mkdir(struct jailfs_entry *dir, const char *name, size_t namelen,
 	struct jailns_attr pattr;
 	struct jail_ns *child, *removed;
 	uid_t uid;
+	int index;
+	bool exists;
 	int error;
 
+	index = jailfs_ctrl_find(name, namelen);
+	if (index >= 0) {
+		jailns_lock_shared();
+		exists = jailfs_file_visible_locked(dir->ns, (u_int)index);
+		jailns_unlock();
+		if (exists)
+			return (EEXIST);
+	}
 	jailns_getattr(dir->ns, JAILNS_ATTR_DIR, &pattr);
 	uid = vop_helper_create_uid(dvp->v_mount, pattr.mode, pattr.uid,
 	    cred, &mode);
@@ -506,8 +578,17 @@ jailfs_entry_rmdir(struct jailfs_entry *dir, struct nchandle *nch)
 	struct vnode *cvp;
 	const char *name = nch->ncp->nc_name;
 	size_t namelen = nch->ncp->nc_nlen;
-	int error;
+	int index, error;
+	bool visible;
 
+	index = jailfs_ctrl_find(name, namelen);
+	if (index >= 0) {
+		jailns_lock_shared();
+		visible = jailfs_file_visible_locked(dir->ns, (u_int)index);
+		jailns_unlock();
+		if (visible)
+			return (ENOTDIR);
+	}
 	expected = NULL;
 	cvp = nch->ncp->nc_vp;
 	if (cvp != NULL && cvp->v_type == VDIR && cvp->v_data != NULL) {

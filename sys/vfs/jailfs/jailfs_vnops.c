@@ -32,7 +32,7 @@ jailfs_vop_getattr(struct vop_getattr_args *ap)
 	VATTR_NULL(vap);
 	vap->va_type = vp->v_type;
 	vap->va_mode = attr.mode;
-	vap->va_nlink = 2;
+	vap->va_nlink = vp->v_type == VDIR ? 2 : 1;
 	vap->va_uid = attr.uid;
 	vap->va_gid = attr.gid;
 	vap->va_fsid = vp->v_mount->mnt_stat.f_fsid.val[0];
