@@ -7,6 +7,7 @@
 #include <sys/systm.h>
 #include <sys/jailns.h>
 #include <sys/dirent.h>
+#include <sys/event.h>
 #include <sys/file.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -22,7 +23,6 @@
 #include <sys/vnode.h>
 
 #include <machine/atomic.h>
-
 
 #include "jailfs.h"
 
@@ -43,7 +43,7 @@ struct jailfs_entry {
 	struct jailfs_mount	*mount;
 	struct jail_ns		*ns;		/* held */
 	uint64_t		 ns_id;
-	u_int			 slot;		/* 0: dir */
+	u_int			 slot;		/* 0: dir, 1..N: ctrl + 1 */
 	struct vnode		*vnode;		/* entry_spin */
 	LIST_HEAD(, jailfs_open) opens;		/* entry_spin */
 };
@@ -486,7 +486,8 @@ jailfs_entry_lookup_parent(struct jailfs_entry *entry, struct vnode **vpp)
 int
 jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 {
-	struct jail_ns *ns = entry->ns, *child;
+	struct jail_ns *ns = entry->ns;
+	struct jail_ns *child;
 	struct jailfs_dirent *batch;
 	const char *name;
 	ino_t inode;
@@ -500,6 +501,7 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 	offset = uio->uio_offset;
 	if (offset < 0)
 		return (EINVAL);
+
 	batch = kmalloc(sizeof(*batch) * JAILFS_READDIR_BATCH, M_JAILFS,
 	    M_WAITOK);
 	error = 0;
@@ -513,7 +515,8 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 		} else {
 			while (count < JAILFS_READDIR_BATCH) {
 				if (offset == 0) {
-					inode = jailfs_inode(ns, JAILFS_SLOT_DIR);
+					inode = jailfs_inode(ns,
+					    JAILFS_SLOT_DIR);
 					type = DT_DIR;
 					name = ".";
 				} else if (offset == 1) {
@@ -524,25 +527,34 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 					type = DT_DIR;
 					name = "..";
 				} else if (offset < JAILFS_ENTRY_CHILDREN) {
-					index = (u_int)(offset - JAILFS_ENTRY_CTRLS);
-					inode = jailfs_inode(ns, JAILFS_CTRL_SLOT(index));
+					index = (u_int)(offset -
+					    JAILFS_ENTRY_CTRLS);
+					inode = jailfs_inode(ns,
+					    JAILFS_CTRL_SLOT(index));
 					type = DT_REG;
-					name = jailfs_file_visible_locked(ns, index) ?
-					    jailfs_ctrl_name(index) : NULL;
+					name = jailfs_file_visible_locked(ns,
+					    index) ? jailfs_ctrl_name(index) :
+					    NULL;
 				} else {
 					if (child == NULL) {
 						child = jailns_child_first(ns);
-						for (rank = offset - JAILFS_ENTRY_CHILDREN;
-						    child != NULL && rank > 0; --rank)
-							child = jailns_child_next(ns, child);
+						for (rank = offset -
+						    JAILFS_ENTRY_CHILDREN;
+						    child != NULL && rank > 0;
+						    --rank)
+							child =
+							    jailns_child_next(
+							    ns, child);
 					} else {
-						child = jailns_child_next(ns, child);
+						child = jailns_child_next(ns,
+						    child);
 					}
 					if (child == NULL) {
 						hit_eof = true;
 						break;
 					}
-					inode = jailfs_inode(child, JAILFS_SLOT_DIR);
+					inode = jailfs_inode(child,
+					    JAILFS_SLOT_DIR);
 					type = DT_DIR;
 					name = jailns_name(child);
 				}
@@ -559,6 +571,7 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 			}
 		}
 		jailns_unlock();
+
 		if (error != 0)
 			break;
 		for (i = 0; i < count; ++i) {
@@ -928,4 +941,17 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 	jo->wcred = crhold(curthread->td_ucred);
 	lockmgr(&jo->lock, LK_RELEASE);
 	return (0);
+}
+
+int
+jailfs_entry_kqfilter(struct jailfs_entry *entry, struct knote *kn)
+{
+	u_int index = JAILFS_SLOT_CTRL(entry->slot);
+
+	if (!jailfs_ctrl_notifies(index) &&
+	    kn->kn_filter != EVFILT_READ && kn->kn_filter != EVFILT_WRITE)
+		return (EOPNOTSUPP);
+	if (jailfs_ctrl_notifies(index))
+		return (jailfs_ctrl_kqfilter(index, entry->ns, kn));
+	return (jailns_events_kqfilter(entry->ns, kn));
 }

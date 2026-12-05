@@ -27,6 +27,7 @@ struct jailfs_mount_info {
 struct file;
 struct jail_ns;
 struct jailns_attr;
+struct knote;
 struct mount;
 struct nchandle;
 struct sbuf;
@@ -53,11 +54,17 @@ extern struct vop_ops jailfs_vnode_vops;
 
 int	jailfs_view_attach(struct jailfs_mount *);
 void	jailfs_view_detach(struct jailfs_mount *);
+
+/* Unified entry VOP back ends (directories and controller files). */
 ino_t	jailfs_entry_inode(const struct jailfs_entry *);
 int	jailfs_entry_getattr(struct jailfs_entry *, struct jailns_attr *);
 int	jailfs_entry_setattr(struct jailfs_entry *, struct vnode *, uid_t,
 	    gid_t, mode_t, struct ucred *);
 bool	jailfs_entry_is_dead(const struct jailfs_entry *);
+void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
+void	jailfs_vnode_finalize(struct vnode *);
+
+/* Directory VOP back ends. */
 int	jailfs_entry_resolve(struct jailfs_entry *, struct nchandle *);
 int	jailfs_entry_lookup_parent(struct jailfs_entry *, struct vnode **);
 int	jailfs_entry_readdir(struct jailfs_entry *, struct uio *, int *);
@@ -68,8 +75,8 @@ int	jailfs_entry_create(struct jailfs_entry *, const char *, size_t,
 	    struct ucred *, struct vnode **);
 int	jailfs_entry_remove(struct jailfs_entry *, struct nchandle *,
 	    struct ucred *);
-void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
-void	jailfs_vnode_finalize(struct vnode *);
+
+/* Controller file VOP back ends. */
 int	jailfs_entry_open(struct jailfs_entry *, struct file *);
 int	jailfs_entry_close(struct jailfs_entry *, struct vnode *,
 	    struct file *);
@@ -77,16 +84,17 @@ int	jailfs_entry_truncate(struct jailfs_entry *, struct file *);
 int	jailfs_entry_read(struct jailfs_entry *, struct uio *, struct file *);
 int	jailfs_entry_write(struct jailfs_entry *, struct uio *, int,
 	    struct file *);
-
+int	jailfs_entry_kqfilter(struct jailfs_entry *, struct knote *);
 
 /* Controller interface table (jailfs_ctrl.c). */
-#define JAILFS_CTRL_COUNT	2
+#define JAILFS_CTRL_COUNT	3
 #define JAILFS_STORE_LIMIT_MAX	(64 * 1024)
 
 const char	*jailfs_ctrl_name(u_int);
 u_int		 jailfs_ctrl_attr_slot(u_int);
 bool		 jailfs_ctrl_readable(u_int);
 bool		 jailfs_ctrl_writable(u_int);
+bool		 jailfs_ctrl_notifies(u_int);
 size_t		 jailfs_ctrl_store_limit(u_int);
 int		 jailfs_ctrl_find(const char *, size_t);
 bool		 jailfs_ctrl_present(u_int, const struct jail_ns *);
@@ -95,6 +103,7 @@ int		 jailfs_ctrl_remove(u_int, struct jail_ns *, struct ucred *);
 int		 jailfs_ctrl_load(u_int, struct jail_ns *, struct sbuf *);
 int		 jailfs_ctrl_store(u_int, struct jail_ns *, const char *,
 		    size_t, struct ucred *, pid_t, uint64_t);
+int		 jailfs_ctrl_kqfilter(u_int, struct jail_ns *, struct knote *);
 
 #endif /* _KERNEL */
 #endif /* _VFS_JAILFS_JAILFS_H_ */

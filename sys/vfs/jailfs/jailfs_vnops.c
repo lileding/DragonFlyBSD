@@ -119,6 +119,26 @@ jailfs_vop_setattr(struct vop_setattr_args *ap)
 }
 
 static int
+jailfs_vop_kqfilter(struct vop_kqfilter_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct jailfs_entry *entry;
+	int error;
+
+	error = vn_lock(vp, LK_SHARED | LK_RETRY | LK_FAILRECLAIM);
+	if (error != 0)
+		return (EOPNOTSUPP);
+	entry = vp->v_data;
+	if (entry == NULL || vp->v_type != VREG) {
+		vn_unlock(vp);
+		return (EOPNOTSUPP);
+	}
+	error = jailfs_entry_kqfilter(entry, ap->a_kn);
+	vn_unlock(vp);
+	return (error);
+}
+
+static int
 jailfs_vop_readdir(struct vop_readdir_args *ap)
 {
 	int eof, error;
@@ -235,6 +255,7 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_close =		jailfs_vop_close,
 	.vop_getattr =		jailfs_vop_getattr,
 	.vop_inactive =		jailfs_vop_inactive,
+	.vop_kqfilter =		jailfs_vop_kqfilter,
 	.vop_ncreate =		jailfs_vop_ncreate,
 	.vop_nlink =		(void *)vop_eopnotsupp,
 	.vop_nlookupdotdot =	jailfs_vop_nlookupdotdot,
