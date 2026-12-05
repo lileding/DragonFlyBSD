@@ -6,6 +6,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/jailns.h>
+#include <sys/event.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -39,7 +40,9 @@ struct jail_ns {
 	u_int			pins;
 	/* Bumped on child create/destroy; hierarchy lock. */
 	uint64_t		dirgen;
-	/* Directory and controller permissions, protected by hierarchy lock. */
+	/* jail.events waiters. */
+	struct kqinfo		events;
+	/* Directory and controller permissions; hierarchy lock. */
 	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
 	volatile int		dead;
 	uint64_t		id;
@@ -53,6 +56,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_DIR] =	0755,
 	[JAILNS_ATTR_PIDS] =	0644,
 	[JAILNS_ATTR_KILL] =	0200,
+	[JAILNS_ATTR_EVENTS] =	0444,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -64,6 +68,7 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
 		[JAILNS_ATTR_PIDS] =	{ 0, 0, 0644 },
 		[JAILNS_ATTR_KILL] =	{ 0, 0, 0200 },
+		[JAILNS_ATTR_EVENTS] =	{ 0, 0, 0444 },
 	},
 };
 
@@ -133,6 +138,7 @@ jailns_drop(struct jail_ns *ns)
 		KKASSERT(ns->dead);
 		KKASSERT(RB_EMPTY(&ns->children));
 		KKASSERT(LIST_EMPTY(&ns->procs));
+		KKASSERT(SLIST_EMPTY(&ns->events.ki_note));
 		parent = ns->parent;
 		kfree(ns, M_JAILNS);
 		ns = parent;
@@ -278,8 +284,10 @@ jailns_destroy(struct jail_ns *parent, const char *name, size_t namelen,
 	}
 	jailns_unlock();
 
-	if (error == 0)
+	if (error == 0) {
+		KNOTE(&child->events.ki_note, NOTE_DELETE);
 		*childp = child;
+	}
 	return (error);
 }
 
@@ -380,6 +388,64 @@ jailns_setattr(struct jail_ns *ns, u_int slot, struct vnode *vp,
 	return (error);
 }
 
+/* Deferred KNOTE list so populated notifications never sleep under locks. */
+#define JAILNS_NOTIFY_INLINE	32
+
+struct jailns_notify {
+	struct jail_ns	**items;
+	struct jail_ns	 *inline_items[JAILNS_NOTIFY_INLINE];
+	u_int		  count;
+	u_int		  capacity;
+};
+
+static void
+jailns_notify_init(struct jailns_notify *n)
+{
+	n->items = n->inline_items;
+	n->count = 0;
+	n->capacity = JAILNS_NOTIFY_INLINE;
+}
+
+static u_int
+jailns_depth(const struct jail_ns *ns)
+{
+	u_int depth = 0;
+
+	for (; ns != NULL; ns = ns->parent)
+		++depth;
+	return (depth);
+}
+
+static void
+jailns_notify_reserve(struct jailns_notify *n, u_int needed)
+{
+	if (needed <= n->capacity)
+		return;
+	n->items = kmalloc(sizeof(*n->items) * needed, M_JAILNS, M_WAITOK);
+	n->capacity = needed;
+}
+
+static void
+jailns_notify_push(struct jailns_notify *n, struct jail_ns *ns)
+{
+	KKASSERT(n->count < n->capacity);
+	jailns_hold(ns);
+	n->items[n->count++] = ns;
+}
+
+static void
+jailns_notify_flush(struct jailns_notify *n)
+{
+	u_int i;
+
+	for (i = 0; i < n->count; ++i) {
+		KNOTE(&n->items[i]->events.ki_note, NOTE_WRITE);
+		jailns_drop(n->items[i]);
+	}
+	if (n->items != n->inline_items)
+		kfree(n->items, M_JAILNS);
+}
+
 /* Whether cred has write permission on the given attribute slot. */
 static bool
 jailns_attr_can_write(const struct jailns_attr *attr, struct ucred *cred)
@@ -432,19 +498,26 @@ jailns_common_ancestor(struct jail_ns *left, struct jail_ns *right)
 }
 
 static void
-jailns_nlive_add(struct jail_ns *ns, struct jail_ns *stop)
+jailns_nlive_add(struct jail_ns *ns, struct jail_ns *stop,
+    struct jailns_notify *notify)
 {
-	for (; ns != stop; ns = ns->parent)
-		++ns->nlive;
+	for (; ns != stop; ns = ns->parent) {
+		if (ns->nlive++ == 0 && notify != NULL)
+			jailns_notify_push(notify, ns);
+	}
 }
 
 static void
-jailns_nlive_sub(struct jail_ns *ns, struct jail_ns *stop)
+jailns_nlive_sub(struct jail_ns *ns, struct jail_ns *stop,
+    struct jailns_notify *notify)
 {
 	for (; ns != stop; ns = ns->parent) {
 		KKASSERT(ns->nlive > 0);
-		if (--ns->nlive == 0)
-			ns->closed = 0;
+		if (--ns->nlive != 0)
+			continue;
+		ns->closed = 0;
+		if (notify != NULL)
+			jailns_notify_push(notify, ns);
 	}
 }
 
@@ -457,7 +530,7 @@ jailns_proc_init0(struct proc *p)
 	jailns_hold(root);
 	p->p_ns = root;
 	LIST_INSERT_HEAD(&root->procs, p, p_nslink);
-	jailns_nlive_add(root, NULL);
+	jailns_nlive_add(root, NULL, NULL);
 }
 
 bool
@@ -491,8 +564,10 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 	jailns_hold(ns);
 	child->p_ns = ns;
 	LIST_INSERT_HEAD(&ns->procs, child, p_nslink);
-	jailns_nlive_add(ns, NULL);
+	/* Parent (or proc0 for root) already keeps ns populated. */
+	jailns_nlive_add(ns, NULL, NULL);
 	jailns_unlock();
+
 	if (should_kill)
 		ksignal(child, SIGKILL);
 }
@@ -512,15 +587,19 @@ jailns_proc_exec(struct proc *p)
 void
 jailns_proc_exit(struct proc *p)
 {
+	struct jailns_notify notify;
 	struct jail_ns *ns;
 
 	KKASSERT(p->p_flags & P_WEXIT);
+	jailns_notify_init(&notify);
 	jailns_lock_exclusive();
 	ns = p->p_ns;
 	KKASSERT(ns != NULL);
+	jailns_notify_reserve(&notify, jailns_depth(ns));
 	LIST_REMOVE(p, p_nslink);
-	jailns_nlive_sub(ns, NULL);
+	jailns_nlive_sub(ns, NULL, &notify);
 	jailns_unlock();
+	jailns_notify_flush(&notify);
 }
 
 void
@@ -537,6 +616,7 @@ int
 jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
     pid_t caller_pid, uint64_t caller_forkid)
 {
+	struct jailns_notify notify;
 	struct jail_ns *common;
 	struct jail_ns *old;
 	struct ucred *pcred;
@@ -567,6 +647,7 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	}
 	self = (p->p_forkid == caller_forkid);
 
+	jailns_notify_init(&notify);
 	old = NULL;
 	pcred = NULL;
 	jailns_lock_exclusive();
@@ -575,6 +656,9 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_PIDS], cred)) {
 		error = EACCES;
 	} else {
+		if (p->p_ns != NULL)
+			jailns_notify_reserve(&notify,
+			    jailns_depth(ns) + jailns_depth(p->p_ns));
 		lwkt_gettoken(&p->p_token);
 		if (p->p_flags & P_WEXIT) {
 			error = ESRCH;
@@ -603,15 +687,17 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 				LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
 				jailns_hold(ns);
 				p->p_ns = ns;
-				jailns_nlive_add(ns, common);
-				jailns_nlive_sub(old, common);
+				jailns_nlive_add(ns, common, &notify);
+				jailns_nlive_sub(old, common, &notify);
 			}
 		}
 		lwkt_reltoken(&p->p_token);
 	}
 	jailns_unlock();
+
 	if (pcred != NULL)
 		crfree(pcred);
+	jailns_notify_flush(&notify);
 	if (old != NULL)
 		jailns_drop(old);
 	PRELE(p);
@@ -728,3 +814,15 @@ jailns_kill(struct jail_ns *ns)
 	kfree(targets, M_JAILNS);
 	return (error);
 }
+
+bool
+jailns_events_populated(const struct jail_ns *ns)
+{
+	bool populated;
+
+	jailns_lock_shared();
+	populated = ns->nlive != 0;
+	jailns_unlock();
+	return (populated);
+}
+

@@ -23,7 +23,8 @@ struct vnode;
 #define JAILNS_ATTR_DIR		0
 #define JAILNS_ATTR_PIDS	1
 #define JAILNS_ATTR_KILL	2
-#define JAILNS_ATTR_COUNT	3
+#define JAILNS_ATTR_EVENTS	3
+#define JAILNS_ATTR_COUNT	4
 
 struct jailns_attr {
 	uid_t	uid;
@@ -68,7 +69,6 @@ int		jailns_destroy(struct jail_ns *, const char *, size_t,
 int		jailns_lookup_and_pin(const char *, struct jail_ns **);
 void		jailns_unpin(struct jail_ns *);
 
-
 /*
  * Attributes (uid/gid/mode) live on the kernel namespace so all mount views
  * share the same delegated permissions.
@@ -76,7 +76,6 @@ void		jailns_unpin(struct jail_ns *);
 int		jailns_getattr(struct jail_ns *, u_int, struct jailns_attr *);
 int		jailns_setattr(struct jail_ns *, u_int, struct vnode *,
 		    uid_t, gid_t, mode_t, struct ucred *);
-
 
 /*
  * Process membership.  Every process belongs to exactly one namespace
@@ -94,6 +93,13 @@ void		jailns_proc_reap(struct proc *);
  * stays closed to forks and migration until it has no live process left.
  */
 int		jailns_kill(struct jail_ns *);
+
+/*
+ * jail.events.  A namespace is populated while it or a descendant has a
+ * live process.  Waiters attach knotes directly to the namespace so changes
+ * reach every view and opener.
+ */
+bool		jailns_events_populated(const struct jail_ns *);
 
 /* Transfers process pid (0: caller_pid/caller_forkid) into the target ns. */
 int		jailns_proc_migrate(struct jail_ns *, pid_t, struct ucred *,
