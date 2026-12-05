@@ -21,7 +21,8 @@ struct vnode;
 
 /* Attribute slots stored per namespace (shared across all mount views). */
 #define JAILNS_ATTR_DIR		0
-#define JAILNS_ATTR_COUNT	1
+#define JAILNS_ATTR_PIDS	1
+#define JAILNS_ATTR_COUNT	2
 
 struct jailns_attr {
 	uid_t	uid;
@@ -85,5 +86,10 @@ bool		jailns_proc_fork_blocked(struct proc *);
 void		jailns_proc_fork(struct proc *, struct proc *);
 void		jailns_proc_exit(struct proc *);
 void		jailns_proc_reap(struct proc *);
+
+
+/* Live direct members' pids; free with jailns_procs_free(). */
+void		jailns_procs_snapshot(struct jail_ns *, pid_t **, u_int *);
+void		jailns_procs_free(pid_t *);
 
 #endif /* _SYS_JAILNS_H_ */

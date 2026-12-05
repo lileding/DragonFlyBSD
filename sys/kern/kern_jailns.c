@@ -48,6 +48,7 @@ static struct lock jailns_hierarchy_lock =
 
 static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_DIR] =	0755,
+	[JAILNS_ATTR_PIDS] =	0644,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -57,6 +58,7 @@ static struct jail_ns jailns_root_node = {
 	.id = 0,
 	.attrs = {
 		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
+		[JAILNS_ATTR_PIDS] =	{ 0, 0, 0644 },
 	},
 };
 
@@ -453,4 +455,39 @@ jailns_proc_reap(struct proc *p)
 	p->p_ns = NULL;
 	if (ns != NULL)
 		jailns_drop(ns);
+}
+
+void
+jailns_procs_snapshot(struct jail_ns *ns, pid_t **pidsp, u_int *countp)
+{
+	struct proc *p;
+	pid_t *pids;
+	u_int capacity, count;
+
+	capacity = 16;
+	for (;;) {
+		pids = kmalloc(sizeof(*pids) * capacity, M_JAILNS, M_WAITOK);
+		count = 0;
+		jailns_lock_shared();
+		LIST_FOREACH(p, &ns->procs, p_nslink) {
+			if (p->p_stat == SIDL)
+				continue;
+			if (count < capacity)
+				pids[count] = p->p_pid;
+			++count;
+		}
+		jailns_unlock();
+		if (count <= capacity)
+			break;
+		kfree(pids, M_JAILNS);
+		capacity = count + 16;
+	}
+	*pidsp = pids;
+	*countp = count;
+}
+
+void
+jailns_procs_free(pid_t *pids)
+{
+	kfree(pids, M_JAILNS);
 }
