@@ -88,6 +88,10 @@ void		jailns_proc_exit(struct proc *);
 void		jailns_proc_reap(struct proc *);
 
 
+/* Transfers process pid (0: caller_pid/caller_forkid) into the target ns. */
+int		jailns_proc_migrate(struct jail_ns *, pid_t, struct ucred *,
+		    pid_t, uint64_t);
+
 /* Live direct members' pids; free with jailns_procs_free(). */
 void		jailns_procs_snapshot(struct jail_ns *, pid_t **, u_int *);
 void		jailns_procs_free(pid_t *);

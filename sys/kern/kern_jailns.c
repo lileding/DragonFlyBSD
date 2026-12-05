@@ -14,6 +14,7 @@
 #include <sys/queue.h>
 #include <sys/refcount.h>
 #include <sys/signalvar.h>
+#include <sys/spinlock2.h>
 #include <sys/stat.h>
 #include <sys/tree.h>
 #include <sys/vnode.h>
@@ -375,6 +376,46 @@ jailns_setattr(struct jail_ns *ns, u_int slot, struct vnode *vp,
 	return (error);
 }
 
+/* Whether cred has write permission on the given attribute slot. */
+static bool
+jailns_attr_can_write(const struct jailns_attr *attr, struct ucred *cred)
+{
+	if (cred->cr_uid == 0)
+		return (true);
+	if (cred->cr_uid == attr->uid)
+		return ((attr->mode & S_IWUSR) != 0);
+	if (cred->cr_gid == attr->gid || groupmember(attr->gid, cred))
+		return ((attr->mode & S_IWGRP) != 0);
+	return ((attr->mode & S_IWOTH) != 0);
+}
+
+/* Whether ns is top or one of its descendants. */
+static bool
+jailns_is_within(const struct jail_ns *ns, const struct jail_ns *top)
+{
+	for (; ns != NULL; ns = ns->parent) {
+		if (ns == top)
+			return (true);
+	}
+	return (false);
+}
+
+/* Caller holds the hierarchy lock, which pins both ancestries. */
+static struct jail_ns *
+jailns_common_ancestor(struct jail_ns *left, struct jail_ns *right)
+{
+	struct jail_ns *a;
+	struct jail_ns *b;
+
+	for (a = left; a != NULL; a = a->parent) {
+		for (b = right; b != NULL; b = b->parent) {
+			if (a == b)
+				return (a);
+		}
+	}
+	panic("jailns: namespaces %p and %p share no root", left, right);
+}
+
 static void
 jailns_nlive_add(struct jail_ns *ns, struct jail_ns *stop)
 {
@@ -455,6 +496,87 @@ jailns_proc_reap(struct proc *p)
 	p->p_ns = NULL;
 	if (ns != NULL)
 		jailns_drop(ns);
+}
+
+int
+jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
+    pid_t caller_pid, uint64_t caller_forkid)
+{
+	struct jail_ns *common;
+	struct jail_ns *old;
+	struct ucred *pcred;
+	struct proc *p;
+	bool by_zero, self;
+	int error;
+
+	by_zero = (pid == 0);
+	if (by_zero)
+		pid = caller_pid;
+	if (pid <= 0)
+		return (EINVAL);
+	if (pid == curproc->p_pid) {
+		p = curproc;
+		PHOLD(p);
+	} else {
+		p = pfind(pid);
+		if (p == NULL)
+			return (ESRCH);
+	}
+	if (by_zero && p->p_forkid != caller_forkid) {
+		PRELE(p);
+		return (ESRCH);
+	}
+	if (p->p_flags & P_SYSTEM) {
+		PRELE(p);
+		return (EINVAL);
+	}
+	self = (p->p_forkid == caller_forkid);
+
+	old = NULL;
+	pcred = NULL;
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		error = ENOENT;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_PIDS], cred)) {
+		error = EACCES;
+	} else {
+		lwkt_gettoken(&p->p_token);
+		if (p->p_flags & P_WEXIT) {
+			error = ESRCH;
+		} else if (p->p_stat == SIDL || p->p_ns == NULL) {
+			error = EBUSY;
+		} else {
+			spin_lock(&p->p_spin);
+			pcred = crhold(p->p_ucred);
+			spin_unlock(&p->p_spin);
+			error = p_trespass(cred, pcred);
+			if (error != 0) {
+				/* p_trespass denied migration. */
+			} else if (p->p_ns != ns &&
+			    !(self && jailns_is_within(ns, p->p_ns)) &&
+			    !jailns_attr_can_write(
+			    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
+				error = EPERM;
+			} else if (p->p_ns != ns) {
+				old = p->p_ns;
+				common = jailns_common_ancestor(old, ns);
+				LIST_REMOVE(p, p_nslink);
+				LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
+				jailns_hold(ns);
+				p->p_ns = ns;
+				jailns_nlive_add(ns, common);
+				jailns_nlive_sub(old, common);
+			}
+		}
+		lwkt_reltoken(&p->p_token);
+	}
+	jailns_unlock();
+	if (pcred != NULL)
+		crfree(pcred);
+	if (old != NULL)
+		jailns_drop(old);
+	PRELE(p);
+	return (error);
 }
 
 void
