@@ -45,6 +45,7 @@
 #include <sys/cons.h>
 #include <sys/buf.h>
 #include <sys/kernel.h>
+#include <sys/sysctl.h>
 #include <machine/cpumask.h>
 #include <machine/smp.h>
 #include <machine/md_var.h>
@@ -81,6 +82,10 @@ md_strcmp(const char *a, const char *b)
 	}
 	return ((unsigned char)*a - (unsigned char)*b);
 }
+
+char machine[] = MACHINE;
+SYSCTL_STRING(_hw, HW_MACHINE, machine, CTLFLAG_RD,
+    machine, 0, "Machine class");
 
 #define	ARM64_KERNBASE	0xffffff8000000000ULL
 
