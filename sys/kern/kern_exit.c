@@ -241,6 +241,8 @@ killalllwps(int forexec)
 	}
 	lwkt_reltoken(&lp->lwp_token);
 	lwkt_reltoken(&p->p_token);
+	if (forexec)
+		jailns_proc_exec(p);
 
 	return(0);
 }

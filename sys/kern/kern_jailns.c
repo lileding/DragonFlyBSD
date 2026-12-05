@@ -33,6 +33,8 @@ struct jail_ns {
 	u_int			refs;
 	/* Live processes in subtree until exit1(); hierarchy lock. */
 	u_int			nlive;
+	/* Non-zero while subtree is closed by kill until nlive == 0. */
+	u_int			closed;
 	/* Active mounts keeping this node alive; hierarchy lock. */
 	u_int			pins;
 	/* Bumped on child create/destroy; hierarchy lock. */
@@ -50,6 +52,7 @@ static struct lock jailns_hierarchy_lock =
 static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_DIR] =	0755,
 	[JAILNS_ATTR_PIDS] =	0644,
+	[JAILNS_ATTR_KILL] =	0200,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -60,6 +63,7 @@ static struct jail_ns jailns_root_node = {
 	.attrs = {
 		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
 		[JAILNS_ATTR_PIDS] =	{ 0, 0, 0644 },
+		[JAILNS_ATTR_KILL] =	{ 0, 0, 0200 },
 	},
 };
 
@@ -400,6 +404,17 @@ jailns_is_within(const struct jail_ns *ns, const struct jail_ns *top)
 	return (false);
 }
 
+/* Whether ns or any ancestor is currently closed by jail.kill. */
+static bool
+jailns_any_closed(const struct jail_ns *ns)
+{
+	for (; ns != NULL; ns = ns->parent) {
+		if (ns->closed != 0)
+			return (true);
+	}
+	return (false);
+}
+
 /* Caller holds the hierarchy lock, which pins both ancestries. */
 static struct jail_ns *
 jailns_common_ancestor(struct jail_ns *left, struct jail_ns *right)
@@ -428,7 +443,8 @@ jailns_nlive_sub(struct jail_ns *ns, struct jail_ns *stop)
 {
 	for (; ns != stop; ns = ns->parent) {
 		KKASSERT(ns->nlive > 0);
-		--ns->nlive;
+		if (--ns->nlive == 0)
+			ns->closed = 0;
 	}
 }
 
@@ -447,7 +463,14 @@ jailns_proc_init0(struct proc *p)
 bool
 jailns_proc_fork_blocked(struct proc *parent)
 {
-	return ((parent->p_flags & P_WEXIT) != 0);
+	bool blocked;
+
+	if (parent->p_flags & P_WEXIT)
+		return (true);
+	jailns_lock_shared();
+	blocked = parent->p_ns == NULL || jailns_any_closed(parent->p_ns);
+	jailns_unlock();
+	return (blocked);
 }
 
 void
@@ -463,7 +486,7 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 		ns = &jailns_root_node;
 		should_kill = true;
 	} else {
-		should_kill = false;
+		should_kill = jailns_any_closed(ns);
 	}
 	jailns_hold(ns);
 	child->p_ns = ns;
@@ -472,6 +495,18 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 	jailns_unlock();
 	if (should_kill)
 		ksignal(child, SIGKILL);
+}
+
+void
+jailns_proc_exec(struct proc *p)
+{
+	bool should_kill;
+
+	jailns_lock_shared();
+	should_kill = p->p_ns != NULL && jailns_any_closed(p->p_ns);
+	jailns_unlock();
+	if (should_kill)
+		ksignal(p, SIGKILL);
 }
 
 void
@@ -553,6 +588,10 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			if (error != 0) {
 				/* p_trespass denied migration. */
 			} else if (p->p_ns != ns &&
+			    (jailns_any_closed(p->p_ns) ||
+			    jailns_any_closed(ns))) {
+				error = EBUSY;
+			} else if (p->p_ns != ns &&
 			    !(self && jailns_is_within(ns, p->p_ns)) &&
 			    !jailns_attr_can_write(
 			    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
@@ -612,4 +651,80 @@ void
 jailns_procs_free(pid_t *pids)
 {
 	kfree(pids, M_JAILNS);
+}
+
+/* Preorder successor of cur within the subtree rooted at top, or NULL. */
+static struct jail_ns *
+jailns_subtree_next(struct jail_ns *top, struct jail_ns *cur)
+{
+	struct jail_ns *next;
+
+	if ((next = RB_MIN(jailns_children, &cur->children)) != NULL)
+		return (next);
+	while (cur != top) {
+		next = RB_NEXT(jailns_children, &cur->parent->children, cur);
+		if (next != NULL)
+			return (next);
+		cur = cur->parent;
+	}
+	return (NULL);
+}
+
+int
+jailns_kill(struct jail_ns *ns)
+{
+	struct jail_ns *cur;
+	struct proc **targets;
+	struct proc *p;
+	u_int capacity, count, index;
+	int error;
+
+	if (ns == &jailns_root_node)
+		return (EINVAL);
+
+	capacity = 32;
+	targets = NULL;
+	count = 0;
+	error = 0;
+	for (;;) {
+		targets = kmalloc(sizeof(*targets) * capacity, M_JAILNS,
+		    M_WAITOK);
+		jailns_lock_exclusive();
+		if (ns->dead) {
+			jailns_unlock();
+			kfree(targets, M_JAILNS);
+			return (ENOENT);
+		}
+		if (ns->nlive == 0) {
+			jailns_unlock();
+			kfree(targets, M_JAILNS);
+			return (0);
+		}
+		if (ns->nlive > capacity) {
+			capacity = ns->nlive + 16;
+			jailns_unlock();
+			kfree(targets, M_JAILNS);
+			continue;
+		}
+		ns->closed = 1;
+		count = 0;
+		for (cur = ns; cur != NULL; cur = jailns_subtree_next(ns, cur)) {
+			LIST_FOREACH(p, &cur->procs, p_nslink) {
+				if (p->p_flags & P_SYSTEM)
+					continue;
+				KKASSERT(count < capacity);
+				PHOLD(p);
+				targets[count++] = p;
+			}
+		}
+		jailns_unlock();
+		break;
+	}
+
+	for (index = 0; index < count; ++index) {
+		ksignal(targets[index], SIGKILL);
+		PRELE(targets[index]);
+	}
+	kfree(targets, M_JAILNS);
+	return (error);
 }

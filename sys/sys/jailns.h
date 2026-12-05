@@ -22,7 +22,8 @@ struct vnode;
 /* Attribute slots stored per namespace (shared across all mount views). */
 #define JAILNS_ATTR_DIR		0
 #define JAILNS_ATTR_PIDS	1
-#define JAILNS_ATTR_COUNT	2
+#define JAILNS_ATTR_KILL	2
+#define JAILNS_ATTR_COUNT	3
 
 struct jailns_attr {
 	uid_t	uid;
@@ -31,9 +32,9 @@ struct jailns_attr {
 };
 
 /*
- * The hierarchy lock protects topology and dead flags.  It ranks after
- * every vnode and namecache lock, and releasing a namespace reference
- * never takes it.
+ * The hierarchy lock protects topology, membership lists, closed state,
+ * pins, attributes, and dead flags.  It ranks after vnode and namecache
+ * locks; releasing a namespace reference never takes it.
  */
 void		jailns_lock_shared(void);
 void		jailns_lock_exclusive(void);
@@ -84,9 +85,15 @@ int		jailns_setattr(struct jail_ns *, u_int, struct vnode *,
 void		jailns_proc_init0(struct proc *);
 bool		jailns_proc_fork_blocked(struct proc *);
 void		jailns_proc_fork(struct proc *, struct proc *);
+void		jailns_proc_exec(struct proc *);
 void		jailns_proc_exit(struct proc *);
 void		jailns_proc_reap(struct proc *);
 
+/*
+ * SIGKILLs every live process in the namespace's subtree.  The entire subtree
+ * stays closed to forks and migration until it has no live process left.
+ */
+int		jailns_kill(struct jail_ns *);
 
 /* Transfers process pid (0: caller_pid/caller_forkid) into the target ns. */
 int		jailns_proc_migrate(struct jail_ns *, pid_t, struct ucred *,
