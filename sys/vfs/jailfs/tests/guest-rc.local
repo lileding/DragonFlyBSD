@@ -1,0 +1,19 @@
+#!/bin/sh
+#
+# Guest /etc/rc.local for the vkernel harness: run the jailfs Stage 1 test
+# suite once, report a machine-readable result on the console, then halt.
+
+PATH=/sbin:/bin:/usr/sbin:/usr/bin
+export PATH
+
+echo "=== jailfs harness start ==="
+if /root/jailfs_test.sh; then
+	status=0
+else
+	status=1
+fi
+echo "RESULT jailfs: ${status}"
+echo "=== jailfs harness done ==="
+sync
+halt -p
+exit "${status}"
