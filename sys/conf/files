@@ -1537,6 +1537,7 @@ vfs/hpfs/hpfs_lookup.c		optional hpfs
 vfs/hpfs/hpfs_subr.c		optional hpfs
 vfs/hpfs/hpfs_vfsops.c		optional hpfs
 vfs/hpfs/hpfs_vnops.c		optional hpfs
+vfs/jailfs/jailfs_ctrl.c	optional jailfs
 vfs/jailfs/jailfs_node.c	optional jailfs
 vfs/jailfs/jailfs_vfsops.c	optional jailfs
 vfs/jailfs/jailfs_vnops.c	optional jailfs

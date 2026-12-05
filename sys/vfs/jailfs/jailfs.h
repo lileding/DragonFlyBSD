@@ -28,6 +28,7 @@ struct jail_ns;
 struct jailns_attr;
 struct mount;
 struct nchandle;
+struct sbuf;
 struct ucred;
 struct uio;
 struct vnode;
@@ -64,6 +65,24 @@ int	jailfs_entry_mkdir(struct jailfs_entry *, const char *, size_t,
 int	jailfs_entry_rmdir(struct jailfs_entry *, struct nchandle *);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 void	jailfs_vnode_finalize(struct vnode *);
+
+
+/* Controller interface table (jailfs_ctrl.c). */
+#define JAILFS_CTRL_COUNT	1
+#define JAILFS_STORE_LIMIT_MAX	(64 * 1024)
+
+const char	*jailfs_ctrl_name(u_int);
+u_int		 jailfs_ctrl_attr_slot(u_int);
+bool		 jailfs_ctrl_readable(u_int);
+bool		 jailfs_ctrl_writable(u_int);
+size_t		 jailfs_ctrl_store_limit(u_int);
+int		 jailfs_ctrl_find(const char *, size_t);
+bool		 jailfs_ctrl_present(u_int, const struct jail_ns *);
+int		 jailfs_ctrl_create(u_int, struct jail_ns *, struct ucred *);
+int		 jailfs_ctrl_remove(u_int, struct jail_ns *, struct ucred *);
+int		 jailfs_ctrl_load(u_int, struct jail_ns *, struct sbuf *);
+int		 jailfs_ctrl_store(u_int, struct jail_ns *, const char *,
+		    size_t, struct ucred *, pid_t, uint64_t);
 
 #endif /* _KERNEL */
 #endif /* _VFS_JAILFS_JAILFS_H_ */
