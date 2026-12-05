@@ -262,6 +262,72 @@ chown 0:0 "${root}/a" "${root}/a/jail.pids"
 chmod 0755 "${root}/a"
 chmod 0644 "${root}/a/jail.pids"
 
+echo "--- 5. always close-to-commit (load / store)"
+sleep 60 &
+worker=$!
+
+"${JFTEST}" split-commit "${root}/a/b/jail.pids" "${worker}" "${root}/a/b/jail.pids"
+expect_member "${root}/a/b" "${worker}"
+expect_eq "a/b events populated" "$(cat "${root}/a/b/jail.events")" "populated 1"
+expect_eq "a ancestor events populated" "$(cat "${root}/a/jail.events")" "populated 1"
+
+"${JFTEST}" append "${root}/a/jail.pids" "${worker}
+"
+expect_member "${root}/a" "${worker}"
+expect_not_member "${root}/a/b" "${worker}"
+
+expect_error "invalid pid on close" "Invalid argument" \
+    "${JFTEST}" write "${root}/a/jail.pids" "notapid"
+expect_error "nonexistent pid on close" "No such process" \
+    "${JFTEST}" write "${root}/a/jail.pids" "99999"
+expect_error "invalid kill value on close" "Invalid argument" \
+    "${JFTEST}" write "${root}/a/jail.kill" "2"
+expect_error "empty write to kill on close" "Invalid argument" \
+    "${JFTEST}" write "${root}/a/jail.kill" ""
+expect_error "write to read-only events" "Operation not permitted" \
+    "${JFTEST}" write "${root}/a/jail.events" "1"
+
+"${JFTEST}" open-close "${root}/a/jail.kill"
+kill -0 "${worker}" || fail "worker killed by open-close without write"
+
+"${JFTEST}" read-reload "${root}/a/b/jail.pids" "${worker}" "${root}/a/b/jail.pids"
+expect_member "${root}/a/b" "${worker}"
+
+# Normal unmount succeeds immediately even while processes live inside the ns.
+mount -t jailfs /a "${submnt}"
+unmount_checked "${submnt}"
+kill -0 "${worker}" || fail "worker affected by unmounting a view"
+expect_member "${root}/a/b" "${worker}"
+
+# Forced unmount must revoke an open dirty fd instead of committing on close.
+mount -t jailfs /a "${submnt}"
+hold_fifo=$(mktemp -u /tmp/jailfs-fifo.XXXXXX)
+mkfifo "${hold_fifo}"
+hold_err=$(mktemp /tmp/jailfs-herr.XXXXXX)
+"${JFTEST}" write-hold "${submnt}/jail.pids" "${worker}" <"${hold_fifo}" 2>"${hold_err}" &
+hold_pid=$!
+exec 4>"${hold_fifo}"
+tries=0
+while [ "${tries}" -lt 50 ] && ! grep -q '^ready$' "${hold_err}"; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+grep -q '^ready$' "${hold_err}" ||
+    fail "write-hold helper never became ready: '$(cat "${hold_err}")'"
+umount -f "${submnt}"
+exec 4>&-
+if wait "${hold_pid}"; then
+	fail "dirty fd after forced unmount unexpectedly committed"
+fi
+expect_not_member "${root}/a" "${worker}"
+expect_member "${root}/a/b" "${worker}"
+rm -f "${hold_fifo}" "${hold_err}"
+
+kill "${worker}" 2>/dev/null || true
+wait "${worker}" 2>/dev/null || true
+wait_populated "${root}/a/b" 0
+wait_populated "${root}/a" 0
+
 echo "--- 8. unmount"
 unmount_checked "${root}"
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
