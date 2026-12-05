@@ -4,10 +4,13 @@
  * jftest: helper for jailfs regression tests.
  */
 #include <sys/types.h>
+#include <sys/event.h>
+#include <sys/time.h>
 
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,7 +25,9 @@ usage(void)
 	    "  jftest append <file> <text>\n"
 	    "  jftest open-close <file>\n"
 	    "  jftest split-commit <file> <pid> <checkfile>\n"
-	    "  jftest read-reload <file> <pid> <target_pids>\n");
+	    "  jftest read-reload <file> <pid> <target_pids>\n"
+	    "  jftest write-hold <file> <text>\n"
+	    "  jftest wait kqueue|poll <file> <seconds>\n");
 	exit(2);
 }
 
@@ -172,6 +177,102 @@ cmd_read_reload(const char *path, const char *pidstr, const char *target)
 	return (0);
 }
 
+static void
+wait_kqueue(int fd, int seconds)
+{
+	struct kevent change, event;
+	struct timespec timeout;
+	int kq, n;
+
+	kq = kqueue();
+	if (kq < 0)
+		err(1, "kqueue");
+	EV_SET(&change, fd, EVFILT_VNODE, EV_ADD | EV_CLEAR,
+	    NOTE_WRITE | NOTE_DELETE, 0, NULL);
+	if (kevent(kq, &change, 1, NULL, 0, NULL) < 0)
+		err(1, "kevent register");
+	fprintf(stderr, "ready\n");
+	fflush(stderr);
+	timeout.tv_sec = seconds;
+	timeout.tv_nsec = 0;
+	n = kevent(kq, NULL, 0, &event, 1, &timeout);
+	if (n < 0)
+		err(1, "kevent wait");
+	if (n == 0)
+		printf("timeout\n");
+	else if (event.fflags & NOTE_DELETE)
+		printf("delete\n");
+	else if (event.fflags & NOTE_WRITE)
+		printf("write\n");
+	else
+		printf("fflags %#x\n", event.fflags);
+}
+
+static void
+wait_poll(int fd, int seconds)
+{
+	struct pollfd pfd;
+	int n;
+
+	pfd.fd = fd;
+	pfd.events = POLLPRI;
+	pfd.revents = 0;
+	fprintf(stderr, "ready\n");
+	fflush(stderr);
+	n = poll(&pfd, 1, seconds * 1000);
+	if (n < 0)
+		err(1, "poll");
+	if (n == 0)
+		printf("timeout\n");
+	else if (pfd.revents & POLLPRI)
+		printf("pri\n");
+	else
+		printf("revents %#x\n", pfd.revents);
+}
+
+static int
+cmd_wait(const char *mode, const char *path, const char *secstr)
+{
+	char *end;
+	long seconds;
+	int fd;
+
+	seconds = strtol(secstr, &end, 10);
+	if (*secstr == '\0' || *end != '\0' || seconds < 0 || seconds > 3600)
+		usage();
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		err(1, "open %s", path);
+	if (strcmp(mode, "kqueue") == 0)
+		wait_kqueue(fd, (int)seconds);
+	else if (strcmp(mode, "poll") == 0)
+		wait_poll(fd, (int)seconds);
+	else
+		usage();
+	close(fd);
+	return (0);
+}
+
+static int
+cmd_write_hold(const char *path, const char *data)
+{
+	char ch;
+	int fd;
+
+	fd = open(path, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", path);
+	if (write_all(fd, data, strlen(data)) < 0)
+		err(1, "write %s", path);
+	fprintf(stderr, "ready\n");
+	fflush(stderr);
+	while (read(STDIN_FILENO, &ch, 1) > 0)
+		continue;
+	if (close(fd) < 0)
+		err(1, "close %s", path);
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -187,5 +288,9 @@ main(int argc, char **argv)
 		return (cmd_split_commit(argv[2], argv[3], argv[4]));
 	if (strcmp(argv[1], "read-reload") == 0 && argc == 5)
 		return (cmd_read_reload(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "write-hold") == 0 && argc == 4)
+		return (cmd_write_hold(argv[2], argv[3]));
+	if (strcmp(argv[1], "wait") == 0 && argc == 5)
+		return (cmd_wait(argv[2], argv[3], argv[4]));
 	usage();
 }
