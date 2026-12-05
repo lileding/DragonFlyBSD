@@ -5,6 +5,7 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/jailns.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
@@ -24,7 +25,6 @@ static int
 jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 {
 	struct jailfs_mount *kmp;
-	struct vnode *vp;
 	size_t size;
 	int error;
 
@@ -34,6 +34,8 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 
 	kmp = kmalloc(sizeof(*kmp), M_JAILFS, M_WAITOK | M_ZERO);
 	kmp->mount = mp;
+	kmp->view_root = jailns_root();
+	jailns_hold(kmp->view_root);
 
 	mp->mnt_flag |= MNT_LOCAL;
 	mp->mnt_kern_flag |= MNTK_NOSTKMNT | MNTK_ALL_MPSAFE;
@@ -50,21 +52,16 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 		goto fail;
 
 	vfs_add_vnodeops(mp, &jailfs_vnode_vops, &mp->mnt_vn_norm_ops);
-	error = getnewvnode(VT_SYNTH, mp, &vp, 0, 0);
+	error = jailfs_view_attach(kmp);
 	if (error != 0) {
 		vfs_rm_vnodeops(mp, &jailfs_vnode_vops, &mp->mnt_vn_norm_ops);
 		goto fail;
 	}
-	vp->v_type = VDIR;
-	vp->v_data = NULL;
-	vsetflags(vp, VROOT);
-	vx_downgrade(vp);
-	vn_unlock(vp);
-	kmp->root_vnode = vp;
 	return (jailfs_statfs(mp, &mp->mnt_stat, cred));
 
 fail:
 	mp->mnt_data = NULL;
+	jailns_drop(kmp->view_root);
 	kfree(kmp, M_JAILFS);
 	return (error);
 }
@@ -78,7 +75,8 @@ jailfs_unmount(struct mount *mp, int mntflags)
 	error = vflush(mp, 1, (mntflags & MNT_FORCE) ? FORCECLOSE : 0);
 	if (error != 0)
 		return (error);
-	kmp->root_vnode = NULL;
+	jailfs_view_detach(kmp);
+	jailns_drop(kmp->view_root);
 	vfs_rm_vnodeops(mp, &jailfs_vnode_vops, &mp->mnt_vn_norm_ops);
 	kfree(kmp, M_JAILFS);
 	mp->mnt_data = NULL;

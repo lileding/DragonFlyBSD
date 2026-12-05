@@ -16,6 +16,7 @@
 
 #include "jailfs.h"
 
+#define JAILFS_ROOT_INODE	2
 #define JAILFS_SLOT_DIR		0
 
 struct jailfs_entry {
@@ -49,6 +50,12 @@ jailfs_entry_find_locked(struct jailfs_mount *kmp, uint64_t ns_id, u_int slot)
 	key.ns_id = ns_id;
 	key.slot = slot;
 	return (RB_FIND(jailfs_entry_tree, &kmp->entries, &key));
+}
+
+static ino_t
+jailfs_inode(const struct jail_ns *ns, u_int slot)
+{
+	return (JAILFS_ROOT_INODE + jailns_id(ns) + slot);
 }
 
 static int
@@ -155,6 +162,24 @@ jailfs_view_detach(struct jailfs_mount *kmp)
 	KKASSERT(RB_EMPTY(&kmp->entries));
 	kmp->root_vnode = NULL;
 	spin_uninit(&kmp->entry_spin);
+}
+
+ino_t
+jailfs_entry_inode(const struct jailfs_entry *entry)
+{
+	return (jailfs_inode(entry->ns, entry->slot));
+}
+
+int
+jailfs_entry_getattr(struct jailfs_entry *entry, struct jailns_attr *attrp)
+{
+	return (jailns_getattr(entry->ns, JAILNS_ATTR_DIR, attrp));
+}
+
+bool
+jailfs_entry_is_dead(const struct jailfs_entry *entry)
+{
+	return (jailns_is_dead(entry->ns));
 }
 
 void

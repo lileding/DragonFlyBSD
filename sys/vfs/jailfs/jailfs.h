@@ -24,6 +24,7 @@ struct jailfs_mount_info {
 #include <sys/tree.h>
 
 struct jail_ns;
+struct jailns_attr;
 struct mount;
 struct vnode;
 struct vop_ops;
@@ -45,6 +46,9 @@ extern struct vop_ops jailfs_vnode_vops;
 
 int	jailfs_view_attach(struct jailfs_mount *);
 void	jailfs_view_detach(struct jailfs_mount *);
+ino_t	jailfs_entry_inode(const struct jailfs_entry *);
+int	jailfs_entry_getattr(struct jailfs_entry *, struct jailns_attr *);
+bool	jailfs_entry_is_dead(const struct jailfs_entry *);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 
 #endif /* _KERNEL */

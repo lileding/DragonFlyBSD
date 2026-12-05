@@ -5,20 +5,74 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/jailns.h>
+#include <sys/mount.h>
 #include <sys/vnode.h>
 
 #include "jailfs.h"
 
 static int
+jailfs_vop_access(struct vop_access_args *ap)
+{
+	struct jailns_attr attr;
+
+	jailfs_entry_getattr(ap->a_vp->v_data, &attr);
+	return (vop_helper_access(ap, attr.uid, attr.gid, attr.mode, 0));
+}
+
+static int
+jailfs_vop_getattr(struct vop_getattr_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct vattr *vap = ap->a_vap;
+	struct jailns_attr attr;
+
+	jailfs_entry_getattr(vp->v_data, &attr);
+	VATTR_NULL(vap);
+	vap->va_type = vp->v_type;
+	vap->va_mode = attr.mode;
+	vap->va_nlink = 2;
+	vap->va_uid = attr.uid;
+	vap->va_gid = attr.gid;
+	vap->va_fsid = vp->v_mount->mnt_stat.f_fsid.val[0];
+	vap->va_fileid = jailfs_entry_inode(vp->v_data);
+	vap->va_size = 0;
+	vap->va_blocksize = PAGE_SIZE;
+	vap->va_bytes = 0;
+	vap->va_flags = 0;
+	vap->va_gen = 0;
+	vap->va_filerev = 0;
+	return (0);
+}
+
+static int
+jailfs_vop_inactive(struct vop_inactive_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+
+	if (vp->v_data != NULL && jailfs_entry_is_dead(vp->v_data))
+		vrecycle(vp);
+	return (0);
+}
+
+static int
 jailfs_vop_reclaim(struct vop_reclaim_args *ap)
 {
-	ap->a_vp->v_data = NULL;
+	struct vnode *vp = ap->a_vp;
+	void *data = vp->v_data;
+
+	vp->v_data = NULL;
+	if (data != NULL)
+		jailfs_entry_reclaim(data, vp);
 	return (0);
 }
 
 struct vop_ops jailfs_vnode_vops = {
 	.vop_default =		vop_defaultop,
+	.vop_access =		jailfs_vop_access,
 	.vop_close =		vop_stdclose,
+	.vop_getattr =		jailfs_vop_getattr,
+	.vop_inactive =		jailfs_vop_inactive,
 	.vop_open =		vop_stdopen,
 	.vop_pathconf =		vop_stdpathconf,
 	.vop_reclaim =		jailfs_vop_reclaim,
