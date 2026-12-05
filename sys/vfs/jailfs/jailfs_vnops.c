@@ -13,6 +13,40 @@
 #include "jailfs.h"
 
 static int
+jailfs_vop_open(struct vop_open_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	int error;
+
+	error = vop_stdopen(ap);
+	if (error != 0)
+		return (error);
+	if (vp->v_type == VREG && ap->a_fpp != NULL && *ap->a_fpp != NULL)
+		error = jailfs_entry_open(vp->v_data, *ap->a_fpp);
+	return (error);
+}
+
+static int
+jailfs_vop_close(struct vop_close_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	int store_error = 0, close_error;
+
+	if (vp->v_type == VREG && ap->a_fp != NULL && vp->v_data != NULL)
+		store_error = jailfs_entry_close(vp->v_data, vp, ap->a_fp);
+	close_error = vop_stdclose(ap);
+	return (store_error != 0 ? store_error : close_error);
+}
+
+static int
+jailfs_vop_read(struct vop_read_args *ap)
+{
+	if (ap->a_vp->v_type == VDIR)
+		return (EISDIR);
+	return (jailfs_entry_read(ap->a_vp->v_data, ap->a_uio, ap->a_fp));
+}
+
+static int
 jailfs_vop_access(struct vop_access_args *ap)
 {
 	struct jailns_attr attr;
@@ -182,7 +216,7 @@ jailfs_vop_reclaim(struct vop_reclaim_args *ap)
 struct vop_ops jailfs_vnode_vops = {
 	.vop_default =		vop_defaultop,
 	.vop_access =		jailfs_vop_access,
-	.vop_close =		vop_stdclose,
+	.vop_close =		jailfs_vop_close,
 	.vop_getattr =		jailfs_vop_getattr,
 	.vop_inactive =		jailfs_vop_inactive,
 	.vop_ncreate =		jailfs_vop_ncreate,
@@ -196,8 +230,9 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_nrmdir =		jailfs_vop_nrmdir,
 	.vop_nsymlink =		(void *)vop_eopnotsupp,
 	.vop_nwhiteout =	(void *)vop_eopnotsupp,
-	.vop_open =		vop_stdopen,
+	.vop_open =		jailfs_vop_open,
 	.vop_pathconf =		vop_stdpathconf,
+	.vop_read =		jailfs_vop_read,
 	.vop_readdir =		jailfs_vop_readdir,
 	.vop_reclaim =		jailfs_vop_reclaim,
 	.vop_setattr =		jailfs_vop_setattr,

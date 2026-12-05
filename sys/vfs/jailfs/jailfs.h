@@ -24,6 +24,7 @@ struct jailfs_mount_info {
 #include <sys/spinlock.h>
 #include <sys/tree.h>
 
+struct file;
 struct jail_ns;
 struct jailns_attr;
 struct mount;
@@ -69,6 +70,10 @@ int	jailfs_entry_remove(struct jailfs_entry *, struct nchandle *,
 	    struct ucred *);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 void	jailfs_vnode_finalize(struct vnode *);
+int	jailfs_entry_open(struct jailfs_entry *, struct file *);
+int	jailfs_entry_close(struct jailfs_entry *, struct vnode *,
+	    struct file *);
+int	jailfs_entry_read(struct jailfs_entry *, struct uio *, struct file *);
 
 
 /* Controller interface table (jailfs_ctrl.c). */

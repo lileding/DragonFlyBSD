@@ -7,11 +7,13 @@
 #include <sys/systm.h>
 #include <sys/jailns.h>
 #include <sys/dirent.h>
+#include <sys/file.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
+#include <sys/sbuf.h>
 #include <sys/spinlock2.h>
 #include <sys/tree.h>
 #include <sys/uio.h>
@@ -32,6 +34,8 @@
 #define JAILFS_ENTRY_CHILDREN	(JAILFS_ENTRY_CTRLS + JAILFS_CTRL_COUNT)
 #define JAILFS_READDIR_BATCH	16
 
+struct jailfs_open;
+
 struct jailfs_entry {
 	RB_ENTRY(jailfs_entry)	 entry;
 	struct jailfs_mount	*mount;
@@ -39,6 +43,7 @@ struct jailfs_entry {
 	uint64_t		 ns_id;
 	u_int			 slot;		/* 0: dir */
 	struct vnode		*vnode;		/* entry_spin */
+	LIST_HEAD(, jailfs_open) opens;		/* entry_spin */
 };
 
 struct jailfs_held {
@@ -53,6 +58,14 @@ struct jailfs_dirent {
 	uint8_t			 namelen;
 	off_t			 next_offset;
 	char			 name[NAME_MAX + 1];
+};
+
+struct jailfs_open {
+	LIST_ENTRY(jailfs_open)	 link;		/* entry_spin */
+	struct lock		 lock;
+	struct jail_ns		*ns;		/* held */
+	u_int			 index;
+	struct sbuf		*rsbuf;		/* finished load snapshot */
 };
 
 static struct lock jailfs_mounts_lock =
@@ -146,6 +159,7 @@ jailfs_vnode_get(struct jailfs_mount *kmp, struct jail_ns *ns, u_int slot,
 			spare->ns = ns;
 			spare->ns_id = ns_id;
 			spare->slot = slot;
+			LIST_INIT(&spare->opens);
 			continue;
 		}
 		error = getnewvnode(VT_SYNTH, kmp->mount, &vp, 0, 0);
@@ -319,16 +333,37 @@ jailfs_entry_is_dead(const struct jailfs_entry *entry)
 	return (jailns_is_dead(entry->ns));
 }
 
+static void
+jailfs_open_free(struct jailfs_open *jo)
+{
+	if (jo->rsbuf != NULL)
+		sbuf_delete(jo->rsbuf);
+	jailns_drop(jo->ns);
+	lockuninit(&jo->lock);
+	kfree(jo, M_JAILFS);
+}
+
 void
 jailfs_entry_reclaim(struct jailfs_entry *entry, struct vnode *vp)
 {
 	struct jailfs_mount *kmp = entry->mount;
 	struct jail_ns *ns = entry->ns;
+	LIST_HEAD(, jailfs_open) stale;
+	struct jailfs_open *jo;
 
+	LIST_INIT(&stale);
 	spin_lock(&kmp->entry_spin);
 	KKASSERT(entry->vnode == vp);
 	RB_REMOVE(jailfs_entry_tree, &kmp->entries, entry);
+	while ((jo = LIST_FIRST(&entry->opens)) != NULL) {
+		LIST_REMOVE(jo, link);
+		LIST_INSERT_HEAD(&stale, jo, link);
+	}
 	spin_unlock(&kmp->entry_spin);
+	while ((jo = LIST_FIRST(&stale)) != NULL) {
+		LIST_REMOVE(jo, link);
+		jailfs_open_free(jo);
+	}
 	kfree(entry, M_JAILFS);
 	jailns_drop(ns);
 }
@@ -660,4 +695,115 @@ jailfs_entry_remove(struct jailfs_entry *dir, struct nchandle *nch,
 	jailfs_views_invalidate(ns, (int)JAILFS_CTRL_SLOT(index), dir->mount,
 	    0);
 	return (0);
+}
+
+int
+jailfs_entry_open(struct jailfs_entry *entry, struct file *fp)
+{
+	struct jailfs_mount *kmp = entry->mount;
+	struct jailfs_open *jo;
+
+	if (fp == NULL)
+		return (0);
+	jo = kmalloc(sizeof(*jo), M_JAILFS, M_WAITOK | M_ZERO);
+	lockinit(&jo->lock, "jfsopen", 0, 0);
+	jo->ns = entry->ns;
+	jailns_hold(jo->ns);
+	jo->index = JAILFS_SLOT_CTRL(entry->slot);
+	spin_lock(&kmp->entry_spin);
+	LIST_INSERT_HEAD(&entry->opens, jo, link);
+	spin_unlock(&kmp->entry_spin);
+	fp->f_data1 = jo;
+	return (0);
+}
+
+int
+jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
+    struct file *fp)
+{
+	struct jailfs_mount *kmp = entry->mount;
+	struct jailfs_open *jo;
+
+	(void)vp;
+	if (fp == NULL)
+		return (0);
+	spin_lock(&kmp->entry_spin);
+	jo = (struct jailfs_open *)fp->f_data1;
+	fp->f_data1 = NULL;
+	if (jo != NULL)
+		LIST_REMOVE(jo, link);
+	spin_unlock(&kmp->entry_spin);
+	if (jo != NULL)
+		jailfs_open_free(jo);
+	return (0);
+}
+
+static int
+jailfs_load_into_sbuf(struct jail_ns *ns, u_int index, struct sbuf **sbp)
+{
+	struct sbuf *sb;
+	bool visible;
+	int error;
+
+	jailns_lock_shared();
+	visible = jailfs_file_visible_locked(ns, index);
+	jailns_unlock();
+	if (!visible)
+		return (ENOENT);
+	sb = sbuf_new_auto();
+	error = jailfs_ctrl_load(index, ns, sb);
+	if (error == 0 && sbuf_finish(sb) != 0)
+		error = ENOMEM;
+	if (error != 0) {
+		sbuf_delete(sb);
+		return (error);
+	}
+	*sbp = sb;
+	return (0);
+}
+
+int
+jailfs_entry_read(struct jailfs_entry *entry, struct uio *uio, struct file *fp)
+{
+	struct jail_ns *ns = entry->ns;
+	struct jailfs_open *jo;
+	struct sbuf *sb;
+	u_int index = JAILFS_SLOT_CTRL(entry->slot);
+	ssize_t length;
+	int error;
+
+	if (uio->uio_offset < 0)
+		return (EINVAL);
+	if (!jailfs_ctrl_readable(index))
+		return (EPERM);
+	if (fp == NULL || fp->f_data1 == NULL) {
+		error = jailfs_load_into_sbuf(ns, index, &sb);
+		if (error != 0)
+			return (error);
+		length = sbuf_len(sb);
+		if (uio->uio_offset < length)
+			error = uiomove(sbuf_data(sb) + uio->uio_offset,
+			    (size_t)(length - uio->uio_offset), uio);
+		sbuf_delete(sb);
+		return (error);
+	}
+	jo = (struct jailfs_open *)fp->f_data1;
+	lockmgr(&jo->lock, LK_EXCLUSIVE);
+	if (jo->rsbuf == NULL || uio->uio_offset == 0) {
+		error = jailfs_load_into_sbuf(ns, index, &sb);
+		if (error != 0) {
+			lockmgr(&jo->lock, LK_RELEASE);
+			return (error);
+		}
+		if (jo->rsbuf != NULL)
+			sbuf_delete(jo->rsbuf);
+		jo->rsbuf = sb;
+	}
+	error = 0;
+	length = sbuf_len(jo->rsbuf);
+	if (uio->uio_offset < length)
+		error = uiomove(sbuf_data(jo->rsbuf) + uio->uio_offset,
+		    (size_t)(length - uio->uio_offset), uio);
+	lockmgr(&jo->lock, LK_RELEASE);
+	return (error);
 }
