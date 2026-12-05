@@ -10,6 +10,7 @@
 #include <sys/malloc.h>
 #include <sys/module.h>
 #include <sys/mount.h>
+#include <sys/namecache.h>
 #include <sys/vnode.h>
 
 #include "jailfs.h"
@@ -20,22 +21,52 @@ static int jailfs_mount(struct mount *, char *, caddr_t, struct ucred *);
 static int jailfs_unmount(struct mount *, int);
 static int jailfs_root(struct mount *, struct vnode **);
 static int jailfs_statfs(struct mount *, struct statfs *, struct ucred *);
+static void jailfs_ncpgen_set(struct mount *, struct namecache *);
+static int jailfs_ncpgen_test(struct mount *, struct namecache *);
 
 static int
 jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 {
+	struct jailfs_mount_info info;
 	struct jailfs_mount *kmp;
+	struct jail_ns *view_root;
+	char *source;
 	size_t size;
 	int error;
 
-	(void)data;
 	if (mp->mnt_flag & MNT_UPDATE)
 		return (EOPNOTSUPP);
 
+	source = kmalloc(MAXPATHLEN, M_JAILFS, M_WAITOK);
+	if (data != NULL) {
+		error = copyin(data, &info, sizeof(info));
+		if (error != 0) {
+			kfree(source, M_JAILFS);
+			return (error);
+		}
+		if (info.source != NULL) {
+			error = copyinstr(info.source, source, MAXPATHLEN,
+			    &size);
+			if (error != 0) {
+				kfree(source, M_JAILFS);
+				return (error);
+			}
+		} else {
+			strlcpy(source, "/", MAXPATHLEN);
+		}
+	} else {
+		strlcpy(source, "/", MAXPATHLEN);
+	}
+
+	error = jailns_lookup_and_pin(source, &view_root);
+	if (error != 0) {
+		kfree(source, M_JAILFS);
+		return (error);
+	}
+
 	kmp = kmalloc(sizeof(*kmp), M_JAILFS, M_WAITOK | M_ZERO);
 	kmp->mount = mp;
-	kmp->view_root = jailns_root();
-	jailns_hold(kmp->view_root);
+	kmp->view_root = view_root;
 
 	mp->mnt_flag |= MNT_LOCAL;
 	mp->mnt_kern_flag |= MNTK_NOSTKMNT | MNTK_ALL_MPSAFE;
@@ -43,8 +74,9 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 	vfs_getnewfsid(mp);
 
 	bzero(mp->mnt_stat.f_mntfromname, sizeof(mp->mnt_stat.f_mntfromname));
-	strlcpy(mp->mnt_stat.f_mntfromname, "/",
+	strlcpy(mp->mnt_stat.f_mntfromname, source,
 	    sizeof(mp->mnt_stat.f_mntfromname));
+	kfree(source, M_JAILFS);
 	bzero(mp->mnt_stat.f_mntonname, sizeof(mp->mnt_stat.f_mntonname));
 	error = copyinstr(path, mp->mnt_stat.f_mntonname,
 	    sizeof(mp->mnt_stat.f_mntonname) - 1, &size);
@@ -61,7 +93,7 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 
 fail:
 	mp->mnt_data = NULL;
-	jailns_drop(kmp->view_root);
+	jailns_unpin(kmp->view_root);
 	kfree(kmp, M_JAILFS);
 	return (error);
 }
@@ -76,7 +108,7 @@ jailfs_unmount(struct mount *mp, int mntflags)
 	if (error != 0)
 		return (error);
 	jailfs_view_detach(kmp);
-	jailns_drop(kmp->view_root);
+	jailns_unpin(kmp->view_root);
 	vfs_rm_vnodeops(mp, &jailfs_vnode_vops, &mp->mnt_vn_norm_ops);
 	kfree(kmp, M_JAILFS);
 	mp->mnt_data = NULL;
@@ -117,11 +149,25 @@ jailfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
 	return (0);
 }
 
+static void
+jailfs_ncpgen_set(struct mount *mp, struct namecache *ncp)
+{
+	ncp->nc_namecache_gen = mp->mnt_namecache_gen;
+}
+
+static int
+jailfs_ncpgen_test(struct mount *mp, struct namecache *ncp)
+{
+	return (ncp->nc_namecache_gen != mp->mnt_namecache_gen);
+}
+
 static struct vfsops jailfs_vfsops = {
 	.vfs_mount = jailfs_mount,
 	.vfs_unmount = jailfs_unmount,
 	.vfs_root = jailfs_root,
 	.vfs_statfs = jailfs_statfs,
+	.vfs_ncpgen_set = jailfs_ncpgen_set,
+	.vfs_ncpgen_test = jailfs_ncpgen_test,
 };
 
 VFS_SET(jailfs_vfsops, jailfs, VFCF_SYNTHETIC | VFCF_MPSAFE);
