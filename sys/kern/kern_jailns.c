@@ -10,6 +10,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/refcount.h>
+#include <sys/stat.h>
 #include <sys/tree.h>
 
 static MALLOC_DEFINE(M_JAILNS, "jailns", "Jail management namespaces");
@@ -21,6 +22,8 @@ struct jail_ns {
 	RB_ENTRY(jail_ns)	sibling;
 	struct jailns_children	children;
 	u_int			refs;
+	/* Bumped on child create/destroy; hierarchy lock. */
+	uint64_t		dirgen;
 	/* Directory and controller permissions, protected by hierarchy lock. */
 	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
 	volatile int		dead;
@@ -31,6 +34,10 @@ struct jail_ns {
 static struct lock jailns_hierarchy_lock =
     LOCK_INITIALIZER("jailns", 0, 0);
 
+static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
+	[JAILNS_ATTR_DIR] =	0755,
+};
+
 static struct jail_ns jailns_root_node = {
 	.children = RB_INITIALIZER(jailns_root_node.children),
 	.refs = 1,
@@ -39,6 +46,32 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
 	},
 };
+
+/* Protected by the exclusive hierarchy lock. */
+static uint64_t jailns_next_id = 1;
+
+static int
+jailns_name_compare(const char *name, size_t namelen, const char *other)
+{
+	size_t otherlen;
+	int cmp;
+
+	otherlen = strlen(other);
+	cmp = memcmp(name, other, MIN(namelen, otherlen));
+	if (cmp != 0)
+		return (cmp);
+	return ((namelen > otherlen) - (namelen < otherlen));
+}
+
+static int
+jailns_compare(struct jail_ns *left, struct jail_ns *right)
+{
+	return (jailns_name_compare(left->name, strlen(left->name),
+	    right->name));
+}
+
+RB_PROTOTYPE_STATIC(jailns_children, jail_ns, sibling, jailns_compare);
+RB_GENERATE_STATIC(jailns_children, jail_ns, sibling, jailns_compare);
 
 void
 jailns_lock_shared(void)
@@ -113,6 +146,117 @@ const char *
 jailns_name(const struct jail_ns *ns)
 {
 	return (ns->name);
+}
+
+uint64_t
+jailns_dirgen(const struct jail_ns *ns)
+{
+	return (ns->dirgen);
+}
+
+struct jail_ns *
+jailns_child_find(struct jail_ns *parent, const char *name, size_t namelen)
+{
+	struct jail_ns *child;
+	int cmp;
+
+	child = RB_ROOT(&parent->children);
+	while (child != NULL) {
+		cmp = jailns_name_compare(name, namelen, child->name);
+		if (cmp == 0)
+			return (child);
+		child = cmp < 0 ? RB_LEFT(child, sibling) :
+		    RB_RIGHT(child, sibling);
+	}
+	return (NULL);
+}
+
+struct jail_ns *
+jailns_child_first(struct jail_ns *parent)
+{
+	return (RB_MIN(jailns_children, &parent->children));
+}
+
+struct jail_ns *
+jailns_child_next(struct jail_ns *parent, struct jail_ns *child)
+{
+	return (RB_NEXT(jailns_children, &parent->children, child));
+}
+
+int
+jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
+    uid_t uid, gid_t gid, mode_t mode, struct jail_ns **childp)
+{
+	struct jail_ns *child;
+	u_int slot;
+	int error;
+
+	if (namelen == 0)
+		return (EINVAL);
+	if (namelen > NAME_MAX)
+		return (ENAMETOOLONG);
+	child = kmalloc(sizeof(*child), M_JAILNS, M_WAITOK | M_ZERO);
+	RB_INIT(&child->children);
+	bcopy(name, child->name, namelen);
+	child->name[namelen] = '\0';
+	child->refs = 2;	/* registration and caller */
+	for (slot = 0; slot < JAILNS_ATTR_COUNT; ++slot) {
+		child->attrs[slot].uid = uid;
+		child->attrs[slot].gid = gid;
+		child->attrs[slot].mode = jailns_default_modes[slot];
+	}
+	child->attrs[JAILNS_ATTR_DIR].mode = mode & ALLPERMS;
+
+	jailns_lock_exclusive();
+	if (parent->dead) {
+		error = ENOENT;
+	} else if (jailns_child_find(parent, name, namelen) != NULL) {
+		error = EEXIST;
+	} else {
+		child->id = jailns_next_id++;
+		child->parent = parent;
+		jailns_hold(parent);
+		RB_INSERT(jailns_children, &parent->children, child);
+		++parent->dirgen;
+		error = 0;
+	}
+	jailns_unlock();
+
+	if (error != 0) {
+		kfree(child, M_JAILNS);
+		return (error);
+	}
+	*childp = child;
+	return (0);
+}
+
+int
+jailns_destroy(struct jail_ns *parent, const char *name, size_t namelen,
+    struct jail_ns *expected, struct jail_ns **childp)
+{
+	struct jail_ns *child;
+	int error;
+
+	jailns_lock_exclusive();
+	child = NULL;
+	if (parent->dead) {
+		error = ENOENT;
+	} else if ((child = jailns_child_find(parent, name, namelen)) == NULL ||
+	    (expected != NULL && child != expected)) {
+		error = ENOENT;
+	} else if (!RB_EMPTY(&child->children)) {
+		error = EBUSY;
+	} else {
+		RB_REMOVE(jailns_children, &parent->children, child);
+		child->dead = 1;
+		++parent->dirgen;
+		error = 0;
+	}
+	jailns_unlock();
+
+	if (error == 0)
+		*childp = child;
+	return (error);
 }
 
 int

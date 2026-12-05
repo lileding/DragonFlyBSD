@@ -48,6 +48,16 @@ bool		jailns_is_root(const struct jail_ns *);
 
 /* Caller holds the hierarchy lock; results are valid until released. */
 const char	*jailns_name(const struct jail_ns *);
+uint64_t	jailns_dirgen(const struct jail_ns *);
+struct jail_ns	*jailns_child_find(struct jail_ns *, const char *, size_t);
+struct jail_ns	*jailns_child_first(struct jail_ns *);
+struct jail_ns	*jailns_child_next(struct jail_ns *, struct jail_ns *);
+
+/* Tree operations; take the hierarchy lock themselves. */
+int		jailns_create(struct jail_ns *, const char *, size_t,
+		    uid_t, gid_t, mode_t, struct jail_ns **);
+int		jailns_destroy(struct jail_ns *, const char *, size_t,
+		    struct jail_ns *, struct jail_ns **);
 
 
 /*
