@@ -826,3 +826,68 @@ jailns_events_populated(const struct jail_ns *ns)
 	return (populated);
 }
 
+static void
+filt_jailns_detach(struct knote *kn)
+{
+	struct jail_ns *ns = (struct jail_ns *)kn->kn_hook;
+
+	knote_remove(&ns->events.ki_note, kn);
+	jailns_drop(ns);
+}
+
+static int
+filt_jailns_vnode(struct knote *kn, long hint)
+{
+	if (kn->kn_sfflags & hint)
+		kn->kn_fflags |= hint;
+	return (kn->kn_fflags != 0);
+}
+
+static int
+filt_jailns_except(struct knote *kn, long hint)
+{
+	if (hint != 0)
+		kn->kn_fflags |= NOTE_OOB;
+	return (kn->kn_fflags != 0);
+}
+
+static int
+filt_jailns_ready(struct knote *kn, long hint)
+{
+	(void)kn;
+	(void)hint;
+	return (1);
+}
+
+static struct filterops jailns_vnode_filtops =
+	{ FILTEROP_ISFD | FILTEROP_MPSAFE,
+	  NULL, filt_jailns_detach, filt_jailns_vnode };
+static struct filterops jailns_except_filtops =
+	{ FILTEROP_ISFD | FILTEROP_MPSAFE,
+	  NULL, filt_jailns_detach, filt_jailns_except };
+static struct filterops jailns_ready_filtops =
+	{ FILTEROP_ISFD | FILTEROP_MPSAFE,
+	  NULL, filt_jailns_detach, filt_jailns_ready };
+
+int
+jailns_events_kqfilter(struct jail_ns *ns, struct knote *kn)
+{
+	switch (kn->kn_filter) {
+	case EVFILT_VNODE:
+		kn->kn_fop = &jailns_vnode_filtops;
+		break;
+	case EVFILT_EXCEPT:
+		kn->kn_fop = &jailns_except_filtops;
+		break;
+	case EVFILT_READ:
+	case EVFILT_WRITE:
+		kn->kn_fop = &jailns_ready_filtops;
+		break;
+	default:
+		return (EOPNOTSUPP);
+	}
+	jailns_hold(ns);
+	kn->kn_hook = (caddr_t)ns;
+	knote_insert(&ns->events.ki_note, kn);
+	return (0);
+}

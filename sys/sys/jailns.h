@@ -15,6 +15,7 @@
 #include <sys/types.h>
 
 struct jail_ns;
+struct knote;
 struct proc;
 struct ucred;
 struct vnode;
@@ -100,6 +101,7 @@ int		jailns_kill(struct jail_ns *);
  * reach every view and opener.
  */
 bool		jailns_events_populated(const struct jail_ns *);
+int		jailns_events_kqfilter(struct jail_ns *, struct knote *);
 
 /* Transfers process pid (0: caller_pid/caller_forkid) into the target ns. */
 int		jailns_proc_migrate(struct jail_ns *, pid_t, struct ucred *,
