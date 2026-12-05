@@ -63,6 +63,10 @@ int	jailfs_entry_readdir(struct jailfs_entry *, struct uio *, int *);
 int	jailfs_entry_mkdir(struct jailfs_entry *, const char *, size_t,
 	    struct vnode *, mode_t, struct ucred *, struct vnode **);
 int	jailfs_entry_rmdir(struct jailfs_entry *, struct nchandle *);
+int	jailfs_entry_create(struct jailfs_entry *, const char *, size_t,
+	    struct ucred *, struct vnode **);
+int	jailfs_entry_remove(struct jailfs_entry *, struct nchandle *,
+	    struct ucred *);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 void	jailfs_vnode_finalize(struct vnode *);
 

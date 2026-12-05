@@ -604,3 +604,60 @@ jailfs_entry_rmdir(struct jailfs_entry *dir, struct nchandle *nch)
 	jailns_drop(child);
 	return (0);
 }
+
+int
+jailfs_entry_create(struct jailfs_entry *dir, const char *name, size_t namelen,
+    struct ucred *cred, struct vnode **vpp)
+{
+	struct jail_ns *ns = dir->ns;
+	int index, error;
+	bool exists;
+
+	index = jailfs_ctrl_find(name, namelen);
+	if (index < 0)
+		return (EOPNOTSUPP);
+	jailns_lock_shared();
+	if (jailns_is_dead(ns)) {
+		jailns_unlock();
+		return (ENOENT);
+	}
+	if (jailns_child_find(ns, name, namelen) != NULL) {
+		jailns_unlock();
+		return (EISDIR);
+	}
+	exists = jailfs_ctrl_present((u_int)index, ns);
+	jailns_unlock();
+	if (!exists) {
+		error = jailfs_ctrl_create((u_int)index, ns, cred);
+		if (error != 0)
+			return (error);
+		jailfs_views_names_appeared();
+	}
+	return (jailfs_vnode_get(dir->mount, ns, JAILFS_CTRL_SLOT(index), vpp));
+}
+
+int
+jailfs_entry_remove(struct jailfs_entry *dir, struct nchandle *nch,
+    struct ucred *cred)
+{
+	struct jail_ns *ns = dir->ns;
+	const char *name = nch->ncp->nc_name;
+	size_t namelen = nch->ncp->nc_nlen;
+	int index, error;
+
+	index = jailfs_ctrl_find(name, namelen);
+	if (index < 0) {
+		jailns_lock_shared();
+		error = jailns_child_find(ns, name, namelen) != NULL ?
+		    EISDIR : ENOENT;
+		jailns_unlock();
+		return (error);
+	}
+	error = jailfs_ctrl_remove((u_int)index, ns, cred);
+	if (error != 0)
+		return (error);
+	cache_unlink(nch);
+	jailfs_views_invalidate(ns, (int)JAILFS_CTRL_SLOT(index), dir->mount,
+	    0);
+	return (0);
+}
