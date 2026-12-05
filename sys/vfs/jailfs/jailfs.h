@@ -18,15 +18,34 @@ struct jailfs_mount_info {
 };
 
 #ifdef _KERNEL
+
 #include <sys/malloc.h>
+#include <sys/spinlock.h>
+#include <sys/tree.h>
+
+struct jail_ns;
 struct mount;
 struct vnode;
 struct vop_ops;
+struct jailfs_entry;
+
+RB_HEAD(jailfs_entry_tree, jailfs_entry);
+
 struct jailfs_mount {
-	struct mount	*mount;
-	struct vnode	*root_vnode;
+	struct mount			*mount;
+	struct jail_ns			*view_root;
+	struct vnode			*root_vnode;
+	struct spinlock			entry_spin;
+	struct jailfs_entry_tree	entries;
 };
+
 MALLOC_DECLARE(M_JAILFS);
+
 extern struct vop_ops jailfs_vnode_vops;
+
+int	jailfs_view_attach(struct jailfs_mount *);
+void	jailfs_view_detach(struct jailfs_mount *);
+void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
+
 #endif /* _KERNEL */
 #endif /* _VFS_JAILFS_JAILFS_H_ */
