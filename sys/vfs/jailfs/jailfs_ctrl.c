@@ -32,6 +32,8 @@ struct jailfs_ctrl_desc {
 };
 
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
+static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
+	struct ucred *, pid_t, uint64_t);
 
 static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 	{
@@ -40,6 +42,7 @@ static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 		.store_limit = 128,
 		.nonroot = false,
 		.load = jailfs_load_pids,
+		.store = jailfs_store_pids,
 	},
 };
 
@@ -150,6 +153,41 @@ jailfs_ctrl_store(u_int index, struct jail_ns *ns, const char *buffer,
 	    desc->store(ns, buffer, length, cred, caller_pid, caller_forkid));
 }
 
+static bool
+jailfs_is_space(char c)
+{
+	return (c == ' ' || c == '\t' || c == '\n' || c == '\r');
+}
+
+static int
+jailfs_parse_uint(const char *buffer, size_t length, uint64_t limit,
+    uint64_t *valuep)
+{
+	uint64_t value = 0;
+	size_t pos = 0;
+	bool digits = false;
+
+	while (pos < length && jailfs_is_space(buffer[pos]))
+		++pos;
+	while (pos < length && buffer[pos] >= '0' && buffer[pos] <= '9') {
+		u_int digit = (u_int)(buffer[pos] - '0');
+
+		if (value > (limit - digit) / 10)
+			return (ERANGE);
+		value = value * 10 + digit;
+		digits = true;
+		++pos;
+	}
+	if (!digits)
+		return (EINVAL);
+	while (pos < length && jailfs_is_space(buffer[pos]))
+		++pos;
+	if (pos != length)
+		return (EINVAL);
+	*valuep = value;
+	return (0);
+}
+
 static int
 jailfs_load_pids(struct jail_ns *ns, struct sbuf *sb)
 {
@@ -161,4 +199,18 @@ jailfs_load_pids(struct jail_ns *ns, struct sbuf *sb)
 		sbuf_printf(sb, "%d\n", (int)pids[index]);
 	jailns_procs_free(pids);
 	return (0);
+}
+
+static int
+jailfs_store_pids(struct jail_ns *ns, const char *buffer, size_t length,
+    struct ucred *cred, pid_t caller_pid, uint64_t caller_forkid)
+{
+	uint64_t value;
+	int error;
+
+	error = jailfs_parse_uint(buffer, length, (uint64_t)PID_MAX, &value);
+	if (error != 0)
+		return (EINVAL);
+	return (jailns_proc_migrate(ns, (pid_t)value, cred, caller_pid,
+	    caller_forkid));
 }
