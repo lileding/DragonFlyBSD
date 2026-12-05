@@ -27,6 +27,7 @@ struct jail_ns;
 struct jailns_attr;
 struct mount;
 struct nchandle;
+struct uio;
 struct vnode;
 struct vop_ops;
 struct jailfs_entry;
@@ -52,6 +53,7 @@ int	jailfs_entry_getattr(struct jailfs_entry *, struct jailns_attr *);
 bool	jailfs_entry_is_dead(const struct jailfs_entry *);
 int	jailfs_entry_resolve(struct jailfs_entry *, struct nchandle *);
 int	jailfs_entry_lookup_parent(struct jailfs_entry *, struct vnode **);
+int	jailfs_entry_readdir(struct jailfs_entry *, struct uio *, int *);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 
 #endif /* _KERNEL */

@@ -47,6 +47,23 @@ jailfs_vop_getattr(struct vop_getattr_args *ap)
 }
 
 static int
+jailfs_vop_readdir(struct vop_readdir_args *ap)
+{
+	int eof, error;
+
+	if (ap->a_vp->v_type != VDIR)
+		return (ENOTDIR);
+	if (ap->a_ncookies != NULL) {
+		*ap->a_ncookies = 0;
+		*ap->a_cookies = NULL;
+	}
+	error = jailfs_entry_readdir(ap->a_vp->v_data, ap->a_uio, &eof);
+	if (ap->a_eofflag != NULL)
+		*ap->a_eofflag = eof;
+	return (error);
+}
+
+static int
 jailfs_vop_nresolve(struct vop_nresolve_args *ap)
 {
 	return (jailfs_entry_resolve(ap->a_dvp->v_data, ap->a_nch));
@@ -90,5 +107,6 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_nresolve =		jailfs_vop_nresolve,
 	.vop_open =		vop_stdopen,
 	.vop_pathconf =		vop_stdpathconf,
+	.vop_readdir =		jailfs_vop_readdir,
 	.vop_reclaim =		jailfs_vop_reclaim,
 };

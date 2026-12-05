@@ -6,12 +6,14 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/jailns.h>
+#include <sys/dirent.h>
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
 #include <sys/spinlock2.h>
 #include <sys/tree.h>
+#include <sys/uio.h>
 #include <sys/vnode.h>
 
 
@@ -19,6 +21,8 @@
 
 #define JAILFS_ROOT_INODE	2
 #define JAILFS_SLOT_DIR		0
+#define JAILFS_ENTRY_CHILDREN	2
+#define JAILFS_READDIR_BATCH	16
 
 struct jailfs_entry {
 	RB_ENTRY(jailfs_entry)	 entry;
@@ -27,6 +31,14 @@ struct jailfs_entry {
 	uint64_t		 ns_id;
 	u_int			 slot;		/* 0: dir */
 	struct vnode		*vnode;		/* entry_spin */
+};
+
+struct jailfs_dirent {
+	ino_t			 inode;
+	uint8_t			 type;
+	uint8_t			 namelen;
+	off_t			 next_offset;
+	char			 name[NAME_MAX + 1];
 };
 
 static int
@@ -271,5 +283,90 @@ jailfs_entry_lookup_parent(struct jailfs_entry *entry, struct vnode **vpp)
 		return (ENOENT);
 	error = jailfs_vnode_get(entry->mount, parent, JAILFS_SLOT_DIR, vpp);
 	jailns_drop(parent);
+	return (error);
+}
+
+int
+jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
+{
+	struct jail_ns *ns = entry->ns, *child;
+	struct jailfs_dirent *batch;
+	const char *name;
+	ino_t inode;
+	off_t offset, rank;
+	u_int count, i;
+	bool hit_eof;
+	int error;
+
+	*eofp = 0;
+	offset = uio->uio_offset;
+	if (offset < 0)
+		return (EINVAL);
+	batch = kmalloc(sizeof(*batch) * JAILFS_READDIR_BATCH, M_JAILFS,
+	    M_WAITOK);
+	error = 0;
+	hit_eof = false;
+	while (error == 0 && !hit_eof) {
+		count = 0;
+		child = NULL;
+		jailns_lock_shared();
+		if (jailns_is_dead(ns)) {
+			error = ENOENT;
+		} else {
+			while (count < JAILFS_READDIR_BATCH) {
+				if (offset == 0) {
+					inode = jailfs_inode(ns, JAILFS_SLOT_DIR);
+					name = ".";
+				} else if (offset == 1) {
+					inode = jailfs_inode(
+					    ns == entry->mount->view_root ?
+					    ns : jailns_parent(ns),
+					    JAILFS_SLOT_DIR);
+					name = "..";
+				} else {
+					if (child == NULL) {
+						child = jailns_child_first(ns);
+						for (rank = offset - JAILFS_ENTRY_CHILDREN;
+						    child != NULL && rank > 0; --rank)
+							child = jailns_child_next(ns, child);
+					} else {
+						child = jailns_child_next(ns, child);
+					}
+					if (child == NULL) {
+						hit_eof = true;
+						break;
+					}
+					inode = jailfs_inode(child, JAILFS_SLOT_DIR);
+					name = jailns_name(child);
+				}
+				++offset;
+				batch[count].inode = inode;
+				batch[count].type = DT_DIR;
+				batch[count].namelen = (uint8_t)strlen(name);
+				batch[count].next_offset = offset;
+				bcopy(name, batch[count].name,
+				    batch[count].namelen + 1);
+				++count;
+			}
+		}
+		jailns_unlock();
+		if (error != 0)
+			break;
+		for (i = 0; i < count; ++i) {
+			if (vop_write_dirent(&error, uio, batch[i].inode,
+			    batch[i].type, batch[i].namelen, batch[i].name)) {
+				hit_eof = false;
+				break;
+			}
+			uio->uio_offset = batch[i].next_offset;
+		}
+		if (i < count)
+			break;
+		if (hit_eof) {
+			uio->uio_offset = offset;
+			*eofp = 1;
+		}
+	}
+	kfree(batch, M_JAILFS);
 	return (error);
 }
