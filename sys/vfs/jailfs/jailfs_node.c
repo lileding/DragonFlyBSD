@@ -8,6 +8,7 @@
 #include <sys/jailns.h>
 #include <sys/dirent.h>
 #include <sys/kernel.h>
+#include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
@@ -16,11 +17,14 @@
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
+#include <machine/atomic.h>
+
 
 #include "jailfs.h"
 
 #define JAILFS_ROOT_INODE	2
 #define JAILFS_SLOT_DIR		0
+#define JAILFS_SLOT_ALL		(-1)
 #define JAILFS_ENTRY_CHILDREN	2
 #define JAILFS_READDIR_BATCH	16
 
@@ -33,6 +37,12 @@ struct jailfs_entry {
 	struct vnode		*vnode;		/* entry_spin */
 };
 
+struct jailfs_held {
+	struct vnode		*vnode;
+	struct jailfs_mount	*mount;
+	bool			 dir;
+};
+
 struct jailfs_dirent {
 	ino_t			 inode;
 	uint8_t			 type;
@@ -40,6 +50,11 @@ struct jailfs_dirent {
 	off_t			 next_offset;
 	char			 name[NAME_MAX + 1];
 };
+
+static struct lock jailfs_mounts_lock =
+    LOCK_INITIALIZER("jailfsmnt", 0, 0);
+static LIST_HEAD(, jailfs_mount) jailfs_mounts =
+    LIST_HEAD_INITIALIZER(jailfs_mounts);
 
 static int
 jailfs_entry_compare(struct jailfs_entry *left, struct jailfs_entry *right)
@@ -54,6 +69,12 @@ RB_PROTOTYPE_STATIC(jailfs_entry_tree, jailfs_entry, entry,
     jailfs_entry_compare);
 RB_GENERATE_STATIC(jailfs_entry_tree, jailfs_entry, entry,
     jailfs_entry_compare);
+
+void
+jailfs_vnode_finalize(struct vnode *vp)
+{
+	atomic_set_int(&vp->v_refcnt, VREF_FINALIZE);
+}
 
 static struct jailfs_entry *
 jailfs_entry_find_locked(struct jailfs_mount *kmp, uint64_t ns_id, u_int slot)
@@ -166,15 +187,85 @@ jailfs_view_attach(struct jailfs_mount *kmp)
 	}
 	vsetflags(vp, VROOT);
 	kmp->root_vnode = vp;
+	lockmgr(&jailfs_mounts_lock, LK_EXCLUSIVE);
+	LIST_INSERT_HEAD(&jailfs_mounts, kmp, entry);
+	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
 	return (0);
 }
 
 void
 jailfs_view_detach(struct jailfs_mount *kmp)
 {
+	lockmgr(&jailfs_mounts_lock, LK_EXCLUSIVE);
+	LIST_REMOVE(kmp, entry);
+	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
 	KKASSERT(RB_EMPTY(&kmp->entries));
 	kmp->root_vnode = NULL;
 	spin_uninit(&kmp->entry_spin);
+}
+
+static void
+jailfs_views_names_appeared(void)
+{
+	struct jailfs_mount *kmp;
+
+	lockmgr(&jailfs_mounts_lock, LK_SHARED);
+	LIST_FOREACH(kmp, &jailfs_mounts, entry)
+		atomic_add_int(&kmp->mount->mnt_namecache_gen, 1);
+	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
+}
+
+static struct jailfs_held *
+jailfs_views_collect_vnodes(struct jail_ns *ns, int slot_filter, u_int *countp)
+{
+	struct jailfs_mount *kmp;
+	struct jailfs_entry *entry;
+	struct jailfs_held *held;
+	uint64_t ns_id = jailns_id(ns);
+	u_int nmounts = 0, count = 0;
+
+	(void)slot_filter;
+	lockmgr(&jailfs_mounts_lock, LK_SHARED);
+	LIST_FOREACH(kmp, &jailfs_mounts, entry)
+		++nmounts;
+	held = kmalloc(sizeof(*held) * (nmounts + 1), M_JAILFS, M_WAITOK);
+	LIST_FOREACH(kmp, &jailfs_mounts, entry) {
+		spin_lock(&kmp->entry_spin);
+		entry = jailfs_entry_find_locked(kmp, ns_id, JAILFS_SLOT_DIR);
+		if (entry != NULL) {
+			vhold(entry->vnode);
+			held[count].vnode = entry->vnode;
+			held[count].mount = kmp;
+			held[count].dir = true;
+			++count;
+		}
+		spin_unlock(&kmp->entry_spin);
+	}
+	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
+	*countp = count;
+	return (held);
+}
+
+static void
+jailfs_views_invalidate(struct jail_ns *ns, int slot_filter,
+    struct jailfs_mount *origin, int cinv_flags)
+{
+	struct jailfs_held *held;
+	struct vnode *vp;
+	u_int count, i;
+
+	held = jailfs_views_collect_vnodes(ns, slot_filter, &count);
+	for (i = 0; i < count; ++i) {
+		vp = held[i].vnode;
+		if (held[i].mount != origin &&
+		    (slot_filter != JAILFS_SLOT_ALL || held[i].dir))
+			cache_inval_vp(vp, cinv_flags);
+		jailfs_vnode_finalize(vp);
+		if (VREFCNT(vp) <= 0 && vget(vp, LK_SHARED) == 0)
+			vput(vp);
+		vdrop(vp);
+	}
+	kfree(held, M_JAILFS);
 }
 
 ino_t
@@ -369,4 +460,58 @@ jailfs_entry_readdir(struct jailfs_entry *entry, struct uio *uio, int *eofp)
 	}
 	kfree(batch, M_JAILFS);
 	return (error);
+}
+
+int
+jailfs_entry_mkdir(struct jailfs_entry *dir, const char *name, size_t namelen,
+    struct vnode *dvp, mode_t mode, struct ucred *cred, struct vnode **vpp)
+{
+	struct jailns_attr pattr;
+	struct jail_ns *child, *removed;
+	uid_t uid;
+	int error;
+
+	jailns_getattr(dir->ns, JAILNS_ATTR_DIR, &pattr);
+	uid = vop_helper_create_uid(dvp->v_mount, pattr.mode, pattr.uid,
+	    cred, &mode);
+	error = jailns_create(dir->ns, name, namelen, uid, pattr.gid, mode,
+	    &child);
+	if (error != 0)
+		return (error);
+	jailfs_views_names_appeared();
+	error = jailfs_vnode_get(dir->mount, child, JAILFS_SLOT_DIR, vpp);
+	if (error != 0 &&
+	    jailns_destroy(dir->ns, name, namelen, child, &removed) == 0) {
+		jailfs_views_invalidate(removed, JAILFS_SLOT_ALL, NULL,
+		    CINV_DESTROY);
+		jailns_drop(removed);
+	}
+	jailns_drop(child);
+	return (error);
+}
+
+int
+jailfs_entry_rmdir(struct jailfs_entry *dir, struct nchandle *nch)
+{
+	struct jailfs_entry *child_entry;
+	struct jail_ns *expected, *child;
+	struct vnode *cvp;
+	const char *name = nch->ncp->nc_name;
+	size_t namelen = nch->ncp->nc_nlen;
+	int error;
+
+	expected = NULL;
+	cvp = nch->ncp->nc_vp;
+	if (cvp != NULL && cvp->v_type == VDIR && cvp->v_data != NULL) {
+		child_entry = (struct jailfs_entry *)cvp->v_data;
+		expected = child_entry->ns;
+	}
+	error = jailns_destroy(dir->ns, name, namelen, expected, &child);
+	if (error != 0)
+		return (error);
+	cache_unlink(nch);
+	jailfs_views_invalidate(child, JAILFS_SLOT_ALL, dir->mount,
+	    CINV_DESTROY);
+	jailns_drop(child);
+	return (0);
 }

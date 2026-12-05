@@ -70,6 +70,36 @@ jailfs_vop_nresolve(struct vop_nresolve_args *ap)
 }
 
 static int
+jailfs_vop_nmkdir(struct vop_nmkdir_args *ap)
+{
+	struct nchandle *nch = ap->a_nch;
+	struct vnode *vp;
+	int error;
+
+	if (ap->a_vap->va_type != VDIR)
+		return (EINVAL);
+	error = jailfs_entry_mkdir(ap->a_dvp->v_data, nch->ncp->nc_name,
+	    nch->ncp->nc_nlen, ap->a_dvp, ap->a_vap->va_mode, ap->a_cred, &vp);
+	if (error != 0)
+		return (error);
+	error = vn_lock(vp, LK_EXCLUSIVE | LK_RETRY);
+	if (error != 0) {
+		vrele(vp);
+		return (error);
+	}
+	cache_setunresolved(nch);
+	cache_setvp(nch, vp);
+	*ap->a_vpp = vp;
+	return (0);
+}
+
+static int
+jailfs_vop_nrmdir(struct vop_nrmdir_args *ap)
+{
+	return (jailfs_entry_rmdir(ap->a_dvp->v_data, ap->a_nch));
+}
+
+static int
 jailfs_vop_nlookupdotdot(struct vop_nlookupdotdot_args *ap)
 {
 	return (jailfs_entry_lookup_parent(ap->a_dvp->v_data, ap->a_vpp));
@@ -103,8 +133,15 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_close =		vop_stdclose,
 	.vop_getattr =		jailfs_vop_getattr,
 	.vop_inactive =		jailfs_vop_inactive,
+	.vop_nlink =		(void *)vop_eopnotsupp,
 	.vop_nlookupdotdot =	jailfs_vop_nlookupdotdot,
+	.vop_nmkdir =		jailfs_vop_nmkdir,
+	.vop_nmknod =		(void *)vop_eopnotsupp,
+	.vop_nrename =		(void *)vop_eopnotsupp,
 	.vop_nresolve =		jailfs_vop_nresolve,
+	.vop_nrmdir =		jailfs_vop_nrmdir,
+	.vop_nsymlink =		(void *)vop_eopnotsupp,
+	.vop_nwhiteout =	(void *)vop_eopnotsupp,
 	.vop_open =		vop_stdopen,
 	.vop_pathconf =		vop_stdpathconf,
 	.vop_readdir =		jailfs_vop_readdir,
