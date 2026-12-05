@@ -1373,6 +1373,7 @@ kern/kern_exec.c	standard
 kern/kern_exit.c	standard
 kern/kern_fork.c	standard
 kern/kern_jail.c	standard
+kern/kern_jailns.c	standard
 kern/kern_kinfo.c	standard
 kern/kern_kthread.c	standard
 kern/kern_ktr.c		optional ktr
