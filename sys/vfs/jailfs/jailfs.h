@@ -26,6 +26,7 @@ struct jailfs_mount_info {
 struct jail_ns;
 struct jailns_attr;
 struct mount;
+struct nchandle;
 struct vnode;
 struct vop_ops;
 struct jailfs_entry;
@@ -49,6 +50,8 @@ void	jailfs_view_detach(struct jailfs_mount *);
 ino_t	jailfs_entry_inode(const struct jailfs_entry *);
 int	jailfs_entry_getattr(struct jailfs_entry *, struct jailns_attr *);
 bool	jailfs_entry_is_dead(const struct jailfs_entry *);
+int	jailfs_entry_resolve(struct jailfs_entry *, struct nchandle *);
+int	jailfs_entry_lookup_parent(struct jailfs_entry *, struct vnode **);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 
 #endif /* _KERNEL */

@@ -7,6 +7,7 @@
 #include <sys/systm.h>
 #include <sys/jailns.h>
 #include <sys/mount.h>
+#include <sys/namecache.h>
 #include <sys/vnode.h>
 
 #include "jailfs.h"
@@ -46,6 +47,18 @@ jailfs_vop_getattr(struct vop_getattr_args *ap)
 }
 
 static int
+jailfs_vop_nresolve(struct vop_nresolve_args *ap)
+{
+	return (jailfs_entry_resolve(ap->a_dvp->v_data, ap->a_nch));
+}
+
+static int
+jailfs_vop_nlookupdotdot(struct vop_nlookupdotdot_args *ap)
+{
+	return (jailfs_entry_lookup_parent(ap->a_dvp->v_data, ap->a_vpp));
+}
+
+static int
 jailfs_vop_inactive(struct vop_inactive_args *ap)
 {
 	struct vnode *vp = ap->a_vp;
@@ -73,6 +86,8 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_close =		vop_stdclose,
 	.vop_getattr =		jailfs_vop_getattr,
 	.vop_inactive =		jailfs_vop_inactive,
+	.vop_nlookupdotdot =	jailfs_vop_nlookupdotdot,
+	.vop_nresolve =		jailfs_vop_nresolve,
 	.vop_open =		vop_stdopen,
 	.vop_pathconf =		vop_stdpathconf,
 	.vop_reclaim =		jailfs_vop_reclaim,

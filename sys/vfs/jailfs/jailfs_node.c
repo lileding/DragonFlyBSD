@@ -9,6 +9,7 @@
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
+#include <sys/namecache.h>
 #include <sys/spinlock2.h>
 #include <sys/tree.h>
 #include <sys/vnode.h>
@@ -194,4 +195,81 @@ jailfs_entry_reclaim(struct jailfs_entry *entry, struct vnode *vp)
 	spin_unlock(&kmp->entry_spin);
 	kfree(entry, M_JAILFS);
 	jailns_drop(ns);
+}
+
+int
+jailfs_entry_resolve(struct jailfs_entry *dir, struct nchandle *nch)
+{
+	struct jail_ns *ns = dir->ns;
+	struct jail_ns *child;
+	struct vnode *vp;
+	const char *name = nch->ncp->nc_name;
+	size_t namelen = nch->ncp->nc_nlen;
+	uint64_t gen;
+	int error;
+	bool valid;
+
+	for (;;) {
+		jailns_lock_shared();
+		if (jailns_is_dead(ns)) {
+			cache_setvp(nch, NULL);
+			jailns_unlock();
+			return (ENOENT);
+		}
+		gen = jailns_dirgen(ns);
+		child = jailns_child_find(ns, name, namelen);
+		if (child == NULL) {
+			cache_setvp(nch, NULL);
+			jailns_unlock();
+			return (ENOENT);
+		}
+		jailns_hold(child);
+		jailns_unlock();
+
+		error = jailfs_vnode_get(dir->mount, child, JAILFS_SLOT_DIR, &vp);
+		if (error == ENOENT) {
+			jailns_drop(child);
+			continue;
+		}
+		if (error != 0) {
+			jailns_drop(child);
+			return (error);
+		}
+
+		jailns_lock_shared();
+		valid = !jailns_is_dead(ns) && !jailns_is_dead(child) &&
+		    (jailns_dirgen(ns) == gen ||
+		    jailns_child_find(ns, name, namelen) == child);
+		if (valid)
+			cache_setvp(nch, vp);
+		jailns_unlock();
+
+		vrele(vp);
+		jailns_drop(child);
+		if (valid)
+			return (0);
+	}
+}
+
+int
+jailfs_entry_lookup_parent(struct jailfs_entry *entry, struct vnode **vpp)
+{
+	struct jail_ns *parent;
+	int error;
+
+	if (entry->ns == entry->mount->view_root)
+		return (EOPNOTSUPP);
+	jailns_lock_shared();
+	if (jailns_is_dead(entry->ns)) {
+		parent = NULL;
+	} else {
+		parent = jailns_parent(entry->ns);
+		jailns_hold(parent);
+	}
+	jailns_unlock();
+	if (parent == NULL)
+		return (ENOENT);
+	error = jailfs_vnode_get(entry->mount, parent, JAILFS_SLOT_DIR, vpp);
+	jailns_drop(parent);
+	return (error);
 }
