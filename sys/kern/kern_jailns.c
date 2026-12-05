@@ -9,9 +9,11 @@
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
+#include <sys/mount.h>
 #include <sys/refcount.h>
 #include <sys/stat.h>
 #include <sys/tree.h>
+#include <sys/vnode.h>
 
 static MALLOC_DEFINE(M_JAILNS, "jailns", "Jail management namespaces");
 
@@ -325,4 +327,35 @@ jailns_getattr(struct jail_ns *ns, u_int slot, struct jailns_attr *attrp)
 	*attrp = ns->attrs[slot];
 	jailns_unlock();
 	return (0);
+}
+
+int
+jailns_setattr(struct jail_ns *ns, u_int slot, struct vnode *vp,
+    uid_t uid, gid_t gid, mode_t mode, struct ucred *cred)
+{
+	struct jailns_attr *attr;
+	struct jailns_attr updated;
+	int error;
+
+	KKASSERT(slot < JAILNS_ATTR_COUNT);
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		jailns_unlock();
+		return (ENOENT);
+	}
+	attr = &ns->attrs[slot];
+	updated = *attr;
+	error = 0;
+	if (uid != (uid_t)VNOVAL || gid != (gid_t)VNOVAL) {
+		error = vop_helper_chown(vp, uid, gid, cred,
+		    &updated.uid, &updated.gid, &updated.mode);
+	}
+	if (error == 0 && mode != (mode_t)VNOVAL) {
+		error = vop_helper_chmod(vp, mode, cred,
+		    updated.uid, updated.gid, &updated.mode);
+	}
+	if (error == 0)
+		*attr = updated;
+	jailns_unlock();
+	return (error);
 }

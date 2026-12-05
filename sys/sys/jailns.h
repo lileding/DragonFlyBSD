@@ -15,6 +15,8 @@
 #include <sys/types.h>
 
 struct jail_ns;
+struct ucred;
+struct vnode;
 
 /* Attribute slots stored per namespace (shared across all mount views). */
 #define JAILNS_ATTR_DIR		0
@@ -69,5 +71,7 @@ void		jailns_unpin(struct jail_ns *);
  * share the same delegated permissions.
  */
 int		jailns_getattr(struct jail_ns *, u_int, struct jailns_attr *);
+int		jailns_setattr(struct jail_ns *, u_int, struct vnode *,
+		    uid_t, gid_t, mode_t, struct ucred *);
 
 #endif /* _SYS_JAILNS_H_ */
