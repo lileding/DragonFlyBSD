@@ -280,6 +280,14 @@ jailfs_entry_getattr(struct jailfs_entry *entry, struct jailns_attr *attrp)
 	return (jailns_getattr(entry->ns, JAILNS_ATTR_DIR, attrp));
 }
 
+int
+jailfs_entry_setattr(struct jailfs_entry *entry, struct vnode *vp, uid_t uid,
+    gid_t gid, mode_t mode, struct ucred *cred)
+{
+	return (jailns_setattr(entry->ns, JAILNS_ATTR_DIR, vp, uid, gid,
+	    mode, cred));
+}
+
 bool
 jailfs_entry_is_dead(const struct jailfs_entry *entry)
 {

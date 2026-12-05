@@ -69,7 +69,7 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 	kmp->view_root = view_root;
 
 	mp->mnt_flag |= MNT_LOCAL;
-	mp->mnt_kern_flag |= MNTK_NOSTKMNT | MNTK_ALL_MPSAFE;
+	mp->mnt_kern_flag |= MNTK_NOSTKMNT | MNTK_NOWXOK | MNTK_ALL_MPSAFE;
 	mp->mnt_data = (qaddr_t)kmp;
 	vfs_getnewfsid(mp);
 

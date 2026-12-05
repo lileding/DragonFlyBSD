@@ -47,6 +47,28 @@ jailfs_vop_getattr(struct vop_getattr_args *ap)
 }
 
 static int
+jailfs_vop_setattr(struct vop_setattr_args *ap)
+{
+	struct vnode *vp = ap->a_vp;
+	struct vattr *vap = ap->a_vap;
+	int error;
+
+	if (vap->va_flags != VNOVAL)
+		return (EOPNOTSUPP);
+	if (vap->va_uid != (uid_t)VNOVAL ||
+	    vap->va_gid != (gid_t)VNOVAL ||
+	    vap->va_mode != (mode_t)VNOVAL) {
+		error = jailfs_entry_setattr(vp->v_data, vp, vap->va_uid,
+		    vap->va_gid, vap->va_mode, ap->a_cred);
+		if (error != 0)
+			return (error);
+	}
+	if (vap->va_size != (u_quad_t)VNOVAL)
+		return (vp->v_type == VDIR ? EISDIR : EINVAL);
+	return (0);
+}
+
+static int
 jailfs_vop_readdir(struct vop_readdir_args *ap)
 {
 	int eof, error;
@@ -146,4 +168,5 @@ struct vop_ops jailfs_vnode_vops = {
 	.vop_pathconf =		vop_stdpathconf,
 	.vop_readdir =		jailfs_vop_readdir,
 	.vop_reclaim =		jailfs_vop_reclaim,
+	.vop_setattr =		jailfs_vop_setattr,
 };

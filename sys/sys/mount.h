@@ -347,6 +347,7 @@ struct mount {
  */
 #define MNTK_UNMOUNTF	0x00000001	/* forced unmount in progress */
 #define MNTK_NOMMAP	0x00000800	/* mmap of regular files unsupported */
+#define MNTK_NOWXOK	0x00001000	/* do not cache NCF_WXOK/NCF_NOTX */
 #define MNTK_QUICKHALT	0x00008000	/* quick unmount on halt */
 #define MNTK_MPSAFE	0x00010000	/* call vops without mnt_token lock */
 #define MNTK_RD_MPSAFE	0x00020000	/* vop_read is MPSAFE */

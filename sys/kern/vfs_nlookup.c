@@ -1729,12 +1729,15 @@ again:
 		 * capabilities.
 		 */
 		cflags = 0;
-		if (lva.va_type == VDIR &&
-		    (lva.va_mode & S_WXOK_MASK) == S_WXOK_MASK) {
-			cflags |= NCF_WXOK;
+		if (vp->v_mount == NULL ||
+		    (vp->v_mount->mnt_kern_flag & MNTK_NOWXOK) == 0) {
+			if (lva.va_type == VDIR &&
+			    (lva.va_mode & S_WXOK_MASK) == S_WXOK_MASK) {
+				cflags |= NCF_WXOK;
+			}
+			if ((lva.va_mode & S_XOK_MASK) == 0)
+				cflags |= NCF_NOTX;
 		}
-		if ((lva.va_mode & S_XOK_MASK) == 0)
-			cflags |= NCF_NOTX;
 
 		/*
 		 * Track swapcache management flags in the namecache.

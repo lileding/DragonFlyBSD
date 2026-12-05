@@ -53,6 +53,8 @@ int	jailfs_view_attach(struct jailfs_mount *);
 void	jailfs_view_detach(struct jailfs_mount *);
 ino_t	jailfs_entry_inode(const struct jailfs_entry *);
 int	jailfs_entry_getattr(struct jailfs_entry *, struct jailns_attr *);
+int	jailfs_entry_setattr(struct jailfs_entry *, struct vnode *, uid_t,
+	    gid_t, mode_t, struct ucred *);
 bool	jailfs_entry_is_dead(const struct jailfs_entry *);
 int	jailfs_entry_resolve(struct jailfs_entry *, struct nchandle *);
 int	jailfs_entry_lookup_parent(struct jailfs_entry *, struct vnode **);
