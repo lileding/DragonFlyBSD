@@ -1,0 +1,33 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 5, 2026
+.Dt MOUNT_JAILFS 8
+.Os
+.Sh NAME
+.Nm mount_jailfs
+.Nd mount a jailfs management namespace view
+.Sh SYNOPSIS
+.Nm
+.Op Fl o Ar options
+.Ar source
+.Ar mount_point
+.Sh DESCRIPTION
+The
+.Nm
+utility mounts a view of the kernel's
+.Nm jailfs
+management namespace tree rooted at
+.Ar source
+onto
+.Ar mount_point .
+.Ar source
+must be an absolute path within the kernel namespace tree (for example
+.Pa /
+or
+.Pa /desktop ) .
+The special source name
+.Dq jailfs
+is accepted as an alias for
+.Pa / .
+.Sh SEE ALSO
+.Xr mount 8 ,
+.Xr umount 8

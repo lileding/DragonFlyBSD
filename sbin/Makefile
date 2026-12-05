@@ -55,6 +55,7 @@ SUBDIR=	adjkerntz \
 	mount_hammer \
 	mount_hammer2 \
 	mount_hpfs \
+	mount_jailfs \
 	mount_msdos \
 	mount_nfs \
 	mount_ntfs \
