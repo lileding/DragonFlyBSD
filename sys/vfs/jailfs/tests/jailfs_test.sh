@@ -173,6 +173,38 @@ fi
 expect_eq "listing of removed cwd" "${dead_out}" ""
 expect_absent "${root}/c"
 
+echo "--- 3. multi-view and mount subns"
+expect_error "mount missing subns" "No such file or directory" \
+    mount -t jailfs /nonexistent "${submnt}"
+expect_error "mount relative subns" "must be absolute" \
+    mount -t jailfs a "${submnt}"
+expect_error "mount dotdot subns" "Invalid argument" \
+    mount -t jailfs /a/../a "${submnt}"
+
+mount -t jailfs / "${other}"
+mount -t jailfs /a "${submnt}"
+
+expect_eq "submnt listing" "$(listing "${submnt}")" "b jail.events jail.kill jail.pids"
+expect_absent "${other}/a/c"
+mkdir "${submnt}/c"
+expect_exists "${root}/a/c"
+expect_exists "${other}/a/c"
+expect_eq "submnt dotdot escapes to host" \
+    "$(cd "${submnt}/.." && pwd -P)" "$(dirname "${submnt}")"
+expect_eq "submnt child dotdot" \
+    "$(cd "${submnt}/b/.." && pwd -P)" "${submnt}"
+
+rmdir "${submnt}/c"
+expect_absent "${root}/a/c"
+expect_absent "${other}/a/c"
+rmdir "${root}/a/b"
+expect_absent "${submnt}/b"
+expect_error "rmdir pinned subns mount root" "Device busy" rmdir "${root}/a"
+
+unmount_checked "${submnt}"
+unmount_checked "${other}"
+mkdir "${root}/a/b"
+
 echo "--- 8. unmount"
 unmount_checked "${root}"
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
