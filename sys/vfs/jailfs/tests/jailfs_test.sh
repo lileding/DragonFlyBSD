@@ -328,6 +328,128 @@ wait "${worker}" 2>/dev/null || true
 wait_populated "${root}/a/b" 0
 wait_populated "${root}/a" 0
 
+echo "--- 6. fork inheritance, daemonization, jail.kill, and jail.events"
+mkdir "${root}/svc"
+mkdir "${root}/svc/w"
+mkdir "${root}/d"
+
+sleep 60 &
+sibling=$!
+"${JFTEST}" write "${root}/d/jail.pids" "${sibling}"
+expect_member "${root}/d" "${sibling}"
+
+kq_out=$(mktemp /tmp/jailfs-kq.XXXXXX)
+kq_rdy=$(mktemp /tmp/jailfs-kqr.XXXXXX)
+poll_out=$(mktemp /tmp/jailfs-poll.XXXXXX)
+poll_rdy=$(mktemp /tmp/jailfs-pollr.XXXXXX)
+
+"${JFTEST}" wait kqueue "${root}/svc/jail.events" 5 >"${kq_out}" 2>"${kq_rdy}" &
+kq_pid=$!
+"${JFTEST}" wait poll "${root}/svc/jail.events" 5 >"${poll_out}" 2>"${poll_rdy}" &
+poll_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ]; do
+	if [ -s "${kq_rdy}" ] && [ -s "${poll_rdy}" ]; then
+		break
+	fi
+	sleep 0.05
+	tries=$((tries + 1))
+done
+sleep 0.1
+
+sh -c '
+	echo "$$" > "'"${root}"'/svc/jail.pids"
+	sleep 60 &
+	sh -c '\''
+		echo "$$" > "'"${root}"'/svc/w/jail.pids"
+		sleep 60 &
+		sleep 60 &
+		exit 0
+	'\'' &
+	exit 0
+'
+sleep 0.3
+
+wait "${kq_pid}" || fail "kqueue waiter failed"
+wait "${poll_pid}" || fail "poll waiter failed"
+expect_eq "kqueue populated event" "$(cat "${kq_out}")" "write"
+expect_eq "poll populated event" "$(cat "${poll_out}")" "pri"
+expect_eq "svc populated with daemons" "$(cat "${root}/svc/jail.events")" "populated 1"
+expect_eq "svc/w populated with daemons" "$(cat "${root}/svc/w/jail.events")" "populated 1"
+
+: > "${kq_rdy}"
+: > "${kq_out}"
+"${JFTEST}" wait kqueue "${root}/svc/jail.events" 5 >"${kq_out}" 2>"${kq_rdy}" &
+kq_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && [ ! -s "${kq_rdy}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+
+"${JFTEST}" write "${root}/svc/jail.kill" "1"
+wait "${kq_pid}" || fail "kqueue empty waiter failed"
+expect_eq "kqueue empty event" "$(cat "${kq_out}")" "write"
+wait_populated "${root}/svc" 0
+wait_populated "${root}/svc/w" 0
+
+kill -0 "${sibling}" || fail "sibling was killed"
+kill "${sibling}" 2>/dev/null || true
+wait "${sibling}" 2>/dev/null || true
+wait_populated "${root}/d" 0
+
+sh -c '
+	"'"${JFTEST}"'" write "'"${root}"'/svc/jail.pids" "$$"
+	while :; do
+		sleep 5 &
+		sleep 5 &
+		sleep 0.02
+	done
+' >/dev/null 2>&1 &
+storm_pid=$!
+sleep 0.2
+"${JFTEST}" write "${root}/svc/jail.kill" "1"
+wait "${storm_pid}" 2>/dev/null || true
+wait_populated "${root}/svc" 0
+
+: > "${kq_rdy}"
+: > "${kq_out}"
+"${JFTEST}" wait kqueue "${root}/svc/w/jail.events" 5 >"${kq_out}" 2>"${kq_rdy}" &
+kq_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && [ ! -s "${kq_rdy}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+rmdir "${root}/svc/w"
+wait "${kq_pid}" || fail "kqueue delete waiter failed"
+expect_eq "kqueue delete event" "$(cat "${kq_out}")" "delete"
+rm -f "${kq_out}" "${kq_rdy}" "${poll_out}" "${poll_rdy}"
+
+rmdir "${root}/svc"
+rmdir "${root}/d"
+rmdir "${root}/a/b"
+rmdir "${root}/a"
+
+echo "--- 7. leak check"
+baseline_ns=$(malloc_count jailns)
+baseline_fs=$(malloc_count jailfs)
+i=0
+while [ "${i}" -lt 30 ]; do
+	mkdir "${root}/x" "${root}/x/y"
+	chown 65534:65534 "${root}/x" "${root}/x/jail.pids"
+	chmod 0750 "${root}/x"
+	cat "${root}/x/jail.events" "${root}/x/y/jail.pids" >/dev/null
+	ls "${root}/x" >/dev/null
+	mount -t jailfs /x "${submnt}"
+	ls "${submnt}" >/dev/null
+	unmount_checked "${submnt}"
+	rmdir "${root}/x/y" "${root}/x"
+	i=$((i + 1))
+done
+expect_eq "jailns allocs after churn" "$(malloc_count jailns)" "${baseline_ns}"
+expect_eq "jailfs allocs after churn" "$(malloc_count jailfs)" "${baseline_fs}"
+
 echo "--- 8. unmount"
 unmount_checked "${root}"
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
