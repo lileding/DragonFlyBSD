@@ -38,6 +38,7 @@
 #include "opt_ktrace.h"
 
 #include <sys/param.h>
+#include <sys/jailns.h>
 #include <sys/systm.h>
 #include <sys/sysmsg.h>
 #include <sys/filedesc.h>
@@ -439,6 +440,17 @@ fork1(struct lwp *lp1, int flags, struct proc **procp)
 	}
 
 	/*
+	 * Fast-fail if the parent is exiting or its management namespace
+	 * subtree is closed by jail.kill, before allocating a child proc.
+	 */
+	if (jailns_proc_fork_blocked(p1)) {
+		chgproccnt(lp1->lwp_thread->td_ucred->cr_ruidinfo, -1, 0);
+		atomic_add_int(&nprocs, -1);
+		error = EAGAIN;
+		goto done;
+	}
+
+	/*
 	 * Allocate a new process, don't get fancy: zero the structure.
 	 */
 	p2 = kmalloc(sizeof(struct proc), M_PROC, M_WAITOK|M_ZERO);
@@ -703,6 +715,12 @@ fork1(struct lwp *lp1, int flags, struct proc **procp)
 	TAILQ_FOREACH(ep, &fork_list, next) {
 		(*ep->function)(p1, p2, flags);
 	}
+
+	/*
+	 * Join the parent's management namespace now that fork1() can no
+	 * longer fail and p2 can receive SIGKILL if the subtree is closed.
+	 */
+	jailns_proc_fork(p1, p2);
 
 	/*
 	 * Set the start time.  Note that the process is not runnable.  The

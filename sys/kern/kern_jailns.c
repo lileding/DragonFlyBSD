@@ -10,7 +10,10 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
+#include <sys/proc.h>
+#include <sys/queue.h>
 #include <sys/refcount.h>
+#include <sys/signalvar.h>
 #include <sys/stat.h>
 #include <sys/tree.h>
 #include <sys/vnode.h>
@@ -18,12 +21,17 @@
 static MALLOC_DEFINE(M_JAILNS, "jailns", "Jail management namespaces");
 
 RB_HEAD(jailns_children, jail_ns);
+LIST_HEAD(jailns_procs, proc);
 
 struct jail_ns {
 	struct jail_ns		*parent;
 	RB_ENTRY(jail_ns)	sibling;
 	struct jailns_children	children;
+	/* Direct live member processes until exit1(); hierarchy lock. */
+	struct jailns_procs	procs;
 	u_int			refs;
+	/* Live processes in subtree until exit1(); hierarchy lock. */
+	u_int			nlive;
 	/* Active mounts keeping this node alive; hierarchy lock. */
 	u_int			pins;
 	/* Bumped on child create/destroy; hierarchy lock. */
@@ -44,6 +52,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 
 static struct jail_ns jailns_root_node = {
 	.children = RB_INITIALIZER(jailns_root_node.children),
+	.procs = LIST_HEAD_INITIALIZER(jailns_root_node.procs),
 	.refs = 1,
 	.id = 0,
 	.attrs = {
@@ -116,6 +125,7 @@ jailns_drop(struct jail_ns *ns)
 		KKASSERT(ns != &jailns_root_node);
 		KKASSERT(ns->dead);
 		KKASSERT(RB_EMPTY(&ns->children));
+		KKASSERT(LIST_EMPTY(&ns->procs));
 		parent = ns->parent;
 		kfree(ns, M_JAILNS);
 		ns = parent;
@@ -201,6 +211,7 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 		return (ENAMETOOLONG);
 	child = kmalloc(sizeof(*child), M_JAILNS, M_WAITOK | M_ZERO);
 	RB_INIT(&child->children);
+	LIST_INIT(&child->procs);
 	bcopy(name, child->name, namelen);
 	child->name[namelen] = '\0';
 	child->refs = 2;	/* registration and caller */
@@ -248,9 +259,11 @@ jailns_destroy(struct jail_ns *parent, const char *name, size_t namelen,
 	} else if ((child = jailns_child_find(parent, name, namelen)) == NULL ||
 	    (expected != NULL && child != expected)) {
 		error = ENOENT;
-	} else if (!RB_EMPTY(&child->children) || child->pins != 0) {
+	} else if (!RB_EMPTY(&child->children) || !LIST_EMPTY(&child->procs) ||
+	    child->pins != 0) {
 		error = EBUSY;
 	} else {
+		KKASSERT(child->nlive == 0);
 		RB_REMOVE(jailns_children, &parent->children, child);
 		child->dead = 1;
 		++parent->dirgen;
@@ -358,4 +371,86 @@ jailns_setattr(struct jail_ns *ns, u_int slot, struct vnode *vp,
 		*attr = updated;
 	jailns_unlock();
 	return (error);
+}
+
+static void
+jailns_nlive_add(struct jail_ns *ns, struct jail_ns *stop)
+{
+	for (; ns != stop; ns = ns->parent)
+		++ns->nlive;
+}
+
+static void
+jailns_nlive_sub(struct jail_ns *ns, struct jail_ns *stop)
+{
+	for (; ns != stop; ns = ns->parent) {
+		KKASSERT(ns->nlive > 0);
+		--ns->nlive;
+	}
+}
+
+void
+jailns_proc_init0(struct proc *p)
+{
+	struct jail_ns *root = &jailns_root_node;
+
+	KKASSERT(p->p_ns == NULL);
+	jailns_hold(root);
+	p->p_ns = root;
+	LIST_INSERT_HEAD(&root->procs, p, p_nslink);
+	jailns_nlive_add(root, NULL);
+}
+
+bool
+jailns_proc_fork_blocked(struct proc *parent)
+{
+	return ((parent->p_flags & P_WEXIT) != 0);
+}
+
+void
+jailns_proc_fork(struct proc *parent, struct proc *child)
+{
+	struct jail_ns *ns;
+	bool should_kill;
+
+	jailns_lock_exclusive();
+	ns = parent->p_ns;
+	KKASSERT(ns != NULL);
+	if ((parent->p_flags & P_WEXIT) != 0 || ns->dead) {
+		ns = &jailns_root_node;
+		should_kill = true;
+	} else {
+		should_kill = false;
+	}
+	jailns_hold(ns);
+	child->p_ns = ns;
+	LIST_INSERT_HEAD(&ns->procs, child, p_nslink);
+	jailns_nlive_add(ns, NULL);
+	jailns_unlock();
+	if (should_kill)
+		ksignal(child, SIGKILL);
+}
+
+void
+jailns_proc_exit(struct proc *p)
+{
+	struct jail_ns *ns;
+
+	KKASSERT(p->p_flags & P_WEXIT);
+	jailns_lock_exclusive();
+	ns = p->p_ns;
+	KKASSERT(ns != NULL);
+	LIST_REMOVE(p, p_nslink);
+	jailns_nlive_sub(ns, NULL);
+	jailns_unlock();
+}
+
+void
+jailns_proc_reap(struct proc *p)
+{
+	struct jail_ns *ns = p->p_ns;
+
+	p->p_ns = NULL;
+	if (ns != NULL)
+		jailns_drop(ns);
 }

@@ -15,6 +15,7 @@
 #include <sys/types.h>
 
 struct jail_ns;
+struct proc;
 struct ucred;
 struct vnode;
 
@@ -73,5 +74,16 @@ void		jailns_unpin(struct jail_ns *);
 int		jailns_getattr(struct jail_ns *, u_int, struct jailns_attr *);
 int		jailns_setattr(struct jail_ns *, u_int, struct vnode *,
 		    uid_t, gid_t, mode_t, struct ucred *);
+
+
+/*
+ * Process membership.  Every process belongs to exactly one namespace
+ * through p_ns (held until reaped) and sits on p_ns->procs until exit1().
+ */
+void		jailns_proc_init0(struct proc *);
+bool		jailns_proc_fork_blocked(struct proc *);
+void		jailns_proc_fork(struct proc *, struct proc *);
+void		jailns_proc_exit(struct proc *);
+void		jailns_proc_reap(struct proc *);
 
 #endif /* _SYS_JAILNS_H_ */
