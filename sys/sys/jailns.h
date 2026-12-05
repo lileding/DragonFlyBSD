@@ -16,6 +16,16 @@
 
 struct jail_ns;
 
+/* Attribute slots stored per namespace (shared across all mount views). */
+#define JAILNS_ATTR_DIR		0
+#define JAILNS_ATTR_COUNT	1
+
+struct jailns_attr {
+	uid_t	uid;
+	gid_t	gid;
+	mode_t	mode;
+};
+
 /*
  * The hierarchy lock protects topology and dead flags.  It ranks after
  * every vnode and namecache lock, and releasing a namespace reference
@@ -38,5 +48,12 @@ bool		jailns_is_root(const struct jail_ns *);
 
 /* Caller holds the hierarchy lock; results are valid until released. */
 const char	*jailns_name(const struct jail_ns *);
+
+
+/*
+ * Attributes (uid/gid/mode) live on the kernel namespace so all mount views
+ * share the same delegated permissions.
+ */
+int		jailns_getattr(struct jail_ns *, u_int, struct jailns_attr *);
 
 #endif /* _SYS_JAILNS_H_ */

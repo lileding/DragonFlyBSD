@@ -21,6 +21,8 @@ struct jail_ns {
 	RB_ENTRY(jail_ns)	sibling;
 	struct jailns_children	children;
 	u_int			refs;
+	/* Directory and controller permissions, protected by hierarchy lock. */
+	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
 	volatile int		dead;
 	uint64_t		id;
 	char			name[NAME_MAX + 1];
@@ -33,6 +35,9 @@ static struct jail_ns jailns_root_node = {
 	.children = RB_INITIALIZER(jailns_root_node.children),
 	.refs = 1,
 	.id = 0,
+	.attrs = {
+		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
+	},
 };
 
 void
@@ -108,4 +113,14 @@ const char *
 jailns_name(const struct jail_ns *ns)
 {
 	return (ns->name);
+}
+
+int
+jailns_getattr(struct jail_ns *ns, u_int slot, struct jailns_attr *attrp)
+{
+	KKASSERT(slot < JAILNS_ATTR_COUNT);
+	jailns_lock_shared();
+	*attrp = ns->attrs[slot];
+	jailns_unlock();
+	return (0);
 }
