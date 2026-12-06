@@ -8,6 +8,7 @@
 #include <sys/jailns.h>
 #include <sys/caps.h>
 #include <sys/event.h>
+#include <sys/filedesc.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -811,17 +812,15 @@ jailns_caps_need_apply(const __syscaps_t *cur, const __syscaps_t *req)
 }
 
 static void
-jailns_apply_caps_locked(struct ucred *cr, const __syscaps_t *req)
+jailns_apply_caps_private(struct ucred *cr, const __syscaps_t *req)
 {
 	__syscapelm_t anymask;
 	int i;
 
 	anymask = (__syscapelm_t)__SYSCAP_ALL << __SYSCAP_SHIFT(SYSCAP_ANY);
-	atomic_set_64(&cr->cr_caps.caps[0], anymask);
-	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
-		if (req->caps[i] != 0)
-			atomic_set_64(&cr->cr_caps.caps[i], req->caps[i]);
-	}
+	cr->cr_caps.caps[0] |= anymask;
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i)
+		cr->cr_caps.caps[i] |= req->caps[i];
 }
 
 int
@@ -832,9 +831,9 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	struct jail_ns *common;
 	struct jail_ns *old;
 	struct jailns_vis *old_vis;
-	struct ucred *pcred;
+	struct ucred *pcred, *newcr, *oldcr, *old_tdcr;
 	struct proc *p;
-	bool by_zero, self;
+	bool by_zero, self, same_env;
 	int error;
 
 	by_zero = (pid == 0);
@@ -864,6 +863,9 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	old = NULL;
 	old_vis = NULL;
 	pcred = NULL;
+	newcr = NULL;
+	oldcr = NULL;
+	old_tdcr = NULL;
 	jailns_lock_exclusive();
 	if (ns->dead) {
 		error = ENOENT;
@@ -883,42 +885,63 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			pcred = crhold(p->p_ucred);
 			spin_unlock(&p->p_spin);
 			error = p_trespass(cred, pcred);
+			same_env = (p->p_ns == ns ||
+			    jailns_env_equal_locked(p->p_ns, ns));
 			if (error != 0) {
 				/* p_trespass denied migration. */
 			} else if (p->p_ns != ns &&
 			    (jailns_any_closed(p->p_ns) ||
 			    jailns_any_closed(ns))) {
 				error = EBUSY;
-			} else if (p->p_ns != ns &&
-			    !jailns_env_equal_locked(p->p_ns, ns) &&
-			    !(self && p == curproc &&
+			} else if (!same_env && !(self && p == curproc &&
 			    jailns_is_within(ns, p->p_ns))) {
 				error = EPERM;
+			} else if (!same_env && p->p_nthreads != 1) {
+				error = EBUSY;
+			} else if (!same_env && p->p_vis != ns->eff_vis &&
+			    p->p_fd != NULL && p->p_fd->fd_refcnt > 1) {
+				error = EBUSY;
 			} else if (p->p_ns != ns &&
 			    !(self && jailns_is_within(ns, p->p_ns)) &&
 			    !jailns_attr_can_write(
 			    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
 				error = EPERM;
 			} else if (p->p_ns != ns) {
-				struct ucred *newcr = NULL;
-
 				if (jailns_caps_need_apply(&p->p_ucred->cr_caps,
 				    &ns->eff_caps)) {
-					newcr = cratom_proc(p);
+					newcr = crdup(p->p_ucred);
 					if (p->p_flags & P_WEXIT)
 						error = ESRCH;
+					else if (!same_env &&
+					    p->p_nthreads != 1)
+						error = EBUSY;
+					else
+						jailns_apply_caps_private(newcr,
+						    &ns->eff_caps);
 				}
 				if (error == 0) {
-					if (newcr != NULL)
-						jailns_apply_caps_locked(newcr,
-						    &ns->eff_caps);
-					if (p->p_vis != ns->eff_vis) {
-						if (ns->eff_vis != NULL)
+					if (newcr != NULL ||
+					    p->p_vis != ns->eff_vis) {
+						if (p->p_vis != ns->eff_vis &&
+						    ns->eff_vis != NULL)
 							jailns_vis_hold(
 							    ns->eff_vis);
 						spin_lock(&p->p_spin);
-						old_vis = p->p_vis;
-						p->p_vis = ns->eff_vis;
+						if (newcr != NULL) {
+							oldcr = p->p_ucred;
+							p->p_ucred = newcr;
+							if (p == curproc) {
+								old_tdcr =
+								    curthread->td_ucred;
+								curthread->td_ucred =
+								    crhold(newcr);
+							}
+							newcr = NULL;
+						}
+						if (p->p_vis != ns->eff_vis) {
+							old_vis = p->p_vis;
+							p->p_vis = ns->eff_vis;
+						}
 						spin_unlock(&p->p_spin);
 					}
 					old = p->p_ns;
@@ -941,6 +964,12 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 
 	if (pcred != NULL)
 		crfree(pcred);
+	if (newcr != NULL)
+		crfree(newcr);
+	if (oldcr != NULL)
+		crfree(oldcr);
+	if (old_tdcr != NULL)
+		crfree(old_tdcr);
 	if (old_vis != NULL)
 		jailns_vis_drop(old_vis);
 	jailns_notify_flush(&notify);
