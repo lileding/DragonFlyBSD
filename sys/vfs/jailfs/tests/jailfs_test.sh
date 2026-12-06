@@ -620,6 +620,161 @@ expect_error "nested self-narrowing applies noexec" "Permission denied" \
 rmdir "${root}/cap/s2" "${root}/cap/s1" "${root}/cap/strict" "${root}/cap/sub"
 rmdir "${root}/cap"
 
+echo "--- 6d. jail.visibility path sandboxing"
+expect_error "jail.visibility on root" "Operation not supported" \
+    touch "${root}/jail.visibility"
+mkdir "${root}/vis"
+expect_absent "${root}/vis/jail.visibility"
+printf '# normalize + last wins\n//tmp///x/ r\n/tmp/x rwc\n' \
+    > "${root}/vis/jail.visibility"
+expect_eq "vis normalized read" "$(cat "${root}/vis/jail.visibility")" \
+    "/tmp/x rwc"
+expect_error "vis relative path" "Invalid argument" \
+    "${JFTEST}" write "${root}/vis/jail.visibility" "tmp/x r"
+expect_error "vis dotdot path" "Invalid argument" \
+    "${JFTEST}" write "${root}/vis/jail.visibility" "/tmp/../etc r"
+expect_error "vis bad perms" "Invalid argument" \
+    "${JFTEST}" write "${root}/vis/jail.visibility" "/tmp rxz"
+rm "${root}/vis/jail.visibility"
+expect_absent "${root}/vis/jail.visibility"
+
+# Empty jail.visibility exposes nothing (exec fails with ENOENT).
+mkdir "${root}/vis_empty"
+touch "${root}/vis_empty/jail.visibility"
+expect_error "empty visibility denies exec" "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis_empty/jail.pids" /bin/echo hi
+rmdir "${root}/vis_empty"
+
+# Build test sandbox workspace.
+vws=$(mktemp -d /tmp/jvis.XXXXXX)
+chmod 0755 "${vws}"
+mkdir "${vws}/ro" "${vws}/rw" "${vws}/work" "${vws}/work/locked" "${vws}/priv"
+printf 'hello\n' > "${vws}/ro/file"
+printf 'init\n' > "${vws}/rw/existing"
+printf 'locked\n' > "${vws}/work/locked/f"
+printf 'secret\n' > "${vws}/priv/secret"
+chmod 0700 "${vws}/priv"
+ln -s /etc/passwd "${vws}/link_to_etc"
+cp /bin/echo "${vws}/work/myecho"
+chmod 0755 "${vws}/work/myecho"
+
+cat > "${root}/vis/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws}/ro r
+${vws}/rw rw
+${vws}/work rwc
+${vws}/work/locked r
+${vws}/link_to_etc r
+EOF
+
+# Unexposed paths return ENOENT (including .., /, and escaping symlinks).
+expect_error "vis hides /etc/passwd" "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat /etc/passwd
+expect_error "vis hides /" "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/ls /
+expect_error "vis hides trailing slash on hidden file" \
+    "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat /etc/passwd/
+expect_error "vis denies chdir without x" "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/sh -c "cd '${vws}/ro'"
+expect_error "vis denies chroot while active" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /usr/sbin/chroot /bin /bin/echo hi
+expect_error "vis blocks dotdot escape" "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat \
+    "${vws}/work/../../../etc/passwd"
+expect_error "vis blocks symlink escape" "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat "${vws}/link_to_etc"
+expect_eq "vis allows readlink on exposed symlink" \
+    "$("${JFTEST}" enter "${root}/vis/jail.pids" /usr/bin/readlink "${vws}/link_to_etc")" \
+    "/etc/passwd"
+
+# Unexposed 0700 dir for nobody must return ENOENT (not EACCES).
+chmod 0666 "${root}/vis/jail.pids"
+expect_error "vis hides unexposed 0700 dir as ENOENT" \
+    "No such file or directory" \
+    su -m nobody -c "'${JFTEST}' enter '${root}/vis/jail.pids' /bin/cat '${vws}/priv/secret'"
+
+# Exposed paths enforce r / w / x / c with EACCES when missing perms.
+expect_eq "vis allows reading ro/file" \
+    "$("${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat "${vws}/ro/file")" \
+    "hello"
+expect_error "vis denies write on r" "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" "${JFTEST}" write \
+    "${vws}/ro/file" "nope"
+expect_error "vis denies chmod on r" "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/chmod 0600 "${vws}/ro/file"
+"${JFTEST}" enter "${root}/vis/jail.pids" "${JFTEST}" write \
+    "${vws}/rw/existing" "updated" || fail "vis write to existing rw failed"
+expect_eq "vis updated rw/existing" "$(cat "${vws}/rw/existing")" "updated"
+expect_error "vis denies create without c" "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" /usr/bin/touch "${vws}/rw/new"
+"${JFTEST}" enter "${root}/vis/jail.pids" /bin/sh -c \
+    "echo ok > '${vws}/work/a' && mv '${vws}/work/a' '${vws}/work/b' && rm '${vws}/work/b'" ||
+    fail "vis rwc create/rename/unlink failed"
+expect_error "vis denies exec without x" "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" "${vws}/work/myecho" hi
+expect_error "vis longest-prefix denies write on work/locked" \
+    "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/jail.pids" "${JFTEST}" write \
+    "${vws}/work/locked/f" "nope"
+
+# Nested transient child: intersection narrows work to r and cannot expand /etc.
+mkdir "${root}/vis/inv"
+printf 'transient = 1\n' > "${root}/vis/inv/jail.conf"
+cat > "${root}/vis/inv/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws}/work r
+/etc r
+EOF
+expect_error "child vis cannot relax ancestor /etc" \
+    "No such file or directory" \
+    "${JFTEST}" enter "${root}/vis/inv/jail.pids" /bin/cat /etc/passwd
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/vis/inv" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/vis/inv"
+
+mkdir "${root}/vis/inv2"
+printf 'transient = 1\n' > "${root}/vis/inv2/jail.conf"
+cat > "${root}/vis/inv2/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws}/work r
+EOF
+expect_error "child vis narrows work to read-only" "Permission denied" \
+    "${JFTEST}" enter "${root}/vis/inv2/jail.pids" /usr/bin/touch \
+    "${vws}/work/narrow_fail"
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/vis/inv2" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/vis/inv2"
+
+# External push into visibility-restricted ns is denied.
+sleep 60 &
+vext=$!
+expect_error "external push into vis ns denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/vis/jail.pids" "${vext}"
+kill "${vext}" 2>/dev/null || true
+wait "${vext}" 2>/dev/null || true
+
+rm -rf "${vws}"
+rmdir "${root}/vis"
+
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
 baseline_fs=$(malloc_count jailfs)
