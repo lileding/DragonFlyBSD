@@ -250,6 +250,8 @@ int	cache_fullpath(struct proc *, struct nchandle *, struct nchandle *,
 			char **, char **, int);
 int	cache_fullpath_refd(struct proc *, struct nchandle *, struct nchandle *,
 			char **, char **, int);
+int	cache_nch_path(struct nchandle *, struct nchandle *, int,
+			char *, size_t, char **);
 void	vfscache_rollup_cpu(struct globaldata *gd);
 struct vnode *cache_dvpref(struct namecache *ncp);
 

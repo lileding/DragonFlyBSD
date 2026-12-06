@@ -5318,6 +5318,94 @@ done:
 }
 
 int
+cache_nch_path(struct nchandle *nchp, struct nchandle *rootnchp,
+	       int nch_locked, char *buf, size_t bufsz, char **retp)
+{
+	struct nchandle root = *rootnchp;
+	struct nchandle cur, next;
+	struct namecache *ncp;
+	char *bp;
+	int slash_prefixed = 0;
+	int first = 1;
+	int locked, nlen, i;
+
+	if (bufsz < 2)
+		return (ERANGE);
+	if (nchp->ncp == NULL || nchp->mount == NULL)
+		return (ENOENT);
+	bp = buf + bufsz - 1;
+	*bp = '\0';
+	cache_copy(nchp, &cur);
+
+	while (cur.ncp != NULL &&
+	    (cur.ncp != root.ncp || cur.mount != root.mount)) {
+		ncp = cur.ncp;
+		locked = !(first && nch_locked);
+		if (locked)
+			_cache_lock_shared(ncp);
+		first = 0;
+
+		if ((ncp->nc_flag & NCF_DESTROYED) != 0) {
+			if (locked)
+				_cache_unlock(ncp);
+			cache_drop(&cur);
+			return (ENOENT);
+		}
+		if (ncp == cur.mount->mnt_ncmountpt.ncp) {
+			if (vfs_busy(cur.mount, LK_NOWAIT) != 0) {
+				if (locked)
+					_cache_unlock(ncp);
+				cache_drop(&cur);
+				return (ENOENT);
+			}
+			if (cur.mount->mnt_ncmounton.ncp == NULL ||
+			    cur.mount->mnt_ncmounton.mount == NULL) {
+				vfs_unbusy(cur.mount);
+				if (locked)
+					_cache_unlock(ncp);
+				cache_drop(&cur);
+				return (ENOENT);
+			}
+			next = cur.mount->mnt_ncmounton;
+			cache_hold(&next);
+			vfs_unbusy(cur.mount);
+			if (locked)
+				_cache_unlock(ncp);
+			cache_drop(&cur);
+			cur = next;
+			continue;
+		}
+		nlen = ncp->nc_nlen;
+		if ((size_t)(bp - buf) < (size_t)nlen + 1) {
+			if (locked)
+				_cache_unlock(ncp);
+			cache_drop(&cur);
+			return (ERANGE);
+		}
+		for (i = nlen - 1; i >= 0; --i)
+			*--bp = ncp->nc_name[i];
+		*--bp = '/';
+		slash_prefixed = 1;
+
+		next.ncp = ncp->nc_parent;
+		next.mount = cur.mount;
+		if (next.ncp != NULL)
+			cache_hold(&next);
+		if (locked)
+			_cache_unlock(ncp);
+		cache_drop(&cur);
+		cur = next;
+	}
+	if (cur.ncp == NULL)
+		return (ENOENT);
+	cache_drop(&cur);
+	if (!slash_prefixed)
+		*--bp = '/';
+	*retp = bp;
+	return (0);
+}
+
+int
 vn_fullpath(struct proc *p, struct vnode *vn, char **retbuf,
 	    char **freebuf, int guess)
 {
