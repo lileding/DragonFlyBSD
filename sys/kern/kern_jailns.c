@@ -737,6 +737,38 @@ jailns_recompute_caps_locked(struct jail_ns *ns)
 		    ns->local_caps.caps[i];
 }
 
+static bool
+jailns_env_equal_locked(const struct jail_ns *a, const struct jail_ns *b)
+{
+	return (bcmp(&a->eff_caps, &b->eff_caps, sizeof(a->eff_caps)) == 0);
+}
+
+static bool
+jailns_caps_need_apply(const __syscaps_t *cur, const __syscaps_t *req)
+{
+	int i;
+
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
+		if ((cur->caps[i] & req->caps[i]) != req->caps[i])
+			return (true);
+	}
+	return (false);
+}
+
+static void
+jailns_apply_caps_locked(struct ucred *cr, const __syscaps_t *req)
+{
+	__syscapelm_t anymask;
+	int i;
+
+	anymask = (__syscapelm_t)__SYSCAP_ALL << __SYSCAP_SHIFT(SYSCAP_ANY);
+	atomic_set_64(&cr->cr_caps.caps[0], anymask);
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
+		if (req->caps[i] != 0)
+			atomic_set_64(&cr->cr_caps.caps[i], req->caps[i]);
+	}
+}
+
 int
 jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
     pid_t caller_pid, uint64_t caller_forkid)
@@ -801,20 +833,40 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			    jailns_any_closed(ns))) {
 				error = EBUSY;
 			} else if (p->p_ns != ns &&
+			    !jailns_env_equal_locked(p->p_ns, ns) &&
+			    !(self && p == curproc &&
+			    jailns_is_within(ns, p->p_ns))) {
+				error = EPERM;
+			} else if (p->p_ns != ns &&
 			    !(self && jailns_is_within(ns, p->p_ns)) &&
 			    !jailns_attr_can_write(
 			    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
 				error = EPERM;
 			} else if (p->p_ns != ns) {
-				old = p->p_ns;
-				common = jailns_common_ancestor(old, ns);
-				ns->sealed = 1;
-				LIST_REMOVE(p, p_nslink);
-				LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
-				jailns_hold(ns);
-				p->p_ns = ns;
-				jailns_nlive_add(ns, common, &notify);
-				jailns_nlive_sub(old, common, &notify);
+				struct ucred *newcr = NULL;
+
+				if (jailns_caps_need_apply(&p->p_ucred->cr_caps,
+				    &ns->eff_caps)) {
+					newcr = cratom_proc(p);
+					if (p->p_flags & P_WEXIT)
+						error = ESRCH;
+				}
+				if (error == 0) {
+					if (newcr != NULL)
+						jailns_apply_caps_locked(newcr,
+						    &ns->eff_caps);
+					old = p->p_ns;
+					common = jailns_common_ancestor(old,
+					    ns);
+					ns->sealed = 1;
+					LIST_REMOVE(p, p_nslink);
+					LIST_INSERT_HEAD(&ns->procs, p,
+					    p_nslink);
+					jailns_hold(ns);
+					p->p_ns = ns;
+					jailns_nlive_add(ns, common, &notify);
+					jailns_nlive_sub(old, common, &notify);
+				}
 			}
 		}
 		lwkt_reltoken(&p->p_token);
