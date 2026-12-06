@@ -775,7 +775,7 @@ wait "${vext}" 2>/dev/null || true
 rm -rf "${vws}"
 rmdir "${root}/vis"
 
-echo "--- 6d. jail.visibility rename & hardlink invariants"
+echo "--- 6e. jail.visibility rename & hardlink invariants"
 vws2=$(mktemp -d /tmp/jvis2.XXXXXX)
 chmod 0755 "${vws2}"
 mkdir -p "${vws2}/rc_zone" "${vws2}/sub/secret" "${vws2}/evil" \
@@ -883,6 +883,40 @@ expect_absent "${root}/vis2/child2"
 
 rm -rf "${vws2}"
 rmdir "${root}/vis2"
+
+# Exercise nullfs backing-mount renlock serialization (sandboxed & unsandboxed).
+vws_nb=$(mktemp -d /tmp/jvis_nb.XXXXXX)
+vws_nm=$(mktemp -d /tmp/jvis_nm.XXXXXX)
+chmod 0755 "${vws_nb}" "${vws_nm}"
+mkdir -p "${vws_nb}/sub/secret" "${vws_nb}/rc" "${vws_nb}/free" "${vws_nb}/hostd"
+printf 'x\n' > "${vws_nb}/rc/f"
+printf 'y\n' > "${vws_nb}/p"
+mount -t null "${vws_nb}" "${vws_nm}"
+mkdir "${root}/vis_null"
+cat > "${root}/vis_null/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws_nm} rwc
+${vws_nm}/rc rc
+${vws_nm}/sub/secret r
+EOF
+expect_error "nullfs vis blocks dir rename escaping sub-rule" \
+    "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis_null/jail.pids" "${JFTEST}" rename \
+    "${vws_nm}/sub" "${vws_nm}/sub2"
+expect_error "nullfs vis blocks hardlink rc -> rwc" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis_null/jail.pids" "${JFTEST}" link \
+    "${vws_nm}/rc/f" "${vws_nm}/hl"
+"${JFTEST}" enter "${root}/vis_null/jail.pids" "${JFTEST}" rename \
+    "${vws_nm}/free" "${vws_nm}/free2" || fail "nullfs clean dir rename failed"
+"${JFTEST}" rename "${vws_nm}/hostd" "${vws_nm}/hostd2" ||
+    fail "nullfs unsandboxed dir rename failed"
+unmount_checked "${vws_nm}"
+rm -rf "${vws_nb}" "${vws_nm}"
+rmdir "${root}/vis_null"
 
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
