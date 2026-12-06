@@ -6,6 +6,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/jailns.h>
+#include <sys/caps.h>
 #include <sys/kernel.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
@@ -35,6 +36,9 @@ struct jailfs_ctrl_desc {
 	jailfs_ctrl_kqfilter_t	 kqfilter;
 };
 
+static int jailfs_load_capability(struct jail_ns *, struct sbuf *);
+static int jailfs_store_capability(struct jail_ns *, const char *, size_t,
+	struct ucred *, pid_t, uint64_t);
 static int jailfs_load_conf(struct jail_ns *, struct sbuf *);
 static int jailfs_store_conf(struct jail_ns *, const char *, size_t,
 	struct ucred *, pid_t, uint64_t);
@@ -46,6 +50,18 @@ static int jailfs_store_kill(struct jail_ns *, const char *, size_t,
 	struct ucred *, pid_t, uint64_t);
 
 static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
+	{
+		.name = "jail.capability",
+		.attr_slot = JAILNS_ATTR_CAPABILITY,
+		.store_limit = 4096,
+		.nonroot = true,
+		.is_static = true,
+		.present = jailns_cap_present,
+		.create = jailns_cap_create,
+		.remove = jailns_cap_remove,
+		.load = jailfs_load_capability,
+		.store = jailfs_store_capability,
+	},
 	{
 		.name = "jail.conf",
 		.attr_slot = JAILNS_ATTR_CONF,
@@ -213,6 +229,165 @@ jailfs_ctrl_kqfilter(u_int index, struct jail_ns *ns, struct knote *kn)
 	KKASSERT(index < nitems(jailfs_ctrls));
 	desc = &jailfs_ctrls[index];
 	return (desc->kqfilter == NULL ? EOPNOTSUPP : desc->kqfilter(ns, kn));
+}
+
+static const struct {
+	const char	*name;
+	int		 cap;
+} jailfs_cap_names[] = {
+	{ "restricted_root",	SYSCAP_RESTRICTEDROOT },
+	{ "sensitive_root",	SYSCAP_SENSITIVEROOT },
+	{ "noexec",		SYSCAP_NOEXEC },
+	{ "nocred",		SYSCAP_NOCRED },
+	{ "nojail",		SYSCAP_NOJAIL },
+	{ "nonet",		SYSCAP_NONET },
+	{ "nonet_sensitive",	SYSCAP_NONET_SENSITIVE },
+	{ "novfs",		SYSCAP_NOVFS },
+	{ "novfs_sensitive",	SYSCAP_NOVFS_SENSITIVE },
+	{ "nomount",		SYSCAP_NOMOUNT },
+	{ "nodriver",		SYSCAP_NODRIVER },
+	{ "novm_mlock",		SYSCAP_NOVM_MLOCK },
+	{ "novm_resident",	SYSCAP_NOVM_RESIDENT },
+	{ "nocpuctl_wrmsr",	SYSCAP_NOCPUCTL_WRMSR },
+	{ "nocpuctl_update",	SYSCAP_NOCPUCTL_UPDATE },
+	{ "noacct",		SYSCAP_NOACCT },
+	{ "nokenv_wr",		SYSCAP_NOKENV_WR },
+	{ "nokld",		SYSCAP_NOKLD },
+	{ "nokern_wr",		SYSCAP_NOKERN_WR },
+	{ "noreboot",		SYSCAP_NOREBOOT },
+	{ "noproc_trespass",	SYSCAP_NOPROC_TRESPASS },
+	{ "noproc_setlogin",	SYSCAP_NOPROC_SETLOGIN },
+	{ "noproc_setrlimit",	SYSCAP_NOPROC_SETRLIMIT },
+	{ "nosysctl_wr",	SYSCAP_NOSYSCTL_WR },
+	{ "novarsym_sys",	SYSCAP_NOVARSYM_SYS },
+	{ "nosethostname",	SYSCAP_NOSETHOSTNAME },
+	{ "noquota_wr",		SYSCAP_NOQUOTA_WR },
+	{ "nodebug_unpriv",	SYSCAP_NODEBUG_UNPRIV },
+	{ "nosettime",		SYSCAP_NOSETTIME },
+	{ "nosched",		SYSCAP_NOSCHED },
+	{ "nosched_cpuset",	SYSCAP_NOSCHED_CPUSET },
+	{ "noexec_suid",	SYSCAP_NOEXEC_SUID },
+	{ "noexec_sgid",	SYSCAP_NOEXEC_SGID },
+	{ "nocred_setuid",	SYSCAP_NOCRED_SETUID },
+	{ "nocred_setgid",	SYSCAP_NOCRED_SETGID },
+	{ "nocred_seteuid",	SYSCAP_NOCRED_SETEUID },
+	{ "nocred_setegid",	SYSCAP_NOCRED_SETEGID },
+	{ "nocred_setreuid",	SYSCAP_NOCRED_SETREUID },
+	{ "nocred_setregid",	SYSCAP_NOCRED_SETREGID },
+	{ "nocred_setresuid",	SYSCAP_NOCRED_SETRESUID },
+	{ "nocred_setresgid",	SYSCAP_NOCRED_SETRESGID },
+	{ "nocred_setgroups",	SYSCAP_NOCRED_SETGROUPS },
+	{ "nojail_create",	SYSCAP_NOJAIL_CREATE },
+	{ "nojail_attach",	SYSCAP_NOJAIL_ATTACH },
+	{ "nonet_resport",	SYSCAP_NONET_RESPORT },
+	{ "nonet_raw",		SYSCAP_NONET_RAW },
+	{ "nonet_ifconfig",	SYSCAP_NONET_IFCONFIG },
+	{ "nonet_route",	SYSCAP_NONET_ROUTE },
+	{ "nonet_lagg",		SYSCAP_NONET_LAGG },
+	{ "nonet_netgraph",	SYSCAP_NONET_NETGRAPH },
+	{ "nonet_bt_raw",	SYSCAP_NONET_BT_RAW },
+	{ "nonet_wifi",		SYSCAP_NONET_WIFI },
+	{ "novfs_sysflags",	SYSCAP_NOVFS_SYSFLAGS },
+	{ "novfs_chown",	SYSCAP_NOVFS_CHOWN },
+	{ "novfs_chmod",	SYSCAP_NOVFS_CHMOD },
+	{ "novfs_link",		SYSCAP_NOVFS_LINK },
+	{ "novfs_chflags_dev",	SYSCAP_NOVFS_CHFLAGS_DEV },
+	{ "novfs_setattr",	SYSCAP_NOVFS_SETATTR },
+	{ "novfs_setgid",	SYSCAP_NOVFS_SETGID },
+	{ "novfs_generation",	SYSCAP_NOVFS_GENERATION },
+	{ "novfs_retainsugid",	SYSCAP_NOVFS_RETAINSUGID },
+	{ "novfs_mknod_bad",	SYSCAP_NOVFS_MKNOD_BAD },
+	{ "novfs_mknod_wht",	SYSCAP_NOVFS_MKNOD_WHT },
+	{ "novfs_mknod_dir",	SYSCAP_NOVFS_MKNOD_DIR },
+	{ "novfs_mknod_dev",	SYSCAP_NOVFS_MKNOD_DEV },
+	{ "novfs_ioctl",	SYSCAP_NOVFS_IOCTL },
+	{ "novfs_chroot",	SYSCAP_NOVFS_CHROOT },
+	{ "novfs_revoke",	SYSCAP_NOVFS_REVOKE },
+	{ "nomount_nullfs",	SYSCAP_NOMOUNT_NULLFS },
+	{ "nomount_devfs",	SYSCAP_NOMOUNT_DEVFS },
+	{ "nomount_tmpfs",	SYSCAP_NOMOUNT_TMPFS },
+	{ "nomount_umount",	SYSCAP_NOMOUNT_UMOUNT },
+	{ "nomount_fuse",	SYSCAP_NOMOUNT_FUSE },
+	{ "nomount_procfs",	SYSCAP_NOMOUNT_PROCFS },
+};
+
+static int
+jailfs_cap_find(const char *tok, size_t len)
+{
+	u_int i;
+
+	for (i = 0; i < nitems(jailfs_cap_names); ++i) {
+		if (strlen(jailfs_cap_names[i].name) == len &&
+		    bcmp(jailfs_cap_names[i].name, tok, len) == 0)
+			return (jailfs_cap_names[i].cap);
+	}
+	return (-1);
+}
+
+static int
+jailfs_load_capability(struct jail_ns *ns, struct sbuf *sb)
+{
+	__syscaps_t caps;
+	u_int i;
+	int cap, error;
+
+	error = jailns_cap_get(ns, &caps);
+	if (error != 0)
+		return (error);
+	for (i = 0; i < nitems(jailfs_cap_names); ++i) {
+		cap = jailfs_cap_names[i].cap;
+		if (((caps.caps[__SYSCAP_INDEX(cap)] >>
+		    __SYSCAP_SHIFT(cap)) & __SYSCAP_BITS_MASK) != 0)
+			sbuf_printf(sb, "%s\n", jailfs_cap_names[i].name);
+	}
+	return (0);
+}
+
+static int
+jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
+    struct ucred *cred, pid_t caller_pid, uint64_t caller_forkid)
+{
+	__syscaps_t caps;
+	size_t pos = 0;
+
+	(void)caller_pid;
+	(void)caller_forkid;
+	bzero(&caps, sizeof(caps));
+	while (pos < length) {
+		size_t line_start = pos, line_end, p, tok;
+
+		while (pos < length && buffer[pos] != '\n')
+			++pos;
+		line_end = pos;
+		if (pos < length && buffer[pos] == '\n')
+			++pos;
+		for (p = line_start; p < line_end; ++p) {
+			if (buffer[p] == '#') {
+				line_end = p;
+				break;
+			}
+		}
+		p = line_start;
+		while (p < line_end) {
+			int cap;
+
+			while (p < line_end && (buffer[p] == ' ' ||
+			    buffer[p] == '\t' || buffer[p] == '\r'))
+				++p;
+			if (p >= line_end)
+				break;
+			tok = p;
+			while (p < line_end && buffer[p] != ' ' &&
+			    buffer[p] != '\t' && buffer[p] != '\r')
+				++p;
+			cap = jailfs_cap_find(buffer + tok, p - tok);
+			if (cap < 0)
+				return (EINVAL);
+			caps.caps[__SYSCAP_INDEX(cap)] |=
+			    (__syscapelm_t)__SYSCAP_ALL << __SYSCAP_SHIFT(cap);
+		}
+	}
+	return (jailns_cap_set(ns, &caps, cred));
 }
 
 static int

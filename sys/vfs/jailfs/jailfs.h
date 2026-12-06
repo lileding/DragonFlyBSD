@@ -89,7 +89,7 @@ int	jailfs_entry_write(struct jailfs_entry *, struct uio *, int,
 int	jailfs_entry_kqfilter(struct jailfs_entry *, struct knote *);
 
 /* Controller interface table (jailfs_ctrl.c). */
-#define JAILFS_CTRL_COUNT	4
+#define JAILFS_CTRL_COUNT	5
 #define JAILFS_STORE_LIMIT_MAX	(64 * 1024)
 
 const char	*jailfs_ctrl_name(u_int);
