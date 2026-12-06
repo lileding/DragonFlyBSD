@@ -25,6 +25,7 @@ struct jailfs_ctrl_desc {
 	u_int			 attr_slot;
 	size_t			 store_limit;
 	bool			 nonroot;
+	bool			 is_static;
 	bool			 notify;
 	jailfs_ctrl_present_t	 present;
 	jailfs_ctrl_create_t	 create;
@@ -96,6 +97,13 @@ jailfs_ctrl_writable(u_int index)
 {
 	KKASSERT(index < nitems(jailfs_ctrls));
 	return (jailfs_ctrls[index].store != NULL);
+}
+
+bool
+jailfs_ctrl_is_static(u_int index)
+{
+	KKASSERT(index < nitems(jailfs_ctrls));
+	return (jailfs_ctrls[index].is_static);
 }
 
 bool

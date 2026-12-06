@@ -17,6 +17,8 @@
 
 MALLOC_DEFINE(M_JAILFS, "jailfs", "Jail management filesystem");
 
+static int jailfs_init(struct vfsconf *);
+static int jailfs_uninit(struct vfsconf *);
 static int jailfs_mount(struct mount *, char *, caddr_t, struct ucred *);
 static int jailfs_unmount(struct mount *, int);
 static int jailfs_root(struct mount *, struct vnode **);
@@ -161,7 +163,25 @@ jailfs_ncpgen_test(struct mount *mp, struct namecache *ncp)
 	return (ncp->nc_namecache_gen != mp->mnt_namecache_gen);
 }
 
+static int
+jailfs_init(struct vfsconf *vfsp)
+{
+	(void)vfsp;
+	jailns_set_evict_hook(jailfs_ns_evicted);
+	return (0);
+}
+
+static int
+jailfs_uninit(struct vfsconf *vfsp)
+{
+	(void)vfsp;
+	jailns_set_evict_hook(NULL);
+	return (0);
+}
+
 static struct vfsops jailfs_vfsops = {
+	.vfs_init = jailfs_init,
+	.vfs_uninit = jailfs_uninit,
 	.vfs_mount = jailfs_mount,
 	.vfs_unmount = jailfs_unmount,
 	.vfs_root = jailfs_root,

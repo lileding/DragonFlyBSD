@@ -315,6 +315,12 @@ jailfs_views_invalidate(struct jail_ns *ns, int slot_filter,
 	kfree(held, M_JAILFS);
 }
 
+void
+jailfs_ns_evicted(struct jail_ns *ns)
+{
+	jailfs_views_invalidate(ns, JAILFS_SLOT_ALL, NULL, CINV_DESTROY);
+}
+
 ino_t
 jailfs_entry_inode(const struct jailfs_entry *entry)
 {
@@ -340,6 +346,15 @@ bool
 jailfs_entry_is_dead(const struct jailfs_entry *entry)
 {
 	return (jailns_is_dead(entry->ns));
+}
+
+bool
+jailfs_entry_is_readonly(const struct jailfs_entry *entry)
+{
+	if (entry->slot == JAILFS_SLOT_DIR)
+		return (false);
+	return (jailfs_ctrl_is_static(JAILFS_SLOT_CTRL(entry->slot)) &&
+	    jailns_is_sealed(entry->ns));
 }
 
 static void
@@ -785,6 +800,8 @@ jailfs_entry_truncate(struct jailfs_entry *entry, struct file *fp)
 
 	if (!jailfs_ctrl_writable(index))
 		return (EPERM);
+	if (jailfs_entry_is_readonly(entry))
+		return (EROFS);
 	if (fp == NULL || fp->f_data1 == NULL)
 		return (0);
 	jo = (struct jailfs_open *)fp->f_data1;
@@ -876,16 +893,19 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 {
 	struct jail_ns *ns = entry->ns;
 	struct jailfs_open *jo;
+	struct sbuf *preload;
 	char stackbuf[128];
 	char *tmp;
 	u_int index = JAILFS_SLOT_CTRL(entry->slot);
-	size_t limit, offset, len, end;
+	size_t limit, base_len, offset, len, end;
 	int error;
 
 	if (!jailfs_ctrl_writable(index))
 		return (EPERM);
 	if (jailns_is_dead(ns))
 		return (ENOENT);
+	if (jailfs_entry_is_readonly(entry))
+		return (EROFS);
 	if (fp == NULL || fp->f_data1 == NULL)
 		return (EINVAL);
 
@@ -895,15 +915,31 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 
 	jo = (struct jailfs_open *)fp->f_data1;
 	lockmgr(&jo->lock, LK_EXCLUSIVE);
-	if ((ioflag & IO_APPEND) != 0)
-		uio->uio_offset = (off_t)jo->wlen;
+	preload = NULL;
+	base_len = jo->wlen;
+	if ((ioflag & IO_APPEND) != 0) {
+		if (!jo->dirty && jailfs_ctrl_is_static(index) &&
+		    jailfs_ctrl_readable(index)) {
+			error = jailfs_load_into_sbuf(ns, index, &preload);
+			if (error != 0) {
+				lockmgr(&jo->lock, LK_RELEASE);
+				return (error);
+			}
+			base_len = (size_t)sbuf_len(preload);
+		}
+		uio->uio_offset = (off_t)base_len;
+	}
 	if (uio->uio_offset < 0) {
+		if (preload != NULL)
+			sbuf_delete(preload);
 		lockmgr(&jo->lock, LK_RELEASE);
 		return (EINVAL);
 	}
 	offset = (size_t)uio->uio_offset;
 	len = (size_t)uio->uio_resid;
 	if (offset > limit || len > limit - offset) {
+		if (preload != NULL)
+			sbuf_delete(preload);
 		lockmgr(&jo->lock, LK_RELEASE);
 		return (EINVAL);
 	}
@@ -916,6 +952,8 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 		if (error != 0) {
 			if (tmp != stackbuf)
 				kfree(tmp, M_JAILFS);
+			if (preload != NULL)
+				sbuf_delete(preload);
 			lockmgr(&jo->lock, LK_RELEASE);
 			return (error);
 		}
@@ -923,6 +961,12 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 	if (end > jo->wcap) {
 		jo->wbuf = kmalloc(limit, M_JAILFS, M_WAITOK | M_ZERO);
 		jo->wcap = limit;
+	}
+	if (preload != NULL) {
+		if (base_len > 0)
+			bcopy(sbuf_data(preload), jo->wbuf, base_len);
+		jo->wlen = base_len;
+		sbuf_delete(preload);
 	}
 	if (offset > jo->wlen)
 		bzero(jo->wbuf + jo->wlen, offset - jo->wlen);

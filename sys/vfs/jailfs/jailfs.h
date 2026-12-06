@@ -54,6 +54,7 @@ extern struct vop_ops jailfs_vnode_vops;
 
 int	jailfs_view_attach(struct jailfs_mount *);
 void	jailfs_view_detach(struct jailfs_mount *);
+void	jailfs_ns_evicted(struct jail_ns *);
 
 /* Unified entry VOP back ends (directories and controller files). */
 ino_t	jailfs_entry_inode(const struct jailfs_entry *);
@@ -61,6 +62,7 @@ int	jailfs_entry_getattr(struct jailfs_entry *, struct jailns_attr *);
 int	jailfs_entry_setattr(struct jailfs_entry *, struct vnode *, uid_t,
 	    gid_t, mode_t, struct ucred *);
 bool	jailfs_entry_is_dead(const struct jailfs_entry *);
+bool	jailfs_entry_is_readonly(const struct jailfs_entry *);
 void	jailfs_entry_reclaim(struct jailfs_entry *, struct vnode *);
 void	jailfs_vnode_finalize(struct vnode *);
 
@@ -94,6 +96,7 @@ const char	*jailfs_ctrl_name(u_int);
 u_int		 jailfs_ctrl_attr_slot(u_int);
 bool		 jailfs_ctrl_readable(u_int);
 bool		 jailfs_ctrl_writable(u_int);
+bool		 jailfs_ctrl_is_static(u_int);
 bool		 jailfs_ctrl_notifies(u_int);
 size_t		 jailfs_ctrl_store_limit(u_int);
 int		 jailfs_ctrl_find(const char *, size_t);

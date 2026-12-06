@@ -6,6 +6,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/jailns.h>
+#include <sys/fcntl.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
 #include <sys/vnode.h>
@@ -18,6 +19,9 @@ jailfs_vop_open(struct vop_open_args *ap)
 	struct vnode *vp = ap->a_vp;
 	int error;
 
+	if (vp->v_type == VREG && (ap->a_mode & (FWRITE | O_TRUNC)) != 0 &&
+	    jailfs_entry_is_readonly(vp->v_data))
+		return (EROFS);
 	error = vop_stdopen(ap);
 	if (error != 0)
 		return (error);
@@ -60,6 +64,9 @@ jailfs_vop_access(struct vop_access_args *ap)
 {
 	struct jailns_attr attr;
 
+	if ((ap->a_mode & VWRITE) != 0 &&
+	    jailfs_entry_is_readonly(ap->a_vp->v_data))
+		return (EROFS);
 	jailfs_entry_getattr(ap->a_vp->v_data, &attr);
 	return (vop_helper_access(ap, attr.uid, attr.gid, attr.mode, 0));
 }
