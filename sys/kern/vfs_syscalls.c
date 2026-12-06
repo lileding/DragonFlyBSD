@@ -2740,8 +2740,9 @@ vfs_vnode_backing_mount(struct vnode *vp, struct mount **mpp)
 	return (0);
 }
 
-int
-kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
+static int
+kern_link_internal(struct nlookupdata *nd, struct nlookupdata *linknd,
+    bool *retryp)
 {
 	struct thread *td = curthread;
 	struct vnode *vp;
@@ -2809,6 +2810,8 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 		    nd->nl_nch.ncp->nc_vp != vp ||
 		    nd->nl_nch.ncp->nc_parent != src_parent) {
 			cache_unlock(&nd->nl_nch);
+			if (retryp != NULL)
+				*retryp = true;
 			error = EAGAIN;
 			goto out_vrele;
 		}
@@ -2876,6 +2879,12 @@ out_vrele:
 	return (error);
 }
 
+int
+kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
+{
+	return (kern_link_internal(nd, linknd, NULL));
+}
+
 /*
  * link_args(char *path, char *link)
  *
@@ -2885,19 +2894,22 @@ int
 sys_link(struct sysmsg *sysmsg, const struct link_args *uap)
 {
 	struct nlookupdata nd, linknd;
+	bool retry;
 	int error;
 
 	do {
+		retry = false;
 		error = nlookup_init(&nd, uap->path, UIO_USERSPACE, NLC_FOLLOW);
 		if (error == 0) {
 			error = nlookup_init(&linknd, uap->link, UIO_USERSPACE,
 			    0);
 			if (error == 0)
-				error = kern_link(&nd, &linknd);
+				error = kern_link_internal(&nd, &linknd,
+				    &retry);
 			nlookup_done(&linknd);
 		}
 		nlookup_done(&nd);
-	} while (error == EAGAIN);
+	} while (retry);
 	return (error);
 }
 
@@ -2913,9 +2925,11 @@ sys_linkat(struct sysmsg *sysmsg, const struct linkat_args *uap)
 {
 	struct nlookupdata nd, linknd;
 	struct file *fp1, *fp2;
+	bool retry;
 	int error;
 
 	do {
+		retry = false;
 		error = nlookup_init_at(&nd, &fp1, uap->fd1, uap->path1,
 		    UIO_USERSPACE,
 		    (uap->flags & AT_SYMLINK_FOLLOW) ? NLC_FOLLOW : 0);
@@ -2923,11 +2937,12 @@ sys_linkat(struct sysmsg *sysmsg, const struct linkat_args *uap)
 			error = nlookup_init_at(&linknd, &fp2, uap->fd2,
 			    uap->path2, UIO_USERSPACE, 0);
 			if (error == 0)
-				error = kern_link(&nd, &linknd);
+				error = kern_link_internal(&nd, &linknd,
+				    &retry);
 			nlookup_done_at(&linknd, fp2);
 		}
 		nlookup_done_at(&nd, fp1);
-	} while (error == EAGAIN);
+	} while (retry);
 	return (error);
 }
 
