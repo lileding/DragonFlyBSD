@@ -67,6 +67,7 @@ struct jailfs_open {
 	struct lock		 lock;
 	struct jail_ns		*ns;		/* held */
 	u_int			 index;
+	uint64_t		 open_gen;	/* static ctrl gen at open */
 	struct sbuf		*rsbuf;		/* finished load snapshot */
 	char			*wbuf;
 	size_t			 wlen;
@@ -751,6 +752,9 @@ jailfs_entry_open(struct jailfs_entry *entry, struct file *fp)
 	jo->ns = entry->ns;
 	jailns_hold(jo->ns);
 	jo->index = JAILFS_SLOT_CTRL(entry->slot);
+	if (jailfs_ctrl_is_static(jo->index))
+		jo->open_gen = jailns_ctrl_gen(jo->ns,
+		    jailfs_ctrl_attr_slot(jo->index));
 	spin_lock(&kmp->entry_spin);
 	LIST_INSERT_HEAD(&entry->opens, jo, link);
 	spin_unlock(&kmp->entry_spin);
@@ -785,7 +789,7 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 			cred = jo->wcred != NULL ? jo->wcred : fp->f_cred;
 			error = jailfs_ctrl_store(jo->index, jo->ns,
 			    jo->wbuf != NULL ? jo->wbuf : "", jo->wlen,
-			    cred, jo->wpid, jo->wforkid);
+			    jo->open_gen, cred, jo->wpid, jo->wforkid);
 		}
 	}
 	jailfs_open_free(jo);

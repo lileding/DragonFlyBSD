@@ -110,6 +110,7 @@ void		jailns_unpin(struct jail_ns *);
 int		jailns_getattr(struct jail_ns *, u_int, struct jailns_attr *);
 int		jailns_setattr(struct jail_ns *, u_int, struct vnode *,
 		    uid_t, gid_t, mode_t, struct ucred *);
+uint64_t	jailns_ctrl_gen(struct jail_ns *, u_int);
 
 /*
  * Process membership.  Every process belongs to exactly one namespace
@@ -135,7 +136,7 @@ bool		jailns_conf_present(const struct jail_ns *);
 int		jailns_conf_create(struct jail_ns *, struct ucred *);
 int		jailns_conf_remove(struct jail_ns *, struct ucred *);
 int		jailns_conf_get_transient(struct jail_ns *, bool *);
-int		jailns_conf_set_transient(struct jail_ns *, bool,
+int		jailns_conf_set_transient(struct jail_ns *, bool, uint64_t,
 		    struct ucred *);
 
 /*
@@ -146,7 +147,7 @@ int		jailns_cap_create(struct jail_ns *, struct ucred *);
 int		jailns_cap_remove(struct jail_ns *, struct ucred *);
 int		jailns_cap_get(struct jail_ns *, struct syscaps *);
 int		jailns_cap_set(struct jail_ns *, const struct syscaps *,
-		    struct ucred *);
+		    uint64_t, struct ucred *);
 
 /*
  * jail.visibility static path policy (optional, sealed on first use).
@@ -156,7 +157,7 @@ int		jailns_vis_create(struct jail_ns *, struct ucred *);
 int		jailns_vis_remove(struct jail_ns *, struct ucred *);
 int		jailns_vis_format(struct jail_ns *, struct sbuf *);
 int		jailns_vis_set(struct jail_ns *, const struct jailns_vis_spec *,
-		    u_int, struct ucred *);
+		    u_int, uint64_t, struct ucred *);
 bool		jailns_vis_active(struct thread *);
 int		jailns_vis_check_nch(struct thread *, struct nchandle *,
 		    struct nchandle *, int, uint8_t);

@@ -105,7 +105,7 @@ int		 jailfs_ctrl_create(u_int, struct jail_ns *, struct ucred *);
 int		 jailfs_ctrl_remove(u_int, struct jail_ns *, struct ucred *);
 int		 jailfs_ctrl_load(u_int, struct jail_ns *, struct sbuf *);
 int		 jailfs_ctrl_store(u_int, struct jail_ns *, const char *,
-		    size_t, struct ucred *, pid_t, uint64_t);
+		    size_t, uint64_t, struct ucred *, pid_t, uint64_t);
 int		 jailfs_ctrl_kqfilter(u_int, struct jail_ns *, struct knote *);
 
 #endif /* _KERNEL */

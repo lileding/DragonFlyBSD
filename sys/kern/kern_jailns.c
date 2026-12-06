@@ -61,6 +61,7 @@ struct jail_ns {
 	struct kqinfo		events;
 	/* Directory and controller permissions; hierarchy lock. */
 	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
+	uint64_t		ctrl_gen[JAILNS_ATTR_COUNT];
 	uint8_t			sealed;
 	uint8_t			was_populated;
 	uint8_t			has_conf;
@@ -481,6 +482,18 @@ jailns_setattr(struct jail_ns *ns, u_int slot, struct vnode *vp,
 		*attr = updated;
 	jailns_unlock();
 	return (error);
+}
+
+uint64_t
+jailns_ctrl_gen(struct jail_ns *ns, u_int slot)
+{
+	uint64_t gen;
+
+	KKASSERT(slot < JAILNS_ATTR_COUNT);
+	jailns_lock_shared();
+	gen = ns->ctrl_gen[slot];
+	jailns_unlock();
+	return (gen);
 }
 
 /* Deferred KNOTE/eviction list so notifications never run under locks. */
@@ -1123,6 +1136,7 @@ jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
 			jailns_static_attr_init_locked(ns, JAILNS_ATTR_CONF);
 			ns->has_conf = 1;
 			ns->transient = 0;
+			++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		}
 		error = 0;
 	}
@@ -1145,6 +1159,7 @@ jailns_conf_remove(struct jail_ns *ns, struct ucred *cred)
 	} else {
 		ns->has_conf = 0;
 		ns->transient = 0;
+		++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		error = 0;
 	}
 	jailns_unlock();
@@ -1169,7 +1184,7 @@ jailns_conf_get_transient(struct jail_ns *ns, bool *transientp)
 
 int
 jailns_conf_set_transient(struct jail_ns *ns, bool transient,
-    struct ucred *cred)
+    uint64_t expected_gen, struct ucred *cred)
 {
 	int error;
 
@@ -1180,8 +1195,12 @@ jailns_conf_set_transient(struct jail_ns *ns, bool transient,
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_CONF], cred)) {
 		error = EACCES;
+	} else if (expected_gen != 0 &&
+	    ns->ctrl_gen[JAILNS_ATTR_CONF] != expected_gen) {
+		error = EAGAIN;
 	} else {
 		ns->transient = transient ? 1 : 0;
+		++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		error = 0;
 	}
 	jailns_unlock();
@@ -1215,6 +1234,7 @@ jailns_cap_create(struct jail_ns *ns, struct ucred *cred)
 			ns->has_caps = 1;
 			bzero(&ns->local_caps, sizeof(ns->local_caps));
 			jailns_recompute_caps_locked(ns);
+			++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
 		}
 		error = 0;
 	}
@@ -1238,6 +1258,7 @@ jailns_cap_remove(struct jail_ns *ns, struct ucred *cred)
 		ns->has_caps = 0;
 		bzero(&ns->local_caps, sizeof(ns->local_caps));
 		jailns_recompute_caps_locked(ns);
+		++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
 		error = 0;
 	}
 	jailns_unlock();
@@ -1262,7 +1283,7 @@ jailns_cap_get(struct jail_ns *ns, struct syscaps *capsp)
 
 int
 jailns_cap_set(struct jail_ns *ns, const struct syscaps *caps,
-    struct ucred *cred)
+    uint64_t expected_gen, struct ucred *cred)
 {
 	int error;
 
@@ -1274,9 +1295,13 @@ jailns_cap_set(struct jail_ns *ns, const struct syscaps *caps,
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_CAPABILITY],
 	    cred)) {
 		error = EACCES;
+	} else if (expected_gen != 0 &&
+	    ns->ctrl_gen[JAILNS_ATTR_CAPABILITY] != expected_gen) {
+		error = EAGAIN;
 	} else {
 		ns->local_caps = *caps;
 		jailns_recompute_caps_locked(ns);
+		++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
 		error = 0;
 	}
 	jailns_unlock();
@@ -1344,6 +1369,7 @@ jailns_vis_create(struct jail_ns *ns, struct ucred *cred)
 		ns->local_vis = vis;
 		jailns_vis_hold(vis);
 		ns->eff_vis = vis;
+		++ns->ctrl_gen[JAILNS_ATTR_VISIBILITY];
 		vis = NULL;
 		error = 0;
 	}
@@ -1376,6 +1402,7 @@ jailns_vis_remove(struct jail_ns *ns, struct ucred *cred)
 		ns->eff_vis = ns->parent->eff_vis;
 		if (ns->eff_vis != NULL)
 			jailns_vis_hold(ns->eff_vis);
+		++ns->ctrl_gen[JAILNS_ATTR_VISIBILITY];
 		error = 0;
 	}
 	jailns_unlock();
@@ -1427,7 +1454,7 @@ jailns_vis_format(struct jail_ns *ns, struct sbuf *sb)
 
 int
 jailns_vis_set(struct jail_ns *ns, const struct jailns_vis_spec *specs,
-    u_int count, struct ucred *cred)
+    u_int count, uint64_t expected_gen, struct ucred *cred)
 {
 	struct jailns_vis *vis, *old_local = NULL, *old_eff = NULL;
 	int error;
@@ -1443,6 +1470,9 @@ jailns_vis_set(struct jail_ns *ns, const struct jailns_vis_spec *specs,
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_VISIBILITY],
 	    cred)) {
 		error = EACCES;
+	} else if (expected_gen != 0 &&
+	    ns->ctrl_gen[JAILNS_ATTR_VISIBILITY] != expected_gen) {
+		error = EAGAIN;
 	} else {
 		if (ns->parent->eff_vis != NULL) {
 			jailns_vis_hold(ns->parent->eff_vis);
@@ -1453,6 +1483,7 @@ jailns_vis_set(struct jail_ns *ns, const struct jailns_vis_spec *specs,
 		ns->local_vis = vis;
 		jailns_vis_hold(vis);
 		ns->eff_vis = vis;
+		++ns->ctrl_gen[JAILNS_ATTR_VISIBILITY];
 		vis = NULL;
 		error = 0;
 	}
