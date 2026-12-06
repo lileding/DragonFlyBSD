@@ -149,6 +149,16 @@ int		jailns_cap_set(struct jail_ns *, const struct syscaps *,
 		    struct ucred *);
 
 /*
+ * jail.visibility static path policy (optional, sealed on first use).
+ */
+bool		jailns_vis_present(const struct jail_ns *);
+int		jailns_vis_create(struct jail_ns *, struct ucred *);
+int		jailns_vis_remove(struct jail_ns *, struct ucred *);
+int		jailns_vis_format(struct jail_ns *, struct sbuf *);
+int		jailns_vis_set(struct jail_ns *, const struct jailns_vis_spec *,
+		    u_int, struct ucred *);
+
+/*
  * jail.events.  A namespace is populated while it or a descendant has a
  * live process.  Waiters attach knotes directly to the namespace so changes
  * reach every view and opener.

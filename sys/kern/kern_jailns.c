@@ -1253,6 +1253,189 @@ jailns_cap_set(struct jail_ns *ns, const struct syscaps *caps,
 	return (error);
 }
 
+static struct jailns_vis *
+jailns_vis_alloc(const struct jailns_vis_spec *specs, u_int count)
+{
+	struct jailns_vis *vis;
+	size_t strbytes = 0, total;
+	char *dst;
+	u_int i;
+
+	for (i = 0; i < count; ++i)
+		strbytes += (size_t)specs[i].pathlen + 1;
+	total = sizeof(*vis) + sizeof(vis->rules[0]) * count + strbytes;
+	vis = kmalloc(total, M_JAILNS, M_WAITOK | M_ZERO);
+	vis->refs = 1;
+	vis->nrules = count;
+	dst = (char *)&vis->rules[count];
+	for (i = 0; i < count; ++i) {
+		bcopy(specs[i].path, dst, specs[i].pathlen);
+		dst[specs[i].pathlen] = '\0';
+		vis->rules[i].path = dst;
+		vis->rules[i].pathlen = specs[i].pathlen;
+		vis->rules[i].perms = specs[i].perms;
+		dst += (size_t)specs[i].pathlen + 1;
+	}
+	return (vis);
+}
+
+bool
+jailns_vis_present(const struct jail_ns *ns)
+{
+	return (ns->has_vis != 0);
+}
+
+int
+jailns_vis_create(struct jail_ns *ns, struct ucred *cred)
+{
+	struct jailns_vis *vis, *old_eff = NULL;
+	int error;
+
+	if (ns == &jailns_root_node)
+		return (EOPNOTSUPP);
+	vis = jailns_vis_alloc(NULL, 0);
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else if (ns->has_vis) {
+		error = 0;
+	} else {
+		jailns_static_attr_init_locked(ns, JAILNS_ATTR_VISIBILITY);
+		if (ns->parent->eff_vis != NULL) {
+			jailns_vis_hold(ns->parent->eff_vis);
+			vis->parent = ns->parent->eff_vis;
+		}
+		old_eff = ns->eff_vis;
+		ns->has_vis = 1;
+		ns->local_vis = vis;
+		jailns_vis_hold(vis);
+		ns->eff_vis = vis;
+		vis = NULL;
+		error = 0;
+	}
+	jailns_unlock();
+	if (vis != NULL)
+		jailns_vis_drop(vis);
+	if (old_eff != NULL)
+		jailns_vis_drop(old_eff);
+	return (error);
+}
+
+int
+jailns_vis_remove(struct jail_ns *ns, struct ucred *cred)
+{
+	struct jailns_vis *old_local = NULL, *old_eff = NULL;
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || !ns->has_vis) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		old_local = ns->local_vis;
+		old_eff = ns->eff_vis;
+		ns->has_vis = 0;
+		ns->local_vis = NULL;
+		ns->eff_vis = ns->parent->eff_vis;
+		if (ns->eff_vis != NULL)
+			jailns_vis_hold(ns->eff_vis);
+		error = 0;
+	}
+	jailns_unlock();
+	if (old_local != NULL)
+		jailns_vis_drop(old_local);
+	if (old_eff != NULL)
+		jailns_vis_drop(old_eff);
+	return (error);
+}
+
+int
+jailns_vis_format(struct jail_ns *ns, struct sbuf *sb)
+{
+	struct jailns_vis *vis = NULL;
+	u_int i;
+	int error;
+
+	jailns_lock_shared();
+	if (ns->dead || !ns->has_vis) {
+		error = ENOENT;
+	} else {
+		vis = ns->local_vis;
+		if (vis != NULL)
+			jailns_vis_hold(vis);
+		error = 0;
+	}
+	jailns_unlock();
+	if (error != 0 || vis == NULL)
+		return (error);
+	for (i = 0; i < vis->nrules; ++i) {
+		char pbuf[5];
+		u_int k = 0;
+		uint8_t perms = vis->rules[i].perms;
+
+		if (perms & JAILNS_VIS_R)
+			pbuf[k++] = 'r';
+		if (perms & JAILNS_VIS_W)
+			pbuf[k++] = 'w';
+		if (perms & JAILNS_VIS_X)
+			pbuf[k++] = 'x';
+		if (perms & JAILNS_VIS_C)
+			pbuf[k++] = 'c';
+		pbuf[k] = '\0';
+		sbuf_printf(sb, "%s %s\n", vis->rules[i].path, pbuf);
+	}
+	jailns_vis_drop(vis);
+	return (0);
+}
+
+int
+jailns_vis_set(struct jail_ns *ns, const struct jailns_vis_spec *specs,
+    u_int count, struct ucred *cred)
+{
+	struct jailns_vis *vis, *old_local = NULL, *old_eff = NULL;
+	int error;
+
+	if (count > JAILNS_VIS_MAX_RULES)
+		return (EINVAL);
+	vis = jailns_vis_alloc(specs, count);
+	jailns_lock_exclusive();
+	if (ns->dead || !ns->has_vis) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_VISIBILITY],
+	    cred)) {
+		error = EACCES;
+	} else {
+		if (ns->parent->eff_vis != NULL) {
+			jailns_vis_hold(ns->parent->eff_vis);
+			vis->parent = ns->parent->eff_vis;
+		}
+		old_local = ns->local_vis;
+		old_eff = ns->eff_vis;
+		ns->local_vis = vis;
+		jailns_vis_hold(vis);
+		ns->eff_vis = vis;
+		vis = NULL;
+		error = 0;
+	}
+	jailns_unlock();
+	if (vis != NULL)
+		jailns_vis_drop(vis);
+	if (old_local != NULL)
+		jailns_vis_drop(old_local);
+	if (old_eff != NULL)
+		jailns_vis_drop(old_eff);
+	return (error);
+}
+
 bool
 jailns_events_populated(const struct jail_ns *ns)
 {
