@@ -35,6 +35,9 @@ struct jailfs_ctrl_desc {
 	jailfs_ctrl_kqfilter_t	 kqfilter;
 };
 
+static int jailfs_load_conf(struct jail_ns *, struct sbuf *);
+static int jailfs_store_conf(struct jail_ns *, const char *, size_t,
+	struct ucred *, pid_t, uint64_t);
 static int jailfs_load_events(struct jail_ns *, struct sbuf *);
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
@@ -43,6 +46,18 @@ static int jailfs_store_kill(struct jail_ns *, const char *, size_t,
 	struct ucred *, pid_t, uint64_t);
 
 static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
+	{
+		.name = "jail.conf",
+		.attr_slot = JAILNS_ATTR_CONF,
+		.store_limit = 4096,
+		.nonroot = true,
+		.is_static = true,
+		.present = jailns_conf_present,
+		.create = jailns_conf_create,
+		.remove = jailns_conf_remove,
+		.load = jailfs_load_conf,
+		.store = jailfs_store_conf,
+	},
 	{
 		.name = "jail.events",
 		.attr_slot = JAILNS_ATTR_EVENTS,
@@ -198,6 +213,87 @@ jailfs_ctrl_kqfilter(u_int index, struct jail_ns *ns, struct knote *kn)
 	KKASSERT(index < nitems(jailfs_ctrls));
 	desc = &jailfs_ctrls[index];
 	return (desc->kqfilter == NULL ? EOPNOTSUPP : desc->kqfilter(ns, kn));
+}
+
+static int
+jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
+{
+	bool transient;
+	int error;
+
+	error = jailns_conf_get_transient(ns, &transient);
+	if (error != 0)
+		return (error);
+	if (transient)
+		sbuf_printf(sb, "transient = 1\n");
+	return (0);
+}
+
+static void
+jailfs_trim_span(const char *buf, size_t *startp, size_t *endp)
+{
+	size_t s = *startp, e = *endp;
+
+	while (s < e && (buf[s] == ' ' || buf[s] == '\t' || buf[s] == '\r'))
+		++s;
+	while (e > s && (buf[e - 1] == ' ' || buf[e - 1] == '\t' ||
+	    buf[e - 1] == '\r'))
+		--e;
+	*startp = s;
+	*endp = e;
+}
+
+static int
+jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
+    struct ucred *cred, pid_t caller_pid, uint64_t caller_forkid)
+{
+	bool transient = false;
+	size_t pos = 0;
+
+	(void)caller_pid;
+	(void)caller_forkid;
+	while (pos < length) {
+		size_t line_start = pos, line_end, eq;
+		size_t ks, ke, vs, ve;
+
+		while (pos < length && buffer[pos] != '\n')
+			++pos;
+		line_end = pos;
+		if (pos < length && buffer[pos] == '\n')
+			++pos;
+		for (eq = line_start; eq < line_end; ++eq) {
+			if (buffer[eq] == '#') {
+				line_end = eq;
+				break;
+			}
+		}
+		jailfs_trim_span(buffer, &line_start, &line_end);
+		if (line_start == line_end)
+			continue;
+		for (eq = line_start; eq < line_end; ++eq) {
+			if (buffer[eq] == '=')
+				break;
+		}
+		if (eq == line_end)
+			return (EINVAL);
+		ks = line_start;
+		ke = eq;
+		vs = eq + 1;
+		ve = line_end;
+		jailfs_trim_span(buffer, &ks, &ke);
+		jailfs_trim_span(buffer, &vs, &ve);
+		if (ke - ks == 9 && bcmp(buffer + ks, "transient", 9) == 0) {
+			if (ve - vs == 1 && buffer[vs] == '0')
+				transient = false;
+			else if (ve - vs == 1 && buffer[vs] == '1')
+				transient = true;
+			else
+				return (EINVAL);
+		} else {
+			return (EINVAL);
+		}
+	}
+	return (jailns_conf_set_transient(ns, transient, cred));
 }
 
 static int
