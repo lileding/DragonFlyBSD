@@ -44,6 +44,8 @@ struct jail_ns {
 	struct kqinfo		events;
 	/* Directory and controller permissions; hierarchy lock. */
 	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
+	uint8_t			sealed;
+	uint8_t			was_populated;
 	volatile int		dead;
 	uint64_t		id;
 	char			name[NAME_MAX + 1];
@@ -51,6 +53,10 @@ struct jail_ns {
 
 static struct lock jailns_hierarchy_lock =
     LOCK_INITIALIZER("jailns", 0, 0);
+
+static struct lock jailns_evict_lock =
+    LOCK_INITIALIZER("jnsevict", 0, 0);
+static jailns_evict_hook_t jailns_evict_hook;
 
 static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_DIR] =	0755,
@@ -63,6 +69,8 @@ static struct jail_ns jailns_root_node = {
 	.children = RB_INITIALIZER(jailns_root_node.children),
 	.procs = LIST_HEAD_INITIALIZER(jailns_root_node.procs),
 	.refs = 1,
+	.sealed = 1,
+	.was_populated = 1,
 	.id = 0,
 	.attrs = {
 		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
@@ -169,6 +177,34 @@ jailns_is_root(const struct jail_ns *ns)
 	return (ns == &jailns_root_node);
 }
 
+bool
+jailns_is_sealed(const struct jail_ns *ns)
+{
+	bool sealed;
+
+	jailns_lock_shared();
+	sealed = ns->sealed != 0;
+	jailns_unlock();
+	return (sealed);
+}
+
+void
+jailns_set_evict_hook(jailns_evict_hook_t fn)
+{
+	lockmgr(&jailns_evict_lock, LK_EXCLUSIVE);
+	jailns_evict_hook = fn;
+	lockmgr(&jailns_evict_lock, LK_RELEASE);
+}
+
+static void
+jailns_run_evict_hook(struct jail_ns *ns)
+{
+	lockmgr(&jailns_evict_lock, LK_SHARED);
+	if (jailns_evict_hook != NULL)
+		jailns_evict_hook(ns);
+	lockmgr(&jailns_evict_lock, LK_RELEASE);
+}
+
 const char *
 jailns_name(const struct jail_ns *ns)
 {
@@ -245,6 +281,7 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 		child->parent = parent;
 		jailns_hold(parent);
 		RB_INSERT(jailns_children, &parent->children, child);
+		parent->sealed = 1;
 		++parent->dirgen;
 		error = 0;
 	}
@@ -388,14 +425,20 @@ jailns_setattr(struct jail_ns *ns, u_int slot, struct vnode *vp,
 	return (error);
 }
 
-/* Deferred KNOTE list so populated notifications never sleep under locks. */
+/* Deferred KNOTE/eviction list so notifications never run under locks. */
 #define JAILNS_NOTIFY_INLINE	32
 
+struct jailns_notify_item {
+	struct jail_ns	*ns;
+	long		 hint;
+	bool		 evicted;
+};
+
 struct jailns_notify {
-	struct jail_ns	**items;
-	struct jail_ns	 *inline_items[JAILNS_NOTIFY_INLINE];
-	u_int		  count;
-	u_int		  capacity;
+	struct jailns_notify_item	*items;
+	struct jailns_notify_item	 inline_items[JAILNS_NOTIFY_INLINE];
+	u_int				 count;
+	u_int				 capacity;
 };
 
 static void
@@ -430,17 +473,24 @@ jailns_notify_push(struct jailns_notify *n, struct jail_ns *ns)
 {
 	KKASSERT(n->count < n->capacity);
 	jailns_hold(ns);
-	n->items[n->count++] = ns;
+	n->items[n->count].ns = ns;
+	n->items[n->count].hint = NOTE_WRITE;
+	n->items[n->count].evicted = false;
+	++n->count;
 }
 
 static void
 jailns_notify_flush(struct jailns_notify *n)
 {
+	struct jail_ns *ns;
 	u_int i;
 
 	for (i = 0; i < n->count; ++i) {
-		KNOTE(&n->items[i]->events.ki_note, NOTE_WRITE);
-		jailns_drop(n->items[i]);
+		ns = n->items[i].ns;
+		KNOTE(&ns->events.ki_note, n->items[i].hint);
+		if (n->items[i].evicted)
+			jailns_run_evict_hook(ns);
+		jailns_drop(ns);
 	}
 	if (n->items != n->inline_items)
 		kfree(n->items, M_JAILNS);
@@ -502,6 +552,7 @@ jailns_nlive_add(struct jail_ns *ns, struct jail_ns *stop,
     struct jailns_notify *notify)
 {
 	for (; ns != stop; ns = ns->parent) {
+		ns->was_populated = 1;
 		if (ns->nlive++ == 0 && notify != NULL)
 			jailns_notify_push(notify, ns);
 	}
@@ -683,6 +734,7 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			} else if (p->p_ns != ns) {
 				old = p->p_ns;
 				common = jailns_common_ancestor(old, ns);
+				ns->sealed = 1;
 				LIST_REMOVE(p, p_nslink);
 				LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
 				jailns_hold(ns);

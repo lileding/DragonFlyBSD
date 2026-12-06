@@ -53,6 +53,16 @@ struct jail_ns	*jailns_parent(const struct jail_ns *);
 bool		jailns_is_dead(const struct jail_ns *);
 bool		jailns_is_root(const struct jail_ns *);
 
+/* Takes the hierarchy lock; true once a child or process has used ns. */
+bool		jailns_is_sealed(const struct jail_ns *);
+
+/*
+ * Hook invoked (unlocked) when a namespace is evicted automatically by the
+ * kernel (e.g. transient teardown) so mounted jailfs views drop stale caches.
+ */
+typedef void (*jailns_evict_hook_t)(struct jail_ns *);
+void		jailns_set_evict_hook(jailns_evict_hook_t);
+
 /* Caller holds the hierarchy lock; results are valid until released. */
 const char	*jailns_name(const struct jail_ns *);
 uint64_t	jailns_dirgen(const struct jail_ns *);
