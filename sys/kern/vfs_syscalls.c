@@ -2566,51 +2566,120 @@ can_hardlink(struct vnode *vp, struct thread *td, struct ucred *cred)
 	return (0);
 }
 
-#define VFS_VIS_MAX_RENLOCKS	16
+#define VFS_VIS_STACK_RENLOCKS	16
+
+struct vfs_vis_renlock_ent {
+	struct mount	*mp;
+	bool		 excl;
+};
 
 struct vfs_vis_renlocks {
-	struct mount	*mps[VFS_VIS_MAX_RENLOCKS];
-	int		 count;
+	struct vfs_vis_renlock_ent	 stack[VFS_VIS_STACK_RENLOCKS];
+	struct vfs_vis_renlock_ent	*ents;
+	int				 count;
+	int				 cap;
+	int				 locked;
 };
+
+static void
+vfs_vis_renlocks_init(struct vfs_vis_renlocks *rl)
+{
+	rl->ents = rl->stack;
+	rl->count = 0;
+	rl->cap = VFS_VIS_STACK_RENLOCKS;
+	rl->locked = 0;
+}
 
 static void
 vfs_vis_renlocks_release(struct vfs_vis_renlocks *rl)
 {
 	int i;
 
-	for (i = rl->count - 1; i >= 0; --i) {
-		lockmgr(&rl->mps[i]->mnt_renlock, LK_RELEASE);
-		mount_drop(rl->mps[i]);
+	for (i = rl->locked - 1; i >= 0; --i)
+		lockmgr(&rl->ents[i].mp->mnt_renlock, LK_RELEASE);
+	for (i = rl->count - 1; i >= 0; --i)
+		mount_drop(rl->ents[i].mp);
+	if (rl->ents != rl->stack && rl->ents != NULL)
+		kfree(rl->ents, M_TEMP);
+	vfs_vis_renlocks_init(rl);
+}
+
+static void
+vfs_vis_renlocks_append(struct vfs_vis_renlocks *rl, struct mount *mp,
+    bool excl, bool already_held)
+{
+	struct vfs_vis_renlock_ent *new_ents;
+	int i, new_cap;
+
+	for (i = 0; i < rl->count; ++i) {
+		if (rl->ents[i].mp == mp) {
+			if (excl)
+				rl->ents[i].excl = true;
+			if (already_held)
+				mount_drop(mp);
+			return;
+		}
 	}
-	rl->count = 0;
+	if (rl->count == rl->cap) {
+		new_cap = rl->cap * 2;
+		new_ents = kmalloc(sizeof(*new_ents) * new_cap, M_TEMP,
+		    M_WAITOK);
+		bcopy(rl->ents, new_ents, sizeof(*new_ents) * rl->count);
+		if (rl->ents != rl->stack)
+			kfree(rl->ents, M_TEMP);
+		rl->ents = new_ents;
+		rl->cap = new_cap;
+	}
+	if (!already_held)
+		mount_hold(mp);
+	rl->ents[rl->count].mp = mp;
+	rl->ents[rl->count].excl = excl;
+	rl->count++;
+}
+
+static void
+vfs_vis_renlocks_lock_all(struct vfs_vis_renlocks *rl)
+{
+	struct vfs_vis_renlock_ent tmp;
+	int i, j;
+
+	/* Lock in ascending mount-pointer order to prevent AB-BA deadlocks. */
+	for (i = 1; i < rl->count; ++i) {
+		tmp = rl->ents[i];
+		for (j = i - 1; j >= 0 &&
+		    (uintptr_t)rl->ents[j].mp > (uintptr_t)tmp.mp; --j) {
+			rl->ents[j + 1] = rl->ents[j];
+		}
+		rl->ents[j + 1] = tmp;
+	}
+	for (i = 0; i < rl->count; ++i) {
+		lockmgr(&rl->ents[i].mp->mnt_renlock,
+		    rl->ents[i].excl ? LK_EXCLUSIVE : LK_SHARED);
+		rl->locked = i + 1;
+	}
 }
 
 /*
- * Serialize directory renames on mp and every enclosing mount up to rootnch
- * in strict child-to-parent mount order so visibility path resolution and
- * the subsequent rename/link commit observe a stable directory topology.
+ * Serialize directory renames on mp, its backing filesystem (for nullfs),
+ * and every enclosing mount up to rootnch in global pointer order so
+ * visibility path resolution and the subsequent commit observe a stable
+ * directory topology.
  */
 static int
-vfs_vis_renlocks_acquire(struct mount *mp, struct nchandle *rootnch,
-    bool excl, struct vfs_vis_renlocks *rl)
+vfs_vis_renlocks_acquire(struct mount *mp, struct mount *backing_mp,
+    struct nchandle *rootnch, bool excl, struct vfs_vis_renlocks *rl)
 {
 	struct mount *cur, *next;
 	int i, error;
 
-	rl->count = 0;
+	vfs_vis_renlocks_init(rl);
 	if (mp == NULL)
 		return (ENOENT);
 
 	cur = mp;
-	mount_hold(cur);
-	lockmgr(&cur->mnt_renlock, excl ? LK_EXCLUSIVE : LK_SHARED);
-	rl->mps[rl->count++] = cur;
+	vfs_vis_renlocks_append(rl, cur, excl, false);
 
 	while (cur != rootnch->mount) {
-		if (rl->count >= VFS_VIS_MAX_RENLOCKS) {
-			error = ELOOP;
-			goto fail;
-		}
 		if (vfs_busy(cur, LK_NOWAIT) != 0) {
 			error = ENOENT;
 			goto fail;
@@ -2625,20 +2694,50 @@ vfs_vis_renlocks_acquire(struct mount *mp, struct nchandle *rootnch,
 		vfs_unbusy(cur);
 
 		for (i = 0; i < rl->count; ++i) {
-			if (rl->mps[i] == next) {
+			if (rl->ents[i].mp == next) {
 				mount_drop(next);
 				error = ELOOP;
 				goto fail;
 			}
 		}
-		lockmgr(&next->mnt_renlock, LK_SHARED);
-		rl->mps[rl->count++] = next;
+		vfs_vis_renlocks_append(rl, next, false, true);
 		cur = next;
 	}
+	if (backing_mp != NULL && backing_mp != mp)
+		vfs_vis_renlocks_append(rl, backing_mp, excl, false);
+	vfs_vis_renlocks_lock_all(rl);
 	return (0);
 fail:
 	vfs_vis_renlocks_release(rl);
 	return (error);
+}
+
+static void
+vfs_vis_renlocks_acquire_pair(struct mount *mp1, struct mount *mp2,
+    struct vfs_vis_renlocks *rl)
+{
+	vfs_vis_renlocks_init(rl);
+	vfs_vis_renlocks_append(rl, mp1, true, false);
+	vfs_vis_renlocks_append(rl, mp2, true, false);
+	vfs_vis_renlocks_lock_all(rl);
+}
+
+static int
+vfs_vnode_backing_mount(struct vnode *vp, struct mount **mpp)
+{
+	struct mount *mp;
+	int error;
+
+	*mpp = NULL;
+	error = vn_lock(vp, LK_SHARED | LK_FAILRECLAIM);
+	if (error != 0)
+		return (ENOENT);
+	mp = vp->v_mount;
+	if (mp != NULL)
+		mount_hold(mp);
+	vn_unlock(vp);
+	*mpp = mp;
+	return (0);
 }
 
 int
@@ -2646,6 +2745,7 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 {
 	struct thread *td = curthread;
 	struct vnode *vp;
+	struct mount *backing_mp = NULL;
 	struct vfs_vis_renlocks rl;
 	struct namecache *src_parent;
 	char src_buf[256], dst_buf[256];
@@ -2663,7 +2763,7 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 	 *
 	 * XXX relookup on vget failure / race ?
 	 */
-	rl.count = 0;
+	vfs_vis_renlocks_init(&rl);
 	bwillinode(1);
 	nd->nl_flags |= NLC_WRITE | NLC_OWN | NLC_HLINK;
 	if ((error = nlookup(nd)) != 0)
@@ -2686,13 +2786,20 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 	nd->nl_flags &= ~NLC_NCPISLOCKED;
 	src_gen = nd->nl_nch.ncp->nc_generation;
 	src_parent = nd->nl_nch.ncp->nc_parent;
+	vis_active = jailns_vis_active(td);
+	if (vis_active) {
+		backing_mp = vp->v_mount;
+		if (backing_mp != NULL)
+			mount_hold(backing_mp);
+	}
 	cache_unlock(&nd->nl_nch);
 	vn_unlock(vp);
 
-	vis_active = jailns_vis_active(td);
 	if (vis_active) {
-		error = vfs_vis_renlocks_acquire(nd->nl_nch.mount,
+		error = vfs_vis_renlocks_acquire(nd->nl_nch.mount, backing_mp,
 		    &nd->nl_rootnch, false, &rl);
+		if (backing_mp != NULL)
+			mount_drop(backing_mp);
 		if (error != 0)
 			goto out_vrele;
 		cache_lock_maybe_shared(&nd->nl_nch, 0);
@@ -4379,6 +4486,7 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	struct vnode *tdvp;
 	struct vnode *fvp;
 	struct mount *mp;
+	struct mount *backing_mp;
 	struct mount *userenlk;
 	struct vfs_vis_renlocks rl;
 	char from_buf[256], to_buf[256];
@@ -4389,7 +4497,7 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	u_int tncp_gen;
 	bool is_dir, vis_active;
 
-	rl.count = 0;
+	vfs_vis_renlocks_init(&rl);
 	bwillinode(1);
 	fromnd->nl_flags |= NLC_REFDVP | NLC_RENAME_SRC;
 	if ((error = nlookup(fromnd)) != 0)
@@ -4425,8 +4533,13 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	if (vis_active) {
 		userenlk = NULL;
 		cache_unlock(&fromnd->nl_nch);
-		error = vfs_vis_renlocks_acquire(fnchd.mount,
-		    &fromnd->nl_rootnch, is_dir, &rl);
+		error = vfs_vnode_backing_mount(fromnd->nl_dvp, &backing_mp);
+		if (error == 0) {
+			error = vfs_vis_renlocks_acquire(fnchd.mount,
+			    backing_mp, &fromnd->nl_rootnch, is_dir, &rl);
+			if (backing_mp != NULL)
+				mount_drop(backing_mp);
+		}
 		if (error != 0) {
 			cache_drop(&fnchd);
 			goto done;
@@ -4452,9 +4565,23 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 			goto done;
 		}
 	} else if (is_dir) {
-		userenlk = fnchd.mount;
+		userenlk = NULL;
 		cache_unlock(&fromnd->nl_nch);
-		lockmgr(&userenlk->mnt_renlock, LK_EXCLUSIVE);
+		error = vfs_vnode_backing_mount(fromnd->nl_dvp, &backing_mp);
+		if (error != 0) {
+			cache_drop(&fnchd);
+			goto done;
+		}
+		if (backing_mp != NULL && backing_mp != fnchd.mount) {
+			vfs_vis_renlocks_acquire_pair(fnchd.mount, backing_mp,
+			    &rl);
+			mount_drop(backing_mp);
+		} else {
+			if (backing_mp != NULL)
+				mount_drop(backing_mp);
+			userenlk = fnchd.mount;
+			lockmgr(&userenlk->mnt_renlock, LK_EXCLUSIVE);
+		}
 	} else {
 		userenlk = NULL;
 		cache_unlock(&fromnd->nl_nch);
