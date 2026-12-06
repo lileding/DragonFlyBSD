@@ -540,6 +540,86 @@ expect_exists "${root}/tp2"
 unmount_checked "${submnt}"
 expect_absent "${root}/tp2"
 
+echo "--- 6c. jail.capability and security-boundary migration"
+expect_error "jail.capability on root" "Operation not supported" \
+    touch "${root}/jail.capability"
+mkdir "${root}/cap"
+expect_absent "${root}/cap/jail.capability"
+printf '# deny net\nnonet\n' > "${root}/cap/jail.capability"
+expect_eq "cap nonet read" "$(cat "${root}/cap/jail.capability")" "nonet"
+printf 'noexec_suid\n' >> "${root}/cap/jail.capability"
+expect_eq "cap append read" "$(cat "${root}/cap/jail.capability")" \
+    "nonet
+noexec_suid"
+expect_error "cap unknown name" "Invalid argument" \
+    "${JFTEST}" write "${root}/cap/jail.capability" "not_a_real_cap"
+rm "${root}/cap/jail.capability"
+expect_absent "${root}/cap/jail.capability"
+
+# nonet blocks AF_INET for root and non-root, keeps AF_LOCAL, does not jail.
+printf 'nonet\n' > "${root}/cap/jail.capability"
+"${JFTEST}" socket inet || fail "host AF_INET socket unexpectedly failed"
+expect_error "nonet blocks AF_INET" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/cap/jail.pids" "${JFTEST}" socket inet
+"${JFTEST}" enter "${root}/cap/jail.pids" "${JFTEST}" socket local ||
+    fail "nonet unexpectedly blocked AF_LOCAL"
+expect_eq "nonet keeps jailed=0" \
+    "$("${JFTEST}" enter "${root}/cap/jail.pids" /sbin/sysctl -n jail.jailed)" \
+    "0"
+chmod 0666 "${root}/cap/jail.pids"
+expect_error "nonet blocks AF_INET for nobody" "Operation not permitted" \
+    su -m nobody -c "'${JFTEST}' enter '${root}/cap/jail.pids' '${JFTEST}' socket inet"
+
+# Immediate noexec enforcement (no implicit exec exemption) + nested narrowing.
+mkdir "${root}/cap/sub"
+expect_absent "${root}/cap/sub/jail.capability"
+expect_error "inherited nonet blocks AF_INET" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/cap/sub/jail.pids" "${JFTEST}" socket inet
+mkdir "${root}/cap/strict"
+printf 'noexec\n' > "${root}/cap/strict/jail.capability"
+expect_error "noexec blocks immediate exec" "Permission denied" \
+    "${JFTEST}" enter "${root}/cap/strict/jail.pids" /bin/echo hi
+
+# Security-boundary migration matrix:
+# 1) External transfer into stricter descendant is denied even for root.
+sleep 60 &
+ext_pid=$!
+expect_error "external push into stricter ns denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/cap/jail.pids" "${ext_pid}"
+kill "${ext_pid}" 2>/dev/null || true
+wait "${ext_pid}" 2>/dev/null || true
+
+# 2) Same-env transfer between siblings inheriting nonet is allowed externally.
+mkdir "${root}/cap/s1" "${root}/cap/s2"
+expect_error "escape from nonet to root denied" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/cap/s1/jail.pids" \
+    "${JFTEST}" write "${root}/jail.pids" "0"
+expect_error "self-transfer to stricter sibling denied" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/cap/s1/jail.pids" \
+    "${JFTEST}" write "${root}/cap/strict/jail.pids" "0"
+"${JFTEST}" enter "${root}/cap/s1/jail.pids" /bin/sleep 60 &
+sib_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && ! grep -qx "${sib_pid}" "${root}/cap/s1/jail.pids"; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_member "${root}/cap/s1" "${sib_pid}"
+"${JFTEST}" write "${root}/cap/s2/jail.pids" "${sib_pid}" ||
+    fail "external transfer between same-env siblings failed"
+expect_member "${root}/cap/s2" "${sib_pid}"
+kill "${sib_pid}" 2>/dev/null || true
+wait "${sib_pid}" 2>/dev/null || true
+wait_populated "${root}/cap" 0
+
+# 3) Self-transfer from nonet parent into stricter noexec child is allowed.
+expect_error "nested self-narrowing applies noexec" "Permission denied" \
+    "${JFTEST}" enter "${root}/cap/jail.pids" \
+    "${JFTEST}" enter "${root}/cap/strict/jail.pids" /bin/echo hi
+
+rmdir "${root}/cap/s2" "${root}/cap/s1" "${root}/cap/strict" "${root}/cap/sub"
+rmdir "${root}/cap"
+
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
 baseline_fs=$(malloc_count jailfs)

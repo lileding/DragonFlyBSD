@@ -5,6 +5,7 @@
  */
 #include <sys/types.h>
 #include <sys/event.h>
+#include <sys/socket.h>
 #include <sys/time.h>
 
 #include <err.h>
@@ -27,7 +28,9 @@ usage(void)
 	    "  jftest split-commit <file> <pid> <checkfile>\n"
 	    "  jftest read-reload <file> <pid> <target_pids>\n"
 	    "  jftest write-hold <file> <text>\n"
-	    "  jftest wait kqueue|poll <file> <seconds>\n");
+	    "  jftest wait kqueue|poll <file> <seconds>\n"
+	    "  jftest socket inet|local\n"
+	    "  jftest enter <pids_file> <cmd> [args...]\n");
 	exit(2);
 }
 
@@ -273,6 +276,40 @@ cmd_write_hold(const char *path, const char *data)
 	return (0);
 }
 
+static int
+cmd_socket(const char *kind)
+{
+	int domain, fd;
+
+	if (strcmp(kind, "inet") == 0)
+		domain = AF_INET;
+	else if (strcmp(kind, "local") == 0)
+		domain = AF_LOCAL;
+	else
+		usage();
+	fd = socket(domain, SOCK_STREAM, 0);
+	if (fd < 0)
+		err(1, "socket %s", kind);
+	close(fd);
+	return (0);
+}
+
+static int
+cmd_enter(const char *pids_path, char **argv)
+{
+	int fd;
+
+	fd = open(pids_path, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", pids_path);
+	if (write_all(fd, "0\n", 2) < 0)
+		err(1, "write %s", pids_path);
+	if (close(fd) < 0)
+		err(1, "close %s", pids_path);
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -292,5 +329,9 @@ main(int argc, char **argv)
 		return (cmd_write_hold(argv[2], argv[3]));
 	if (strcmp(argv[1], "wait") == 0 && argc == 5)
 		return (cmd_wait(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "socket") == 0 && argc == 3)
+		return (cmd_socket(argv[2]));
+	if (strcmp(argv[1], "enter") == 0 && argc >= 4)
+		return (cmd_enter(argv[2], &argv[3]));
 	usage();
 }
