@@ -17,6 +17,7 @@
 struct jail_ns;
 struct knote;
 struct proc;
+struct syscaps;
 struct ucred;
 struct vnode;
 
@@ -26,7 +27,8 @@ struct vnode;
 #define JAILNS_ATTR_KILL	2
 #define JAILNS_ATTR_EVENTS	3
 #define JAILNS_ATTR_CONF	4
-#define JAILNS_ATTR_COUNT	5
+#define JAILNS_ATTR_CAPABILITY	5
+#define JAILNS_ATTR_COUNT	6
 
 struct jailns_attr {
 	uid_t	uid;
@@ -114,6 +116,16 @@ int		jailns_conf_create(struct jail_ns *, struct ucred *);
 int		jailns_conf_remove(struct jail_ns *, struct ucred *);
 int		jailns_conf_get_transient(struct jail_ns *, bool *);
 int		jailns_conf_set_transient(struct jail_ns *, bool,
+		    struct ucred *);
+
+/*
+ * jail.capability static restrictions (optional, sealed on first use).
+ */
+bool		jailns_cap_present(const struct jail_ns *);
+int		jailns_cap_create(struct jail_ns *, struct ucred *);
+int		jailns_cap_remove(struct jail_ns *, struct ucred *);
+int		jailns_cap_get(struct jail_ns *, struct syscaps *);
+int		jailns_cap_set(struct jail_ns *, const struct syscaps *,
 		    struct ucred *);
 
 /*

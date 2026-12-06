@@ -6,6 +6,7 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/jailns.h>
+#include <sys/caps.h>
 #include <sys/event.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -48,6 +49,9 @@ struct jail_ns {
 	uint8_t			was_populated;
 	uint8_t			has_conf;
 	uint8_t			transient;
+	uint8_t			has_caps;
+	__syscaps_t		local_caps;
+	__syscaps_t		eff_caps;
 	volatile int		dead;
 	uint64_t		id;
 	char			name[NAME_MAX + 1];
@@ -66,6 +70,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_KILL] =	0200,
 	[JAILNS_ATTR_EVENTS] =	0444,
 	[JAILNS_ATTR_CONF] =	0644,
+	[JAILNS_ATTR_CAPABILITY] = 0644,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -81,6 +86,7 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_KILL] =	{ 0, 0, 0200 },
 		[JAILNS_ATTR_EVENTS] =	{ 0, 0, 0444 },
 		[JAILNS_ATTR_CONF] =	{ 0, 0, 0644 },
+		[JAILNS_ATTR_CAPABILITY] = { 0, 0, 0644 },
 	},
 };
 
@@ -285,6 +291,7 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 	} else {
 		child->id = jailns_next_id++;
 		child->parent = parent;
+		child->eff_caps = parent->eff_caps;
 		jailns_hold(parent);
 		RB_INSERT(jailns_children, &parent->children, child);
 		parent->sealed = 1;
@@ -719,6 +726,17 @@ jailns_proc_reap(struct proc *p)
 		jailns_drop(ns);
 }
 
+static void
+jailns_recompute_caps_locked(struct jail_ns *ns)
+{
+	int i;
+
+	KKASSERT(ns->parent != NULL && !ns->sealed);
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i)
+		ns->eff_caps.caps[i] = ns->parent->eff_caps.caps[i] |
+		    ns->local_caps.caps[i];
+}
+
 int
 jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
     pid_t caller_pid, uint64_t caller_forkid)
@@ -929,6 +947,14 @@ jailns_conf_present(const struct jail_ns *ns)
 	return (ns->has_conf != 0);
 }
 
+static void
+jailns_static_attr_init_locked(struct jail_ns *ns, u_int slot)
+{
+	ns->attrs[slot].uid = ns->attrs[JAILNS_ATTR_DIR].uid;
+	ns->attrs[slot].gid = ns->attrs[JAILNS_ATTR_DIR].gid;
+	ns->attrs[slot].mode = jailns_default_modes[slot];
+}
+
 int
 jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
 {
@@ -945,12 +971,7 @@ jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
 		error = EACCES;
 	} else {
 		if (!ns->has_conf) {
-			ns->attrs[JAILNS_ATTR_CONF].uid =
-			    ns->attrs[JAILNS_ATTR_DIR].uid;
-			ns->attrs[JAILNS_ATTR_CONF].gid =
-			    ns->attrs[JAILNS_ATTR_DIR].gid;
-			ns->attrs[JAILNS_ATTR_CONF].mode =
-			    jailns_default_modes[JAILNS_ATTR_CONF];
+			jailns_static_attr_init_locked(ns, JAILNS_ATTR_CONF);
 			ns->has_conf = 1;
 			ns->transient = 0;
 		}
@@ -1012,6 +1033,101 @@ jailns_conf_set_transient(struct jail_ns *ns, bool transient,
 		error = EACCES;
 	} else {
 		ns->transient = transient ? 1 : 0;
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+bool
+jailns_cap_present(const struct jail_ns *ns)
+{
+	return (ns->has_caps != 0);
+}
+
+int
+jailns_cap_create(struct jail_ns *ns, struct ucred *cred)
+{
+	int error;
+
+	if (ns == &jailns_root_node)
+		return (EOPNOTSUPP);
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		if (!ns->has_caps) {
+			jailns_static_attr_init_locked(ns,
+			    JAILNS_ATTR_CAPABILITY);
+			ns->has_caps = 1;
+			bzero(&ns->local_caps, sizeof(ns->local_caps));
+			jailns_recompute_caps_locked(ns);
+		}
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_cap_remove(struct jail_ns *ns, struct ucred *cred)
+{
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || !ns->has_caps) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		ns->has_caps = 0;
+		bzero(&ns->local_caps, sizeof(ns->local_caps));
+		jailns_recompute_caps_locked(ns);
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_cap_get(struct jail_ns *ns, struct syscaps *capsp)
+{
+	int error;
+
+	jailns_lock_shared();
+	if (ns->dead || !ns->has_caps) {
+		error = ENOENT;
+	} else {
+		*capsp = ns->local_caps;
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_cap_set(struct jail_ns *ns, const struct syscaps *caps,
+    struct ucred *cred)
+{
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || !ns->has_caps) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_CAPABILITY],
+	    cred)) {
+		error = EACCES;
+	} else {
+		ns->local_caps = *caps;
+		jailns_recompute_caps_locked(ns);
 		error = 0;
 	}
 	jailns_unlock();
