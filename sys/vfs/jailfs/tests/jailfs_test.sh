@@ -775,6 +775,115 @@ wait "${vext}" 2>/dev/null || true
 rm -rf "${vws}"
 rmdir "${root}/vis"
 
+echo "--- 6d. jail.visibility rename & hardlink invariants"
+vws2=$(mktemp -d /tmp/jvis2.XXXXXX)
+chmod 0755 "${vws2}"
+mkdir -p "${vws2}/rc_zone" "${vws2}/sub/secret" "${vws2}/evil" \
+    "${vws2}/empty_dst" "${vws2}/free_dir"
+printf 'ro\n' > "${vws2}/rc_zone/f"
+printf 'sec\n' > "${vws2}/sub/secret/data"
+printf 'rw\n' > "${vws2}/plain"
+printf 'spoof\n' > "${vws2}/evil/secret"
+
+mkdir "${root}/vis2"
+cat > "${root}/vis2/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws2} rwc
+${vws2}/rc_zone rc
+${vws2}/sub/secret r
+${vws2}/absent_dir/secret r
+${vws2}/empty_dst/secret r
+EOF
+
+# Directory rename across/onto sub-rules must fail with EXDEV.
+expect_error "vis blocks dir rename escaping sub-rule" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/sub" "${vws2}/sub2"
+expect_error "vis blocks dir rename onto absent sub-rule prefix" \
+    "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/evil" "${vws2}/absent_dir"
+expect_error "vis blocks dir rename onto empty sub-rule prefix" \
+    "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/evil" "${vws2}/empty_dst"
+
+# File rename and hardlink across differing masks must fail with EXDEV.
+expect_error "vis blocks file rename rc -> rwc" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/rc_zone/f" "${vws2}/f_esc"
+expect_error "vis blocks file rename rwc -> rc" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/plain" "${vws2}/rc_zone/f2"
+expect_error "vis blocks hardlink rc -> rwc" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" link \
+    "${vws2}/rc_zone/f" "${vws2}/hl_esc"
+expect_error "vis blocks hardlink rwc -> rc" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" link \
+    "${vws2}/plain" "${vws2}/rc_zone/hl_alias"
+
+# Authorized same-mask rename/link, same-name no-op, and clean dir rename work.
+"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/sub" "${vws2}/sub" || fail "same-name dir rename no-op failed"
+"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/plain" "${vws2}/plain2" || fail "same-mask file rename failed"
+"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" link \
+    "${vws2}/plain2" "${vws2}/plain_hl" || fail "same-mask hardlink failed"
+"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/free_dir" "${vws2}/free_dir2" || fail "clean dir rename failed"
+
+# Child-layer sub-rule blocks dir rename even though parent has no sub-rule.
+mkdir "${root}/vis2/child"
+printf 'transient = 1\n' > "${root}/vis2/child/jail.conf"
+cat > "${root}/vis2/child/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws2} rwc
+${vws2}/free_dir2/guard r
+${vws2}/child_dst/guard r
+EOF
+expect_error "child sub-rule blocks dir rename out" "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/child/jail.pids" "${JFTEST}" rename \
+    "${vws2}/free_dir2" "${vws2}/free_dir3"
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/vis2/child" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/vis2/child"
+
+mkdir "${root}/vis2/child2"
+printf 'transient = 1\n' > "${root}/vis2/child2/jail.conf"
+cat > "${root}/vis2/child2/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+/root rx
+${vws2} rwc
+${vws2}/child_dst/guard r
+EOF
+expect_error "child sub-rule blocks dir rename onto absent dst" \
+    "Cross-device link" \
+    "${JFTEST}" enter "${root}/vis2/child2/jail.pids" "${JFTEST}" rename \
+    "${vws2}/evil" "${vws2}/child_dst"
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/vis2/child2" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/vis2/child2"
+
+rm -rf "${vws2}"
+rmdir "${root}/vis2"
+
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
 baseline_fs=$(malloc_count jailfs)

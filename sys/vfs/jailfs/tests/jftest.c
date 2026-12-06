@@ -30,6 +30,8 @@ usage(void)
 	    "  jftest write-hold <file> <text>\n"
 	    "  jftest wait kqueue|poll <file> <seconds>\n"
 	    "  jftest socket inet|local\n"
+	    "  jftest rename <src> <dst>\n"
+	    "  jftest link <src> <dst>\n"
 	    "  jftest enter <pids_file> <cmd> [args...]\n");
 	exit(2);
 }
@@ -295,6 +297,22 @@ cmd_socket(const char *kind)
 }
 
 static int
+cmd_rename(const char *src, const char *dst)
+{
+	if (rename(src, dst) < 0)
+		err(1, "rename %s %s", src, dst);
+	return (0);
+}
+
+static int
+cmd_link(const char *src, const char *dst)
+{
+	if (link(src, dst) < 0)
+		err(1, "link %s %s", src, dst);
+	return (0);
+}
+
+static int
 cmd_enter(const char *pids_path, char **argv)
 {
 	int fd;
@@ -331,6 +349,10 @@ main(int argc, char **argv)
 		return (cmd_wait(argv[2], argv[3], argv[4]));
 	if (strcmp(argv[1], "socket") == 0 && argc == 3)
 		return (cmd_socket(argv[2]));
+	if (strcmp(argv[1], "rename") == 0 && argc == 4)
+		return (cmd_rename(argv[2], argv[3]));
+	if (strcmp(argv[1], "link") == 0 && argc == 4)
+		return (cmd_link(argv[2], argv[3]));
 	if (strcmp(argv[1], "enter") == 0 && argc >= 4)
 		return (cmd_enter(argv[2], &argv[3]));
 	usage();
