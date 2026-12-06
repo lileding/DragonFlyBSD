@@ -15,6 +15,7 @@
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
+#include <sys/sbuf.h>
 #include <sys/signalvar.h>
 #include <sys/spinlock2.h>
 #include <sys/stat.h>
@@ -25,6 +26,19 @@ static MALLOC_DEFINE(M_JAILNS, "jailns", "Jail management namespaces");
 
 RB_HEAD(jailns_children, jail_ns);
 LIST_HEAD(jailns_procs, proc);
+
+struct jailns_vis_rule {
+	char		*path;
+	uint16_t	 pathlen;
+	uint8_t		 perms;
+};
+
+struct jailns_vis {
+	struct jailns_vis	*parent;
+	u_int			 refs;
+	u_int			 nrules;
+	struct jailns_vis_rule	 rules[];
+};
 
 struct jail_ns {
 	struct jail_ns		*parent;
@@ -52,6 +66,9 @@ struct jail_ns {
 	uint8_t			has_caps;
 	__syscaps_t		local_caps;
 	__syscaps_t		eff_caps;
+	uint8_t			has_vis;
+	struct jailns_vis	*local_vis;
+	struct jailns_vis	*eff_vis;
 	volatile int		dead;
 	uint64_t		id;
 	char			name[NAME_MAX + 1];
@@ -71,6 +88,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_EVENTS] =	0444,
 	[JAILNS_ATTR_CONF] =	0644,
 	[JAILNS_ATTR_CAPABILITY] = 0644,
+	[JAILNS_ATTR_VISIBILITY] = 0644,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -87,6 +105,7 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_EVENTS] =	{ 0, 0, 0444 },
 		[JAILNS_ATTR_CONF] =	{ 0, 0, 0644 },
 		[JAILNS_ATTR_CAPABILITY] = { 0, 0, 0644 },
+		[JAILNS_ATTR_VISIBILITY] = { 0, 0, 0644 },
 	},
 };
 
@@ -148,6 +167,24 @@ jailns_hold(struct jail_ns *ns)
 	refcount_acquire(&ns->refs);
 }
 
+static void
+jailns_vis_hold(struct jailns_vis *vis)
+{
+	refcount_acquire(&vis->refs);
+}
+
+static void
+jailns_vis_drop(struct jailns_vis *vis)
+{
+	struct jailns_vis *parent;
+
+	while (vis != NULL && refcount_release(&vis->refs)) {
+		parent = vis->parent;
+		kfree(vis, M_JAILNS);
+		vis = parent;
+	}
+}
+
 void
 jailns_drop(struct jail_ns *ns)
 {
@@ -159,6 +196,8 @@ jailns_drop(struct jail_ns *ns)
 		KKASSERT(RB_EMPTY(&ns->children));
 		KKASSERT(LIST_EMPTY(&ns->procs));
 		KKASSERT(SLIST_EMPTY(&ns->events.ki_note));
+		jailns_vis_drop(ns->local_vis);
+		jailns_vis_drop(ns->eff_vis);
 		parent = ns->parent;
 		kfree(ns, M_JAILNS);
 		ns = parent;
@@ -292,6 +331,10 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 		child->id = jailns_next_id++;
 		child->parent = parent;
 		child->eff_caps = parent->eff_caps;
+		if (parent->eff_vis != NULL) {
+			jailns_vis_hold(parent->eff_vis);
+			child->eff_vis = parent->eff_vis;
+		}
 		jailns_hold(parent);
 		RB_INSERT(jailns_children, &parent->children, child);
 		parent->sealed = 1;
@@ -677,6 +720,12 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 	}
 	jailns_hold(ns);
 	child->p_ns = ns;
+	spin_lock(&parent->p_spin);
+	if (parent->p_vis != NULL) {
+		jailns_vis_hold(parent->p_vis);
+		child->p_vis = parent->p_vis;
+	}
+	spin_unlock(&parent->p_spin);
 	LIST_INSERT_HEAD(&ns->procs, child, p_nslink);
 	/* Parent (or proc0 for root) already keeps ns populated. */
 	jailns_nlive_add(ns, NULL, NULL);
@@ -719,9 +768,13 @@ jailns_proc_exit(struct proc *p)
 void
 jailns_proc_reap(struct proc *p)
 {
+	struct jailns_vis *vis = p->p_vis;
 	struct jail_ns *ns = p->p_ns;
 
+	p->p_vis = NULL;
 	p->p_ns = NULL;
+	if (vis != NULL)
+		jailns_vis_drop(vis);
 	if (ns != NULL)
 		jailns_drop(ns);
 }
@@ -740,7 +793,8 @@ jailns_recompute_caps_locked(struct jail_ns *ns)
 static bool
 jailns_env_equal_locked(const struct jail_ns *a, const struct jail_ns *b)
 {
-	return (bcmp(&a->eff_caps, &b->eff_caps, sizeof(a->eff_caps)) == 0);
+	return (a->eff_vis == b->eff_vis &&
+	    bcmp(&a->eff_caps, &b->eff_caps, sizeof(a->eff_caps)) == 0);
 }
 
 static bool
@@ -776,6 +830,7 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	struct jailns_notify notify;
 	struct jail_ns *common;
 	struct jail_ns *old;
+	struct jailns_vis *old_vis;
 	struct ucred *pcred;
 	struct proc *p;
 	bool by_zero, self;
@@ -806,6 +861,7 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 
 	jailns_notify_init(&notify);
 	old = NULL;
+	old_vis = NULL;
 	pcred = NULL;
 	jailns_lock_exclusive();
 	if (ns->dead) {
@@ -855,6 +911,15 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 					if (newcr != NULL)
 						jailns_apply_caps_locked(newcr,
 						    &ns->eff_caps);
+					if (p->p_vis != ns->eff_vis) {
+						if (ns->eff_vis != NULL)
+							jailns_vis_hold(
+							    ns->eff_vis);
+						spin_lock(&p->p_spin);
+						old_vis = p->p_vis;
+						p->p_vis = ns->eff_vis;
+						spin_unlock(&p->p_spin);
+					}
 					old = p->p_ns;
 					common = jailns_common_ancestor(old,
 					    ns);
@@ -875,6 +940,8 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 
 	if (pcred != NULL)
 		crfree(pcred);
+	if (old_vis != NULL)
+		jailns_vis_drop(old_vis);
 	jailns_notify_flush(&notify);
 	if (old != NULL)
 		jailns_drop(old);

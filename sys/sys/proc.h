@@ -154,6 +154,7 @@ struct vmspace_entry;
 struct ktrace_node;
 struct sem_undo;
 struct jail_ns;
+struct jailns_vis;
 
 struct lwp {
 	TAILQ_ENTRY(lwp) lwp_procq;	/* run/sleep queue. */
@@ -338,6 +339,7 @@ struct	proc {
 	int		p_deathsig;	/* signal us on parent death */
 	unsigned int	p_reaptid;	/* reaping transaction id */
 	struct jail_ns	*p_ns;		/* management namespace, held until reaped */
+	struct jailns_vis *p_vis;	/* effective visibility policy, p_spin */
 	LIST_ENTRY(proc) p_nslink;	/* live member link on p_ns->procs */
 };
 

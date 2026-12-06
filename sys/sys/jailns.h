@@ -15,9 +15,13 @@
 #include <sys/types.h>
 
 struct jail_ns;
+struct jailns_vis;
 struct knote;
+struct nchandle;
 struct proc;
+struct sbuf;
 struct syscaps;
+struct thread;
 struct ucred;
 struct vnode;
 
@@ -28,7 +32,23 @@ struct vnode;
 #define JAILNS_ATTR_EVENTS	3
 #define JAILNS_ATTR_CONF	4
 #define JAILNS_ATTR_CAPABILITY	5
-#define JAILNS_ATTR_COUNT	6
+#define JAILNS_ATTR_VISIBILITY	6
+#define JAILNS_ATTR_COUNT	7
+
+/* Visibility permission bits for jail.visibility rules. */
+#define JAILNS_VIS_R		0x01
+#define JAILNS_VIS_W		0x02
+#define JAILNS_VIS_X		0x04
+#define JAILNS_VIS_C		0x08
+#define JAILNS_VIS_ALL		(JAILNS_VIS_R | JAILNS_VIS_W | \
+				 JAILNS_VIS_X | JAILNS_VIS_C)
+#define JAILNS_VIS_MAX_RULES	256
+
+struct jailns_vis_spec {
+	const char	*path;
+	uint16_t	 pathlen;
+	uint8_t		 perms;
+};
 
 struct jailns_attr {
 	uid_t	uid;
