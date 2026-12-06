@@ -42,6 +42,13 @@ struct jailns_vis {
 	struct jailns_vis_rule	 rules[];
 };
 
+#define JAILNS_F_SEALED		0x0001
+#define JAILNS_F_WAS_POPULATED	0x0002
+#define JAILNS_F_HAS_CONF	0x0004
+#define JAILNS_F_TRANSIENT	0x0008
+#define JAILNS_F_HAS_CAPS	0x0010
+#define JAILNS_F_HAS_VIS	0x0020
+
 struct jail_ns {
 	struct jail_ns		*parent;
 	RB_ENTRY(jail_ns)	sibling;
@@ -62,17 +69,13 @@ struct jail_ns {
 	/* Directory and controller permissions; hierarchy lock. */
 	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
 	uint64_t		ctrl_gen[JAILNS_ATTR_COUNT];
-	uint8_t			sealed;
-	uint8_t			was_populated;
-	uint8_t			has_conf;
-	uint8_t			transient;
-	uint8_t			has_caps;
+	/* JAILNS_F_* state flags; protected by the hierarchy lock. */
+	uint32_t		flags;
+	volatile int		dead;
 	__syscaps_t		local_caps;
 	__syscaps_t		eff_caps;
-	uint8_t			has_vis;
 	struct jailns_vis	*local_vis;
 	struct jailns_vis	*eff_vis;
-	volatile int		dead;
 	uint64_t		id;
 	char			name[NAME_MAX + 1];
 };
@@ -98,8 +101,7 @@ static struct jail_ns jailns_root_node = {
 	.children = RB_INITIALIZER(jailns_root_node.children),
 	.procs = LIST_HEAD_INITIALIZER(jailns_root_node.procs),
 	.refs = 1,
-	.sealed = 1,
-	.was_populated = 1,
+	.flags = JAILNS_F_SEALED | JAILNS_F_WAS_POPULATED,
 	.id = 0,
 	.attrs = {
 		[JAILNS_ATTR_DIR] =	{ 0, 0, 0755 },
@@ -237,7 +239,7 @@ jailns_is_sealed(const struct jail_ns *ns)
 	bool sealed;
 
 	jailns_lock_shared();
-	sealed = ns->sealed != 0;
+	sealed = (ns->flags & JAILNS_F_SEALED) != 0;
 	jailns_unlock();
 	return (sealed);
 }
@@ -340,7 +342,7 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 		}
 		jailns_hold(parent);
 		RB_INSERT(jailns_children, &parent->children, child);
-		parent->sealed = 1;
+		parent->flags |= JAILNS_F_SEALED;
 		++parent->dirgen;
 		error = 0;
 	}
@@ -570,7 +572,9 @@ jailns_evict_transient_locked(struct jail_ns *ns, struct jail_ns *stop,
 	if (notify == NULL)
 		return;
 	while (ns != stop && ns != NULL && ns != &jailns_root_node) {
-		if (ns->dead || !ns->transient || !ns->was_populated ||
+		if (ns->dead ||
+		    (ns->flags & (JAILNS_F_TRANSIENT | JAILNS_F_WAS_POPULATED)) !=
+		    (JAILNS_F_TRANSIENT | JAILNS_F_WAS_POPULATED) ||
 		    ns->nlive != 0 || ns->pins != 0 ||
 		    !RB_EMPTY(&ns->children) || !LIST_EMPTY(&ns->procs))
 			break;
@@ -670,7 +674,7 @@ jailns_nlive_add(struct jail_ns *ns, struct jail_ns *stop,
     struct jailns_notify *notify)
 {
 	for (; ns != stop; ns = ns->parent) {
-		ns->was_populated = 1;
+		ns->flags |= JAILNS_F_WAS_POPULATED;
 		if (ns->nlive++ == 0 && notify != NULL)
 			jailns_notify_push(notify, ns);
 	}
@@ -799,7 +803,7 @@ jailns_recompute_caps_locked(struct jail_ns *ns)
 {
 	int i;
 
-	KKASSERT(ns->parent != NULL && !ns->sealed);
+	KKASSERT(ns->parent != NULL && (ns->flags & JAILNS_F_SEALED) == 0);
 	for (i = 0; i < __SYSCAP_NUMELMS; ++i)
 		ns->eff_caps.caps[i] = ns->parent->eff_caps.caps[i] |
 		    ns->local_caps.caps[i];
@@ -960,7 +964,7 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 					old = p->p_ns;
 					common = jailns_common_ancestor(old,
 					    ns);
-					ns->sealed = 1;
+					ns->flags |= JAILNS_F_SEALED;
 					LIST_REMOVE(p, p_nslink);
 					LIST_INSERT_HEAD(&ns->procs, p,
 					    p_nslink);
@@ -1106,7 +1110,7 @@ jailns_kill(struct jail_ns *ns)
 bool
 jailns_conf_present(const struct jail_ns *ns)
 {
-	return (ns->has_conf != 0);
+	return ((ns->flags & JAILNS_F_HAS_CONF) != 0);
 }
 
 static void
@@ -1127,15 +1131,15 @@ jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
 	jailns_lock_exclusive();
 	if (ns->dead) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
-		if (!ns->has_conf) {
+		if ((ns->flags & JAILNS_F_HAS_CONF) == 0) {
 			jailns_static_attr_init_locked(ns, JAILNS_ATTR_CONF);
-			ns->has_conf = 1;
-			ns->transient = 0;
+			ns->flags = (ns->flags | JAILNS_F_HAS_CONF) &
+			    ~JAILNS_F_TRANSIENT;
 			++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		}
 		error = 0;
@@ -1150,15 +1154,14 @@ jailns_conf_remove(struct jail_ns *ns, struct ucred *cred)
 	int error;
 
 	jailns_lock_exclusive();
-	if (ns->dead || !ns->has_conf) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_CONF) == 0) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
-		ns->has_conf = 0;
-		ns->transient = 0;
+		ns->flags &= ~(JAILNS_F_HAS_CONF | JAILNS_F_TRANSIENT);
 		++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		error = 0;
 	}
@@ -1172,10 +1175,10 @@ jailns_conf_get_transient(struct jail_ns *ns, bool *transientp)
 	int error;
 
 	jailns_lock_shared();
-	if (ns->dead || !ns->has_conf) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_CONF) == 0) {
 		error = ENOENT;
 	} else {
-		*transientp = ns->transient != 0;
+		*transientp = (ns->flags & JAILNS_F_TRANSIENT) != 0;
 		error = 0;
 	}
 	jailns_unlock();
@@ -1189,9 +1192,9 @@ jailns_conf_set_transient(struct jail_ns *ns, bool transient,
 	int error;
 
 	jailns_lock_exclusive();
-	if (ns->dead || !ns->has_conf) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_CONF) == 0) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_CONF], cred)) {
 		error = EACCES;
@@ -1199,7 +1202,10 @@ jailns_conf_set_transient(struct jail_ns *ns, bool transient,
 	    ns->ctrl_gen[JAILNS_ATTR_CONF] != expected_gen) {
 		error = EAGAIN;
 	} else {
-		ns->transient = transient ? 1 : 0;
+		if (transient)
+			ns->flags |= JAILNS_F_TRANSIENT;
+		else
+			ns->flags &= ~JAILNS_F_TRANSIENT;
 		++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		error = 0;
 	}
@@ -1210,7 +1216,7 @@ jailns_conf_set_transient(struct jail_ns *ns, bool transient,
 bool
 jailns_cap_present(const struct jail_ns *ns)
 {
-	return (ns->has_caps != 0);
+	return ((ns->flags & JAILNS_F_HAS_CAPS) != 0);
 }
 
 int
@@ -1223,15 +1229,15 @@ jailns_cap_create(struct jail_ns *ns, struct ucred *cred)
 	jailns_lock_exclusive();
 	if (ns->dead) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
-		if (!ns->has_caps) {
+		if ((ns->flags & JAILNS_F_HAS_CAPS) == 0) {
 			jailns_static_attr_init_locked(ns,
 			    JAILNS_ATTR_CAPABILITY);
-			ns->has_caps = 1;
+			ns->flags |= JAILNS_F_HAS_CAPS;
 			bzero(&ns->local_caps, sizeof(ns->local_caps));
 			jailns_recompute_caps_locked(ns);
 			++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
@@ -1248,14 +1254,14 @@ jailns_cap_remove(struct jail_ns *ns, struct ucred *cred)
 	int error;
 
 	jailns_lock_exclusive();
-	if (ns->dead || !ns->has_caps) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_CAPS) == 0) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
-		ns->has_caps = 0;
+		ns->flags &= ~JAILNS_F_HAS_CAPS;
 		bzero(&ns->local_caps, sizeof(ns->local_caps));
 		jailns_recompute_caps_locked(ns);
 		++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
@@ -1271,7 +1277,7 @@ jailns_cap_get(struct jail_ns *ns, struct syscaps *capsp)
 	int error;
 
 	jailns_lock_shared();
-	if (ns->dead || !ns->has_caps) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_CAPS) == 0) {
 		error = ENOENT;
 	} else {
 		*capsp = ns->local_caps;
@@ -1288,9 +1294,9 @@ jailns_cap_set(struct jail_ns *ns, const struct syscaps *caps,
 	int error;
 
 	jailns_lock_exclusive();
-	if (ns->dead || !ns->has_caps) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_CAPS) == 0) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_CAPABILITY],
 	    cred)) {
@@ -1337,7 +1343,7 @@ jailns_vis_alloc(const struct jailns_vis_spec *specs, u_int count)
 bool
 jailns_vis_present(const struct jail_ns *ns)
 {
-	return (ns->has_vis != 0);
+	return ((ns->flags & JAILNS_F_HAS_VIS) != 0);
 }
 
 int
@@ -1352,11 +1358,11 @@ jailns_vis_create(struct jail_ns *ns, struct ucred *cred)
 	jailns_lock_exclusive();
 	if (ns->dead) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
-	} else if (ns->has_vis) {
+	} else if ((ns->flags & JAILNS_F_HAS_VIS) != 0) {
 		error = 0;
 	} else {
 		jailns_static_attr_init_locked(ns, JAILNS_ATTR_VISIBILITY);
@@ -1365,7 +1371,7 @@ jailns_vis_create(struct jail_ns *ns, struct ucred *cred)
 			vis->parent = ns->parent->eff_vis;
 		}
 		old_eff = ns->eff_vis;
-		ns->has_vis = 1;
+		ns->flags |= JAILNS_F_HAS_VIS;
 		ns->local_vis = vis;
 		jailns_vis_hold(vis);
 		ns->eff_vis = vis;
@@ -1388,16 +1394,16 @@ jailns_vis_remove(struct jail_ns *ns, struct ucred *cred)
 	int error;
 
 	jailns_lock_exclusive();
-	if (ns->dead || !ns->has_vis) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_VIS) == 0) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
 		old_local = ns->local_vis;
 		old_eff = ns->eff_vis;
-		ns->has_vis = 0;
+		ns->flags &= ~JAILNS_F_HAS_VIS;
 		ns->local_vis = NULL;
 		ns->eff_vis = ns->parent->eff_vis;
 		if (ns->eff_vis != NULL)
@@ -1421,7 +1427,7 @@ jailns_vis_format(struct jail_ns *ns, struct sbuf *sb)
 	int error;
 
 	jailns_lock_shared();
-	if (ns->dead || !ns->has_vis) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_VIS) == 0) {
 		error = ENOENT;
 	} else {
 		vis = ns->local_vis;
@@ -1463,9 +1469,9 @@ jailns_vis_set(struct jail_ns *ns, const struct jailns_vis_spec *specs,
 		return (EINVAL);
 	vis = jailns_vis_alloc(specs, count);
 	jailns_lock_exclusive();
-	if (ns->dead || !ns->has_vis) {
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_VIS) == 0) {
 		error = ENOENT;
-	} else if (ns->sealed) {
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
 		error = EROFS;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_VISIBILITY],
 	    cred)) {
