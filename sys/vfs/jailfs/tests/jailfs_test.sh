@@ -431,6 +431,115 @@ rmdir "${root}/d"
 rmdir "${root}/a/b"
 rmdir "${root}/a"
 
+echo "--- 6b. seal-on-first-use and transient jail.conf"
+expect_error "jail.conf on root" "Operation not supported" \
+    touch "${root}/jail.conf"
+mkdir "${root}/cfg"
+expect_absent "${root}/cfg/jail.conf"
+expect_eq "cfg default listing" "$(listing "${root}/cfg")" \
+    "jail.events jail.kill jail.pids"
+touch "${root}/cfg/jail.conf"
+expect_exists "${root}/cfg/jail.conf"
+expect_eq "cfg empty conf" "$(cat "${root}/cfg/jail.conf")" ""
+printf '# comment\ntransient = 0\n' > "${root}/cfg/jail.conf"
+expect_eq "cfg transient=0" "$(cat "${root}/cfg/jail.conf")" ""
+printf 'transient = 1\n' >> "${root}/cfg/jail.conf"
+expect_eq "cfg append transient=1" "$(cat "${root}/cfg/jail.conf")" \
+    "transient = 1"
+expect_error "conf bad key" "Invalid argument" \
+    "${JFTEST}" write "${root}/cfg/jail.conf" "unknown = 1"
+expect_error "conf bad value" "Invalid argument" \
+    "${JFTEST}" write "${root}/cfg/jail.conf" "transient = 2"
+expect_eq "cfg preserved after error" "$(cat "${root}/cfg/jail.conf")" \
+    "transient = 1"
+rm "${root}/cfg/jail.conf"
+expect_absent "${root}/cfg/jail.conf"
+
+# Failed admission must not seal the node.
+expect_error "failed admit does not seal" "No such process" \
+    "${JFTEST}" write "${root}/cfg/jail.pids" "99999"
+printf 'transient = 0\n' > "${root}/cfg/jail.conf"
+expect_exists "${root}/cfg/jail.conf"
+
+# First child mkdir permanently seals static config.
+mkdir "${root}/cfg/child"
+expect_error "write sealed conf" "Read-only file system" \
+    "${JFTEST}" write "${root}/cfg/jail.conf" "transient = 1"
+expect_error "remove sealed conf" "Read-only file system" \
+    rm -f "${root}/cfg/jail.conf"
+expect_eq "read sealed conf" "$(cat "${root}/cfg/jail.conf")" ""
+rmdir "${root}/cfg/child"
+# Remains sealed even after child is removed.
+expect_error "still sealed after rmdir child" "Read-only file system" \
+    rm -f "${root}/cfg/jail.conf"
+rmdir "${root}/cfg"
+
+# Node without jail.conf also rejects creating jail.conf after seal.
+mkdir "${root}/sealed_empty"
+sh -c 'echo "$$" > "'"${root}"'/sealed_empty/jail.pids"'
+expect_error "create conf after seal" "Read-only file system" \
+    touch "${root}/sealed_empty/jail.conf"
+rmdir "${root}/sealed_empty"
+
+# Transient auto-eviction across views + kqueue NOTE_DELETE.
+mount -t jailfs / "${other}"
+mkdir "${root}/tr"
+printf 'transient = 1\n' > "${root}/tr/jail.conf"
+expect_exists "${root}/tr"
+expect_exists "${other}/tr"
+sleep 60 &
+tr_pid=$!
+"${JFTEST}" write "${root}/tr/jail.pids" "${tr_pid}"
+kq_out=$(mktemp /tmp/jailfs-tkq.XXXXXX)
+kq_rdy=$(mktemp /tmp/jailfs-tkqr.XXXXXX)
+"${JFTEST}" wait kqueue "${root}/tr/jail.events" 5 >"${kq_out}" 2>"${kq_rdy}" &
+kq_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && [ ! -s "${kq_rdy}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+kill "${tr_pid}" 2>/dev/null || true
+wait "${tr_pid}" 2>/dev/null || true
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/tr" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/tr"
+expect_absent "${other}/tr"
+wait "${kq_pid}" || fail "transient kqueue waiter failed"
+case "$(cat "${kq_out}")" in
+write|delete) ;;
+*) fail "transient kqueue event: got '$(cat "${kq_out}")'" ;;
+esac
+rm -f "${kq_out}" "${kq_rdy}"
+unmount_checked "${other}"
+
+# Transient cascade: parent and child both transient -> both auto-evict.
+mkdir "${root}/tp"
+printf 'transient = 1\n' > "${root}/tp/jail.conf"
+mkdir "${root}/tp/tc"
+printf 'transient = 1\n' > "${root}/tp/tc/jail.conf"
+sh -c 'echo "$$" > "'"${root}"'/tp/tc/jail.pids"'
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/tp" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/tp/tc"
+expect_absent "${root}/tp"
+
+# Transient node pinned by subtree mount evicts once unmounted.
+mkdir "${root}/tp2"
+printf 'transient = 1\n' > "${root}/tp2/jail.conf"
+mount -t jailfs /tp2 "${submnt}"
+sh -c 'echo "$$" > "'"${root}"'/tp2/jail.pids"'
+sleep 0.1
+expect_exists "${root}/tp2"
+unmount_checked "${submnt}"
+expect_absent "${root}/tp2"
+
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
 baseline_fs=$(malloc_count jailfs)
