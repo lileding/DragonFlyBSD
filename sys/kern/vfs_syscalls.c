@@ -4380,10 +4380,16 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	struct vnode *fvp;
 	struct mount *mp;
 	struct mount *userenlk;
+	struct vfs_vis_renlocks rl;
+	char from_buf[256], to_buf[256];
+	char *from_heap = NULL, *to_heap = NULL;
+	char *from_path = NULL, *to_path = NULL;
 	int error;
 	u_int fncp_gen;
 	u_int tncp_gen;
+	bool is_dir, vis_active;
 
+	rl.count = 0;
 	bwillinode(1);
 	fromnd->nl_flags |= NLC_REFDVP | NLC_RENAME_SRC;
 	if ((error = nlookup(fromnd)) != 0)
@@ -4413,8 +4419,39 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	fromnd->nl_flags &= ~NLC_NCPISLOCKED;
 	fncp_gen = fromnd->nl_nch.ncp->nc_generation;
 
-	if (fromnd->nl_nch.ncp->nc_vp &&
-	    fromnd->nl_nch.ncp->nc_vp->v_type == VDIR) {
+	is_dir = (fromnd->nl_nch.ncp->nc_vp != NULL &&
+	    fromnd->nl_nch.ncp->nc_vp->v_type == VDIR);
+	vis_active = jailns_vis_active(curthread);
+	if (vis_active) {
+		userenlk = NULL;
+		cache_unlock(&fromnd->nl_nch);
+		error = vfs_vis_renlocks_acquire(fnchd.mount,
+		    &fromnd->nl_rootnch, is_dir, &rl);
+		if (error != 0) {
+			cache_drop(&fnchd);
+			goto done;
+		}
+		cache_lock_maybe_shared(&fromnd->nl_nch, 0);
+		if (((fromnd->nl_nch.ncp->nc_generation - fncp_gen) & ~1) != 0 ||
+		    (fromnd->nl_nch.ncp->nc_flag &
+		    (NCF_DESTROYED | NCF_UNRESOLVED)) != 0 ||
+		    fromnd->nl_nch.ncp->nc_vp == NULL ||
+		    (fromnd->nl_nch.ncp->nc_vp->v_type == VDIR) != is_dir ||
+		    fromnd->nl_nch.ncp->nc_parent != fnchd.ncp) {
+			cache_unlock(&fromnd->nl_nch);
+			cache_drop(&fnchd);
+			error = EAGAIN;
+			goto done;
+		}
+		error = jailns_vis_resolve_path(&fromnd->nl_nch,
+		    &fromnd->nl_rootnch, 1, from_buf, sizeof(from_buf),
+		    &from_heap, &from_path);
+		cache_unlock(&fromnd->nl_nch);
+		if (error != 0) {
+			cache_drop(&fnchd);
+			goto done;
+		}
+	} else if (is_dir) {
 		userenlk = fnchd.mount;
 		cache_unlock(&fromnd->nl_nch);
 		lockmgr(&userenlk->mnt_renlock, LK_EXCLUSIVE);
@@ -4453,7 +4490,8 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	/*
 	 * If the source and target are the same there is nothing to do
 	 */
-	if (fromnd->nl_nch.ncp == tond->nl_nch.ncp) {
+	if (fromnd->nl_nch.ncp == tond->nl_nch.ncp &&
+	    fromnd->nl_nch.mount == tond->nl_nch.mount) {
 		cache_drop(&fnchd);
 		cache_drop(&tnchd);
 		error = 0;
@@ -4470,6 +4508,35 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 		cache_drop(&tnchd);
 		error = EINVAL;
 		goto done;
+	}
+
+	if (vis_active) {
+		if (fnchd.mount != tnchd.mount ||
+		    fnchd.mount != fromnd->nl_nch.mount ||
+		    fnchd.mount != tond->nl_nch.mount) {
+			error = EXDEV;
+		} else {
+			error = jailns_vis_resolve_path(&tond->nl_nch,
+			    &tond->nl_rootnch, 1, to_buf, sizeof(to_buf),
+			    &to_heap, &to_path);
+		}
+		if (error == 0) {
+			error = jailns_vis_check_pair(curthread, from_path,
+			    to_path, is_dir);
+		}
+		if (to_heap != NULL) {
+			kfree(to_heap, M_TEMP);
+			to_heap = NULL;
+		}
+		if (from_heap != NULL) {
+			kfree(from_heap, M_TEMP);
+			from_heap = NULL;
+		}
+		if (error != 0) {
+			cache_drop(&fnchd);
+			cache_drop(&tnchd);
+			goto done;
+		}
 	}
 
 	/*
@@ -4587,10 +4654,10 @@ kern_rename(struct nlookupdata *fromnd, struct nlookupdata *tond)
 	 * We check this by travsersing the target directory upwards looking
 	 * for a match against the source.
 	 *
-	 * Only required when renaming a directory, in which case userenlk is
-	 * non-NULL.
+	 * Only required when renaming a directory, in which case mnt_renlock
+	 * is held exclusively on the target mount.
 	 */
-	if (__predict_false(userenlk && error == 0)) {
+	if (__predict_false(is_dir && error == 0)) {
 		for (ncp = tnchd.ncp; ncp; ncp = ncp->nc_parent) {
 			if (fromnd->nl_nch.ncp == ncp) {
 				error = EINVAL;
@@ -4622,7 +4689,11 @@ finish:
 	cache_put(&tnchd);
 	cache_put(&fnchd);
 done:
-	if (userenlk)
+	if (from_heap != NULL)
+		kfree(from_heap, M_TEMP);
+	if (rl.count > 0)
+		vfs_vis_renlocks_release(&rl);
+	else if (userenlk)
 		lockmgr(&userenlk->mnt_renlock, LK_RELEASE);
 	return (error);
 }
