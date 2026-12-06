@@ -8,6 +8,7 @@
 #include <sys/jailns.h>
 #include <sys/caps.h>
 #include <sys/kernel.h>
+#include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
 
@@ -47,6 +48,8 @@ static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
 	struct ucred *, pid_t, uint64_t);
 static int jailfs_store_kill(struct jail_ns *, const char *, size_t,
+	struct ucred *, pid_t, uint64_t);
+static int jailfs_store_visibility(struct jail_ns *, const char *, size_t,
 	struct ucred *, pid_t, uint64_t);
 
 static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
@@ -97,6 +100,18 @@ static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 		.nonroot = false,
 		.load = jailfs_load_pids,
 		.store = jailfs_store_pids,
+	},
+	{
+		.name = "jail.visibility",
+		.attr_slot = JAILNS_ATTR_VISIBILITY,
+		.store_limit = 16384,
+		.nonroot = true,
+		.is_static = true,
+		.present = jailns_vis_present,
+		.create = jailns_vis_create,
+		.remove = jailns_vis_remove,
+		.load = jailns_vis_format,
+		.store = jailfs_store_visibility,
 	},
 };
 
@@ -539,6 +554,162 @@ jailfs_store_pids(struct jail_ns *ns, const char *buffer, size_t length,
 		return (EINVAL);
 	return (jailns_proc_migrate(ns, (pid_t)value, cred, caller_pid,
 	    caller_forkid));
+}
+
+static int
+jailfs_normalize_vis_path(const char *src, size_t srclen, char *dst,
+    size_t dstcap, uint16_t *outlenp)
+{
+	size_t i = 0, out = 0;
+
+	if (srclen == 0 || src[0] != '/')
+		return (EINVAL);
+	while (i < srclen) {
+		size_t start, clen;
+
+		while (i < srclen && src[i] == '/')
+			++i;
+		if (i >= srclen)
+			break;
+		start = i;
+		while (i < srclen && src[i] != '/') {
+			if (src[i] == '\0')
+				return (EINVAL);
+			++i;
+		}
+		clen = i - start;
+		if ((clen == 1 && src[start] == '.') ||
+		    (clen == 2 && src[start] == '.' && src[start + 1] == '.'))
+			return (EINVAL);
+		if (out + 1 + clen >= MAXPATHLEN || out + 1 + clen >= dstcap)
+			return (ENAMETOOLONG);
+		dst[out++] = '/';
+		bcopy(src + start, dst + out, clen);
+		out += clen;
+	}
+	if (out == 0) {
+		if (dstcap < 2)
+			return (ENAMETOOLONG);
+		dst[out++] = '/';
+	}
+	dst[out] = '\0';
+	*outlenp = (uint16_t)out;
+	return (0);
+}
+
+static int
+jailfs_parse_vis_perms(const char *s, size_t len, uint8_t *permsp)
+{
+	uint8_t perms = 0;
+	size_t i;
+
+	if (len == 0)
+		return (EINVAL);
+	for (i = 0; i < len; ++i) {
+		switch (s[i]) {
+		case 'r':
+			perms |= JAILNS_VIS_R;
+			break;
+		case 'w':
+			perms |= JAILNS_VIS_W;
+			break;
+		case 'x':
+			perms |= JAILNS_VIS_X;
+			break;
+		case 'c':
+			perms |= JAILNS_VIS_C;
+			break;
+		default:
+			return (EINVAL);
+		}
+	}
+	*permsp = perms;
+	return (0);
+}
+
+static int
+jailfs_store_visibility(struct jail_ns *ns, const char *buffer, size_t length,
+    struct ucred *cred, pid_t caller_pid, uint64_t caller_forkid)
+{
+	struct jailns_vis_spec *specs;
+	char *pathbuf;
+	size_t pos = 0, used = 0, bufcap;
+	u_int count = 0;
+	int error = 0;
+
+	(void)caller_pid;
+	(void)caller_forkid;
+	specs = kmalloc(sizeof(*specs) * JAILNS_VIS_MAX_RULES, M_JAILFS,
+	    M_WAITOK);
+	bufcap = length + 4;
+	pathbuf = kmalloc(bufcap, M_JAILFS, M_WAITOK);
+
+	while (pos < length && error == 0) {
+		size_t ls = pos, le, p, p_start, p_len, m_start, m_len;
+		uint16_t nlen;
+		uint8_t perms;
+		u_int idx;
+
+		while (pos < length && buffer[pos] != '\n')
+			++pos;
+		le = pos;
+		if (pos < length && buffer[pos] == '\n')
+			++pos;
+		for (p = ls; p < le; ++p) {
+			if (buffer[p] == '#') {
+				le = p;
+				break;
+			}
+		}
+		jailfs_trim_span(buffer, &ls, &le);
+		if (ls == le)
+			continue;
+		p = ls;
+		p_start = p;
+		while (p < le && buffer[p] != ' ' && buffer[p] != '\t')
+			++p;
+		p_len = p - p_start;
+		while (p < le && (buffer[p] == ' ' || buffer[p] == '\t'))
+			++p;
+		m_start = p;
+		while (p < le && buffer[p] != ' ' && buffer[p] != '\t')
+			++p;
+		m_len = p - m_start;
+		if (m_len == 0 || p != le) {
+			error = EINVAL;
+			break;
+		}
+		error = jailfs_normalize_vis_path(buffer + p_start, p_len,
+		    pathbuf + used, bufcap - used, &nlen);
+		if (error == 0)
+			error = jailfs_parse_vis_perms(buffer + m_start,
+			    m_len, &perms);
+		if (error != 0)
+			break;
+		for (idx = 0; idx < count; ++idx) {
+			if (specs[idx].pathlen == nlen &&
+			    bcmp(specs[idx].path, pathbuf + used, nlen) == 0) {
+				specs[idx].perms = perms;
+				break;
+			}
+		}
+		if (idx == count) {
+			if (count >= JAILNS_VIS_MAX_RULES) {
+				error = EINVAL;
+				break;
+			}
+			specs[count].path = pathbuf + used;
+			specs[count].pathlen = nlen;
+			specs[count].perms = perms;
+			++count;
+			used += (size_t)nlen + 1;
+		}
+	}
+	if (error == 0)
+		error = jailns_vis_set(ns, specs, count, cred);
+	kfree(pathbuf, M_JAILFS);
+	kfree(specs, M_JAILFS);
+	return (error);
 }
 
 static int
