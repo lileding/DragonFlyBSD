@@ -2566,11 +2566,93 @@ can_hardlink(struct vnode *vp, struct thread *td, struct ucred *cred)
 	return (0);
 }
 
+#define VFS_VIS_MAX_RENLOCKS	16
+
+struct vfs_vis_renlocks {
+	struct mount	*mps[VFS_VIS_MAX_RENLOCKS];
+	int		 count;
+};
+
+static void
+vfs_vis_renlocks_release(struct vfs_vis_renlocks *rl)
+{
+	int i;
+
+	for (i = rl->count - 1; i >= 0; --i) {
+		lockmgr(&rl->mps[i]->mnt_renlock, LK_RELEASE);
+		mount_drop(rl->mps[i]);
+	}
+	rl->count = 0;
+}
+
+/*
+ * Serialize directory renames on mp and every enclosing mount up to rootnch
+ * in strict child-to-parent mount order so visibility path resolution and
+ * the subsequent rename/link commit observe a stable directory topology.
+ */
+static int
+vfs_vis_renlocks_acquire(struct mount *mp, struct nchandle *rootnch,
+    bool excl, struct vfs_vis_renlocks *rl)
+{
+	struct mount *cur, *next;
+	int i, error;
+
+	rl->count = 0;
+	if (mp == NULL)
+		return (ENOENT);
+
+	cur = mp;
+	mount_hold(cur);
+	lockmgr(&cur->mnt_renlock, excl ? LK_EXCLUSIVE : LK_SHARED);
+	rl->mps[rl->count++] = cur;
+
+	while (cur != rootnch->mount) {
+		if (rl->count >= VFS_VIS_MAX_RENLOCKS) {
+			error = ELOOP;
+			goto fail;
+		}
+		if (vfs_busy(cur, LK_NOWAIT) != 0) {
+			error = ENOENT;
+			goto fail;
+		}
+		next = cur->mnt_ncmounton.mount;
+		if (next == NULL || next == cur) {
+			vfs_unbusy(cur);
+			error = ENOENT;
+			goto fail;
+		}
+		mount_hold(next);
+		vfs_unbusy(cur);
+
+		for (i = 0; i < rl->count; ++i) {
+			if (rl->mps[i] == next) {
+				mount_drop(next);
+				error = ELOOP;
+				goto fail;
+			}
+		}
+		lockmgr(&next->mnt_renlock, LK_SHARED);
+		rl->mps[rl->count++] = next;
+		cur = next;
+	}
+	return (0);
+fail:
+	vfs_vis_renlocks_release(rl);
+	return (error);
+}
+
 int
 kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 {
 	struct thread *td = curthread;
 	struct vnode *vp;
+	struct vfs_vis_renlocks rl;
+	struct namecache *src_parent;
+	char src_buf[256], dst_buf[256];
+	char *src_heap = NULL, *dst_heap = NULL;
+	char *src_path = NULL, *dst_path = NULL;
+	u_int src_gen;
+	bool vis_active;
 	int error;
 
 	/*
@@ -2581,6 +2663,7 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 	 *
 	 * XXX relookup on vget failure / race ?
 	 */
+	rl.count = 0;
 	bwillinode(1);
 	nd->nl_flags |= NLC_WRITE | NLC_OWN | NLC_HLINK;
 	if ((error = nlookup(nd)) != 0)
@@ -2601,28 +2684,68 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 	 */
 	KKASSERT(nd->nl_flags & NLC_NCPISLOCKED);
 	nd->nl_flags &= ~NLC_NCPISLOCKED;
+	src_gen = nd->nl_nch.ncp->nc_generation;
+	src_parent = nd->nl_nch.ncp->nc_parent;
 	cache_unlock(&nd->nl_nch);
 	vn_unlock(vp);
 
-	linknd->nl_flags |= NLC_CREATE | NLC_REFDVP;
-	if ((error = nlookup(linknd)) != 0) {
-		vrele(vp);
-		return (error);
+	vis_active = jailns_vis_active(td);
+	if (vis_active) {
+		error = vfs_vis_renlocks_acquire(nd->nl_nch.mount,
+		    &nd->nl_rootnch, false, &rl);
+		if (error != 0)
+			goto out_vrele;
+		cache_lock_maybe_shared(&nd->nl_nch, 0);
+		if (((nd->nl_nch.ncp->nc_generation - src_gen) & ~1) != 0 ||
+		    (nd->nl_nch.ncp->nc_flag &
+		    (NCF_DESTROYED | NCF_UNRESOLVED)) != 0 ||
+		    nd->nl_nch.ncp->nc_vp != vp ||
+		    nd->nl_nch.ncp->nc_parent != src_parent) {
+			cache_unlock(&nd->nl_nch);
+			error = EAGAIN;
+			goto out_vrele;
+		}
+		error = jailns_vis_resolve_path(&nd->nl_nch, &nd->nl_rootnch,
+		    1, src_buf, sizeof(src_buf), &src_heap, &src_path);
+		cache_unlock(&nd->nl_nch);
+		if (error != 0)
+			goto out_vrele;
 	}
+
+	linknd->nl_flags |= NLC_CREATE | NLC_REFDVP;
+	if ((error = nlookup(linknd)) != 0)
+		goto out_vrele;
 	if (linknd->nl_nch.ncp->nc_vp) {
-		vrele(vp);
-		return (EEXIST);
+		error = EEXIST;
+		goto out_vrele;
 	}
 	if (linknd->nl_dvp == NULL) {
-		vrele(vp);
-		return (EINVAL);
+		error = EINVAL;
+		goto out_vrele;
+	}
+	if (vis_active) {
+		if (linknd->nl_nch.mount != nd->nl_nch.mount)
+			error = EXDEV;
+		else
+			error = jailns_vis_resolve_path(&linknd->nl_nch,
+			    &linknd->nl_rootnch, 1, dst_buf, sizeof(dst_buf),
+			    &dst_heap, &dst_path);
+		if (error == 0)
+			error = jailns_vis_check_pair(td, src_path, dst_path,
+			    false);
+		if (dst_heap != NULL)
+			kfree(dst_heap, M_TEMP);
+		if (error != 0)
+			goto out_vrele;
+		if (src_heap != NULL) {
+			kfree(src_heap, M_TEMP);
+			src_heap = NULL;
+		}
 	}
 	VFS_MODIFYING(vp->v_mount);
 	error = vn_lock(vp, LK_EXCLUSIVE | LK_RETRY | LK_FAILRECLAIM);
-	if (error) {
-		vrele(vp);
-		return (error);
-	}
+	if (error)
+		goto out_vrele;
 
 	/*
 	 * Finally run the new API VOP.
@@ -2633,6 +2756,16 @@ kern_link(struct nlookupdata *nd, struct nlookupdata *linknd)
 				  vp, linknd->nl_cred);
 	}
 	vput(vp);
+	if (rl.count > 0)
+		vfs_vis_renlocks_release(&rl);
+	return (error);
+
+out_vrele:
+	if (src_heap != NULL)
+		kfree(src_heap, M_TEMP);
+	if (rl.count > 0)
+		vfs_vis_renlocks_release(&rl);
+	vrele(vp);
 	return (error);
 }
 
@@ -2647,14 +2780,17 @@ sys_link(struct sysmsg *sysmsg, const struct link_args *uap)
 	struct nlookupdata nd, linknd;
 	int error;
 
-	error = nlookup_init(&nd, uap->path, UIO_USERSPACE, NLC_FOLLOW);
-	if (error == 0) {
-		error = nlookup_init(&linknd, uap->link, UIO_USERSPACE, 0);
-		if (error == 0)
-			error = kern_link(&nd, &linknd);
-		nlookup_done(&linknd);
-	}
-	nlookup_done(&nd);
+	do {
+		error = nlookup_init(&nd, uap->path, UIO_USERSPACE, NLC_FOLLOW);
+		if (error == 0) {
+			error = nlookup_init(&linknd, uap->link, UIO_USERSPACE,
+			    0);
+			if (error == 0)
+				error = kern_link(&nd, &linknd);
+			nlookup_done(&linknd);
+		}
+		nlookup_done(&nd);
+	} while (error == EAGAIN);
 	return (error);
 }
 
@@ -2672,16 +2808,19 @@ sys_linkat(struct sysmsg *sysmsg, const struct linkat_args *uap)
 	struct file *fp1, *fp2;
 	int error;
 
-	error = nlookup_init_at(&nd, &fp1, uap->fd1, uap->path1, UIO_USERSPACE,
-	    (uap->flags & AT_SYMLINK_FOLLOW) ? NLC_FOLLOW : 0);
-	if (error == 0) {
-		error = nlookup_init_at(&linknd, &fp2, uap->fd2,
-		    uap->path2, UIO_USERSPACE, 0);
-		if (error == 0)
-			error = kern_link(&nd, &linknd);
-		nlookup_done_at(&linknd, fp2);
-	}
-	nlookup_done_at(&nd, fp1);
+	do {
+		error = nlookup_init_at(&nd, &fp1, uap->fd1, uap->path1,
+		    UIO_USERSPACE,
+		    (uap->flags & AT_SYMLINK_FOLLOW) ? NLC_FOLLOW : 0);
+		if (error == 0) {
+			error = nlookup_init_at(&linknd, &fp2, uap->fd2,
+			    uap->path2, UIO_USERSPACE, 0);
+			if (error == 0)
+				error = kern_link(&nd, &linknd);
+			nlookup_done_at(&linknd, fp2);
+		}
+		nlookup_done_at(&nd, fp1);
+	} while (error == EAGAIN);
 	return (error);
 }
 
