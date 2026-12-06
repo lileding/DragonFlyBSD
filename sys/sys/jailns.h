@@ -159,8 +159,12 @@ int		jailns_vis_format(struct jail_ns *, struct sbuf *);
 int		jailns_vis_set(struct jail_ns *, const struct jailns_vis_spec *,
 		    u_int, uint64_t, struct ucred *);
 bool		jailns_vis_active(struct thread *);
+int		jailns_vis_resolve_path(struct nchandle *, struct nchandle *,
+		    int, char *, size_t, char **, char **);
 int		jailns_vis_check_nch(struct thread *, struct nchandle *,
 		    struct nchandle *, int, uint8_t);
+int		jailns_vis_check_pair(struct thread *, const char *,
+		    const char *, bool);
 bool		jailns_vis_hide_eacces(struct thread *, struct nchandle *,
 		    struct nchandle *, int);
 

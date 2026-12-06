@@ -1544,14 +1544,14 @@ static bool
 jailns_vis_path_is_prefix(const char *path, size_t pathlen,
     const struct jailns_vis_rule *r)
 {
-	if (pathlen == 1)
-		return (true);
 	if (r->pathlen <= pathlen)
 		return (false);
+	if (pathlen == 1)
+		return (true);
 	return (bcmp(r->path, path, pathlen) == 0 && r->path[pathlen] == '/');
 }
 
-static int
+int
 jailns_vis_resolve_path(struct nchandle *nch, struct nchandle *rootnch,
     int nch_locked, char *stackbuf, size_t stacksz, char **heapbufp,
     char **pathp)
@@ -1566,7 +1566,14 @@ jailns_vis_resolve_path(struct nchandle *nch, struct nchandle *rootnch,
 		error = cache_nch_path(nch, rootnch, nch_locked, *heapbufp,
 		    MAXPATHLEN, pathp);
 	}
-	return (error);
+	if (error != 0) {
+		if (*heapbufp != NULL) {
+			kfree(*heapbufp, M_TEMP);
+			*heapbufp = NULL;
+		}
+		return (ENOENT);
+	}
+	return (0);
 }
 
 int
@@ -1617,6 +1624,56 @@ jailns_vis_check_nch(struct thread *td, struct nchandle *nch,
 		error = EACCES;
 	if (heapbuf != NULL)
 		kfree(heapbuf, M_TEMP);
+	jailns_vis_drop(vis);
+	return (error);
+}
+
+int
+jailns_vis_check_pair(struct thread *td, const char *src_path,
+    const char *dst_path, bool is_dir)
+{
+	struct jailns_vis *vis;
+	const struct jailns_vis *v;
+	size_t srclen, dstlen;
+	int error = 0;
+
+	vis = jailns_vis_get_proc(td);
+	if (vis == NULL)
+		return (0);
+	srclen = strlen(src_path);
+	dstlen = strlen(dst_path);
+	for (v = vis; v != NULL; v = v->parent) {
+		uint16_t src_best = 0, dst_best = 0;
+		uint8_t src_perms = 0, dst_perms = 0;
+		u_int i;
+
+		for (i = 0; i < v->nrules; ++i) {
+			const struct jailns_vis_rule *r = &v->rules[i];
+
+			if (jailns_vis_rule_matches(r, src_path, srclen) &&
+			    r->pathlen > src_best) {
+				src_best = r->pathlen;
+				src_perms = r->perms;
+			}
+			if (jailns_vis_rule_matches(r, dst_path, dstlen) &&
+			    r->pathlen > dst_best) {
+				dst_best = r->pathlen;
+				dst_perms = r->perms;
+			}
+			if (is_dir &&
+			    (jailns_vis_path_is_prefix(src_path, srclen, r) ||
+			    jailns_vis_path_is_prefix(dst_path, dstlen, r))) {
+				error = EXDEV;
+				break;
+			}
+		}
+		if (error != 0)
+			break;
+		if (src_best == 0 || dst_best == 0 || src_perms != dst_perms) {
+			error = EXDEV;
+			break;
+		}
+	}
 	jailns_vis_drop(vis);
 	return (error);
 }
