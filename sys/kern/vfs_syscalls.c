@@ -2659,18 +2659,39 @@ vfs_vis_renlocks_lock_all(struct vfs_vis_renlocks *rl)
 	}
 }
 
+static int
+vfs_mount_backing(struct mount *mp, struct mount **bmp)
+{
+	struct vnode *rvp = NULL;
+	struct mount *b;
+	int error;
+
+	*bmp = NULL;
+	error = VFS_ROOT(mp, &rvp);
+	if (error != 0)
+		return (ENOENT);
+	b = rvp->v_mount;
+	if (b != NULL && b != mp)
+		mount_hold(b);
+	else
+		b = NULL;
+	vput(rvp);
+	*bmp = b;
+	return (0);
+}
+
 /*
  * Serialize directory renames on mp, its backing filesystem (for nullfs),
- * and every enclosing mount up to rootnch in global pointer order so
- * visibility path resolution and the subsequent commit observe a stable
- * directory topology.
+ * and every enclosing mount (plus each enclosing mount's backing filesystem)
+ * up to rootnch in global pointer order so visibility path resolution and
+ * the subsequent commit observe a stable directory topology.
  */
 static int
 vfs_vis_renlocks_acquire(struct mount *mp, struct mount *backing_mp,
     struct nchandle *rootnch, bool excl, struct vfs_vis_renlocks *rl)
 {
-	struct mount *cur, *next;
-	int i, error;
+	struct mount *cur, *next, *enc_backing;
+	int i, nchain, error;
 
 	vfs_vis_renlocks_init(rl);
 	if (mp == NULL)
@@ -2702,6 +2723,21 @@ vfs_vis_renlocks_acquire(struct mount *mp, struct mount *backing_mp,
 		}
 		vfs_vis_renlocks_append(rl, next, false, true);
 		cur = next;
+	}
+
+	nchain = rl->count;
+	for (i = 1; i < nchain; ++i) {
+		cur = rl->ents[i].mp;
+		if (vfs_busy(cur, LK_NOWAIT) != 0) {
+			error = ENOENT;
+			goto fail;
+		}
+		error = vfs_mount_backing(cur, &enc_backing);
+		vfs_unbusy(cur);
+		if (error != 0)
+			goto fail;
+		if (enc_backing != NULL)
+			vfs_vis_renlocks_append(rl, enc_backing, false, true);
 	}
 	if (backing_mp != NULL && backing_mp != mp)
 		vfs_vis_renlocks_append(rl, backing_mp, excl, false);
