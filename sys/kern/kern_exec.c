@@ -28,6 +28,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/jailns.h>
 #include <sys/sysmsg.h>
 #include <sys/kernel.h>
 #include <sys/mount.h>
@@ -263,6 +264,7 @@ interpret:
 		 */
 		nch = &nd->nl_nch;
 		nd->nl_flags |= NLC_SHAREDLOCK;
+		nd->nl_vis_req |= JAILNS_VIS_X;
 		if ((error = nlookup(nd)) != 0)
 			goto failed;
 
@@ -272,6 +274,10 @@ interpret:
 		cache_unlock(nch);
 	} else {
 		nch = &fp->f_nchandle;
+		error = jailns_vis_check_nch(curthread, nch,
+		    &curproc->p_fd->fd_nrdir, 0, JAILNS_VIS_X);
+		if (error != 0)
+			goto failed;
 		imgp->vp = fp->f_data;
 		error = vget(imgp->vp, LK_SHARED);
 	}

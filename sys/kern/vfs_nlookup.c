@@ -53,6 +53,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/jailns.h>
 #include <sys/uio.h>
 #include <sys/kernel.h>
 #include <sys/vnode.h>
@@ -526,6 +527,26 @@ wantsexcllock(struct nlookupdata *nd, int last_element)
  * NOTE: If for any reason the nc_generation number of the ncp's being
  *	 evaluated changes, the lookup is retried.
  */
+static uint8_t
+nlookup_vis_req(const struct nlookupdata *nd, const struct nchandle *nch)
+{
+	uint8_t req = nd->nl_vis_req;
+
+	if (nd->nl_flags & NLC_READ)
+		req |= JAILNS_VIS_R;
+	if ((nd->nl_flags & NLC_TRUNCATE) ||
+	    ((nd->nl_flags & NLC_WRITE) && !(nd->nl_flags & NLC_HLINK)))
+		req |= JAILNS_VIS_W;
+	if (nd->nl_flags & NLC_EXEC)
+		req |= JAILNS_VIS_X;
+	if (nd->nl_flags & (NLC_DELETE | NLC_RENAME_SRC | NLC_RENAME_DST |
+	    NLC_HLINK))
+		req |= JAILNS_VIS_C;
+	if ((nd->nl_flags & NLC_CREATE) && nch->ncp->nc_vp == NULL)
+		req |= JAILNS_VIS_C;
+	return (req);
+}
+
 int
 nlookup(struct nlookupdata *nd)
 {
@@ -547,6 +568,7 @@ nlookup(struct nlookupdata *nd)
     u_int nl_gen;
     u_int nch_gen;
     int gen_changed;
+    int vis_checked;
     boolean_t doretry = FALSE;
     boolean_t inretry = FALSE;
 
@@ -621,13 +643,15 @@ nlookup_start:
 	     * existing target (EISDIR for a directory), so let it through.
 	     */
 	    if (*ptr == 0) {
-		if ((nd->nl_flags & NLC_REFDVP) &&
+		error = jailns_vis_check_nch(nd->nl_td, &nd->nl_nch,
+		    &nd->nl_rootnch, 0, nlookup_vis_req(nd, &nd->nl_nch));
+		if (error == 0 && (nd->nl_flags & NLC_REFDVP) &&
 		    (nd->nl_flags & NLC_OPEN) == 0)
 		{
 			error = (nd->nl_flags & NLC_CREATE) ? EEXIST : EACCES;
-		} else {
-			error = 0;
 		}
+		if (error != 0)
+			break;
 		nd->nl_flags |= NLC_NCPISLOCKED;
 		cache_lock_maybe_shared(&nd->nl_nch,
 					wantsexcllock(nd, islastelement(ptr)));
@@ -667,6 +691,10 @@ nlookup_start:
 			    nd->nl_cred, &dflags, 0);
 	}
 	if (error) {
+	    if (error == EACCES &&
+		jailns_vis_hide_eacces(nd->nl_td, &nd->nl_nch,
+		    &nd->nl_rootnch, 0))
+		error = ENOENT;
 	    if (keeperror(nd, error))
 		break;
 	    error = 0;
@@ -911,16 +939,23 @@ nlookup_start:
 	 * vn_open() to report EISDIR for an existing directory, so skip the
 	 * special handling when NLC_OPEN is set.
 	 */
+	vis_checked = 0;
 	if (last_element) {
 	    if (error == ENOENT &&
 		(nd->nl_flags & (NLC_CREATE | NLC_RENAME_DST)))
 	    {
-		if (nd->nl_flags & NLC_NFS_RDONLY) {
-			error = EROFS;
-		} else {
-			error = naccess(nd, &nch, &nch_gen,
-					nd->nl_flags | dflags,
-					nd->nl_cred, NULL, last_element);
+		error = jailns_vis_check_nch(nd->nl_td, &nch, &nd->nl_rootnch,
+		    1, nlookup_vis_req(nd, &nch));
+		vis_checked = 1;
+		if (error == 0) {
+			if (nd->nl_flags & NLC_NFS_RDONLY) {
+				error = EROFS;
+			} else {
+				error = naccess(nd, &nch, &nch_gen,
+						nd->nl_flags | dflags,
+						nd->nl_cred, NULL,
+						last_element);
+			}
 		}
 	    }
 	    if (error == 0 && wasdotordotdot &&
@@ -931,12 +966,17 @@ nlookup_start:
 		/*
 		 * POSIX junk
 		 */
-		if (nd->nl_flags & NLC_CREATE)
+		error = jailns_vis_check_nch(nd->nl_td, &nch, &nd->nl_rootnch,
+		    1, 0);
+		if (error != 0) {
+			vis_checked = 1;
+		} else if (nd->nl_flags & NLC_CREATE) {
 			error = EEXIST;
-		else if (nd->nl_flags & NLC_DELETE)
+		} else if (nd->nl_flags & NLC_DELETE) {
 			error = (wasdotordotdot == 1) ? EINVAL : ENOTEMPTY;
-		else
+		} else {
 			error = EINVAL;
+		}
 	    }
 	}
 
@@ -944,6 +984,10 @@ nlookup_start:
 	 * Early completion on error.
 	 */
 	if (error) {
+	    if (!vis_checked && error == EACCES &&
+		jailns_vis_hide_eacces(nd->nl_td, &nch, &nd->nl_rootnch,
+		    last_element))
+		error = ENOENT;
 	    if (last_element)
 		    cache_unlock(&nch);
 	    cache_drop_and_cache(&nch, nd->nl_elmno);
@@ -959,7 +1003,8 @@ nlookup_start:
 	    (*ptr || (nd->nl_flags & NLC_FOLLOW))
 	) {
 	    if (nd->nl_loopcnt++ >= MAXSYMLINKS) {
-		error = ELOOP;
+		error = jailns_vis_check_nch(nd->nl_td, &nch, &nd->nl_rootnch,
+		    last_element, 0) != 0 ? ENOENT : ELOOP;
 		if (last_element)
 			cache_unlock(&nch);
 		cache_drop_and_cache(&nch, nd->nl_elmno);
@@ -1201,10 +1246,11 @@ double_break:
 	 * is not a directory
 	 */
 	if (*ptr) {
+	    error = jailns_vis_check_nch(nd->nl_td, &nch, &nd->nl_rootnch,
+		last_element, 0) != 0 ? ENOENT : ENOTDIR;
 	    if (last_element)
 		    cache_unlock(&nch);
 	    cache_drop_and_cache(&nch, nd->nl_elmno);
-	    error = ENOTDIR;
 	    break;
 	}
 
@@ -1220,6 +1266,15 @@ double_break:
 	 * containing the file is sticky.
 	 */
 	KKASSERT(last_element);
+
+	if (!vis_checked) {
+	    error = jailns_vis_check_nch(nd->nl_td, &nch, &nd->nl_rootnch, 1,
+		nlookup_vis_req(nd, &nch));
+	    if (error != 0) {
+		cache_put(&nch);
+		break;
+	    }
+	}
 
 	if (nch.ncp->nc_vp && (nd->nl_flags & NLC_ALLCHKS)) {
 	    error = naccess(nd, &nch, &nch_gen, nd->nl_flags | dflags,

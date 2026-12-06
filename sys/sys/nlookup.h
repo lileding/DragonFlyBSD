@@ -86,6 +86,7 @@ struct nlookupdata {
 	int		nl_loopcnt;	/* symlinks encountered */
 	int		nl_dir_error;	/* error assoc w/intermediate dir */
 	int		nl_elmno;	/* iteration# to help caches */
+	uint8_t		nl_vis_req;	/* extra JAILNS_VIS_* perms */
 
 	/*
 	 * These fields are populated by vn_open().  nlookup_done() will

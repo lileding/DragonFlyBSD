@@ -55,6 +55,7 @@
 #include <sys/proc.h>
 #include <sys/caps.h>
 #include <sys/jail.h>
+#include <sys/jailns.h>
 #include <sys/namei.h>
 #include <sys/nlookup.h>
 #include <sys/dirent.h>
@@ -1932,6 +1933,7 @@ kern_chdir(struct nlookupdata *nd)
 	struct nchandle onch;
 	int error;
 
+	nd->nl_vis_req |= JAILNS_VIS_X;
 	nd->nl_flags |= NLC_SHAREDLOCK;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
@@ -2038,6 +2040,8 @@ kern_chroot(struct nchandle *nch)
 	error = caps_priv_check(td->td_ucred, SYSCAP_NOVFS_CHROOT);
 	if (error)
 		return (error);
+	if (jailns_vis_active(td))
+		return (EPERM);
 
 	/*
 	 * Disallow open directory descriptors (fchdir() breakouts).
@@ -2908,6 +2912,12 @@ kern_access(struct nlookupdata *nd, int amode, int flags)
 
 	if (flags & ~AT_EACCESS)
 		return (EINVAL);
+	if (amode & R_OK)
+		nd->nl_vis_req |= JAILNS_VIS_R;
+	if (amode & W_OK)
+		nd->nl_vis_req |= JAILNS_VIS_W;
+	if (amode & X_OK)
+		nd->nl_vis_req |= JAILNS_VIS_X;
 	nd->nl_flags |= NLC_SHAREDLOCK;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
@@ -3199,6 +3209,7 @@ kern_readlink(struct nlookupdata *nd, char *buf, int count, int *res)
 	struct uio auio;
 	int error;
 
+	nd->nl_vis_req |= JAILNS_VIS_R;
 	nd->nl_flags |= NLC_SHAREDLOCK;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
@@ -3313,8 +3324,10 @@ sys_chflags(struct sysmsg *sysmsg, const struct chflags_args *uap)
 
 	vp = NULL;
 	error = nlookup_init(&nd, uap->path, UIO_USERSPACE, NLC_FOLLOW);
-	if (error == 0)
+	if (error == 0) {
+		nd.nl_vis_req |= JAILNS_VIS_W;
 		error = nlookup(&nd);
+	}
 	if (error == 0)
 		error = ncp_writechk(&nd.nl_nch);
 	if (error == 0)
@@ -3341,8 +3354,10 @@ sys_lchflags(struct sysmsg *sysmsg, const struct lchflags_args *uap)
 
 	vp = NULL;
 	error = nlookup_init(&nd, uap->path, UIO_USERSPACE, 0);
-	if (error == 0)
+	if (error == 0) {
+		nd.nl_vis_req |= JAILNS_VIS_W;
 		error = nlookup(&nd);
+	}
 	if (error == 0)
 		error = ncp_writechk(&nd.nl_nch);
 	if (error == 0)
@@ -3397,8 +3412,10 @@ sys_chflagsat(struct sysmsg *sysmsg, const struct chflagsat_args *uap)
 
 	vp = NULL;
 	error = nlookup_init_at(&nd, &fp, uap->fd,  uap->path, UIO_USERSPACE, lookupflags);
-	if (error == 0)
+	if (error == 0) {
+		nd.nl_vis_req |= JAILNS_VIS_W;
 		error = nlookup(&nd);
+	}
 	if (error == 0)
 		error = ncp_writechk(&nd.nl_nch);
 	if (error == 0)
@@ -3439,6 +3456,7 @@ kern_chmod(struct nlookupdata *nd, int mode)
 	struct vnode *vp;
 	int error;
 
+	nd->nl_vis_req |= JAILNS_VIS_W;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
 	if ((error = cache_vref(&nd->nl_nch, nd->nl_cred, &vp)) != 0)
@@ -3578,6 +3596,7 @@ kern_chown(struct nlookupdata *nd, int uid, int gid)
 	struct vnode *vp;
 	int error;
 
+	nd->nl_vis_req |= JAILNS_VIS_W;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
 	if ((error = cache_vref(&nd->nl_nch, nd->nl_cred, &vp)) != 0)

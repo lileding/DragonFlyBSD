@@ -40,6 +40,7 @@
 #include <sys/malloc.h>
 #include <sys/mman.h>
 #include <sys/systm.h>
+#include <sys/jailns.h>
 #include <sys/proc.h>
 #include <sys/nlookup.h>
 #include <sys/pioctl.h>
@@ -438,8 +439,10 @@ __elfN(load_file)(struct proc *p, const char *file, u_long *addr, u_long *entry)
 	imgp->vp = NULL;
 
 	error = nlookup_init(nd, file, UIO_SYSSPACE, NLC_FOLLOW);
-	if (error == 0)
+	if (error == 0) {
+		nd->nl_vis_req |= JAILNS_VIS_X;
 		error = nlookup(nd);
+	}
 	if (error == 0)
 		error = cache_vget(&nd->nl_nch, nd->nl_cred,
 				   LK_SHARED, &imgp->vp);
