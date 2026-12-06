@@ -157,6 +157,11 @@ int		jailns_vis_remove(struct jail_ns *, struct ucred *);
 int		jailns_vis_format(struct jail_ns *, struct sbuf *);
 int		jailns_vis_set(struct jail_ns *, const struct jailns_vis_spec *,
 		    u_int, struct ucred *);
+bool		jailns_vis_active(struct thread *);
+int		jailns_vis_check_nch(struct thread *, struct nchandle *,
+		    struct nchandle *, int, uint8_t);
+bool		jailns_vis_hide_eacces(struct thread *, struct nchandle *,
+		    struct nchandle *, int);
 
 /*
  * jail.events.  A namespace is populated while it or a descendant has a

@@ -12,6 +12,7 @@
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
+#include <sys/namecache.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
@@ -1434,6 +1435,178 @@ jailns_vis_set(struct jail_ns *ns, const struct jailns_vis_spec *specs,
 	if (old_eff != NULL)
 		jailns_vis_drop(old_eff);
 	return (error);
+}
+
+static struct jailns_vis *
+jailns_vis_get_proc(struct thread *td)
+{
+	struct proc *p;
+	struct jailns_vis *vis;
+
+	if (td == NULL || (p = td->td_proc) == NULL)
+		return (NULL);
+	spin_lock(&p->p_spin);
+	vis = p->p_vis;
+	if (vis != NULL)
+		jailns_vis_hold(vis);
+	spin_unlock(&p->p_spin);
+	return (vis);
+}
+
+bool
+jailns_vis_active(struct thread *td)
+{
+	struct proc *p;
+	bool active;
+
+	if (td == NULL || (p = td->td_proc) == NULL)
+		return (false);
+	spin_lock(&p->p_spin);
+	active = p->p_vis != NULL;
+	spin_unlock(&p->p_spin);
+	return (active);
+}
+
+static bool
+jailns_vis_rule_matches(const struct jailns_vis_rule *r, const char *path,
+    size_t pathlen)
+{
+	if (r->pathlen == 1)
+		return (true);
+	if (pathlen < r->pathlen)
+		return (false);
+	if (bcmp(path, r->path, r->pathlen) != 0)
+		return (false);
+	return (pathlen == r->pathlen || path[r->pathlen] == '/');
+}
+
+static bool
+jailns_vis_path_is_prefix(const char *path, size_t pathlen,
+    const struct jailns_vis_rule *r)
+{
+	if (pathlen == 1)
+		return (true);
+	if (r->pathlen <= pathlen)
+		return (false);
+	return (bcmp(r->path, path, pathlen) == 0 && r->path[pathlen] == '/');
+}
+
+static int
+jailns_vis_resolve_path(struct nchandle *nch, struct nchandle *rootnch,
+    int nch_locked, char *stackbuf, size_t stacksz, char **heapbufp,
+    char **pathp)
+{
+	int error;
+
+	*heapbufp = NULL;
+	error = cache_nch_path(nch, rootnch, nch_locked, stackbuf, stacksz,
+	    pathp);
+	if (error == ERANGE) {
+		*heapbufp = kmalloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		error = cache_nch_path(nch, rootnch, nch_locked, *heapbufp,
+		    MAXPATHLEN, pathp);
+	}
+	return (error);
+}
+
+int
+jailns_vis_check_nch(struct thread *td, struct nchandle *nch,
+    struct nchandle *rootnch, int nch_locked, uint8_t req)
+{
+	struct jailns_vis *vis;
+	const struct jailns_vis *v;
+	char stackbuf[256];
+	char *heapbuf, *path;
+	size_t pathlen;
+	bool denied_perm = false;
+	int error;
+
+	vis = jailns_vis_get_proc(td);
+	if (vis == NULL)
+		return (0);
+	error = jailns_vis_resolve_path(nch, rootnch, nch_locked, stackbuf,
+	    sizeof(stackbuf), &heapbuf, &path);
+	if (error != 0) {
+		if (heapbuf != NULL)
+			kfree(heapbuf, M_TEMP);
+		jailns_vis_drop(vis);
+		return (ENOENT);
+	}
+	pathlen = strlen(path);
+	error = 0;
+	for (v = vis; v != NULL; v = v->parent) {
+		uint16_t best_len = 0;
+		uint8_t best_perms = 0;
+		u_int i;
+
+		for (i = 0; i < v->nrules; ++i) {
+			if (jailns_vis_rule_matches(&v->rules[i], path,
+			    pathlen) && v->rules[i].pathlen > best_len) {
+				best_len = v->rules[i].pathlen;
+				best_perms = v->rules[i].perms;
+			}
+		}
+		if (best_len == 0) {
+			error = ENOENT;
+			break;
+		}
+		if ((best_perms & req) != req)
+			denied_perm = true;
+	}
+	if (error == 0 && denied_perm)
+		error = EACCES;
+	if (heapbuf != NULL)
+		kfree(heapbuf, M_TEMP);
+	jailns_vis_drop(vis);
+	return (error);
+}
+
+bool
+jailns_vis_hide_eacces(struct thread *td, struct nchandle *nch,
+    struct nchandle *rootnch, int nch_locked)
+{
+	struct jailns_vis *vis;
+	const struct jailns_vis *v;
+	char stackbuf[256];
+	char *heapbuf, *path;
+	size_t pathlen;
+	bool hide = false;
+	int error;
+
+	vis = jailns_vis_get_proc(td);
+	if (vis == NULL)
+		return (false);
+	error = jailns_vis_resolve_path(nch, rootnch, nch_locked, stackbuf,
+	    sizeof(stackbuf), &heapbuf, &path);
+	if (error != 0) {
+		if (heapbuf != NULL)
+			kfree(heapbuf, M_TEMP);
+		jailns_vis_drop(vis);
+		return (true);
+	}
+	pathlen = strlen(path);
+	for (v = vis; v != NULL; v = v->parent) {
+		bool visible = false;
+		u_int i;
+
+		for (i = 0; i < v->nrules; ++i) {
+			if (jailns_vis_rule_matches(&v->rules[i], path,
+			    pathlen) ||
+			    jailns_vis_path_is_prefix(path, pathlen,
+			    &v->rules[i])) {
+				visible = true;
+				break;
+			}
+		}
+		if (!visible) {
+			hide = true;
+			break;
+		}
+	}
+	if (heapbuf != NULL)
+		kfree(heapbuf, M_TEMP);
+	jailns_vis_drop(vis);
+	return (hide);
 }
 
 bool
