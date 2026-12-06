@@ -46,6 +46,8 @@ struct jail_ns {
 	struct jailns_attr	attrs[JAILNS_ATTR_COUNT];
 	uint8_t			sealed;
 	uint8_t			was_populated;
+	uint8_t			has_conf;
+	uint8_t			transient;
 	volatile int		dead;
 	uint64_t		id;
 	char			name[NAME_MAX + 1];
@@ -63,6 +65,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_PIDS] =	0644,
 	[JAILNS_ATTR_KILL] =	0200,
 	[JAILNS_ATTR_EVENTS] =	0444,
+	[JAILNS_ATTR_CONF] =	0644,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -77,6 +80,7 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_PIDS] =	{ 0, 0, 0644 },
 		[JAILNS_ATTR_KILL] =	{ 0, 0, 0200 },
 		[JAILNS_ATTR_EVENTS] =	{ 0, 0, 0444 },
+		[JAILNS_ATTR_CONF] =	{ 0, 0, 0644 },
 	},
 };
 
@@ -105,6 +109,8 @@ jailns_compare(struct jail_ns *left, struct jail_ns *right)
 
 RB_PROTOTYPE_STATIC(jailns_children, jail_ns, sibling, jailns_compare);
 RB_GENERATE_STATIC(jailns_children, jail_ns, sibling, jailns_compare);
+
+static void	jailns_evict_cascade_unlock(struct jail_ns *);
 
 void
 jailns_lock_shared(void)
@@ -319,7 +325,7 @@ jailns_destroy(struct jail_ns *parent, const char *name, size_t namelen,
 		++parent->dirgen;
 		error = 0;
 	}
-	jailns_unlock();
+	jailns_evict_cascade_unlock(error == 0 ? parent : NULL);
 
 	if (error == 0) {
 		KNOTE(&child->events.ki_note, NOTE_DELETE);
@@ -380,7 +386,7 @@ jailns_unpin(struct jail_ns *ns)
 	jailns_lock_exclusive();
 	KKASSERT(ns->pins > 0);
 	--ns->pins;
-	jailns_unlock();
+	jailns_evict_cascade_unlock(ns->pins == 0 ? ns : NULL);
 	jailns_drop(ns);
 }
 
@@ -480,6 +486,39 @@ jailns_notify_push(struct jailns_notify *n, struct jail_ns *ns)
 }
 
 static void
+jailns_notify_push_evict(struct jailns_notify *n, struct jail_ns *ns)
+{
+	KKASSERT(n->count < n->capacity);
+	/* Takes ownership of the tree registration reference on ns. */
+	n->items[n->count].ns = ns;
+	n->items[n->count].hint = NOTE_DELETE;
+	n->items[n->count].evicted = true;
+	++n->count;
+}
+
+static void
+jailns_evict_transient_locked(struct jail_ns *ns, struct jail_ns *stop,
+    struct jailns_notify *notify)
+{
+	struct jail_ns *parent;
+
+	if (notify == NULL)
+		return;
+	while (ns != stop && ns != NULL && ns != &jailns_root_node) {
+		if (ns->dead || !ns->transient || !ns->was_populated ||
+		    ns->nlive != 0 || ns->pins != 0 ||
+		    !RB_EMPTY(&ns->children) || !LIST_EMPTY(&ns->procs))
+			break;
+		parent = ns->parent;
+		RB_REMOVE(jailns_children, &parent->children, ns);
+		ns->dead = 1;
+		++parent->dirgen;
+		jailns_notify_push_evict(notify, ns);
+		ns = parent;
+	}
+}
+
+static void
 jailns_notify_flush(struct jailns_notify *n)
 {
 	struct jail_ns *ns;
@@ -494,6 +533,20 @@ jailns_notify_flush(struct jailns_notify *n)
 	}
 	if (n->items != n->inline_items)
 		kfree(n->items, M_JAILNS);
+}
+
+static void
+jailns_evict_cascade_unlock(struct jail_ns *start)
+{
+	struct jailns_notify notify;
+
+	jailns_notify_init(&notify);
+	if (start != NULL) {
+		jailns_notify_reserve(&notify, jailns_depth(start));
+		jailns_evict_transient_locked(start, NULL, &notify);
+	}
+	jailns_unlock();
+	jailns_notify_flush(&notify);
 }
 
 /* Whether cred has write permission on the given attribute slot. */
@@ -562,14 +615,17 @@ static void
 jailns_nlive_sub(struct jail_ns *ns, struct jail_ns *stop,
     struct jailns_notify *notify)
 {
-	for (; ns != stop; ns = ns->parent) {
-		KKASSERT(ns->nlive > 0);
-		if (--ns->nlive != 0)
+	struct jail_ns *cur;
+
+	for (cur = ns; cur != stop; cur = cur->parent) {
+		KKASSERT(cur->nlive > 0);
+		if (--cur->nlive != 0)
 			continue;
-		ns->closed = 0;
+		cur->closed = 0;
 		if (notify != NULL)
-			jailns_notify_push(notify, ns);
+			jailns_notify_push(notify, cur);
 	}
+	jailns_evict_transient_locked(ns, stop, notify);
 }
 
 void
@@ -646,7 +702,7 @@ jailns_proc_exit(struct proc *p)
 	jailns_lock_exclusive();
 	ns = p->p_ns;
 	KKASSERT(ns != NULL);
-	jailns_notify_reserve(&notify, jailns_depth(ns));
+	jailns_notify_reserve(&notify, 2 * jailns_depth(ns));
 	LIST_REMOVE(p, p_nslink);
 	jailns_nlive_sub(ns, NULL, &notify);
 	jailns_unlock();
@@ -709,7 +765,7 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	} else {
 		if (p->p_ns != NULL)
 			jailns_notify_reserve(&notify,
-			    jailns_depth(ns) + jailns_depth(p->p_ns));
+			    jailns_depth(ns) + 2 * jailns_depth(p->p_ns));
 		lwkt_gettoken(&p->p_token);
 		if (p->p_flags & P_WEXIT) {
 			error = ESRCH;
@@ -864,6 +920,101 @@ jailns_kill(struct jail_ns *ns)
 		PRELE(targets[index]);
 	}
 	kfree(targets, M_JAILNS);
+	return (error);
+}
+
+bool
+jailns_conf_present(const struct jail_ns *ns)
+{
+	return (ns->has_conf != 0);
+}
+
+int
+jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
+{
+	int error;
+
+	if (ns == &jailns_root_node)
+		return (EOPNOTSUPP);
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		if (!ns->has_conf) {
+			ns->attrs[JAILNS_ATTR_CONF].uid =
+			    ns->attrs[JAILNS_ATTR_DIR].uid;
+			ns->attrs[JAILNS_ATTR_CONF].gid =
+			    ns->attrs[JAILNS_ATTR_DIR].gid;
+			ns->attrs[JAILNS_ATTR_CONF].mode =
+			    jailns_default_modes[JAILNS_ATTR_CONF];
+			ns->has_conf = 1;
+			ns->transient = 0;
+		}
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_conf_remove(struct jail_ns *ns, struct ucred *cred)
+{
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || !ns->has_conf) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		ns->has_conf = 0;
+		ns->transient = 0;
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_conf_get_transient(struct jail_ns *ns, bool *transientp)
+{
+	int error;
+
+	jailns_lock_shared();
+	if (ns->dead || !ns->has_conf) {
+		error = ENOENT;
+	} else {
+		*transientp = ns->transient != 0;
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_conf_set_transient(struct jail_ns *ns, bool transient,
+    struct ucred *cred)
+{
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || !ns->has_conf) {
+		error = ENOENT;
+	} else if (ns->sealed) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_CONF], cred)) {
+		error = EACCES;
+	} else {
+		ns->transient = transient ? 1 : 0;
+		error = 0;
+	}
+	jailns_unlock();
 	return (error);
 }
 

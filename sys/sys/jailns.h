@@ -25,7 +25,8 @@ struct vnode;
 #define JAILNS_ATTR_PIDS	1
 #define JAILNS_ATTR_KILL	2
 #define JAILNS_ATTR_EVENTS	3
-#define JAILNS_ATTR_COUNT	4
+#define JAILNS_ATTR_CONF	4
+#define JAILNS_ATTR_COUNT	5
 
 struct jailns_attr {
 	uid_t	uid;
@@ -104,6 +105,16 @@ void		jailns_proc_reap(struct proc *);
  * stays closed to forks and migration until it has no live process left.
  */
 int		jailns_kill(struct jail_ns *);
+
+/*
+ * jail.conf static configuration (optional, sealed on first use).
+ */
+bool		jailns_conf_present(const struct jail_ns *);
+int		jailns_conf_create(struct jail_ns *, struct ucred *);
+int		jailns_conf_remove(struct jail_ns *, struct ucred *);
+int		jailns_conf_get_transient(struct jail_ns *, bool *);
+int		jailns_conf_set_transient(struct jail_ns *, bool,
+		    struct ucred *);
 
 /*
  * jail.events.  A namespace is populated while it or a descendant has a
