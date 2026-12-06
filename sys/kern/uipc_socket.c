@@ -67,6 +67,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/caps.h>
 #include <sys/fcntl.h>
 #include <sys/malloc.h>
 #include <sys/mbuf.h>
@@ -216,6 +217,11 @@ socreate(int dom, struct socket **aso, int type,
 
 	if (prp == NULL || prp->pr_usrreqs->pru_attach == 0)
 		return (EPROTONOSUPPORT);
+
+	if (prp->pr_domain->dom_family != PF_LOCAL &&
+	    caps_priv_check_td(td, SYSCAP_NONET | __SYSCAP_NOROOTTEST) != 0) {
+		return (EPERM);
+	}
 
 	if (pr && PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_NET_UNIXIPROUTE) &&
 	    prp->pr_domain->dom_family != PF_LOCAL &&
