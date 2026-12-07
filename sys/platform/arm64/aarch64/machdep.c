@@ -31,6 +31,7 @@
 #include <sys/globaldata.h>
 #include <sys/thread.h>
 #include <sys/proc.h>
+#include <sys/lwp.h>
 #include <sys/mbuf.h>
 #include <sys/machintr.h>
 #include <sys/msgbuf.h>
@@ -46,6 +47,7 @@
 #include <sys/buf.h>
 #include <sys/kernel.h>
 #include <sys/sysctl.h>
+#include <machine/cpu.h>
 #include <machine/cpumask.h>
 #include <machine/smp.h>
 #include <machine/md_var.h>
@@ -1677,9 +1679,29 @@ exec_setregs(u_long entry, u_long stack, u_long ps_strings)
 /*
  * LWP support functions
  */
+
+/*
+ * A new lwp of lwp_create(2): cpu_fork() gave it a copy of the creating
+ * thread's trapframe; it starts instead at lwp_func(lwp_arg) on
+ * lwp_stack, rounded down to the 16 bytes the ABI wants for sp, as
+ * x86_64's does.  A NULL link register and frame pointer end the call
+ * chain (returning from lwp_func faults), and it enters user mode
+ * through generic_lwp_return(), not fork_return(), which would set the
+ * fork(2) return values in x0 and x1.
+ */
 int
-cpu_prepare_lwp(struct lwp *lp __unused, struct lwp_params *params __unused)
+cpu_prepare_lwp(struct lwp *lp, struct lwp_params *params)
 {
+	struct trapframe *regs = lp->lwp_md.md_regs;
+
+	regs->tf_elr = (register_t)params->lwp_func;
+	regs->tf_sp = (register_t)params->lwp_stack & ~0xFUL;
+	regs->tf_x[0] = (register_t)params->lwp_arg;
+	regs->tf_x[29] = 0;
+	regs->tf_lr = 0;
+
+	cpu_set_fork_handler(lp,
+	    (void (*)(void *, struct trapframe *))generic_lwp_return, lp);
 	return (0);
 }
 
