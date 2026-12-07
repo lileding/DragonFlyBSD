@@ -1159,11 +1159,6 @@ uint64_t *vm_page_dump;
 vm_offset_t vm_page_dump_size;
 
 /*
- * Loopback interface pointer - will be set by loopback driver
- */
-struct ifnet *loif;
-
-/*
  * Ethernet stubs - these need proper implementations for networking
  */
 void
@@ -1173,13 +1168,6 @@ ether_demux_oncpu(struct ifnet *ifp __unused, struct mbuf *m __unused)
 
 int
 ether_output_frame(struct ifnet *ifp __unused, struct mbuf *m __unused)
-{
-	return (0);
-}
-
-int
-if_simloop(struct ifnet *ifp __unused, struct mbuf *m __unused,
-    int af __unused, int hlen __unused)
 {
 	return (0);
 }
