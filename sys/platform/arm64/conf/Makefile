@@ -15,17 +15,15 @@ S=	../..
 #
 # ARM64-specific linker command.
 #
-# Use a custom SYSTEM_LD to set the text segment start address via --defsym.
-# The kernel is linked at virtual address (kernbase + SIZEOF_HEADERS) but
-# loaded by the EFI loader at a physical address. The loader uses
-# efi_translate() to handle the VA-to-PA conversion.
+# The kernel is linked at virtual address (kernbase + SIZEOF_HEADERS, set
+# in ldscript.aarch64) but loaded by the EFI loader at a physical address.
+# The loader uses efi_translate() to handle the VA-to-PA conversion.
 #
 # Also strip ARM64 mapping symbols ($a, $d, $x) which are used by ELF
 # toolchains but not needed in the final kernel.
 #
 SYSTEM_LD= @${CC} -nostdlib -ffreestanding -Wl,--hash-style=sysv \
 	-Wl,-Bdynamic -Wl,-T,$S/platform/$P/conf/ldscript.$M \
-	-Wl,--defsym='text_start=kernbase + SIZEOF_HEADERS' \
 	-Wl,--export-dynamic -Wl,--dynamic-linker,/red/herring \
 	-o ${.TARGET} -Wl,-X ${SYSTEM_OBJS} vers.o
 

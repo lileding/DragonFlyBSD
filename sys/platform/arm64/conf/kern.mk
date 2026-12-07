@@ -1,10 +1,8 @@
 # arm64 platform-specific kernel flags
 INLINE_LIMIT?=	8000
-CC=		/usr/local/bin/aarch64-none-elf-gcc
-LD=		/usr/local/bin/aarch64-none-elf-ld
-OBJCOPY=	/usr/local/bin/aarch64-none-elf-objcopy
-AS=		/usr/local/bin/aarch64-none-elf-as
-CFLAGS+=	-D__DragonFly__
+# No loadable modules yet: elf_reloc() is a stub (machdep.c).  The
+# kernel builds and installs without them.
+NO_MODULES?=	yes
 # Same as pc64: the kernel sources rely on these at -O2.
 CFLAGS+=	-fno-strict-aliasing -fno-strict-overflow
 # We generally don't want fpu instructions in the kernel.
@@ -14,3 +12,8 @@ CFLAGS+=	-ffixed-x18
 # Use inline atomics instead of outline atomics to avoid needing
 # __aarch64_cas*_acq_rel and __aarch64_ldadd*_acq_rel library functions
 CFLAGS+=	-mno-outline-atomics
+# The atomics are gcc's __atomic builtins, not asm as on x86_64, and gcc
+# 12's -Wstringop-overflow follows them down impossible NULL paths
+# (uipc_usrreq.c's unp_setflags()).  Off, as bsd.sys.mk has it for the
+# world.
+CFLAGS+=	-Wno-stringop-overflow
