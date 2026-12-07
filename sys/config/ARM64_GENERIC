@@ -8,7 +8,9 @@ ident		ARM64_GENERIC
 
 options		PL011
 options		INET
+options		INET6		# IPv6
 options		FFS
+options		TMPFS		# rc mounts one on /var/run/shm
 device		virtio
 device		virtio_mmio
 device		virtio_blk
