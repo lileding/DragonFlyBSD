@@ -12,5 +12,6 @@ options		FFS
 device		virtio
 device		virtio_mmio
 device		virtio_blk
+pseudo-device	loop		# Network loopback
 
 makeoptions	DEBUG=-g
