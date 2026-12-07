@@ -751,6 +751,8 @@ KERNWARN=	yes
 # We should configure this in the platform files somehow
 .if ${TARGET_ARCH} == "x86_64"
 KERNCONF?=	X86_64_GENERIC
+.elif ${TARGET_ARCH} == "aarch64"
+KERNCONF?=	ARM64_GENERIC
 .endif
 .endif
 INSTKERNNAME?=	kernel

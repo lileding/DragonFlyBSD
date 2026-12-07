@@ -1,10 +1,10 @@
 /*
  * ARM64 kernel linker script for DragonFly BSD
  *
- * The kernel is linked at a virtual address (text_start) which is
- * defined via --defsym on the linker command line. The loader will
- * load the kernel into physical memory and use efi_translate() to
- * convert between virtual and physical addresses.
+ * The kernel is linked at a virtual address, kernbase (from locore.s)
+ * plus the ELF headers, as pc64's script does. The loader will load
+ * the kernel into physical memory and use efi_translate() to convert
+ * between virtual and physical addresses.
  */
 
 OUTPUT_ARCH(aarch64)
@@ -12,8 +12,7 @@ ENTRY(_start)
 
 SECTIONS
 {
-	/* text_start is set using --defsym= on the command line */
-	. = text_start;
+	. = kernbase + SIZEOF_HEADERS;
 
 	.text : {
 		*(.text*)

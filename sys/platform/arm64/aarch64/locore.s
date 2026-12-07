@@ -92,8 +92,8 @@
 
 /*
  * Export kernbase symbol for the linker.
- * The linker script uses this via --defsym='text_start=kernbase + SIZEOF_HEADERS'
- * to set the kernel's virtual link address.
+ * The linker script (ldscript.aarch64) links the kernel at
+ * kernbase + SIZEOF_HEADERS, the kernel's virtual link address.
  */
 	.globl	kernbase
 	.set	kernbase, KERNBASE
