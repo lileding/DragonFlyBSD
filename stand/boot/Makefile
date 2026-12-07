@@ -10,9 +10,10 @@ SUBDIR+=		dloader32
 .endif
 
 # Pick the machine-dependant subdir based on the target architecture.
+# arm64 boots through UEFI only (efi, below).
 .if ${MACHINE_ARCH} == "x86_64"
 SUBDIR+=		pc32
-.else
+.elif ${MACHINE_ARCH} != "aarch64"
 SUBDIR+=		${MACHINE_PLATFORM}
 .endif
 
