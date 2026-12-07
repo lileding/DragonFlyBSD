@@ -24,9 +24,6 @@
 #define __section(x) __attribute__((__section__(x)))
 #define __used __attribute__((__used__))
 
-#define __GLOBL1(sym) __asm__(".globl " #sym)
-#define __GLOBL(sym) __GLOBL1(sym)
-
 #define __FBSDID(s) struct __hack
 
 #ifdef __cplusplus
