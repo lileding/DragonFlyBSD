@@ -47,6 +47,7 @@
 #include <sys/signal2.h>
 #include <sys/signalvar.h>
 #include <sys/syscall.h>
+#include <sys/sysctl.h>
 #include <sys/sysent.h>
 #include <sys/sysmsg.h>
 #include <sys/thread.h>
@@ -363,6 +364,11 @@ abort_is_vm_fault(uint32_t fsc)
  * address without it is a bug and fatal, as on pc64.  If such a fault
  * cannot be resolved, the access fails with EFAULT through pcb_onfault.
  */
+static int print_user_faults;
+SYSCTL_INT(_machdep, OID_AUTO, print_user_faults, CTLFLAG_RW,
+    &print_user_faults, 0,
+    "Print the address and pc of user faults that raise SIGSEGV");
+
 static void
 abort_handler(struct thread *td, struct trapframe *frame, int usermode)
 {
@@ -440,6 +446,12 @@ nogo:
 			return;
 		}
 		goto fatal;
+	}
+	if (print_user_faults) {
+		kprintf("pid %d (%s): SIGSEGV at %#jx, pc %#jx, lr %#jx, "
+		    "esr %#jx\n", lp->lwp_proc->p_pid, lp->lwp_proc->p_comm,
+		    (uintmax_t)frame->tf_far, (uintmax_t)frame->tf_elr,
+		    (uintmax_t)frame->tf_lr, (uintmax_t)esr);
 	}
 	trapsignal(lp, SIGSEGV,
 	    rv == KERN_PROTECTION_FAILURE ? SEGV_ACCERR : SEGV_MAPERR);
