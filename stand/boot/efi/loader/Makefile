@@ -36,9 +36,6 @@ BOOT_DLOADER=	yes
 CFLAGS+=	-I${.CURDIR}
 CFLAGS+=	-I${.CURDIR}/arch/${MACHINE}
 CFLAGS+=	-I${.CURDIR}/../include
-.if ${MACHINE_ARCH} == "aarch64"
-CFLAGS+=	-I${.CURDIR}/../../../lib/aarch64
-.endif
 CFLAGS+=	-I${DF.SRCTOP}/sys/contrib/dev/acpica/source/include
 CFLAGS+=	-I${DF.SRCTOP}/sys
 CFLAGS+=	-I${.CURDIR}/../../pc32/libi386
