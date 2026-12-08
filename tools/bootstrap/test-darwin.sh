@@ -35,3 +35,12 @@ C
 # Do not pull in gnulib wrappers before grep's config.h.
 "$CC" -I"$root/gnu/usr.bin/grep/libgreputils" -x c -E \
     -include "$root/tools/bootstrap/compat/darwin.h" /dev/null >/dev/null
+test "$tools/bin/dd" -ef /bin/dd
+test "$tools/bin/hostname" -ef /bin/hostname
+"$tools/usr/bin/localedef" -D -U -i "$root/share/colldef/en_US.UTF-8.src" \
+    -f "$root/tools/tools/locale/etc/final-maps/map.UTF-8" en_US.UTF-8
+test -s en_US.UTF-8.LC_COLLATE
+printf 'DragonFly\000bootstrap\n' >payload
+"$tools/usr/bin/uuencode" -m payload remote >encoded
+"$tools/usr/bin/uudecode" -p encoded >decoded
+cmp payload decoded

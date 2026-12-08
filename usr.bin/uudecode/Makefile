@@ -5,4 +5,8 @@ PROG=	uudecode
 LINKS=	${BINDIR}/uudecode ${BINDIR}/b64decode
 NOMAN=	noman
 
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+LDADD+=	-lresolv
+.endif
+
 .include <bsd.prog.mk>

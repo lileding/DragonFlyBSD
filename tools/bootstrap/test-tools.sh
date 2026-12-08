@@ -11,7 +11,7 @@ stage() {
 }
 stage _mtreetmp
 dirs=$(stage -v BSTRAPDIRS1)
-case " $dirs " in *" bin/dd "*) exit 1 ;; esac
+case " $dirs " in *" bin/dd "*|*" bin/hostname "*) exit 1 ;; esac
 case "$dirs" in *usr.bin/yacc*bin/expr*) ;; *) exit 1 ;; esac
 tools=$(stage -v BTOOLSDEST)
 world=$(stage -v WORLDDEST)
@@ -26,7 +26,8 @@ fi
 export CFLAGS=-O
 stage BSTRAPDIRS1="bin/chmod bin/cp bin/cpdup bin/test bin/kill \
     usr.bin/yacc bin/expr usr.bin/m4" \
-    BSTRAPDIRS2="usr.bin/gzip usr.bin/flex" _bootstrap-tools
+    BSTRAPDIRS2="usr.bin/gzip usr.bin/flex usr.bin/uuencode usr.bin/uudecode \
+    usr.bin/localedef" _bootstrap-tools
 stage -v NXLDFLAGS >flags
 if grep -q -- '-static' flags; then
 	echo "Host generators must not require static linking" >&2
@@ -35,7 +36,6 @@ fi
 test -s "$tools$root/bin/chmod/.depend"
 test -x "$tools/bin/chmod"
 test -x "$tools/bin/cpdup"
-test "$tools/bin/dd" -ef /bin/dd
 test -x "$tools/usr/bin/gzip"
 grep -q 'compat/darwin.h' "$tools$root/bin/cpdup/.depend"
 stage -v WMAKE >world-command

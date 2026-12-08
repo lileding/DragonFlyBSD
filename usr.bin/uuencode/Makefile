@@ -10,4 +10,8 @@ MLINKS=	uuencode.1 uudecode.1 \
 	uuencode.1 b64encode.1 \
 	uuencode.1 b64decode.1
 
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+LDADD+=	-lresolv
+.endif
+
 .include <bsd.prog.mk>

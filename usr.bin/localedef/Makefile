@@ -24,4 +24,8 @@ CFLAGS+=	-I${.CURDIR}/../../lib/libc/stdtime
 CFLAGS+=	-DBOOTSTRAPPING
 .endif
 
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+CFLAGS+=	-I${DESTDIR}/usr/include
+.endif
+
 .include <bsd.prog.mk>

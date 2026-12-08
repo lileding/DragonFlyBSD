@@ -1014,7 +1014,7 @@ BSTRAPDIRS1= \
 # Darwin dd supports the boot image padding rules without tape ioctls.
 .if ${.MAKE.OS} == "Darwin"
 # Build yacc before expr so we do not need Xcode's bison.
-BSTRAPDIRS1:=	usr.bin/yacc ${BSTRAPDIRS1:Nbin/dd:Nusr.bin/yacc}
+BSTRAPDIRS1:=	usr.bin/yacc ${BSTRAPDIRS1:Nbin/dd:Nbin/hostname:Nusr.bin/yacc}
 .endif
 
 # BSTRAPDIRS2 - may built in parallel
@@ -1038,6 +1038,12 @@ bootstrap-tools: bootstrap-tools-before bootstrap-tools-targets1 bootstrap-tools
 bootstrap-tools-before:
 .if ${.MAKE.OS} == "Darwin"
 	${LN} -fs /bin/dd ${BTOOLSDEST}/bin/dd
+	${LN} -fs /bin/hostname ${BTOOLSDEST}/bin/hostname
+	# Expose only the two DragonFly headers needed by localedef.
+	mkdir -p ${BTOOLSDEST}/usr/include/sys
+.for _header in tree.h spinlock.h
+	${LN} -fs ${.CURDIR}/sys/sys/${_header} ${BTOOLSDEST}/usr/include/sys/
+.endfor
 .endif
 	${LN} -fs /bin/date ${BTOOLSDEST}/bin/date
 
