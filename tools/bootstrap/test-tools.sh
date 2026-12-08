@@ -27,7 +27,7 @@ export CFLAGS=-O
 stage BSTRAPDIRS1="bin/chmod bin/cp bin/cpdup bin/test bin/kill \
     usr.bin/yacc bin/expr usr.bin/m4" \
     BSTRAPDIRS2="usr.bin/gzip usr.bin/flex usr.bin/uuencode usr.bin/uudecode \
-    usr.bin/localedef" _bootstrap-tools
+    usr.bin/localedef usr.bin/xinstall" _bootstrap-tools
 stage -v NXLDFLAGS >flags
 if grep -q -- '-static' flags; then
 	echo "Host generators must not require static linking" >&2

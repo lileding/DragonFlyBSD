@@ -44,3 +44,4 @@ printf 'DragonFly\000bootstrap\n' >payload
 "$tools/usr/bin/uuencode" -m payload remote >encoded
 "$tools/usr/bin/uudecode" -p encoded >decoded
 cmp payload decoded
+sh "$root/tools/bootstrap/test-install.sh" "$tools/usr/bin/install"
