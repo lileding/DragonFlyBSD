@@ -41,3 +41,9 @@ for config in cc_prep/auto-host.h support-libs/libcpp/config.h; do
 #endif
 CPP
 done
+
+"$CXX" -x c++ -fsyntax-only -include gnu/usr.bin/cc120/cc_prep/auto-host.h - <<'CPP'
+#ifdef HAVE_POSIX_FALLOCATE
+#error Darwin must use ftruncate for GCC modules
+#endif
+CPP

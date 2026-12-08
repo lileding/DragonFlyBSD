@@ -1968,7 +1968,7 @@
 
 
 /* Define to 1 if you have the `posix_fallocate' function. */
-#ifndef USED_FOR_TARGET
+#if !defined(USED_FOR_TARGET) && !defined(__APPLE__)
 #define HAVE_POSIX_FALLOCATE 1
 #endif
 
