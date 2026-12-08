@@ -196,7 +196,10 @@ GCC_OBJS = gcc.o gcc-main.o ggc-none.o
 
 # List of extra object files that should be compiled and linked with
 # the gcc driver.
-EXTRA_GCC_OBJS =driver-i386.o
+# Local CPU detection for -march=native requires an x86 host.
+.if ${MACHINE_ARCH} == "x86_64" || ${MACHINE_ARCH} == "i386"
+EXTRA_GCC_OBJS = driver-i386.o
+.endif
 
 # List of extra object files that should be compiled and linked with
 # compiler proper (cc1, cc1obj, cc1plus).
