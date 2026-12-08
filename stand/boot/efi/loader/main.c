@@ -315,13 +315,19 @@ main(int argc, CHAR16 *argv[])
 
 	efi_parse_early_console(argc, argv);
 
+#ifdef __aarch64__
+	/*
+	 * The firmware's console (efi) when ConOut has a display: it
+	 * writes to the serial port too.  eficom when it is serial only.
+	 */
 	if (getenv("console") == NULL) {
 		int pref = efi_console_preferred();
-		if (pref & 1)
-			setenv("console", "eficom", 1);
-		else if (pref & 2)
+		if (pref & 2)
 			setenv("console", "efi", 1);
+		else if (pref & 1)
+			setenv("console", "eficom", 1);
 	}
+#endif
 
 	/*
 	 * XXX Chicken-and-egg problem; we want to have console output
