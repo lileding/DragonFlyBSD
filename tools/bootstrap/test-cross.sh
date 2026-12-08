@@ -1,0 +1,26 @@
+#!/bin/sh
+# Check installed stage 3 binutils on a case-sensitive Darwin object volume.
+set -eu
+: "${MAKEOBJDIRPREFIX:?set the bootstrap object prefix}"
+make=$1
+stage() {
+	"$make" -f Makefile.inc1 TARGET_ARCH=x86_64 -DNO_ALTCOMPILER "$@"
+}
+tools=$(stage -v CTOOLSDEST)
+LDVER=$(stage -v WORLD_LDVER)
+export LDVER
+case " $(stage -v XMAKE) " in
+*" -DNOPIC "*) ;;
+*) echo "Darwin cross tools must skip ELF shared libraries" >&2; exit 1 ;;
+esac
+test "$("$tools/usr/bin/objformat")" = elf
+custom=$tools/usr/libexec/custom
+test -f "$custom/cc"
+test "$(readlink "$custom/CC")" = cc
+grep -q '^MACHARCH=x86_64[[:space:]]' "$custom/cc"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+printf '.text\n.globl entry\nentry: nop\n' | "$tools/usr/bin/as" -o "$tmp/test.o"
+"$tools/usr/bin/ld" -r -o "$tmp/linked.o" "$tmp/test.o"
+"$tools/usr/bin/readelf" -h "$tmp/linked.o" >"$tmp/header"
+grep -q 'Advanced Micro Devices X86-64' "$tmp/header"

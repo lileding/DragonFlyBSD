@@ -236,6 +236,8 @@ _HOST_TOOL_FLAGS=	-DNOSHARED
 .endif
 
 .if ${.MAKE.OS} == "Darwin"
+# Darwin host libraries cannot use ELF version scripts or sonames.
+_XMAKE_HOST_FLAGS=	-DNOPIC -DNOPROFILE
 _DARWIN_COMPAT=		-include ${.CURDIR}/tools/bootstrap/compat/darwin.h
 _HOST_TOOL_ENV+=	CFLAGS="${CFLAGS} ${_DARWIN_COMPAT}" \
 			MKDEP="${MKDEP} ${_DARWIN_COMPAT}"
@@ -278,7 +280,7 @@ XMAKEENV=	${_HOST_TOOL_ENV} \
 		PATH=${BTOOLSPATH}:${PATH}
 
 XMAKE=		${XMAKEENV} make -f Makefile.inc1 -DNO_GDB \
-		-DBOOTSTRAPPING -DNOMAN ${_HOST_TOOL_FLAGS} -DSYSBUILD
+		-DBOOTSTRAPPING -DNOMAN ${_HOST_TOOL_FLAGS} ${_XMAKE_HOST_FLAGS} -DSYSBUILD
 
 # world stage, note the strict path and note that TOOLS_PREFIX is left
 # unset and USRDATA_PREFIX (which defaults to TOOLS_PREFIX) is set to empty,

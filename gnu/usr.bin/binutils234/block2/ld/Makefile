@@ -1,5 +1,8 @@
 .include "../../Makefile.inc1"
 .include "../Makefile.block2"
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+CFLAGS+=	-I${DF.SRCTOP}/tools/bootstrap/compat -DHAVE_DECL_STPCPY=1
+.endif
 
 .PATH: ${SRCDIR}/ld
 

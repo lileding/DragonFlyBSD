@@ -3,6 +3,12 @@
 PROG=		objformat
 NOSHARED?=	YES
 
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+.PATH: ${.CURDIR}/../../lib/libc/gen
+SRCS=		objformat.c getobjformat.c
+CFLAGS+=	-I${.CURDIR}/../../tools/bootstrap/compat
+.endif
+
 .if defined(OBJFORMAT_BUILTIN_CCVER_DEFAULT)
 CFLAGS+=	-DCCVER_DEFAULT="\"${OBJFORMAT_BUILTIN_CCVER_DEFAULT}\""
 .endif
