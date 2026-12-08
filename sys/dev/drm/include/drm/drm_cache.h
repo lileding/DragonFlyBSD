@@ -37,6 +37,9 @@
 
 struct iosys_map;
 
+int drm_mtrr_add(unsigned long, size_t, int);
+int drm_mtrr_del(int, unsigned long, size_t, int);
+
 void drm_clflush_pages(struct vm_page *pages[], unsigned long num_pages);
 void drm_clflush_sg(struct sg_table *st);
 void drm_clflush_virt_range(void *addr, unsigned long length);

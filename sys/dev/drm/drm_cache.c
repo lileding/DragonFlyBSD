@@ -52,12 +52,12 @@ drm_clflush_page(struct vm_page *page)
 {
 	uint8_t *page_virtual;
 	unsigned int i;
-	const int size = curcpu()->ci_cflushsz;
+	const int size = cpu_clflush_line_size;
 
 	if (unlikely(page == NULL))
 		return;
 
-	page_virtual = kmap_atomic(page);
+	page_virtual = kmap_atomic((struct page *)page);
 	for (i = 0; i < PAGE_SIZE; i += size)
 		clflushopt(page_virtual + i);
 	kunmap_atomic(page_virtual);
@@ -93,7 +93,7 @@ drm_clflush_pages(struct vm_page *pages[], unsigned long num_pages)
 		return;
 	}
 
-	wbinvd_on_all_cpus();
+	cpu_wbinvd_on_all_cpus();
 
 #elif defined(__powerpc__) && defined(__linux__)
 	unsigned long i;
@@ -105,7 +105,7 @@ drm_clflush_pages(struct vm_page *pages[], unsigned long num_pages)
 		if (unlikely(page == NULL))
 			continue;
 
-		page_virtual = kmap_atomic(page);
+		page_virtual = kmap_atomic((struct page *)page);
 		flush_dcache_range((unsigned long)page_virtual,
 				   (unsigned long)page_virtual + PAGE_SIZE);
 		kunmap_atomic(page_virtual);
@@ -131,14 +131,14 @@ drm_clflush_sg(struct sg_table *st)
 		struct sg_page_iter sg_iter;
 
 		mb(); /*CLFLUSH is ordered only by using memory barriers*/
-		for_each_sgtable_page(st, &sg_iter, 0)
-			drm_clflush_page(sg_page_iter_page(&sg_iter));
+		for_each_sg_page(st->sgl, &sg_iter, st->orig_nents, 0)
+			drm_clflush_page((vm_page_t)sg_page_iter_page(&sg_iter));
 		mb(); /*Make sure that all cache line entry is flushed*/
 
 		return;
 	}
 
-	wbinvd_on_all_cpus();
+	cpu_wbinvd_on_all_cpus();
 #else
 	WARN_ONCE(1, "Architecture has no drm_cache.c support\n");
 #endif
@@ -158,8 +158,11 @@ drm_clflush_virt_range(void *addr, unsigned long length)
 {
 #if defined(CONFIG_X86)
 	if (static_cpu_has(X86_FEATURE_CLFLUSH)) {
-		const int size = curcpu()->ci_cflushsz;
+		const int size = cpu_clflush_line_size;
 		void *end = addr + length;
+
+		if (!length)
+			return;
 
 		addr = (void *)(((unsigned long)addr) & -size);
 		mb(); /*CLFLUSH is only ordered with a full memory barrier*/
@@ -170,7 +173,7 @@ drm_clflush_virt_range(void *addr, unsigned long length)
 		return;
 	}
 
-	wbinvd_on_all_cpus();
+	cpu_wbinvd_on_all_cpus();
 #else
 	WARN_ONCE(1, "Architecture has no drm_cache.c support\n");
 #endif
@@ -239,13 +242,14 @@ static void memcpy_fallback(struct iosys_map *dst,
 			len -= MEMCPY_BOUNCE_SIZE;
 		}
 		if (len) {
-			memcpy_fromio(bounce, _src, MEMCPY_BOUNCE_SIZE);
-			memcpy_toio(_dst, bounce, MEMCPY_BOUNCE_SIZE);
+			memcpy_fromio(bounce, _src, len);
+			memcpy_toio(_dst, bounce, len);
 		}
 	}
 }
 
-#ifdef CONFIG_X86
+/* DragonFly kernel threads do not own the SIMD state here. */
+#if defined(CONFIG_X86) && !defined(__DragonFly__)
 
 #ifdef __linux__
 static DEFINE_STATIC_KEY_FALSE(has_movntdqa);
@@ -363,8 +367,6 @@ void drm_memcpy_from_wc(struct iosys_map *dst,
 			const struct iosys_map *src,
 			unsigned long len)
 {
-	WARN_ON(in_interrupt());
-
 	memcpy_fallback(dst, src, len);
 }
 EXPORT_SYMBOL(drm_memcpy_from_wc);

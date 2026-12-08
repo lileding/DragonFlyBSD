@@ -33,7 +33,8 @@
  */
 
 #include <sys/types.h>
-#include <lib/libkern/libkern.h>
+#include <sys/systm.h>
+#include <drm/drm_cache.h>
 #include <sys/memrange.h>
 
 #if !defined(__amd64__) && !defined(__i386__)
