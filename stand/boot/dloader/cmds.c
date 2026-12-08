@@ -202,9 +202,10 @@ command_lunsetif(int ac, char **av)
 		return(CMD_ERROR);
 	}
 	envdata = getenv(av[2]);
-	if (strcmp(envdata, "yes") == 0 ||
+	if (envdata != NULL &&
+	    (strcmp(envdata, "yes") == 0 ||
 	    strcmp(envdata, "YES") == 0 ||
-	    strtol(envdata, NULL, 0)) {
+	    strtol(envdata, NULL, 0))) {
 		dvar_unset(av[1]);
 	}
 	return (CMD_OK);
