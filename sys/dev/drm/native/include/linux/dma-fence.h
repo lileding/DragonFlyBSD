@@ -46,7 +46,7 @@ struct dma_fence {
 	struct rcu_head rcu;
 	struct list_head cb_list;
 	u64 context;
-	unsigned seqno;
+	u64 seqno;
 	unsigned long flags;
 	ktime_t timestamp;
 	int error;
@@ -91,7 +91,7 @@ dma_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
 }
 
 void dma_fence_init(struct dma_fence *fence, const struct dma_fence_ops *ops,
-		    spinlock_t *lock, u64 context, unsigned seqno);
+		    spinlock_t *lock, u64 context, u64 seqno);
 
 void dma_fence_release(struct kref *kref);
 
@@ -106,8 +106,8 @@ dma_fence_get(struct dma_fence *fence)
 static inline struct dma_fence *
 dma_fence_get_rcu(struct dma_fence *fence)
 {
-	if (fence)
-		kref_get(&fence->refcount);
+	if (fence && !kref_get_unless_zero(&fence->refcount))
+		return NULL;
 	return fence;
 }
 
@@ -187,11 +187,19 @@ dma_fence_is_later(struct dma_fence *a, struct dma_fence *b)
 	return (a->seqno > b->seqno);
 }
 
+bool dma_fence_is_container(struct dma_fence *);
+
+static inline bool
+dma_fence_is_later_or_same(struct dma_fence *a, struct dma_fence *b)
+{
+	return a == b || dma_fence_is_later(a, b);
+}
+
 static inline void
 dma_fence_set_error(struct dma_fence *fence, int error)
 {
 	fence->error = error;
-kprintf("fence error: context=%llx, seqno=%d, error=%d\n", fence->context, fence->seqno, error);
+kprintf("fence error: context=%llx, seqno=%llu, error=%d\n", fence->context, fence->seqno, error);
 print_backtrace(-1);
 }
 
@@ -201,10 +209,16 @@ dma_fence_get_rcu_safe(struct dma_fence **dfp)
 	struct dma_fence *fence;
 	if (dfp == NULL)
 		return NULL;
-	fence = *dfp;
-	if (fence)
-		kref_get(&fence->refcount);
-	return fence;
+	for (;;) {
+		fence = rcu_dereference(*dfp);
+		if (!fence)
+			return NULL;
+		if (!dma_fence_get_rcu(fence))
+			continue;
+		if (fence == rcu_access_pointer(*dfp))
+			return fence;
+		dma_fence_put(fence);
+	}
 }
 
 void dma_fence_free(struct dma_fence *fence);

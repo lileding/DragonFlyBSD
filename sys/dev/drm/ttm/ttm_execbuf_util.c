@@ -26,6 +26,9 @@
  *
  **************************************************************************/
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <linux/export.h>
 
 #include <drm/ttm/ttm_execbuf_util.h>

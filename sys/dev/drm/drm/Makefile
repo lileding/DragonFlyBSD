@@ -105,6 +105,7 @@ SRCS = \
 	sched_main.c
 
 SRCS += \
+	drm_phys.c \
 	drm_platform.c \
 	linux_async.c \
 	linux_compat.c \
@@ -113,6 +114,7 @@ SRCS += \
 	linux_dma.c \
 	linux_dmi.c \
 	linux_fence-array.c \
+	linux_fence-chain.c \
 	linux_fence.c \
 	linux_hrtimer.c \
 	linux_i2c.c \
@@ -133,6 +135,7 @@ SRCS += \
 	linux_vmalloc.c \
 	linux_wait.c \
 	linux_workqueue.c \
+	linux_xarray.c \
 	linux_wwmutex.c
 
 SRCS += opt_ddb.h opt_drm.h bus_if.h device_if.h pci_if.h

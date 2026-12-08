@@ -29,9 +29,12 @@
  * Authors: Thomas Hellstrom <thellstrom-at-vmware-dot-com>
  * 	    Jerome Glisse
  */
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <linux/module.h>
 #include <linux/device.h>
-#include <linux/pgtable.h>
+#include <asm/pgtable.h>
 #include <linux/sched.h>
 #include <linux/debugfs.h>
 #include <drm/drm_sysfs.h>
@@ -69,7 +72,7 @@ pgprot_t ttm_prot_from_caching(enum ttm_caching caching, pgprot_t tmp)
 	if (caching == ttm_write_combined)
 		tmp = pgprot_writecombine(tmp);
 #ifndef CONFIG_UML
-	else if (curcpu()->ci_family > 3)
+	else
 		tmp = pgprot_noncached(tmp);
 #endif /* CONFIG_UML */
 #endif /* __i386__ || __x86_64__ */

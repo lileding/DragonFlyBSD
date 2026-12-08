@@ -60,8 +60,7 @@ struct ww_acquire_ctx {
 struct ww_mutex {
 	struct lock		base;
 	struct ww_acquire_ctx	*ctx;
-	u_long			stamp;	/* heuristic */
-	int			blocked;
+	u_long			stamp;
 	int			unused01;
 };
 
@@ -94,15 +93,21 @@ ww_mutex_is_locked(struct ww_mutex *ww)
 	return (lockstatus(&ww->base, NULL) != 0);
 }
 
-/*
- * Returns 1 on success, 0 if contended.
- *
- * This call has no context accounting.
- */
-static inline int
-ww_mutex_trylock(struct ww_mutex *ww)
+static inline bool
+ww_mutex_trylock_ctx(struct ww_mutex *ww, struct ww_acquire_ctx *ctx)
 {
-	return (lockmgr(&ww->base, LK_EXCLUSIVE|LK_NOWAIT) == 0);
+	if (lockowned(&ww->base) ||
+	    lockmgr(&ww->base, LK_EXCLUSIVE | LK_NOWAIT))
+		return false;
+	if (ctx) {
+		ww->ctx = ctx;
+		atomic_store_rel_long(&ww->stamp, ctx->stamp);
+		ctx->acquired++;
+	}
+	return true;
 }
+
+#define __ww_trylock(ww, ctx, ...) ww_mutex_trylock_ctx((ww), (ctx))
+#define ww_mutex_trylock(...) __ww_trylock(__VA_ARGS__, NULL, NULL)
 
 #endif	/* _LINUX_WW_MUTEX_H_ */

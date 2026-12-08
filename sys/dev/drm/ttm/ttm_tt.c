@@ -31,7 +31,9 @@
 
 #define pr_fmt(fmt) "[TTM] " fmt
 
-#include <linux/cc_platform.h>
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <linux/debugfs.h>
 #include <linux/export.h>
 #include <linux/file.h>
@@ -50,15 +52,13 @@
 static unsigned long ttm_pages_limit;
 
 MODULE_PARM_DESC(pages_limit, "Limit for the allocated pages");
-module_param_named(pages_limit, ttm_pages_limit, ulong, 0644);
 
 static unsigned long ttm_dma32_pages_limit;
 
 MODULE_PARM_DESC(dma32_pages_limit, "Limit for the allocated DMA32 pages");
-module_param_named(dma32_pages_limit, ttm_dma32_pages_limit, ulong, 0644);
 
-static atomic_long_t ttm_pages_allocated;
-static atomic_long_t ttm_dma32_pages_allocated;
+static atomic64_t ttm_pages_allocated;
+static atomic64_t ttm_dma32_pages_allocated;
 
 /*
  * Allocates a ttm structure for the given BO.
@@ -66,7 +66,6 @@ static atomic_long_t ttm_dma32_pages_allocated;
 int ttm_tt_create(struct ttm_buffer_object *bo, bool zero_alloc)
 {
 	struct ttm_device *bdev = bo->bdev;
-	struct drm_device *ddev = bo->base.dev;
 	uint32_t page_flags = 0;
 
 	dma_resv_assert_held(bo->base.resv);
@@ -88,16 +87,6 @@ int ttm_tt_create(struct ttm_buffer_object *bo, bool zero_alloc)
 		pr_err("Illegal buffer object type\n");
 		return -EINVAL;
 	}
-	/*
-	 * When using dma_alloc_coherent with memory encryption the
-	 * mapped TT pages need to be decrypted or otherwise the drivers
-	 * will end up sending encrypted mem to the gpu.
-	 */
-	if (bdev->pool.use_dma_alloc && cc_platform_has(CC_ATTR_GUEST_MEM_ENCRYPT)) {
-		page_flags |= TTM_TT_FLAG_DECRYPTED;
-		drm_info_once(ddev, "TT memory decryption enabled.");
-	}
-
 	bo->ttm = bdev->funcs->ttm_tt_create(bo, page_flags);
 	if (unlikely(bo->ttm == NULL))
 		return -ENOMEM;
@@ -107,14 +96,14 @@ int ttm_tt_create(struct ttm_buffer_object *bo, bool zero_alloc)
 
 	return 0;
 }
-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_tt_create);
+EXPORT_SYMBOL(ttm_tt_create);
 
 /*
  * Allocates storage for pointers to the pages that back the ttm.
  */
 static int ttm_tt_alloc_page_directory(struct ttm_tt *ttm)
 {
-	ttm->pages = kvcalloc(ttm->num_pages, sizeof(void*), GFP_KERNEL);
+	ttm->pages = kvmalloc_array(ttm->num_pages, sizeof(void*), GFP_KERNEL | __GFP_ZERO);
 	if (!ttm->pages)
 		return -ENOMEM;
 	ttm->orders = kvmalloc_array(ttm->num_pages,
@@ -126,15 +115,15 @@ static int ttm_tt_alloc_page_directory(struct ttm_tt *ttm)
 
 static int ttm_dma_tt_alloc_page_directory(struct ttm_tt *ttm)
 {
-	ttm->pages = kvcalloc(ttm->num_pages, sizeof(*ttm->pages) +
-			      sizeof(*ttm->dma_address), GFP_KERNEL);
+	ttm->pages = kvmalloc_array(ttm->num_pages, sizeof(*ttm->pages) +
+			      sizeof(*ttm->dma_address), GFP_KERNEL | __GFP_ZERO);
 	if (!ttm->pages)
 		return -ENOMEM;
 
 	ttm->dma_address = (void *)(ttm->pages + ttm->num_pages);
 
 	ttm->orders = kvmalloc_array(ttm->num_pages,
-				      sizeof(unsigned long),
+				      sizeof(*ttm->orders),
 				      GFP_KERNEL | __GFP_ZERO);
 	if (!ttm->orders)
 		return -ENOMEM;
@@ -143,8 +132,8 @@ static int ttm_dma_tt_alloc_page_directory(struct ttm_tt *ttm)
 
 static int ttm_sg_tt_alloc_page_directory(struct ttm_tt *ttm)
 {
-	ttm->dma_address = kvcalloc(ttm->num_pages, sizeof(*ttm->dma_address),
-				    GFP_KERNEL);
+	ttm->dma_address = kvmalloc_array(ttm->num_pages, sizeof(*ttm->dma_address),
+				    GFP_KERNEL | __GFP_ZERO);
 	if (!ttm->dma_address)
 		return -ENOMEM;
 
@@ -155,7 +144,7 @@ void ttm_tt_destroy(struct ttm_device *bdev, struct ttm_tt *ttm)
 {
 	bdev->funcs->ttm_tt_destroy(bdev, ttm);
 }
-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_tt_destroy);
+EXPORT_SYMBOL(ttm_tt_destroy);
 
 static void ttm_tt_init_fields(struct ttm_tt *ttm,
 			       struct ttm_buffer_object *bo,
@@ -183,6 +172,7 @@ int ttm_tt_init(struct ttm_tt *ttm, struct ttm_buffer_object *bo,
 	ttm_tt_init_fields(ttm, bo, page_flags, caching, extra_pages);
 
 	if (ttm_tt_alloc_page_directory(ttm)) {
+		ttm_tt_fini(ttm);
 		pr_err("Failed allocating page table\n");
 		return -ENOMEM;
 	}
@@ -195,11 +185,9 @@ void ttm_tt_fini(struct ttm_tt *ttm)
 	WARN_ON(ttm->page_flags & TTM_TT_FLAG_PRIV_POPULATED);
 
 	if (ttm->swap_storage)
-		uao_detach(ttm->swap_storage);
+		vm_object_deallocate(ttm->swap_storage);
 	ttm->swap_storage = NULL;
 
-	if (ttm_tt_is_backed_up(ttm))
-		ttm_pool_drop_backed_up(ttm);
 	if (ttm->backup) {
 		ttm_backup_fini(ttm->backup);
 		ttm->backup = NULL;
@@ -214,11 +202,7 @@ void ttm_tt_fini(struct ttm_tt *ttm)
 	ttm->dma_address = NULL;
 	ttm->orders = NULL;
 
-	if (ttm->map)
-		bus_dmamap_destroy(ttm->dmat, ttm->map);
-	if (ttm->segs)
-		km_free(ttm->segs, round_page(ttm->num_pages *
-		    sizeof(bus_dma_segment_t)), &kv_any, &kp_zero);
+
 }
 EXPORT_SYMBOL(ttm_tt_fini);
 
@@ -226,7 +210,6 @@ int ttm_sg_tt_init(struct ttm_tt *ttm, struct ttm_buffer_object *bo,
 		   uint32_t page_flags, enum ttm_caching caching)
 {
 	int ret;
-	int flags = BUS_DMA_WAITOK;
 
 	ttm_tt_init_fields(ttm, bo, page_flags, caching, 0);
 
@@ -235,28 +218,7 @@ int ttm_sg_tt_init(struct ttm_tt *ttm, struct ttm_buffer_object *bo,
 	else
 		ret = ttm_dma_tt_alloc_page_directory(ttm);
 	if (ret) {
-		pr_err("Failed allocating page table\n");
-		return -ENOMEM;
-	}
-
-	ttm->segs = km_alloc(round_page(ttm->num_pages *
-	    sizeof(bus_dma_segment_t)), &kv_any, &kp_zero, &kd_waitok);
-
-	if (bo->bdev->pool.use_dma32 == false)
-		flags |= BUS_DMA_64BIT;
-	if (bus_dmamap_create(ttm->dmat, ttm->num_pages << PAGE_SHIFT,
-	    ttm->num_pages, ttm->num_pages << PAGE_SHIFT, 0, flags,
-	    &ttm->map)) {
-		km_free(ttm->segs, round_page(ttm->num_pages *
-		    sizeof(bus_dma_segment_t)), &kv_any, &kp_zero);
-		if (ttm->pages) {
-			kvfree(ttm->pages);
-			kvfree(ttm->orders);
-		} else
-			kvfree(ttm->dma_address);
-		ttm->pages = NULL;
-		ttm->orders = NULL;
-		ttm->dma_address = NULL;
+		ttm_tt_fini(ttm);
 		pr_err("Failed allocating page table\n");
 		return -ENOMEM;
 	}
@@ -267,158 +229,68 @@ EXPORT_SYMBOL(ttm_sg_tt_init);
 
 int ttm_tt_swapin(struct ttm_tt *ttm)
 {
-	struct uvm_object *swap_storage;
-	struct vm_page *from_page;
-	struct vm_page *to_page;
-	struct pglist plist;
-	int i, ret;
+	int ret;
 
-	swap_storage = ttm->swap_storage;
-	BUG_ON(swap_storage == NULL);
-
-	TAILQ_INIT(&plist);
-	if (uvm_obj_wire(swap_storage, 0, ttm->num_pages << PAGE_SHIFT,
-	    &plist)) {
-		ret = -ENOMEM;
-		goto out_err;
+	for (unsigned long i = 0; i < ttm->num_pages; i++) {
+		ret = ttm_backup_copy_page(ttm->swap_storage, ttm->pages[i],
+		    i + 1, false);
+		if (ret)
+			return ret;
 	}
-
-	from_page = TAILQ_FIRST(&plist);
-	for (i = 0; i < ttm->num_pages; ++i) {
-		to_page = ttm->pages[i];
-		if (unlikely(to_page == NULL)) {
-			ret = -ENOMEM;
-			goto out_err;
-		}
-
-		uvm_pagecopy(from_page, to_page);
-		from_page = TAILQ_NEXT(from_page, pageq);
-	}
-
-	uvm_obj_unwire(swap_storage, 0, ttm->num_pages << PAGE_SHIFT);
-
-	uao_detach(swap_storage);
+	ttm_backup_fini(ttm->swap_storage);
 	ttm->swap_storage = NULL;
-	ttm->page_flags &= ~TTM_TT_FLAG_SWAPPED;
-
+	ttm->page_flags &= ~(TTM_TT_FLAG_SWAPPED | TTM_TT_FLAG_BACKED_UP);
 	return 0;
-
-out_err:
-	return ret;
 }
-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_tt_swapin);
 
-/**
- * ttm_tt_backup() - Helper to back up a struct ttm_tt.
- * @bdev: The TTM device.
- * @tt: The struct ttm_tt.
- * @flags: Flags that govern the backup behaviour.
- *
- * Update the page accounting and call ttm_pool_shrink_tt to free pages
- * or back them up.
- *
- * Return: Number of pages freed or swapped out, or negative error code on
- * error.
- */
 long ttm_tt_backup(struct ttm_device *bdev, struct ttm_tt *tt,
 		   const struct ttm_backup_flags flags)
 {
-	long ret;
+	int ret = ttm_tt_swapout(bdev, tt, GFP_KERNEL);
 
-	if (WARN_ON(IS_ERR_OR_NULL(tt->backup)))
-		return 0;
-
-	ret = ttm_pool_backup(&bdev->pool, tt, &flags);
-	if (ret > 0) {
-		tt->page_flags &= ~TTM_TT_FLAG_PRIV_POPULATED;
+	if (ret > 0)
 		tt->page_flags |= TTM_TT_FLAG_BACKED_UP;
-	}
-
 	return ret;
 }
 
 int ttm_tt_restore(struct ttm_device *bdev, struct ttm_tt *tt,
 		   const struct ttm_operation_ctx *ctx)
 {
-	int ret = ttm_pool_restore_and_alloc(&bdev->pool, tt, ctx);
+	struct ttm_operation_ctx local = *ctx;
 
-	if (ret)
-		return ret;
-
-	tt->page_flags &= ~TTM_TT_FLAG_BACKED_UP;
-
-	return 0;
+	return ttm_tt_populate(bdev, tt, &local);
 }
 EXPORT_SYMBOL(ttm_tt_restore);
 
-/**
- * ttm_tt_swapout - swap out tt object
- *
- * @bdev: TTM device structure.
- * @ttm: The struct ttm_tt.
- * @gfp_flags: Flags to use for memory allocation.
- *
- * Swapout a TT object to a shmem_file, return number of pages swapped out or
- * negative error code.
- */
 int ttm_tt_swapout(struct ttm_device *bdev, struct ttm_tt *ttm,
 		   gfp_t gfp_flags)
 {
-	loff_t size = (loff_t)ttm->num_pages << PAGE_SHIFT;
-	struct uvm_object *swap_storage;
-	struct vm_page *from_page;
-	struct vm_page *to_page;
-	int i, ret;
+	vm_object_t obj;
+	s64 ret;
 
-	swap_storage = uao_create(size, 0);
-	if (swap_storage == NULL) {
-		pr_err("Failed allocating swap storage\n");
-		return -ENOMEM;
-	}
-
-	struct pglist plist;
-	TAILQ_INIT(&plist);
-	if (uvm_obj_wire(swap_storage, 0, size, &plist)) {
-		ret = -ENOMEM;
-		goto out_err;
-	}
-
-	to_page = TAILQ_FIRST(&plist);
-	for (i = 0; i < ttm->num_pages; ++i) {
-		from_page = ttm->pages[i];
-		if (unlikely(from_page == NULL))
-			continue;
-
-#ifdef __linux__
-		to_page = shmem_read_mapping_page_gfp(swap_space, i, gfp_flags);
-		if (IS_ERR(to_page)) {
-			ret = PTR_ERR(to_page);
-			goto out_err;
+	if (!ttm_tt_is_populated(ttm) || (ttm->page_flags & TTM_TT_FLAG_EXTERNAL))
+		return -EINVAL;
+	obj = ttm->backup;
+	if (!obj)
+		obj = ttm_backup_shmem_create(IDX_TO_OFF(ttm->num_pages));
+	if (IS_ERR(obj))
+		return PTR_ERR(obj);
+	for (unsigned long i = 0; i < ttm->num_pages; i++) {
+		ret = ttm_backup_backup_page(obj, ttm->pages[i], false, i,
+		    gfp_flags, gfp_flags);
+		if (ret < 0) {
+			if (obj != ttm->backup)
+				ttm_backup_fini(obj);
+			return ret;
 		}
-		copy_highpage(to_page, from_page);
-		set_page_dirty(to_page);
-		mark_page_accessed(to_page);
-		put_page(to_page);
-#else
-		uvm_pagecopy(from_page, to_page);
-		to_page = TAILQ_NEXT(to_page, pageq);
-#endif
 	}
-
-	uvm_obj_unwire(swap_storage, 0, size);
-
 	ttm_tt_unpopulate(bdev, ttm);
-	ttm->swap_storage = swap_storage;
+	ttm->backup = NULL;
+	ttm->swap_storage = obj;
 	ttm->page_flags |= TTM_TT_FLAG_SWAPPED;
-
 	return ttm->num_pages;
-
-out_err:
-	uao_detach(swap_storage);
-
-	return ret;
 }
-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_tt_swapout);
+EXPORT_SYMBOL(ttm_tt_swapout);
 
 int ttm_tt_populate(struct ttm_device *bdev,
 		    struct ttm_tt *ttm, struct ttm_operation_ctx *ctx)
@@ -432,14 +304,14 @@ int ttm_tt_populate(struct ttm_device *bdev,
 		return 0;
 
 	if (!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL)) {
-		atomic_long_add(ttm->num_pages, &ttm_pages_allocated);
+		atomic64_add(ttm->num_pages, &ttm_pages_allocated);
 		if (bdev->pool.use_dma32)
-			atomic_long_add(ttm->num_pages,
+			atomic64_add(ttm->num_pages,
 					&ttm_dma32_pages_allocated);
 	}
 
-	while (atomic_long_read(&ttm_pages_allocated) > ttm_pages_limit ||
-	       atomic_long_read(&ttm_dma32_pages_allocated) >
+	while (atomic64_read(&ttm_pages_allocated) > ttm_pages_limit ||
+	       atomic64_read(&ttm_dma32_pages_allocated) >
 	       ttm_dma32_pages_limit) {
 
 		ret = ttm_global_swapout(ctx, GFP_KERNEL);
@@ -470,9 +342,9 @@ int ttm_tt_populate(struct ttm_device *bdev,
 
 error:
 	if (!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL)) {
-		atomic_long_sub(ttm->num_pages, &ttm_pages_allocated);
+		atomic64_sub(ttm->num_pages, &ttm_pages_allocated);
 		if (bdev->pool.use_dma32)
-			atomic_long_sub(ttm->num_pages,
+			atomic64_sub(ttm->num_pages,
 					&ttm_dma32_pages_allocated);
 	}
 	return ret;
@@ -493,15 +365,15 @@ void ttm_tt_unpopulate(struct ttm_device *bdev, struct ttm_tt *ttm)
 		ttm_pool_free(&bdev->pool, ttm);
 
 	if (!(ttm->page_flags & TTM_TT_FLAG_EXTERNAL)) {
-		atomic_long_sub(ttm->num_pages, &ttm_pages_allocated);
+		atomic64_sub(ttm->num_pages, &ttm_pages_allocated);
 		if (bdev->pool.use_dma32)
-			atomic_long_sub(ttm->num_pages,
+			atomic64_sub(ttm->num_pages,
 					&ttm_dma32_pages_allocated);
 	}
 
 	ttm->page_flags &= ~TTM_TT_FLAG_PRIV_POPULATED;
 }
-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_tt_unpopulate);
+EXPORT_SYMBOL(ttm_tt_unpopulate);
 
 #ifdef CONFIG_DEBUG_FS
 
@@ -609,14 +481,13 @@ EXPORT_SYMBOL(ttm_tt_pages_limit);
  */
 int ttm_tt_setup_backup(struct ttm_tt *tt)
 {
-	struct uvm_object *backup =
-		ttm_backup_shmem_create(((loff_t)tt->num_pages) << PAGE_SHIFT);
+	struct vm_object *backup;
 
-	if (WARN_ON_ONCE(!(tt->page_flags & TTM_TT_FLAG_EXTERNAL_MAPPABLE)))
+	if (tt->page_flags & TTM_TT_FLAG_EXTERNAL)
 		return -EINVAL;
-
-	if (backup == NULL)
-		return -ENOMEM;
+	backup = ttm_backup_shmem_create(IDX_TO_OFF(tt->num_pages));
+	if (IS_ERR(backup))
+		return PTR_ERR(backup);
 
 	if (tt->backup)
 		ttm_backup_fini(tt->backup);

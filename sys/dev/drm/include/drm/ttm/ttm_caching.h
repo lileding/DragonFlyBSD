@@ -25,7 +25,7 @@
 #ifndef _TTM_CACHING_H_
 #define _TTM_CACHING_H_
 
-#include <linux/pgtable.h>
+#include <asm/pgtable.h>
 
 #define TTM_NUM_CACHING_TYPES	3
 

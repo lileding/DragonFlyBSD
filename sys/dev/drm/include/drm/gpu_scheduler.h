@@ -195,7 +195,7 @@ struct drm_sched_entity {
 	 * by drm_sched_entity_pop_job(). Can be accessed locklessly from
 	 * drm_sched_job_arm() if the queue is empty.
 	 */
-	struct dma_fence __rcu		*last_scheduled;
+	struct dma_fence		*last_scheduled;
 
 	/**
 	 * @last_user: last group leader pushing a job into the entity.
@@ -203,7 +203,7 @@ struct drm_sched_entity {
 #ifdef __linux__
 	struct task_struct		*last_user;
 #else
-	struct process			*last_user;
+	struct proc			*last_user;
 #endif
 
 	/**
@@ -667,7 +667,7 @@ int drm_sched_job_add_dependency(struct drm_sched_job *job,
 int drm_sched_job_add_syncobj_dependency(struct drm_sched_job *job,
 					 struct drm_file *file,
 					 u32 handle,
-					 u32 point);
+					 u64 point);
 int drm_sched_job_add_resv_dependencies(struct drm_sched_job *job,
 					struct dma_resv *resv,
 					enum dma_resv_usage usage);

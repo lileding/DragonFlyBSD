@@ -44,7 +44,7 @@ extern struct ttm_global {
 	 * @dummy_read_page: Pointer to a dummy page used for mapping requests
 	 * of unpopulated pages. Constant after init.
 	 */
-	struct vm_page *dummy_read_page;
+	struct page *dummy_read_page;
 
 	/**
 	 * @device_list: List of buffer object devices. Protected by

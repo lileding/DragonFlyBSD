@@ -64,6 +64,13 @@ rcu_read_unlock(void)
 	__rcu_dereference_tmp;					\
 })
 
+#define rcu_dereference_check(p, cond) rcu_dereference(p)
+#define rcu_replace_pointer(p, v, cond) ({ \
+	typeof(p) __prev = rcu_dereference_protected(p, cond); \
+	rcu_assign_pointer(p, v); \
+	__prev; \
+})
+
 #define rcu_dereference_raw(p)			\
 	((__typeof(*p) *)READ_ONCE(p))
 

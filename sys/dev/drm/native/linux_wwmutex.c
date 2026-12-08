@@ -61,8 +61,7 @@ ww_mutex_init(struct ww_mutex *ww, struct ww_class *ww_class)
 {
 	lockinit(&ww->base, ww_class->name, 0, LK_CANRECURSE);
 	ww->ctx = NULL;
-	ww->stamp = 0xFFFFFFFFFFFFFFFFLU;
-	ww->blocked = 0;
+	ww->stamp = 0;
 }
 
 void
@@ -72,92 +71,46 @@ ww_mutex_destroy(struct ww_mutex *ww)
 }
 
 /*
- * Optimized lock path.
- *
- * (slow) is optional as long as we block normally on the initial lock.
- * Currently not implemented.
+ * Wait-die: a younger transaction backs off when it already holds a
+ * different lock. Publish the stamp before a contender can decide to sleep.
+ * An owner in transition is treated as older, forcing a safe retry.
  */
-static __inline
-int
-__wwlock(struct ww_mutex *ww, struct ww_acquire_ctx *ctx,
-	 bool slow __unused, bool intr)
+static int
+__wwlock(struct ww_mutex *ww, struct ww_acquire_ctx *ctx, bool slow, bool intr)
 {
-	int flags = LK_EXCLUSIVE;
+	int flags = LK_EXCLUSIVE | (intr ? LK_PCATCH : 0);
 	int error;
 
-	if (intr)
-		flags |= LK_PCATCH;
-
-	/*
-	 * Normal mutex if ctx is NULL
-	 */
-	if (ctx == NULL) {
+	if (ctx && lockowned(&ww->base))
+		return -EALREADY;
+	if (slow && ctx && ctx->acquired)
+		return -EDEADLK;
+	if (!ctx || !ctx->acquired) {
 		error = lockmgr(&ww->base, flags);
 		if (error)
-			error = -EINTR;
-		return error;
-	}
-
-	/*
-	 * A normal blocking lock can be used when ctx->acquired is 0 (no
-	 * prior locks are held).  If prior locks are held then we cannot
-	 * block here.
-	 *
-	 * In the non-blocking case setup our tsleep interlock using
-	 * ww->blocked first.
-	 */
-	for (;;) {
-		if (ctx->acquired != 0) {
-			atomic_swap_int(&ww->blocked, 1);
-			flags |= LK_NOWAIT;
-			tsleep_interlock(ww, (intr ? PCATCH : 0));
-		}
-		error = lockmgr(&ww->base, flags);
-		if (error == 0) {
-			ww->ctx = ctx;
-			ww->stamp = ctx->stamp;
-			++ctx->acquired;
-			return 0;
-		}
-
-		/*
-		 * EINTR or ERESTART returns -EINTR.  ENOLCK and EWOULDBLOCK
-		 * cannot happen (LK_SLEEPFAIL not set, timeout is not set).
-		 */
-		if (error != EBUSY)
 			return -EINTR;
-
-		/*
-		 * acquired can only be non-zero in this path.
-		 * NOTE: ww->ctx is not MPSAFE.
-		 * NOTE: ww->stamp is heuristical, a race is possible.
-		 */
-		KKASSERT(ctx->acquired > 0);
-
-		/*
-		 * Unwind if we aren't the oldest.
-		 */
-		if (ctx->stamp > ww->stamp)
-			return -EDEADLK;
-
-		/*
-		 * We have priority over the currently held lock.  We have
-		 * already setup the interlock so we can tsleep() until the
-		 * remote wakes us up (which may have already happened).
-		 *
-		 * error is zero if woken up
-		 *	    EINTR / ERESTART - signal
-		 *	    EWOULDBLOCK	     - timeout expired (if not 0)
-		 */
-		if (flags & LK_NOWAIT) {
-			error = tsleep(ww, PINTERLOCKED | (intr ? PCATCH : 0),
-				       ctx->ww_class->name, 0);
-			if (intr && (error == EINTR || error == ERESTART))
+	} else {
+		for (;;) {
+			tsleep_interlock(ww, intr ? PCATCH : 0);
+			error = lockmgr(&ww->base, flags | LK_NOWAIT);
+			if (!error)
+				break;
+			if (error != EBUSY)
 				return -EINTR;
-			flags &= ~LK_NOWAIT;
+			if (ctx->stamp >= atomic_load_acq_long(&ww->stamp))
+				return -EDEADLK;
+			error = tsleep(ww, PINTERLOCKED | (intr ? PCATCH : 0),
+			    ctx->ww_class->name, 0);
+			if (error && intr)
+				return -EINTR;
 		}
-		/* retry */
 	}
+	if (ctx) {
+		ww->ctx = ctx;
+		atomic_store_rel_long(&ww->stamp, ctx->stamp);
+		ctx->acquired++;
+	}
+	return 0;
 }
 
 int
@@ -195,9 +148,8 @@ ww_mutex_unlock(struct ww_mutex *ww)
 		KKASSERT(ctx->acquired > 0);
 		--ctx->acquired;
 		ww->ctx = NULL;
-		ww->stamp = 0xFFFFFFFFFFFFFFFFLU;
+		atomic_store_rel_long(&ww->stamp, 0);
 	}
 	lockmgr(&ww->base, LK_RELEASE);
-	if (atomic_swap_int(&ww->blocked, 0))
-		wakeup(ww);
+	wakeup(ww);
 }

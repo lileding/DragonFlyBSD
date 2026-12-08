@@ -1,32 +1,21 @@
 /* Public domain. */
 
-#include <sys/types.h>
-#include <sys/param.h>
-#include <uvm/uvm_extern.h>
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 
 #include <linux/kernel.h>
 #include <linux/iosys-map.h>
 #include <drm/drm_gem.h>
 #include <drm/ttm/ttm_bo.h>
 
-int
-drm_gem_ttm_mmap(struct drm_gem_object *obj,
-    vm_prot_t accessprot, voff_t off, vsize_t size)
-{
-	struct ttm_buffer_object *tbo =
-	    container_of(obj, struct ttm_buffer_object, base);
-	int r = ttm_bo_mmap_obj(tbo);
-	if (r >= 0)
-		drm_gem_object_put(obj);
-	return r;
-}
+#include <drm/drm_gem_ttm_helper.h>
 
 int
 drm_gem_ttm_dumb_map_offset(struct drm_file *filp, struct drm_device *dev,
-    uint32_t handle, uint64_t *offset_p)
+    uint32_t handle, u64 *offset_p)
 {
-	STUB();
-	return -ENOSYS;
+	return drm_gem_dumb_map_offset(filp, dev, handle, offset_p);
 }
 
 int

@@ -27,6 +27,9 @@
 
 #define pr_fmt(fmt) "[TTM DEVICE] " fmt
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <linux/debugfs.h>
 #include <linux/export.h>
 #include <linux/mm.h>
@@ -57,8 +60,6 @@ static void ttm_global_release(void)
 	if (--ttm_glob_use_count > 0)
 		goto out;
 
-	ttm_pool_mgr_fini();
-	debugfs_remove(ttm_debugfs_root);
 
 	__free_page(glob->dummy_read_page);
 	memset(glob, 0, sizeof(*glob));
@@ -76,11 +77,6 @@ static int ttm_global_init(void)
 	if (++ttm_glob_use_count > 1)
 		goto out;
 
-	ttm_debugfs_root = debugfs_create_dir("ttm", NULL);
-	if (IS_ERR(ttm_debugfs_root)) {
-		ttm_debugfs_root = NULL;
-	}
-
 	/* Limit the number of pages in the pool to about 50% of the total
 	 * system memory.
 	 */
@@ -91,7 +87,6 @@ static int ttm_global_init(void)
 	num_dma32 = physmem;
 	num_dma32 = min(num_dma32, 2UL << (30 - PAGE_SHIFT));
 
-	ttm_pool_mgr_init(num_pages);
 	ttm_tt_mgr_init(num_pages, num_dma32);
 
 	glob->dummy_read_page = alloc_page(__GFP_ZERO | GFP_DMA32 |
@@ -110,11 +105,7 @@ static int ttm_global_init(void)
 	INIT_LIST_HEAD(&glob->device_list);
 	atomic_set(&glob->bo_count, 0);
 
-	debugfs_create_atomic_t("buffer_objects", 0444, ttm_debugfs_root,
-				&glob->bo_count);
 out:
-	if (ret && ttm_debugfs_root)
-		debugfs_remove(ttm_debugfs_root);
 	if (ret)
 		--ttm_glob_use_count;
 	mutex_unlock(&ttm_global_mutex);
@@ -220,7 +211,7 @@ int ttm_device_init(struct ttm_device *bdev, const struct ttm_device_funcs *func
 		return ret;
 
 	bdev->wq = alloc_workqueue("ttm",
-				   WQ_MEM_RECLAIM | WQ_HIGHPRI | WQ_UNBOUND, 16);
+				   WQ_HIGHPRI | WQ_UNBOUND, 16);
 	if (!bdev->wq) {
 		ttm_global_release();
 		return -ENOMEM;
@@ -230,15 +221,11 @@ int ttm_device_init(struct ttm_device *bdev, const struct ttm_device_funcs *func
 
 	ttm_sys_man_init(bdev);
 
-	if (dev)
-		nid = dev_to_node(dev);
-	else
-		nid = NUMA_NO_NODE;
-
+	nid = -1;
 	ttm_pool_init(&bdev->pool, dev, nid, use_dma_alloc, use_dma32);
 
 	bdev->vma_manager = vma_manager;
-	mtx_init(&bdev->lru_lock, IPL_NONE);
+	lockinit(&bdev->lru_lock, "ttm", 0, LK_CANRECURSE);
 	INIT_LIST_HEAD(&bdev->unevictable);
 	bdev->dev_mapping = mapping;
 	mutex_lock(&ttm_global_mutex);
@@ -265,11 +252,11 @@ void ttm_device_fini(struct ttm_device *bdev)
 	ttm_resource_manager_set_used(man, false);
 	ttm_set_driver_manager(bdev, TTM_PL_SYSTEM, NULL);
 
-	spin_lock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 	for (i = 0; i < TTM_MAX_BO_PRIORITY; ++i)
 		if (list_empty(&man->lru[0]))
 			pr_debug("Swap list %d was clean\n", i);
-	spin_unlock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_RELEASE);
 
 	ttm_pool_fini(&bdev->pool);
 	ttm_global_release();
@@ -281,7 +268,7 @@ static void ttm_device_clear_lru_dma_mappings(struct ttm_device *bdev,
 {
 	struct ttm_resource *res;
 
-	spin_lock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 	while ((res = ttm_lru_first_res_or_null(list))) {
 		struct ttm_buffer_object *bo = res->bo;
 
@@ -290,15 +277,15 @@ static void ttm_device_clear_lru_dma_mappings(struct ttm_device *bdev,
 			continue;
 
 		list_del_init(&bo->resource->lru.link);
-		spin_unlock(&bdev->lru_lock);
+		lockmgr(&bdev->lru_lock, LK_RELEASE);
 
 		if (bo->ttm)
 			ttm_tt_unpopulate(bo->bdev, bo->ttm);
 
 		ttm_bo_put(bo);
-		spin_lock(&bdev->lru_lock);
+		lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 	}
-	spin_unlock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_RELEASE);
 }
 
 void ttm_device_clear_dma_mappings(struct ttm_device *bdev)

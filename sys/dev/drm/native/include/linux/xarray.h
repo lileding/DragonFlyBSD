@@ -19,7 +19,7 @@
  */
 struct xarray_entry {
 	SPLAY_ENTRY(xarray_entry) entry;
-	int id;
+	unsigned long id;
 	void *ptr;
 };
 
@@ -125,7 +125,9 @@ static inline void *
 xa_load(struct xarray *xa, unsigned long index)
 {
 	void *r;
+	lockmgr(&xa->xa_lock, LK_EXCLUSIVE);
 	r = __xa_load(xa, index);
+	lockmgr(&xa->xa_lock, LK_RELEASE);
 	return r;
 }
 

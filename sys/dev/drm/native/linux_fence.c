@@ -27,7 +27,7 @@
 
 void
 dma_fence_init(struct dma_fence *fence, const struct dma_fence_ops *ops,
-    spinlock_t *lock, u64 context, unsigned seqno)
+    spinlock_t *lock, u64 context, u64 seqno)
 {
 	fence->ops = ops;
 	fence->lock = lock;
@@ -47,7 +47,7 @@ dma_fence_release(struct kref *ref)
 	if (fence->ops && fence->ops->release)
 		fence->ops->release(fence);
 	else
-		kfree(fence);
+		kfree_rcu(fence, rcu);
 }
 
 long
@@ -339,5 +339,5 @@ dma_fence_remove_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
 void
 dma_fence_free(struct dma_fence *fence)
 {
-	kfree(fence);
+	kfree_rcu(fence, rcu);
 }

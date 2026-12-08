@@ -22,12 +22,14 @@
  * Authors: Christian König
  */
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <linux/debugfs.h>
 #include <linux/export.h>
 #include <linux/io-mapping.h>
 #include <linux/iosys-map.h>
 #include <linux/scatterlist.h>
-#include <linux/cgroup_dmem.h>
 
 #include <drm/ttm/ttm_bo.h>
 #include <drm/ttm/ttm_placement.h>
@@ -139,9 +141,9 @@ EXPORT_SYMBOL(ttm_lru_bulk_move_init);
 void ttm_lru_bulk_move_fini(struct ttm_device *bdev,
 			    struct ttm_lru_bulk_move *bulk)
 {
-	spin_lock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 	ttm_bulk_move_drop_cursors(bulk);
-	spin_unlock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_lru_bulk_move_fini);
 
@@ -353,13 +355,13 @@ void ttm_resource_init(struct ttm_buffer_object *bo,
 	res->bo = bo;
 
 	man = ttm_manager_type(bo->bdev, place->mem_type);
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	if (ttm_resource_unevictable(res, bo))
 		list_add_tail(&res->lru.link, &bo->bdev->unevictable);
 	else
 		list_add_tail(&res->lru.link, &man->lru[bo->priority]);
 	man->usage += res->size;
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_resource_init);
 
@@ -378,10 +380,10 @@ void ttm_resource_fini(struct ttm_resource_manager *man,
 {
 	struct ttm_device *bdev = man->bdev;
 
-	spin_lock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 	list_del_init(&res->lru.link);
 	man->usage -= res->size;
-	spin_unlock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_resource_fini);
 
@@ -392,52 +394,33 @@ int ttm_resource_alloc(struct ttm_buffer_object *bo,
 {
 	struct ttm_resource_manager *man =
 		ttm_manager_type(bo->bdev, place->mem_type);
-	struct dmem_cgroup_pool_state *pool = NULL;
 	int ret;
 
-	if (man->cg) {
-		ret = dmem_cgroup_try_charge(man->cg, bo->base.size, &pool, ret_limit_pool);
-		if (ret) {
-			if (ret == -EAGAIN)
-				ret = -ENOSPC;
-			return ret;
-		}
-	}
-
 	ret = man->func->alloc(man, bo, place, res_ptr);
-	if (ret) {
-		if (pool)
-			dmem_cgroup_uncharge(pool, bo->base.size);
+	if (ret)
 		return ret;
-	}
-
-	(*res_ptr)->css = pool;
-
-	spin_lock(&bo->bdev->lru_lock);
+	(*res_ptr)->css = NULL;
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	ttm_resource_add_bulk_move(*res_ptr, bo);
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 	return 0;
 }
-EXPORT_SYMBOL_FOR_TESTS_ONLY(ttm_resource_alloc);
+EXPORT_SYMBOL(ttm_resource_alloc);
 
 void ttm_resource_free(struct ttm_buffer_object *bo, struct ttm_resource **res)
 {
 	struct ttm_resource_manager *man;
-	struct dmem_cgroup_pool_state *pool;
 
 	if (!*res)
 		return;
 
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	ttm_resource_del_bulk_move(*res, bo);
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 
-	pool = (*res)->css;
 	man = ttm_manager_type(bo->bdev, (*res)->mem_type);
 	man->func->free(man, *res);
 	*res = NULL;
-	if (man->cg)
-		dmem_cgroup_uncharge(pool, bo->base.size);
 }
 EXPORT_SYMBOL(ttm_resource_free);
 
@@ -519,9 +502,9 @@ bool ttm_resource_compatible(struct ttm_resource *res,
 void ttm_resource_set_bo(struct ttm_resource *res,
 			 struct ttm_buffer_object *bo)
 {
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	res->bo = bo;
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 }
 
 /**
@@ -539,7 +522,7 @@ void ttm_resource_manager_init(struct ttm_resource_manager *man,
 {
 	unsigned i;
 
-	mtx_init(&man->move_lock, IPL_NONE);
+	lockinit(&man->move_lock, "ttm", 0, LK_CANRECURSE);
 	man->bdev = bdev;
 	man->size = size;
 	man->usage = 0;
@@ -577,9 +560,9 @@ int ttm_resource_manager_evict_all(struct ttm_device *bdev,
 	if (ret && ret != -ENOENT)
 		return ret;
 
-	spin_lock(&man->move_lock);
+	lockmgr(&man->move_lock, LK_EXCLUSIVE);
 	fence = dma_fence_get(man->move);
-	spin_unlock(&man->move_lock);
+	lockmgr(&man->move_lock, LK_RELEASE);
 
 	if (fence) {
 		ret = dma_fence_wait(fence, false);
@@ -603,9 +586,9 @@ uint64_t ttm_resource_manager_usage(struct ttm_resource_manager *man)
 {
 	uint64_t usage;
 
-	spin_lock(&man->bdev->lru_lock);
+	lockmgr(&man->bdev->lru_lock, LK_EXCLUSIVE);
 	usage = man->usage;
-	spin_unlock(&man->bdev->lru_lock);
+	lockmgr(&man->bdev->lru_lock, LK_RELEASE);
 	return usage;
 }
 EXPORT_SYMBOL(ttm_resource_manager_usage);
@@ -621,8 +604,8 @@ void ttm_resource_manager_debug(struct ttm_resource_manager *man,
 {
 	drm_printf(p, "  use_type: %d\n", man->use_type);
 	drm_printf(p, "  use_tt: %d\n", man->use_tt);
-	drm_printf(p, "  size: %llu\n", man->size);
-	drm_printf(p, "  usage: %llu\n", ttm_resource_manager_usage(man));
+	drm_printf(p, "  size: %llu\n", (unsigned long long)man->size);
+	drm_printf(p, "  usage: %llu\n", (unsigned long long)ttm_resource_manager_usage(man));
 	if (man->func->debug)
 		man->func->debug(man, p);
 }
@@ -753,7 +736,7 @@ retry:
 		goto retry;
 	}
 
-	addr = io_mapping_map_local_wc(iter_io->iomap, iter_io->cache.offs +
+	addr = io_mapping_map_atomic_wc(iter_io->iomap, iter_io->cache.offs +
 				       (((resource_size_t)i - iter_io->cache.i)
 					<< PAGE_SHIFT));
 	iosys_map_set_vaddr_iomem(dmap, addr);
@@ -762,7 +745,7 @@ retry:
 static void ttm_kmap_iter_iomap_unmap_local(struct ttm_kmap_iter *iter,
 					    struct iosys_map *map, bus_space_tag_t bst)
 {
-	io_mapping_unmap_local(map->vaddr_iomem);
+	io_mapping_unmap_atomic(map->vaddr_iomem);
 }
 
 static const struct ttm_kmap_iter_ops ttm_kmap_iter_io_ops = {
@@ -859,60 +842,10 @@ ttm_kmap_iter_linear_io_init(struct ttm_kmap_iter_linear_io *iter_io,
 	} else {
 		iter_io->needs_unmap = true;
 		memset(&iter_io->dmap, 0, sizeof(iter_io->dmap));
-		if (mem->bus.caching == ttm_write_combined) {
-#ifdef __linux__
-			iosys_map_set_vaddr_iomem(&iter_io->dmap,
-						  ioremap_wc(mem->bus.offset,
-							     mem->size));
-#else
-			if (bus_space_map(bdev->memt, mem->bus.offset,
-			    mem->size, BUS_SPACE_MAP_LINEAR | BUS_SPACE_MAP_PREFETCHABLE,
-			    &iter_io->dmap.bsh)) {
-				ret = -ENOMEM;
-				goto out_io_free;
-			}
-			iter_io->dmap.size = mem->size;
-			iosys_map_set_vaddr_iomem(&iter_io->dmap,
-			    bus_space_vaddr(bdev->memt, iter_io->dmap.bsh));
-#endif
-		} else if (mem->bus.caching == ttm_cached) {
-#ifdef __linux__
-			iosys_map_set_vaddr(&iter_io->dmap,
-					    memremap(mem->bus.offset, mem->size,
-						     MEMREMAP_WB |
-						     MEMREMAP_WT |
-						     MEMREMAP_WC));
-#else
-			if (bus_space_map(bdev->memt, mem->bus.offset,
-			    mem->size, BUS_SPACE_MAP_LINEAR | BUS_SPACE_MAP_PREFETCHABLE,
-			    &iter_io->dmap.bsh)) {
-				ret = -ENOMEM;
-				goto out_io_free;
-			}   
-			iter_io->dmap.size = mem->size;
-			iosys_map_set_vaddr(&iter_io->dmap,
-			    bus_space_vaddr(bdev->memt, iter_io->dmap.bsh));
-#endif
-		}
-
-		/* If uncached requested or if mapping cached or wc failed */
-		if (iosys_map_is_null(&iter_io->dmap)) {
-#ifdef __linux__
-			iosys_map_set_vaddr_iomem(&iter_io->dmap,
-						  ioremap(mem->bus.offset,
-							  mem->size));
-#else
-		if (bus_space_map(bdev->memt, mem->bus.offset,
-		    mem->size, BUS_SPACE_MAP_LINEAR, &iter_io->dmap.bsh)) {
-			ret = -ENOMEM;
-			goto out_io_free;
-		}
-		iter_io->dmap.size = mem->size;
 		iosys_map_set_vaddr_iomem(&iter_io->dmap,
-		    bus_space_vaddr(bdev->memt, iter_io->dmap.bsh));
-#endif
-		}
-
+		    mem->bus.caching == ttm_write_combined ?
+		    ioremap_wc(mem->bus.offset, mem->size) :
+		    ioremap(mem->bus.offset, mem->size));
 		if (iosys_map_is_null(&iter_io->dmap)) {
 			ret = -ENOMEM;
 			goto out_io_free;
@@ -943,15 +876,7 @@ ttm_kmap_iter_linear_io_fini(struct ttm_kmap_iter_linear_io *iter_io,
 			     struct ttm_resource *mem)
 {
 	if (iter_io->needs_unmap && iosys_map_is_set(&iter_io->dmap)) {
-#ifdef __linux__
-		if (iter_io->dmap.is_iomem)
-			iounmap(iter_io->dmap.vaddr_iomem);
-		else
-			memunmap(iter_io->dmap.vaddr);
-#else
-		bus_space_unmap(bdev->memt, iter_io->dmap.bsh,
-		    iter_io->dmap.size);
-#endif
+		iounmap(iter_io->dmap.vaddr_iomem);
 	}
 
 	ttm_mem_io_free(bdev, mem);
@@ -970,24 +895,3 @@ static int ttm_resource_manager_show(struct seq_file *m, void *unused)
 DEFINE_SHOW_ATTRIBUTE(ttm_resource_manager);
 
 #endif
-
-/**
- * ttm_resource_manager_create_debugfs - Create debugfs entry for specified
- * resource manager.
- * @man: The TTM resource manager for which the debugfs stats file be creates
- * @parent: debugfs directory in which the file will reside
- * @name: The filename to create.
- *
- * This function setups up a debugfs file that can be used to look
- * at debug statistics of the specified ttm_resource_manager.
- */
-struct dentry;
-void ttm_resource_manager_create_debugfs(struct ttm_resource_manager *man,
-					 struct dentry * parent,
-					 const char *name)
-{
-#if defined(CONFIG_DEBUG_FS)
-	debugfs_create_file(name, 0444, parent, man, &ttm_resource_manager_fops);
-#endif
-}
-EXPORT_SYMBOL(ttm_resource_manager_create_debugfs);

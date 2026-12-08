@@ -31,6 +31,9 @@
 
 #define pr_fmt(fmt) "[TTM] " fmt
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <drm/ttm/ttm_bo.h>
 #include <drm/ttm/ttm_placement.h>
 #include <drm/ttm/ttm_tt.h>
@@ -43,7 +46,6 @@
 #include <linux/file.h>
 #include <linux/module.h>
 #include <linux/atomic.h>
-#include <linux/cgroup_dmem.h>
 #include <linux/dma-resv.h>
 
 #include "ttm_module.h"
@@ -52,7 +54,7 @@
 static void ttm_bo_mem_space_debug(struct ttm_buffer_object *bo,
 					struct ttm_placement *placement)
 {
-	struct drm_printer p = drm_dbg_printer(NULL, DRM_UT_CORE, TTM_PFX);
+	struct drm_printer p = drm_dbg_printer(NULL, DRM_UT_DRIVER, TTM_PFX);
 	struct ttm_resource_manager *man;
 	int i, mem_type;
 
@@ -105,13 +107,13 @@ void ttm_bo_set_bulk_move(struct ttm_buffer_object *bo,
 	if (bo->bulk_move == bulk)
 		return;
 
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	if (bo->resource)
 		ttm_resource_del_bulk_move(bo->resource, bo);
 	bo->bulk_move = bulk;
 	if (bo->resource)
 		ttm_resource_add_bulk_move(bo->resource, bo);
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_bo_set_bulk_move);
 
@@ -205,9 +207,9 @@ static int ttm_bo_individualize_resv(struct ttm_buffer_object *bo)
 		 * reference it any more. The only tricky case is the trylock on
 		 * the resv object while holding the lru_lock.
 		 */
-		spin_lock(&bo->bdev->lru_lock);
+		lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 		bo->base.resv = &bo->base._resv;
-		spin_unlock(&bo->bdev->lru_lock);
+		lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 	}
 
 	return r;
@@ -274,14 +276,13 @@ static void ttm_bo_release(struct kref *kref)
 
 		if (!dma_resv_test_signaled(&bo->base._resv,
 					    DMA_RESV_USAGE_BOOKKEEP) ||
-		    (want_init_on_free() && (bo->ttm != NULL)) ||
 		    bo->type == ttm_bo_type_sg ||
 		    !dma_resv_trylock(bo->base.resv)) {
 			/* The BO is not idle, resurrect it for delayed destroy */
 			ttm_bo_flush_all_fences(bo);
 			bo->deleted = true;
 
-			spin_lock(&bdev->lru_lock);
+			lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 
 			/*
 			 * Make pinned bos immediately available to
@@ -297,16 +298,11 @@ static void ttm_bo_release(struct kref *kref)
 			}
 
 			kref_init(&bo->kref);
-			spin_unlock(&bdev->lru_lock);
+			lockmgr(&bdev->lru_lock, LK_RELEASE);
 
 			INIT_WORK(&bo->delayed_delete, ttm_bo_delayed_delete);
 
-			/* Schedule the worker on the closest NUMA node. This
-			 * improves performance since system memory might be
-			 * cleared on free and that is best done on a CPU core
-			 * close to it.
-			 */
-			queue_work_node(bdev->pool.nid, bdev->wq, &bo->delayed_delete);
+			queue_work(bdev->wq, &bo->delayed_delete);
 			return;
 		}
 
@@ -451,7 +447,7 @@ int ttm_bo_evict_first(struct ttm_device *bdev, struct ttm_resource_manager *man
 	unsigned int mem_type;
 	int ret = 0;
 
-	spin_lock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 	ttm_resource_cursor_init(&cursor, man);
 	res = ttm_resource_manager_first(&cursor);
 	ttm_resource_cursor_fini(&cursor);
@@ -463,7 +459,7 @@ int ttm_bo_evict_first(struct ttm_device *bdev, struct ttm_resource_manager *man
 	if (!ttm_bo_get_unless_zero(bo))
 		goto out_no_ref;
 	mem_type = res->mem_type;
-	spin_unlock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_RELEASE);
 	ret = ttm_bo_reserve(bo, ctx->interruptible, ctx->no_wait_gpu, NULL);
 	if (ret)
 		goto out_no_lock;
@@ -484,7 +480,7 @@ out_no_lock:
 	return ret;
 
 out_no_ref:
-	spin_unlock(&bdev->lru_lock);
+	lockmgr(&bdev->lru_lock, LK_RELEASE);
 	return ret;
 }
 
@@ -516,10 +512,6 @@ static s64 ttm_bo_evict_cb(struct ttm_lru_walk *walk, struct ttm_buffer_object *
 	struct ttm_bo_evict_walk *evict_walk =
 		container_of(walk, typeof(*evict_walk), walk);
 	s64 lret;
-
-	if (!dmem_cgroup_state_evict_valuable(evict_walk->limit_pool, bo->resource->css,
-					      evict_walk->try_low, &evict_walk->hit_low))
-		return 0;
 
 	if (bo->pin_count || !bo->bdev->funcs->eviction_valuable(bo, evict_walk->place))
 		return 0;
@@ -625,12 +617,12 @@ void ttm_bo_pin(struct ttm_buffer_object *bo)
 {
 	dma_resv_assert_held(bo->base.resv);
 	WARN_ON_ONCE(!kref_read(&bo->kref));
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	if (bo->resource)
 		ttm_resource_del_bulk_move(bo->resource, bo);
 	if (!bo->pin_count++ && bo->resource)
 		ttm_resource_move_to_lru_tail(bo->resource);
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_bo_pin);
 
@@ -647,12 +639,12 @@ void ttm_bo_unpin(struct ttm_buffer_object *bo)
 	if (WARN_ON_ONCE(!bo->pin_count))
 		return;
 
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	if (!--bo->pin_count && bo->resource) {
 		ttm_resource_add_bulk_move(bo->resource, bo);
 		ttm_resource_move_to_lru_tail(bo->resource);
 	}
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_bo_unpin);
 
@@ -667,9 +659,9 @@ static int ttm_bo_add_move_fence(struct ttm_buffer_object *bo,
 	struct dma_fence *fence;
 	int ret;
 
-	spin_lock(&man->move_lock);
+	lockmgr(&man->move_lock, LK_EXCLUSIVE);
 	fence = dma_fence_get(man->move);
-	spin_unlock(&man->move_lock);
+	lockmgr(&man->move_lock, LK_RELEASE);
 
 	if (!fence)
 		return 0;
@@ -739,17 +731,17 @@ static int ttm_bo_alloc_resource(struct ttm_buffer_object *bo,
 		ret = ttm_resource_alloc(bo, place, res, force_space ? &limit_pool : NULL);
 		if (ret) {
 			if (ret != -ENOSPC) {
-				dmem_cgroup_pool_state_put(limit_pool);
+
 				return ret;
 			}
 			if (!may_evict) {
-				dmem_cgroup_pool_state_put(limit_pool);
+
 				continue;
 			}
 
 			ret = ttm_bo_evict_alloc(bdev, man, place, bo, ctx,
 						 ticket, res, limit_pool);
-			dmem_cgroup_pool_state_put(limit_pool);
+
 			if (ret == -EBUSY)
 				continue;
 			if (ret)
@@ -1051,33 +1043,8 @@ void ttm_bo_unmap_virtual(struct ttm_buffer_object *bo)
 {
 	struct ttm_device *bdev = bo->bdev;
 
-#ifdef __linux__
-	drm_vma_node_unmap(&bo->base.vma_node, bdev->dev_mapping);
-#else
-	if (drm_mm_node_allocated(&bo->base.vma_node.vm_node)) {
-		struct vm_page *pg;
-		bus_addr_t addr;
-		paddr_t paddr;
-		unsigned i;
-
-		if (bo->resource && bo->resource->bus.is_iomem) {
-			addr = bo->resource->bus.offset;
-			paddr = bus_space_mmap(bdev->memt, addr, 0, 0, 0);
-			for (i = 0; i < PFN_UP(bo->base.size); i++) {
-				pg = PHYS_TO_VM_PAGE(paddr);
-				if (pg)
-					pmap_page_protect(pg, PROT_NONE);
-				paddr += PAGE_SIZE;
-			}
-		} else if (bo->ttm) {
-			for (i = 0; i < bo->ttm->num_pages; i++) {
-				pg = bo->ttm->pages[i];
-				if (pg)
-					pmap_page_protect(pg, PROT_NONE);
-			}
-		}
-	}
-#endif
+	if (bo->resource)
+		ttm_bo_release_mmap(bo);
 	ttm_mem_io_free(bdev, bo->resource);
 }
 EXPORT_SYMBOL(ttm_bo_unmap_virtual);
@@ -1203,10 +1170,10 @@ ttm_bo_swapout_cb(struct ttm_lru_walk *walk, struct ttm_buffer_object *bo)
 	if (ttm_tt_is_populated(tt)) {
 		ret = ttm_tt_swapout(bdev, tt, swapout_walk->gfp_flags);
 		if (ret > 0) {
-			spin_lock(&bdev->lru_lock);
+			lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 			ttm_resource_del_bulk_move_unevictable(bo->resource, bo);
 			ttm_resource_move_to_lru_tail(bo->resource);
-			spin_unlock(&bdev->lru_lock);
+			lockmgr(&bdev->lru_lock, LK_RELEASE);
 		}
 	}
 
@@ -1297,10 +1264,10 @@ int ttm_bo_populate(struct ttm_buffer_object *bo,
 
 	if (swapped && !ttm_tt_is_swapped(tt) && !bo->pin_count &&
 	    bo->resource) {
-		spin_lock(&bdev->lru_lock);
+		lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 		ttm_resource_add_bulk_move(bo->resource, bo);
 		ttm_resource_move_to_lru_tail(bo->resource);
-		spin_unlock(&bdev->lru_lock);
+		lockmgr(&bdev->lru_lock, LK_RELEASE);
 	}
 
 	return 0;

@@ -38,53 +38,12 @@ struct ttm_operation_ctx;
 struct ttm_pool;
 struct ttm_tt;
 
-struct ttm_pool_type_lru {
-	LIST_ENTRY(ttm_pool_type_lru) entries;
-	struct vm_page *pg;
-};
-
-/**
- * struct ttm_pool_type - Pool for a certain memory type
- *
- * @pool: the pool we belong to, might be NULL for the global ones
- * @order: the allocation order our pages have
- * @caching: the caching type our pages have
- * @shrinker_list: our place on the global shrinker list
- * @lock: protection of the page list
- * @pages: the list of pages in the pool
- * @lru: the free list of pages
- */
-struct ttm_pool_type {
-	struct ttm_pool *pool;
-	unsigned int order;
-	enum ttm_caching caching;
-
-	struct list_head shrinker_list;
-
-	spinlock_t lock;
-	struct list_head pages;
-	LIST_HEAD(, ttm_pool_type_lru) lru;
-};
-
-/**
- * struct ttm_pool - Pool for all caching and orders
- *
- * @dev: the device we allocate pages for
- * @nid: which numa node to use
- * @use_dma_alloc: if coherent DMA allocations should be used
- * @use_dma32: if GFP_DMA32 should be used
- * @caching: pools for each caching/order
- */
+/* DragonFly supplies the wired zero-page queues and DMA32 reserve. */
 struct ttm_pool {
 	struct device *dev;
 	int nid;
-
 	bool use_dma_alloc;
 	bool use_dma32;
-
-	struct {
-		struct ttm_pool_type orders[NR_PAGE_ORDERS];
-	} caching[TTM_NUM_CACHING_TYPES];
 };
 
 int ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
@@ -95,16 +54,5 @@ void ttm_pool_init(struct ttm_pool *pool, struct device *dev,
 		   int nid, bool use_dma_alloc, bool use_dma32);
 void ttm_pool_fini(struct ttm_pool *pool);
 
-int ttm_pool_debugfs(struct ttm_pool *pool, struct seq_file *m);
-
-void ttm_pool_drop_backed_up(struct ttm_tt *tt);
-
-long ttm_pool_backup(struct ttm_pool *pool, struct ttm_tt *ttm,
-		     const struct ttm_backup_flags *flags);
-int ttm_pool_restore_and_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
-			       const struct ttm_operation_ctx *ctx);
-
-int ttm_pool_mgr_init(unsigned long num_pages);
-void ttm_pool_mgr_fini(void);
 
 #endif

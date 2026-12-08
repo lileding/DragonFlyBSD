@@ -29,6 +29,9 @@
  * Authors: Thomas Hellstrom <thellstrom-at-vmware-dot-com>
  */
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <drm/ttm/ttm_device.h>
 #include <drm/ttm/ttm_placement.h>
 #include <drm/ttm/ttm_range_manager.h>
@@ -83,12 +86,12 @@ static int ttm_range_man_alloc(struct ttm_resource_manager *man,
 
 	ttm_resource_init(bo, place, &node->base);
 
-	spin_lock(&rman->lock);
+	lockmgr(&rman->lock, LK_EXCLUSIVE);
 	ret = drm_mm_insert_node_in_range(mm, &node->mm_nodes[0],
 					  PFN_UP(node->base.size),
 					  bo->page_alignment, 0,
 					  place->fpfn, lpfn, mode);
-	spin_unlock(&rman->lock);
+	lockmgr(&rman->lock, LK_RELEASE);
 
 	if (unlikely(ret)) {
 		ttm_resource_fini(man, &node->base);
@@ -107,9 +110,9 @@ static void ttm_range_man_free(struct ttm_resource_manager *man,
 	struct ttm_range_mgr_node *node = to_ttm_range_mgr_node(res);
 	struct ttm_range_manager *rman = to_range_manager(man);
 
-	spin_lock(&rman->lock);
+	lockmgr(&rman->lock, LK_EXCLUSIVE);
 	drm_mm_remove_node(&node->mm_nodes[0]);
-	spin_unlock(&rman->lock);
+	lockmgr(&rman->lock, LK_RELEASE);
 
 	ttm_resource_fini(man, res);
 	kfree(node);
@@ -151,9 +154,9 @@ static void ttm_range_man_debug(struct ttm_resource_manager *man,
 {
 	struct ttm_range_manager *rman = to_range_manager(man);
 
-	spin_lock(&rman->lock);
+	lockmgr(&rman->lock, LK_EXCLUSIVE);
 	drm_mm_print(&rman->mm, printer);
-	spin_unlock(&rman->lock);
+	lockmgr(&rman->lock, LK_RELEASE);
 }
 
 static const struct ttm_resource_manager_func ttm_range_manager_func = {
@@ -196,7 +199,7 @@ int ttm_range_man_init_nocheck(struct ttm_device *bdev,
 	ttm_resource_manager_init(man, bdev, p_size);
 
 	drm_mm_init(&rman->mm, 0, p_size);
-	mtx_init(&rman->lock, IPL_NONE);
+	lockinit(&rman->lock, "ttm", 0, LK_CANRECURSE);
 
 	ttm_set_driver_manager(bdev, type, &rman->manager);
 	ttm_resource_manager_set_used(man, true);
@@ -230,9 +233,9 @@ int ttm_range_man_fini_nocheck(struct ttm_device *bdev,
 	if (ret)
 		return ret;
 
-	spin_lock(&rman->lock);
+	lockmgr(&rman->lock, LK_EXCLUSIVE);
 	drm_mm_takedown(mm);
-	spin_unlock(&rman->lock);
+	lockmgr(&rman->lock, LK_RELEASE);
 
 	ttm_resource_manager_cleanup(man);
 	ttm_set_driver_manager(bdev, type, NULL);

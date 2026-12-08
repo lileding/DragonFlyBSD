@@ -25,6 +25,7 @@
 #include <linux/slab.h>
 #include <linux/completion.h>
 
+#include <sys/wait.h>
 #include <drm/drm_print.h>
 #include <drm/gpu_scheduler.h>
 
@@ -73,7 +74,7 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
 #ifdef __linux__
 	entity->last_user = current->group_leader;
 #else
-	entity->last_user = curproc->p_p;
+	entity->last_user = curproc;
 #endif
 	/*
 	 * It's perfectly valid to initialize an entity without having a valid
@@ -81,7 +82,7 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
 	 * is initialized itself.
 	 */
 	entity->sched_list = num_sched_list > 1 ? sched_list : NULL;
-	RCU_INIT_POINTER(entity->last_scheduled, NULL);
+	entity->last_scheduled = NULL;
 	RB_CLEAR_NODE(&entity->rb_tree_node);
 
 	if (num_sched_list && !sched_list[0]->sched_rq) {
@@ -109,7 +110,7 @@ int drm_sched_entity_init(struct drm_sched_entity *entity,
 	/* We start in an idle state. */
 	complete_all(&entity->entity_idle);
 
-	mtx_init(&entity->lock, IPL_NONE);
+	lockinit(&entity->lock, "drmsched", 0, LK_CANRECURSE);
 	spsc_queue_init(&entity->job_queue);
 
 	atomic_set(&entity->fence_seq, 0);
@@ -137,10 +138,10 @@ void drm_sched_entity_modify_sched(struct drm_sched_entity *entity,
 {
 	WARN_ON(!num_sched_list || !sched_list);
 
-	spin_lock(&entity->lock);
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
 	entity->sched_list = sched_list;
 	entity->num_sched_list = num_sched_list;
-	spin_unlock(&entity->lock);
+	lockmgr(&entity->lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(drm_sched_entity_modify_sched);
 
@@ -168,10 +169,10 @@ int drm_sched_entity_error(struct drm_sched_entity *entity)
 	struct dma_fence *fence;
 	int r;
 
-	rcu_read_lock();
-	fence = rcu_dereference(entity->last_scheduled);
+	lockmgr(&entity->lock, LK_SHARED);
+	fence = entity->last_scheduled;
 	r = fence ? fence->error : 0;
-	rcu_read_unlock();
+	lockmgr(&entity->lock, LK_RELEASE);
 
 	return r;
 }
@@ -193,10 +194,11 @@ static void drm_sched_entity_kill_jobs_work(struct work_struct *wrk)
 		if (s_fence && f == &s_fence->scheduled) {
 			/* The dependencies array had a reference on the scheduled
 			 * fence, and the finished fence refcount might have
-			 * dropped to zero. Use dma_fence_get_rcu() so we get
+			 * dropped to zero. Only pin a live reference so we get
 			 * a NULL fence in that case.
 			 */
-			f = dma_fence_get_rcu(&s_fence->finished);
+			f = kref_get_unless_zero(&s_fence->finished.refcount) ?
+			    &s_fence->finished : NULL;
 
 			/* Now that we have a reference on the finished fence,
 			 * we can release the reference the dependencies array
@@ -241,16 +243,16 @@ static void drm_sched_entity_kill(struct drm_sched_entity *entity)
 	if (!entity->rq)
 		return;
 
-	spin_lock(&entity->lock);
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
 	entity->stopped = true;
 	drm_sched_rq_remove_entity(entity->rq, entity);
-	spin_unlock(&entity->lock);
+	lockmgr(&entity->lock, LK_RELEASE);
 
 	/* Make sure this entity is not used by the scheduler at the moment */
 	wait_for_completion(&entity->entity_idle);
 
 	/* The entity is guaranteed to not be used by the scheduler */
-	prev = rcu_dereference_check(entity->last_scheduled, true);
+	prev = entity->last_scheduled;
 	dma_fence_get(prev);
 	while ((job = drm_sched_entity_queue_pop(entity))) {
 		struct drm_sched_fence *s_fence = job->s_fence;
@@ -290,7 +292,7 @@ long drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout)
 #ifdef __linux__
 	struct task_struct *last_user;
 #else
-	struct process *last_user, *curpr;
+	struct proc *last_user, *curpr;
 #endif
 	long ret = timeout;
 
@@ -305,8 +307,8 @@ long drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout)
 #ifdef __linux__
 	if (current->flags & PF_EXITING) {
 #else
-	curpr = curproc->p_p;
-	if (curpr->ps_flags & PS_EXITING) {
+	curpr = curproc;
+	if (curpr && (curpr->p_flags & P_WEXIT)) {
 #endif
 		if (timeout)
 			ret = wait_event_timeout(
@@ -325,9 +327,9 @@ long drm_sched_entity_flush(struct drm_sched_entity *entity, long timeout)
 	    (current->flags & PF_EXITING) && (current->exit_code == SIGKILL))
 #else
 	last_user = cmpxchg(&entity->last_user, curpr, NULL);
-	if ((!last_user || last_user == curproc->p_p) &&
-	    (curpr->ps_flags & PS_EXITING) &&
-	    (curpr->ps_xsig == SIGKILL))
+	if ((!last_user || last_user == curproc) &&
+	    (curpr && (curpr->p_flags & P_WEXIT)) &&
+	    (WTERMSIG(curpr->p_xstat) == SIGKILL))
 #endif
 		drm_sched_entity_kill(entity);
 
@@ -355,14 +357,22 @@ void drm_sched_entity_fini(struct drm_sched_entity *entity)
 	 */
 	drm_sched_entity_kill(entity);
 
-	if (entity->dependency) {
-		dma_fence_remove_callback(entity->dependency, &entity->cb);
-		dma_fence_put(entity->dependency);
-		entity->dependency = NULL;
+	/* The worker has drained. Pin the callback target before dropping
+	 * entity->lock, as signal takes the fence lock before entity->lock. */
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
+	struct dma_fence *dep = dma_fence_get(entity->dependency);
+	struct dma_fence *last = entity->last_scheduled;
+	entity->last_scheduled = NULL;
+	lockmgr(&entity->lock, LK_RELEASE);
+	if (dep) {
+		if (dma_fence_remove_callback(dep, &entity->cb)) {
+			entity->dependency = NULL;
+			dma_fence_put(dep);
+		}
+		dma_fence_put(dep);
 	}
-
-	dma_fence_put(rcu_dereference_check(entity->last_scheduled, true));
-	RCU_INIT_POINTER(entity->last_scheduled, NULL);
+	dma_fence_put(last);
+	lockuninit(&entity->lock);
 }
 EXPORT_SYMBOL(drm_sched_entity_fini);
 
@@ -390,9 +400,12 @@ static void drm_sched_entity_wakeup(struct dma_fence *f,
 	struct drm_sched_entity *entity =
 		container_of(cb, struct drm_sched_entity, cb);
 
-	entity->dependency = NULL;
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
+	WRITE_ONCE(entity->dependency, NULL);
+	if (!entity->stopped)
+		drm_sched_wakeup(entity->rq->sched);
+	lockmgr(&entity->lock, LK_RELEASE);
 	dma_fence_put(f);
-	drm_sched_wakeup(entity->rq->sched);
 }
 
 /**
@@ -406,9 +419,9 @@ static void drm_sched_entity_wakeup(struct dma_fence *f,
 void drm_sched_entity_set_priority(struct drm_sched_entity *entity,
 				   enum drm_sched_priority priority)
 {
-	spin_lock(&entity->lock);
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
 	entity->priority = priority;
-	spin_unlock(&entity->lock);
+	lockmgr(&entity->lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(drm_sched_entity_set_priority);
 
@@ -499,16 +512,13 @@ struct drm_sched_job *drm_sched_entity_pop_job(struct drm_sched_entity *entity)
 	if (entity->guilty && atomic_read(entity->guilty))
 		dma_fence_set_error(&sched_job->s_fence->finished, -ECANCELED);
 
-	dma_fence_put(rcu_dereference_check(entity->last_scheduled, true));
-	rcu_assign_pointer(entity->last_scheduled,
-			   dma_fence_get(&sched_job->s_fence->finished));
+	struct dma_fence *old;
 
-	/*
-	 * If the queue is empty we allow drm_sched_entity_select_rq() to
-	 * locklessly access ->last_scheduled. This only works if we set the
-	 * pointer before we dequeue and if we a write barrier here.
-	 */
-	smp_wmb();
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
+	old = entity->last_scheduled;
+	entity->last_scheduled = dma_fence_get(&sched_job->s_fence->finished);
+	lockmgr(&entity->lock, LK_RELEASE);
+	dma_fence_put(old);
 
 	spsc_queue_pop(&entity->job_queue);
 
@@ -523,13 +533,13 @@ struct drm_sched_job *drm_sched_entity_pop_job(struct drm_sched_entity *entity)
 		if (next) {
 			struct drm_sched_rq *rq;
 
-			spin_lock(&entity->lock);
+			lockmgr(&entity->lock, LK_EXCLUSIVE);
 			rq = entity->rq;
-			spin_lock(&rq->lock);
+			lockmgr(&rq->lock, LK_EXCLUSIVE);
 			drm_sched_rq_update_fifo_locked(entity, rq,
 							next->submit_ts);
-			spin_unlock(&rq->lock);
-			spin_unlock(&entity->lock);
+			lockmgr(&rq->lock, LK_RELEASE);
+			lockmgr(&entity->lock, LK_RELEASE);
 		}
 	}
 
@@ -556,21 +566,17 @@ void drm_sched_entity_select_rq(struct drm_sched_entity *entity)
 	if (spsc_queue_count(&entity->job_queue))
 		return;
 
-	/*
-	 * Only when the queue is empty are we guaranteed that
-	 * drm_sched_run_job_work() cannot change entity->last_scheduled. To
-	 * enforce ordering we need a read barrier here. See
-	 * drm_sched_entity_pop_job() for the other side.
-	 */
-	smp_rmb();
+	lockmgr(&entity->lock, LK_SHARED);
+	fence = dma_fence_get(entity->last_scheduled);
+	lockmgr(&entity->lock, LK_RELEASE);
+	if (fence) {
+		bool busy = !dma_fence_is_signaled(fence);
+		dma_fence_put(fence);
+		if (busy)
+			return;
+	}
 
-	fence = rcu_dereference_check(entity->last_scheduled, true);
-
-	/* stay on the same engine if the previous job hasn't finished */
-	if (fence && !dma_fence_is_signaled(fence))
-		return;
-
-	spin_lock(&entity->lock);
+	lockmgr(&entity->lock, LK_EXCLUSIVE);
 	sched = drm_sched_pick_best(entity->sched_list, entity->num_sched_list);
 	rq = sched ? sched->sched_rq[entity->priority] : NULL;
 	if (rq != entity->rq) {
@@ -581,7 +587,7 @@ void drm_sched_entity_select_rq(struct drm_sched_entity *entity)
 	if (entity->num_sched_list == 1)
 		entity->sched_list = NULL;
 
-	spin_unlock(&entity->lock);
+	lockmgr(&entity->lock, LK_RELEASE);
 }
 
 /**
@@ -612,7 +618,7 @@ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
 #ifdef __linux__
 	WRITE_ONCE(entity->last_user, current->group_leader);
 #else
-	WRITE_ONCE(entity->last_user, curproc->p_p);
+	WRITE_ONCE(entity->last_user, curproc);
 #endif
 
 	/*
@@ -629,9 +635,9 @@ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
 		struct drm_sched_rq *rq;
 
 		/* Add the entity to the run queue */
-		spin_lock(&entity->lock);
+		lockmgr(&entity->lock, LK_EXCLUSIVE);
 		if (entity->stopped) {
-			spin_unlock(&entity->lock);
+			lockmgr(&entity->lock, LK_RELEASE);
 
 			DRM_ERROR("Trying to push to a killed entity\n");
 			return;
@@ -640,14 +646,14 @@ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
 		rq = entity->rq;
 		sched = rq->sched;
 
-		spin_lock(&rq->lock);
+		lockmgr(&rq->lock, LK_EXCLUSIVE);
 		drm_sched_rq_add_entity(rq, entity);
 
 		if (drm_sched_policy == DRM_SCHED_POLICY_FIFO)
 			drm_sched_rq_update_fifo_locked(entity, rq, submit_ts);
 
-		spin_unlock(&rq->lock);
-		spin_unlock(&entity->lock);
+		lockmgr(&rq->lock, LK_RELEASE);
+		lockmgr(&entity->lock, LK_RELEASE);
 
 		drm_sched_wakeup(sched);
 	}

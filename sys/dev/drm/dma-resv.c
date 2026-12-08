@@ -34,6 +34,7 @@
  */
 
 #include <linux/dma-resv.h>
+#include <linux/overflow.h>
 #include <linux/dma-fence-array.h>
 #include <linux/export.h>
 #include <linux/mm.h>
@@ -54,7 +55,7 @@
  * See struct dma_resv for more details.
  */
 
-DEFINE_WD_CLASS(reservation_ww_class);
+DEFINE_WW_CLASS(reservation_ww_class);
 EXPORT_SYMBOL(reservation_ww_class);
 
 /* Mask for the lower fence pointer bits */
@@ -99,7 +100,7 @@ static struct dma_resv_list *dma_resv_list_alloc(unsigned int max_fences)
 {
 	struct dma_resv_list *list;
 
-	list = kmalloc(struct_size(list, table, max_fences), GFP_KERNEL);
+	list = kmalloc(struct_size(list, table, max_fences), M_DRM, GFP_KERNEL);
 	if (!list)
 		return NULL;
 
@@ -594,7 +595,7 @@ int dma_resv_get_fences(struct dma_resv *obj, enum dma_resv_usage usage,
 						    sizeof(void *),
 						    GFP_KERNEL);
 #else
-			nfences = kmalloc(count * sizeof(void *),
+			nfences = kmalloc_array(count, sizeof(void *),
 						 GFP_KERNEL);
 			if (nfences != NULL && *fences != NULL) {
 				memcpy(nfences, *fences,

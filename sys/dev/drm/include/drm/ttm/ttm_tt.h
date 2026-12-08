@@ -47,7 +47,7 @@ struct ttm_pool_tt_restore;
  */
 struct ttm_tt {
 	/** @pages: Array of pages backing the data. */
-	struct vm_page **pages;
+	struct page **pages;
 	/** @orders: Array of order values. */
 	unsigned int *orders;
 	/**
@@ -113,14 +113,14 @@ struct ttm_tt {
 	/** @dma_address: The DMA (bus) addresses of the pages. */
 	dma_addr_t *dma_address;
 	/** @swap_storage: Pointer to shmem struct file for swap storage. */
-	struct uvm_object *swap_storage;
+	struct vm_object *swap_storage;
 	/**
 	 * @backup: Pointer to backup struct for backed up tts.
 	 * Could be unified with @swap_storage. Meanwhile, the driver's
 	 * ttm_tt_create() callback is responsible for assigning
 	 * this field.
 	 */
-	struct uvm_object *backup;
+	struct vm_object *backup;
 	/**
 	 * @caching: The current caching state of the pages, see enum
 	 * ttm_caching.

@@ -29,6 +29,9 @@
  * Authors: Thomas Hellstrom <thellstrom-at-vmware-dot-com>
  */
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <linux/export.h>
 #include <linux/swap.h>
 #include <linux/vmalloc.h>
@@ -118,7 +121,7 @@ void ttm_move_memcpy(bool clear,
 		dst_ops->map_local(dst_iter, &dst_map, i, memt);
 		src_ops->map_local(src_iter, &src_map, i, memt);
 
-		drm_memcpy_from_wc(&dst_map, &src_map, PAGE_SIZE);
+		memcpy(dst_map.vaddr, src_map.vaddr, PAGE_SIZE);
 
 		if (src_ops->unmap_local)
 			src_ops->unmap_local(src_iter, &src_map, memt);
@@ -235,7 +238,7 @@ static int ttm_buffer_object_transfer(struct ttm_buffer_object *bo,
 	struct ttm_transfer_obj *fbo;
 	int ret;
 
-	fbo = kmalloc(sizeof(*fbo), GFP_KERNEL);
+	fbo = kzalloc(sizeof(*fbo), GFP_KERNEL);
 	if (!fbo)
 		return -ENOMEM;
 
@@ -303,8 +306,6 @@ pgprot_t ttm_io_prot(struct ttm_buffer_object *bo, struct ttm_resource *res,
 	man = ttm_manager_type(bo->bdev, res->mem_type);
 	if (man->use_tt) {
 		caching = bo->ttm->caching;
-		if (bo->ttm->page_flags & TTM_TT_FLAG_DECRYPTED)
-			tmp = pgprot_decrypted(tmp);
 	} else  {
 		caching = res->bus.caching;
 	}
@@ -318,7 +319,6 @@ static int ttm_bo_ioremap(struct ttm_buffer_object *bo,
 			  unsigned long size,
 			  struct ttm_bo_kmap_obj *map)
 {
-	int flags;
 	struct ttm_resource *mem = bo->resource;
 
 	if (mem->bus.addr) {
@@ -326,24 +326,9 @@ static int ttm_bo_ioremap(struct ttm_buffer_object *bo,
 		map->virtual = ((u8 *)mem->bus.addr) + offset;
 	} else {
 		map->bo_kmap_type = ttm_bo_map_iomap;
-		if (mem->bus.caching == ttm_write_combined)
-			flags = BUS_SPACE_MAP_PREFETCHABLE;
-#ifdef CONFIG_X86
-		else if (mem->bus.caching == ttm_cached)
-			flags = BUS_SPACE_MAP_CACHEABLE;
-#endif
-		else
-			flags = 0;
-		if (bus_space_map(bo->bdev->memt,
-		    mem->bus.offset + offset,
-		    size, BUS_SPACE_MAP_LINEAR | flags,
-		    &bo->resource->bus.bsh)) {
-			printf("%s bus_space_map failed\n", __func__);
-			map->virtual = 0;
-		} else {
-			map->virtual = bus_space_vaddr(bo->bdev->memt,
-			    bo->resource->bus.bsh);
-		}
+		map->virtual = mem->bus.caching == ttm_write_combined ?
+		    ioremap_wc(mem->bus.offset + offset, size) :
+		    ioremap(mem->bus.offset + offset, size);
 	}
 	return (!map->virtual) ? -ENOMEM : 0;
 }
@@ -403,7 +388,7 @@ static int ttm_bo_kmap_ttm(struct ttm_buffer_object *bo,
  * @bo: The buffer object
  * @page: The page to map
  *
- * Sets up a kernel virtual mapping using kmap_local_page_try_from_panic().
+ * Sets up a kernel virtual mapping using page_address().
  * This should only be called from the panic handler, if you make sure the bo
  * is the one being displayed, so is properly allocated, and protected.
  *
@@ -417,7 +402,7 @@ void *ttm_bo_kmap_try_from_panic(struct ttm_buffer_object *bo, unsigned long pag
 		return NULL;
 
 	if (!bo->resource->bus.is_iomem && bo->ttm->pages && bo->ttm->pages[page])
-		return kmap_local_page_try_from_panic(bo->ttm->pages[page]);
+		return page_address(bo->ttm->pages[page]);
 
 	return NULL;
 }
@@ -480,15 +465,13 @@ void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map)
 		return;
 	switch (map->bo_kmap_type) {
 	case ttm_bo_map_iomap:
-		bus_space_unmap(map->bo->bdev->memt, map->bo->resource->bus.bsh,
-		    map->bo->resource->size);
+		iounmap(map->virtual);
 		break;
 	case ttm_bo_map_vmap:
-		vunmap(map->virtual, 
-		    map->bo->resource->size);
+		vunmap(map->virtual);
 		break;
 	case ttm_bo_map_kmap:
-		kunmap_va(map->virtual);
+		kunmap(map->page);
 		break;
 	case ttm_bo_map_premapped:
 		break;
@@ -517,7 +500,6 @@ EXPORT_SYMBOL(ttm_bo_kunmap);
  */
 int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 {
-	int flags;
 	struct ttm_resource *mem = bo->resource;
 	int ret;
 
@@ -533,22 +515,9 @@ int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 		if (mem->bus.addr)
 			vaddr_iomem = (void __iomem *)mem->bus.addr;
 		else {
-			if (mem->bus.caching == ttm_write_combined)
-				flags = BUS_SPACE_MAP_PREFETCHABLE;
-#ifdef CONFIG_X86
-			else if (mem->bus.caching == ttm_cached)
-				flags = BUS_SPACE_MAP_CACHEABLE;
-#endif
-			else
-				flags = 0;
-			if (bus_space_map(bo->bdev->memt, mem->bus.offset,
-			    bo->base.size, BUS_SPACE_MAP_LINEAR | flags,
-			    &mem->bus.bsh)) {
-				printf("%s bus_space_map failed\n", __func__);
-				return -ENOMEM;
-			}
-			vaddr_iomem = bus_space_vaddr(bo->bdev->memt,
-			    mem->bus.bsh);
+			vaddr_iomem = mem->bus.caching == ttm_write_combined ?
+			    ioremap_wc(mem->bus.offset, bo->base.size) :
+			    ioremap(mem->bus.offset, bo->base.size);
 		}
 
 		if (!vaddr_iomem)
@@ -606,11 +575,9 @@ void ttm_bo_vunmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 		return;
 
 	if (!map->is_iomem)
-		vunmap(map->vaddr,
-		    bo->base.size);
+		vunmap(map->vaddr);
 	else if (!mem->bus.addr)
-		bus_space_unmap(bo->bdev->memt, mem->bus.bsh,
-		    bo->base.size);
+		iounmap(map->vaddr_iomem);
 	iosys_map_clear(map);
 
 	ttm_mem_io_free(bo->bdev, mem);
@@ -684,12 +651,12 @@ static void ttm_bo_move_pipeline_evict(struct ttm_buffer_object *bo,
 	 * BO doesn't have a TTM we need to bind/unbind. Just remember
 	 * this eviction and free up the allocation
 	 */
-	spin_lock(&from->move_lock);
+	lockmgr(&from->move_lock, LK_EXCLUSIVE);
 	if (!from->move || dma_fence_is_later(fence, from->move)) {
 		dma_fence_put(from->move);
 		from->move = dma_fence_get(fence);
 	}
-	spin_unlock(&from->move_lock);
+	lockmgr(&from->move_lock, LK_RELEASE);
 
 	ttm_resource_free(bo, &bo->resource);
 }
@@ -955,9 +922,9 @@ void ttm_bo_lru_cursor_fini(struct ttm_bo_lru_cursor *curs)
 	spinlock_t *lru_lock = &curs->res_curs.man->bdev->lru_lock;
 
 	ttm_bo_lru_cursor_cleanup_bo(curs);
-	spin_lock(lru_lock);
+	lockmgr(lru_lock, LK_EXCLUSIVE);
 	ttm_resource_cursor_fini(&curs->res_curs);
-	spin_unlock(lru_lock);
+	lockmgr(lru_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(ttm_bo_lru_cursor_fini);
 
@@ -995,7 +962,7 @@ __ttm_bo_lru_cursor_next(struct ttm_bo_lru_cursor *curs)
 
 	ttm_bo_lru_cursor_cleanup_bo(curs);
 
-	spin_lock(lru_lock);
+	lockmgr(lru_lock, LK_EXCLUSIVE);
 	for (;;) {
 		int mem_type, ret = 0;
 		bool bo_locked = false;
@@ -1022,7 +989,7 @@ __ttm_bo_lru_cursor_next(struct ttm_bo_lru_cursor *curs)
 		}
 
 		mem_type = res->mem_type;
-		spin_unlock(lru_lock);
+		lockmgr(lru_lock, LK_RELEASE);
 		if (!bo_locked)
 			ret = ttm_lru_walk_ticketlock(curs, bo);
 
@@ -1041,10 +1008,10 @@ __ttm_bo_lru_cursor_next(struct ttm_bo_lru_cursor *curs)
 		if (ret && ret != -EALREADY)
 			return ERR_PTR(ret);
 
-		spin_lock(lru_lock);
+		lockmgr(lru_lock, LK_EXCLUSIVE);
 	}
 
-	spin_unlock(lru_lock);
+	lockmgr(lru_lock, LK_RELEASE);
 	return res ? bo : NULL;
 }
 
@@ -1130,10 +1097,10 @@ long ttm_bo_shrink(struct ttm_operation_ctx *ctx, struct ttm_buffer_object *bo,
 			      .writeback = flags.writeback});
 
 	if (lret > 0) {
-		spin_lock(&bdev->lru_lock);
+		lockmgr(&bdev->lru_lock, LK_EXCLUSIVE);
 		ttm_resource_del_bulk_move_unevictable(bo->resource, bo);
 		ttm_resource_move_to_lru_tail(bo->resource);
-		spin_unlock(&bdev->lru_lock);
+		lockmgr(&bdev->lru_lock, LK_RELEASE);
 	}
 
 	if (lret < 0 && lret != -EINTR)
@@ -1174,6 +1141,6 @@ EXPORT_SYMBOL(ttm_bo_shrink_suitable);
  */
 bool ttm_bo_shrink_avoid_wait(void)
 {
-	return !current_is_kswapd();
+	return true;
 }
 EXPORT_SYMBOL(ttm_bo_shrink_avoid_wait);

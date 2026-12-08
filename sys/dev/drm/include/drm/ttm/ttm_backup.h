@@ -19,10 +19,10 @@
  *
  * Return: An (invalid) struct page pointer.
  */
-static inline struct vm_page *
+static inline struct page *
 ttm_backup_handle_to_page_ptr(unsigned long handle)
 {
-	return (struct vm_page *)(handle << 1 | 1);
+	return (struct page *)(handle << 1 | 1);
 }
 
 /**
@@ -32,7 +32,7 @@ ttm_backup_handle_to_page_ptr(unsigned long handle)
  * Return: true if the struct page pointer is a handld returned from
  * ttm_backup_handle_to_page_ptr(). False otherwise.
  */
-static inline bool ttm_backup_page_ptr_is_handle(const struct vm_page *page)
+static inline bool ttm_backup_page_ptr_is_handle(const struct page *page)
 {
 	return (unsigned long)page & 1;
 }
@@ -47,26 +47,26 @@ static inline bool ttm_backup_page_ptr_is_handle(const struct vm_page *page)
  * ttm_backup_copy_page() functions.
  */
 static inline unsigned long
-ttm_backup_page_ptr_to_handle(const struct vm_page *page)
+ttm_backup_page_ptr_to_handle(const struct page *page)
 {
 	WARN_ON(!ttm_backup_page_ptr_is_handle(page));
 	return (unsigned long)page >> 1;
 }
 
-void ttm_backup_drop(struct uvm_object *backup, pgoff_t handle);
-
-int ttm_backup_copy_page(struct file *backup, struct vm_page *dst,
+struct vm_object;
+struct file;
+int ttm_backup_copy_page(struct vm_object *backup, struct page *dst,
 			 pgoff_t handle, bool intr);
 
 s64
-ttm_backup_backup_page(struct uvm_object *backup, struct vm_page *page,
+ttm_backup_backup_page(struct vm_object *backup, struct page *page,
 		       bool writeback, pgoff_t idx, gfp_t page_gfp,
 		       gfp_t alloc_gfp);
 
-void ttm_backup_fini(struct uvm_object *backup);
+void ttm_backup_fini(struct vm_object *backup);
 
 u64 ttm_backup_bytes_avail(void);
 
-struct uvm_object *ttm_backup_shmem_create(loff_t size);
+struct vm_object *ttm_backup_shmem_create(loff_t size);
 
 #endif

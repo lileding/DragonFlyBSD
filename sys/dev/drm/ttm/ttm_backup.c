@@ -3,148 +3,62 @@
  * Copyright © 2024 Intel Corporation
  */
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
 #include <drm/ttm/ttm_backup.h>
 
 #include <linux/export.h>
-#include <linux/page-flags.h>
 #include <linux/swap.h>
 
-#ifdef notyet
-/*
- * Need to map shmem indices to handle since a handle value
- * of 0 means error, following the swp_entry_t convention.
- */
-static unsigned long ttm_backup_shmem_idx_to_handle(pgoff_t idx)
+#include <vm/vm_pager.h>
+
+/* Handles are one-based. Keep the swap object alive until every page
+ * has been restored, so a failed page-in can safely be retried. */
+int
+ttm_backup_copy_page(vm_object_t obj, struct page *dst, pgoff_t handle,
+    bool intr)
 {
-	return (unsigned long)idx + 1;
-}
+	vm_page_t page;
+	int error = 0;
 
-static pgoff_t ttm_backup_handle_to_shmem_idx(pgoff_t handle)
-{
-	return handle - 1;
-}
-#endif
-
-/**
- * ttm_backup_drop() - release memory associated with a handle
- * @backup: The struct backup pointer used to obtain the handle
- * @handle: The handle obtained from the @backup_page function.
- */
-void ttm_backup_drop(struct uvm_object *backup, pgoff_t handle)
-{
-	STUB();
-#ifdef notyet
-	loff_t start = ttm_backup_handle_to_shmem_idx(handle);
-
-	start <<= PAGE_SHIFT;
-	shmem_truncate_range(file_inode(backup), start,
-			     start + PAGE_SIZE - 1);
-#endif
-}
-
-/**
- * ttm_backup_copy_page() - Copy the contents of a previously backed
- * up page
- * @backup: The struct backup pointer used to back up the page.
- * @dst: The struct page to copy into.
- * @handle: The handle returned when the page was backed up.
- * @intr: Try to perform waits interruptible or at least killable.
- *
- * Return: 0 on success, Negative error code on failure, notably
- * -EINTR if @intr was set to true and a signal is pending.
- */
-int ttm_backup_copy_page(struct file *backup, struct vm_page *dst,
-			 pgoff_t handle, bool intr)
-{
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct address_space *mapping = backup->f_mapping;
-	struct folio *from_folio;
-	pgoff_t idx = ttm_backup_handle_to_shmem_idx(handle);
-
-	from_folio = shmem_read_folio(mapping, idx);
-	if (IS_ERR(from_folio))
-		return PTR_ERR(from_folio);
-
-	copy_highpage(dst, folio_file_page(from_folio, idx));
-	folio_put(from_folio);
-
-	return 0;
-#endif
-}
-
-/**
- * ttm_backup_backup_page() - Backup a page
- * @backup: The struct backup pointer to use.
- * @page: The page to back up.
- * @writeback: Whether to perform immediate writeback of the page.
- * This may have performance implications.
- * @idx: A unique integer for each page and each struct backup.
- * This allows the backup implementation to avoid managing
- * its address space separately.
- * @page_gfp: The gfp value used when the page was allocated.
- * This is used for accounting purposes.
- * @alloc_gfp: The gfp to be used when allocating memory.
- *
- * Context: If called from reclaim context, the caller needs to
- * assert that the shrinker gfp has __GFP_FS set, to avoid
- * deadlocking on lock_page(). If @writeback is set to true and
- * called from reclaim context, the caller also needs to assert
- * that the shrinker gfp has __GFP_IO set, since without it,
- * we're not allowed to start backup IO.
- *
- * Return: A handle on success. Negative error code on failure.
- *
- * Note: This function could be extended to back up a folio and
- * implementations would then split the folio internally if needed.
- * Drawback is that the caller would then have to keep track of
- * the folio size- and usage.
- */
-s64
-ttm_backup_backup_page(struct uvm_object *backup, struct vm_page *page,
-		       bool writeback, pgoff_t idx, gfp_t page_gfp,
-		       gfp_t alloc_gfp)
-{
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct address_space *mapping = backup->f_mapping;
-	unsigned long handle = 0;
-	struct folio *to_folio;
-	int ret;
-
-	to_folio = shmem_read_folio_gfp(mapping, idx, alloc_gfp);
-	if (IS_ERR(to_folio))
-		return PTR_ERR(to_folio);
-
-	folio_mark_accessed(to_folio);
-	folio_lock(to_folio);
-	folio_mark_dirty(to_folio);
-	copy_highpage(folio_file_page(to_folio, idx), page);
-	handle = ttm_backup_shmem_idx_to_handle(idx);
-
-	if (writeback && !folio_mapped(to_folio) &&
-	    folio_clear_dirty_for_io(to_folio)) {
-		folio_set_reclaim(to_folio);
-		ret = shmem_writeout(to_folio, NULL, NULL);
-		if (!folio_test_writeback(to_folio))
-			folio_clear_reclaim(to_folio);
-		/*
-		 * If writeout succeeds, it unlocks the folio.	errors
-		 * are otherwise dropped, since writeout is only best
-		 * effort here.
-		 */
-		if (ret)
-			folio_unlock(to_folio);
+	if (!handle || handle > obj->size || !dst)
+		return -EINVAL;
+	VM_OBJECT_LOCK(obj);
+	vm_object_pip_add(obj, 1);
+	page = vm_page_grab(obj, handle - 1, VM_ALLOC_NORMAL | VM_ALLOC_RETRY);
+	if (page->valid != VM_PAGE_BITS_ALL &&
+	    (!vm_pager_has_page(obj, handle - 1) ||
+	    vm_pager_get_page(obj, handle - 1, &page, 1) != VM_PAGER_OK)) {
+		vm_page_free(page);
+		error = -EIO;
 	} else {
-		folio_unlock(to_folio);
+		pmap_copy_page(VM_PAGE_TO_PHYS(page), VM_PAGE_TO_PHYS((vm_page_t)dst));
+		vm_page_wakeup(page);
 	}
+	vm_object_pip_wakeup(obj);
+	VM_OBJECT_UNLOCK(obj);
+	return error;
+}
 
-	folio_put(to_folio);
+s64
+ttm_backup_backup_page(vm_object_t obj, struct page *src, bool writeback,
+    pgoff_t idx, gfp_t page_gfp, gfp_t alloc_gfp)
+{
+	vm_page_t page;
 
-	return handle;
-#endif
+	if (idx >= obj->size || !src)
+		return -EINVAL;
+	VM_OBJECT_LOCK(obj);
+	vm_object_pip_add(obj, 1);
+	page = vm_page_grab(obj, idx, VM_ALLOC_NORMAL | VM_ALLOC_RETRY);
+	pmap_copy_page(VM_PAGE_TO_PHYS((vm_page_t)src), VM_PAGE_TO_PHYS(page));
+	page->valid = VM_PAGE_BITS_ALL;
+	vm_page_dirty(page);
+	vm_page_wakeup(page);
+	vm_object_pip_wakeup(obj);
+	VM_OBJECT_UNLOCK(obj);
+	return idx + 1;
 }
 
 /**
@@ -153,9 +67,9 @@ ttm_backup_backup_page(struct uvm_object *backup, struct vm_page *page,
  *
  * After a call to this function, it's illegal to use the @backup pointer.
  */
-void ttm_backup_fini(struct uvm_object *backup)
+void ttm_backup_fini(struct vm_object *backup)
 {
-	uao_detach(backup);
+	vm_object_deallocate(backup);
 }
 
 /**
@@ -189,7 +103,9 @@ EXPORT_SYMBOL_GPL(ttm_backup_bytes_avail);
  * Return: A pointer to a struct file on success,
  * an error pointer on error.
  */
-struct uvm_object *ttm_backup_shmem_create(loff_t size)
+struct vm_object *ttm_backup_shmem_create(loff_t size)
 {
-	return uao_create(size, 0);
+	vm_object_t obj = swap_pager_alloc(NULL, size, VM_PROT_DEFAULT, 0);
+
+	return obj ? obj : ERR_PTR(-ENOMEM);
 }

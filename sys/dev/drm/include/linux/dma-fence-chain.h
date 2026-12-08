@@ -4,6 +4,7 @@
 #define _LINUX_DMA_FENCE_CHAIN_H
 
 #include <linux/dma-fence.h>
+#include <linux/workqueue.h>
 
 struct dma_fence_chain {
 	struct dma_fence base;
@@ -11,10 +12,9 @@ struct dma_fence_chain {
 	struct dma_fence *prev;
 	uint64_t prev_seqno;
 	struct lock lock;
-	union {
-		struct callout to;
-		struct dma_fence_cb cb;
-	};
+	struct work_struct work;
+	struct dma_fence_cb cb;
+	struct lock prev_lock;
 };
 
 int dma_fence_chain_find_seqno(struct dma_fence **, uint64_t);

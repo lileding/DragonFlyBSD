@@ -66,6 +66,10 @@
  * This implies waiting for previously executed jobs.
  */
 
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <drm/drm_print.h>
+#include <linux/overflow.h>
 #include <linux/export.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
@@ -92,8 +96,6 @@ int drm_sched_policy = DRM_SCHED_POLICY_FIFO;
  * DOC: sched_policy (int)
  * Used to override default entities scheduling policy in a run queue.
  */
-MODULE_PARM_DESC(sched_policy, "Specify the scheduling policy for entities on a run-queue, " __stringify(DRM_SCHED_POLICY_RR) " = Round Robin, " __stringify(DRM_SCHED_POLICY_FIFO) " = FIFO (default).");
-module_param_named(sched_policy, drm_sched_policy, int, 0444);
 
 static u32 drm_sched_available_credits(struct drm_gpu_scheduler *sched)
 {
@@ -127,7 +129,7 @@ static bool drm_sched_can_queue(struct drm_gpu_scheduler *sched,
 	 * itself to guarantee forward progress.
 	 */
 	if (s_job->credits > sched->credit_limit) {
-		dev_WARN(sched->dev,
+		DRM_WARN(
 			 "Jobs may not exceed the credit limit, truncate.\n");
 		s_job->credits = sched->credit_limit;
 	}
@@ -169,7 +171,7 @@ void drm_sched_rq_update_fifo_locked(struct drm_sched_entity *entity,
 
 	entity->oldest_job_waiting = ts;
 
-	rb_add_cached(&entity->rb_tree_node, &rq->rb_tree_root,
+	rb_add(&entity->rb_tree_node, &rq->rb_tree_root.rb_root,
 		      drm_sched_entity_compare_before);
 }
 
@@ -184,9 +186,9 @@ void drm_sched_rq_update_fifo_locked(struct drm_sched_entity *entity,
 static void drm_sched_rq_init(struct drm_gpu_scheduler *sched,
 			      struct drm_sched_rq *rq)
 {
-	mtx_init(&rq->lock, IPL_NONE);
+	lockinit(&rq->lock, "drmsched", 0, LK_CANRECURSE);
 	INIT_LIST_HEAD(&rq->entities);
-	rq->rb_tree_root = RB_ROOT_CACHED;
+	rq->rb_tree_root = (struct rb_root_cached){ 0 };
 	rq->current_entity = NULL;
 	rq->sched = sched;
 }
@@ -228,7 +230,7 @@ void drm_sched_rq_remove_entity(struct drm_sched_rq *rq,
 	if (list_empty(&entity->list))
 		return;
 
-	spin_lock(&rq->lock);
+	lockmgr(&rq->lock, LK_EXCLUSIVE);
 
 	atomic_dec(rq->sched->score);
 	list_del_init(&entity->list);
@@ -239,7 +241,7 @@ void drm_sched_rq_remove_entity(struct drm_sched_rq *rq,
 	if (drm_sched_policy == DRM_SCHED_POLICY_FIFO)
 		drm_sched_rq_remove_fifo_locked(entity, rq);
 
-	spin_unlock(&rq->lock);
+	lockmgr(&rq->lock, LK_RELEASE);
 }
 
 /**
@@ -260,7 +262,7 @@ drm_sched_rq_select_entity_rr(struct drm_gpu_scheduler *sched,
 {
 	struct drm_sched_entity *entity;
 
-	spin_lock(&rq->lock);
+	lockmgr(&rq->lock, LK_EXCLUSIVE);
 
 	entity = rq->current_entity;
 	if (entity) {
@@ -278,7 +280,7 @@ drm_sched_rq_select_entity_rr(struct drm_gpu_scheduler *sched,
 			break;
 	}
 
-	spin_unlock(&rq->lock);
+	lockmgr(&rq->lock, LK_RELEASE);
 
 	return NULL;
 
@@ -294,7 +296,7 @@ found:
 		reinit_completion(&entity->entity_idle);
 	}
 
-	spin_unlock(&rq->lock);
+	lockmgr(&rq->lock, LK_RELEASE);
 
 	return entity;
 }
@@ -317,7 +319,7 @@ drm_sched_rq_select_entity_fifo(struct drm_gpu_scheduler *sched,
 {
 	struct rb_node *rb;
 
-	spin_lock(&rq->lock);
+	lockmgr(&rq->lock, LK_EXCLUSIVE);
 	for (rb = rb_first_cached(&rq->rb_tree_root); rb; rb = rb_next(rb)) {
 		struct drm_sched_entity *entity;
 
@@ -327,7 +329,7 @@ drm_sched_rq_select_entity_fifo(struct drm_gpu_scheduler *sched,
 			 * terms of fairness.
 			 */
 			if (!drm_sched_can_queue(sched, entity)) {
-				spin_unlock(&rq->lock);
+				lockmgr(&rq->lock, LK_RELEASE);
 				return ERR_PTR(-ENOSPC);
 			}
 
@@ -335,7 +337,7 @@ drm_sched_rq_select_entity_fifo(struct drm_gpu_scheduler *sched,
 			break;
 		}
 	}
-	spin_unlock(&rq->lock);
+	lockmgr(&rq->lock, LK_RELEASE);
 
 	return rb ? rb_entry(rb, struct drm_sched_entity, rb_tree_node) : NULL;
 }
@@ -413,9 +415,9 @@ static void drm_sched_start_timeout(struct drm_gpu_scheduler *sched)
 
 static void drm_sched_start_timeout_unlocked(struct drm_gpu_scheduler *sched)
 {
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 	drm_sched_start_timeout(sched);
-	spin_unlock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_RELEASE);
 }
 
 /**
@@ -427,10 +429,10 @@ static void drm_sched_start_timeout_unlocked(struct drm_gpu_scheduler *sched)
  */
 void drm_sched_tdr_queue_imm(struct drm_gpu_scheduler *sched)
 {
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 	sched->timeout = 0;
 	drm_sched_start_timeout(sched);
-	spin_unlock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(drm_sched_tdr_queue_imm);
 
@@ -467,7 +469,7 @@ unsigned long drm_sched_suspend_timeout(struct drm_gpu_scheduler *sched)
 #ifdef __linux__
 	sched_timeout = sched->work_tdr.timer.expires;
 #else
-	sched_timeout = sched->work_tdr.to.to_time;
+	sched_timeout = READ_ONCE(sched->work_tdr.expires);
 #endif
 
 	/*
@@ -493,14 +495,14 @@ EXPORT_SYMBOL(drm_sched_suspend_timeout);
 void drm_sched_resume_timeout(struct drm_gpu_scheduler *sched,
 		unsigned long remaining)
 {
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 
 	if (list_empty(&sched->pending_list))
 		cancel_delayed_work(&sched->work_tdr);
 	else
 		mod_delayed_work(sched->timeout_wq, &sched->work_tdr, remaining);
 
-	spin_unlock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(drm_sched_resume_timeout);
 
@@ -508,10 +510,10 @@ static void drm_sched_job_begin(struct drm_sched_job *s_job)
 {
 	struct drm_gpu_scheduler *sched = s_job->sched;
 
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 	list_add_tail(&s_job->list, &sched->pending_list);
 	drm_sched_start_timeout(sched);
-	spin_unlock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_RELEASE);
 }
 
 /**
@@ -529,7 +531,7 @@ static void drm_sched_job_begin(struct drm_sched_job *s_job)
 static void drm_sched_job_reinsert_on_false_timeout(struct drm_gpu_scheduler *sched,
 						    struct drm_sched_job *job)
 {
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 	list_add(&job->list, &sched->pending_list);
 
 	/* After reinserting the job, the scheduler enqueues the free-job work
@@ -537,7 +539,7 @@ static void drm_sched_job_reinsert_on_false_timeout(struct drm_gpu_scheduler *sc
 	 * pending list, but never freed.
 	 */
 	drm_sched_run_free_queue(sched);
-	spin_unlock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_RELEASE);
 }
 
 static void drm_sched_job_timedout(struct work_struct *work)
@@ -549,7 +551,7 @@ static void drm_sched_job_timedout(struct work_struct *work)
 	sched = container_of(work, struct drm_gpu_scheduler, work_tdr.work);
 
 	/* Protects against concurrent deletion in drm_sched_get_finished_job */
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 	job = list_first_entry_or_null(&sched->pending_list,
 				       struct drm_sched_job, list);
 
@@ -561,7 +563,7 @@ static void drm_sched_job_timedout(struct work_struct *work)
 		 * cancelled, at which point it's safe.
 		 */
 		list_del_init(&job->list);
-		spin_unlock(&sched->job_list_lock);
+		lockmgr(&sched->job_list_lock, LK_RELEASE);
 
 		status = job->sched->ops->timedout_job(job);
 
@@ -577,7 +579,7 @@ static void drm_sched_job_timedout(struct work_struct *work)
 		if (status == DRM_GPU_SCHED_STAT_NO_HANG)
 			drm_sched_job_reinsert_on_false_timeout(sched, job);
 	} else {
-		spin_unlock(&sched->job_list_lock);
+		lockmgr(&sched->job_list_lock, LK_RELEASE);
 	}
 
 	if (status != DRM_GPU_SCHED_STAT_ENODEV)
@@ -635,17 +637,16 @@ void drm_sched_stop(struct drm_gpu_scheduler *sched, struct drm_sched_job *bad)
 		if (s_job->s_fence->parent &&
 		    dma_fence_remove_callback(s_job->s_fence->parent,
 					      &s_job->cb)) {
-			dma_fence_put(s_job->s_fence->parent);
-			s_job->s_fence->parent = NULL;
+			drm_sched_fence_set_parent(s_job->s_fence, NULL);
 			atomic_sub(s_job->credits, &sched->credit_count);
 		} else {
 			/*
 			 * remove job from pending_list.
 			 * Locking here is for concurrent resume timeout
 			 */
-			spin_lock(&sched->job_list_lock);
+			lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 			list_del_init(&s_job->list);
-			spin_unlock(&sched->job_list_lock);
+			lockmgr(&sched->job_list_lock, LK_RELEASE);
 
 			/*
 			 * Wait for job's HW fence callback to finish using s_job
@@ -762,10 +763,10 @@ void drm_sched_resubmit_jobs(struct drm_gpu_scheduler *sched)
 			if (IS_ERR(fence))
 				dma_fence_set_error(&s_fence->finished, PTR_ERR(fence));
 
-			s_job->s_fence->parent = NULL;
+			drm_sched_fence_set_parent(s_job->s_fence, NULL);
 		} else {
 
-			s_job->s_fence->parent = dma_fence_get(fence);
+			drm_sched_fence_set_parent(s_job->s_fence, fence);
 
 			/* Drop for orignal kref_init */
 			dma_fence_put(fence);
@@ -804,7 +805,7 @@ EXPORT_SYMBOL(drm_sched_resubmit_jobs);
 int drm_sched_job_init(struct drm_sched_job *job,
 		       struct drm_sched_entity *entity,
 		       u32 credits, void *owner,
-		       uint64_t drm_client_id)
+		       u64 drm_client_id)
 {
 	if (!entity->rq) {
 		/* This will most likely be followed by missing frames
@@ -936,7 +937,7 @@ EXPORT_SYMBOL(drm_sched_job_add_dependency);
 int drm_sched_job_add_syncobj_dependency(struct drm_sched_job *job,
 					 struct drm_file *file,
 					 u32 handle,
-					 u32 point)
+					 u64 point)
 {
 	struct dma_fence *fence;
 	int ret;
@@ -1134,7 +1135,7 @@ drm_sched_get_finished_job(struct drm_gpu_scheduler *sched, bool *have_more)
 {
 	struct drm_sched_job *job, *next;
 
-	spin_lock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_EXCLUSIVE);
 
 	job = list_first_entry_or_null(&sched->pending_list,
 				       struct drm_sched_job, list);
@@ -1153,7 +1154,7 @@ drm_sched_get_finished_job(struct drm_gpu_scheduler *sched, bool *have_more)
 			if (test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT,
 				     &next->s_fence->scheduled.flags))
 				next->s_fence->scheduled.timestamp =
-					dma_fence_timestamp(&job->s_fence->finished);
+					job->s_fence->finished.timestamp;
 
 			*have_more = dma_fence_is_signaled(&next->s_fence->finished);
 
@@ -1164,7 +1165,7 @@ drm_sched_get_finished_job(struct drm_gpu_scheduler *sched, bool *have_more)
 		job = NULL;
 	}
 
-	spin_unlock(&sched->job_list_lock);
+	lockmgr(&sched->job_list_lock, LK_RELEASE);
 
 	return job;
 }
@@ -1301,7 +1302,7 @@ static struct workqueue_struct *drm_sched_alloc_wq(const char *name)
 
 	return alloc_ordered_workqueue_lockdep_map(name, WQ_MEM_RECLAIM, &map);
 #else
-	return alloc_ordered_workqueue(name, WQ_MEM_RECLAIM);
+	return alloc_ordered_workqueue(name, 0);
 #endif
 }
 
@@ -1326,6 +1327,8 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, const struct drm_sched_init_
 	sched->score = args->score ? args->score : &sched->_score;
 	sched->dev = args->dev;
 
+	if (!args->num_rqs || !args->credit_limit)
+		return -EINVAL;
 	if (args->num_rqs > DRM_SCHED_PRIORITY_COUNT) {
 		/* This is a gross violation--tell drivers what the  problem is.
 		 */
@@ -1366,7 +1369,7 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, const struct drm_sched_init_
 
 	init_waitqueue_head(&sched->job_scheduled);
 	INIT_LIST_HEAD(&sched->pending_list);
-	mtx_init(&sched->job_list_lock, IPL_NONE);
+	lockinit(&sched->job_list_lock, "drmsched", 0, LK_CANRECURSE);
 	atomic_set(&sched->credit_count, 0);
 	INIT_DELAYED_WORK(&sched->work_tdr, drm_sched_job_timedout);
 	INIT_WORK(&sched->work_run_job, drm_sched_run_job_work);
@@ -1422,11 +1425,12 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 	int i;
 
 	drm_sched_wqueue_stop(sched);
+	destroy_delayed_work_on_stack(&sched->work_tdr);
 
 	for (i = DRM_SCHED_PRIORITY_KERNEL; i < sched->num_rqs; i++) {
 		struct drm_sched_rq *rq = sched->sched_rq[i];
 
-		spin_lock(&rq->lock);
+		lockmgr(&rq->lock, LK_EXCLUSIVE);
 		list_for_each_entry(s_entity, &rq->entities, list)
 			/*
 			 * Prevents reinsertion and marks job_queue as idle,
@@ -1450,15 +1454,13 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 			 * the scheduler.
 			 */
 			s_entity->stopped = true;
-		spin_unlock(&rq->lock);
+		lockmgr(&rq->lock, LK_RELEASE);
 		kfree(sched->sched_rq[i]);
 	}
 
 	/* Wakeup everyone stuck in drm_sched_entity_flush for this scheduler */
 	wake_up_all(&sched->job_scheduled);
 
-	/* Confirm no work left behind accessing device structures */
-	cancel_delayed_work_sync(&sched->work_tdr);
 
 	/* Avoid memory leaks if supported by the driver. */
 	if (sched->ops->cancel_job)
@@ -1501,7 +1503,7 @@ void drm_sched_increase_karma(struct drm_sched_job *bad)
 		for (i = DRM_SCHED_PRIORITY_HIGH; i < sched->num_rqs; i++) {
 			struct drm_sched_rq *rq = sched->sched_rq[i];
 
-			spin_lock(&rq->lock);
+			lockmgr(&rq->lock, LK_EXCLUSIVE);
 			list_for_each_entry_safe(entity, tmp, &rq->entities, list) {
 				if (bad->s_fence->scheduled.context ==
 				    entity->fence_context) {
@@ -1510,7 +1512,7 @@ void drm_sched_increase_karma(struct drm_sched_job *bad)
 					break;
 				}
 			}
-			spin_unlock(&rq->lock);
+			lockmgr(&rq->lock, LK_RELEASE);
 			if (&entity->list != &rq->entities)
 				break;
 		}
