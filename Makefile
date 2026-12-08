@@ -125,7 +125,10 @@ BITGTS:=${BITGTS} ${BITGTS:S/^/build/} ${BITGTS:S/^/install/}
 .ORDER: build-all install-all
 
 _HOSTPATH=	/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/bin:/usr/local/sbin
-MAKE=	PATH=${_HOSTPATH} make -m ${.CURDIR}/share/mk -f Makefile.inc1
+.if defined(CROSSBUILD_HOST)
+_HOSTPATH:=	${_HOST_MAKE:H}:${_HOSTPATH}
+.endif
+MAKE=	PATH=${_HOSTPATH} ${_HOST_MAKE:Umake} -m ${.CURDIR}/share/mk -f Makefile.inc1
 
 #
 # Handle the user-driven targets, using the source relative mk files.

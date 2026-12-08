@@ -9,6 +9,13 @@ fi
 root=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
 mkdir -p "$1"
 objdir=$(CDPATH= cd -P "$1" && pwd)
+# Recursive builds invoke make by name.  Preserve unrelated tools.
+if [ -e "$objdir/make" ] || [ -L "$objdir/make" ]; then
+	if [ ! -L "$objdir/make" ] || [ "$(readlink "$objdir/make")" != bmake ]; then
+		echo "$objdir/make already exists" >&2
+		exit 1
+	fi
+fi
 cd "$root/contrib/bmake"
 . ./VERSION
 
@@ -30,7 +37,7 @@ Darwin) set -- "$@" -DFORK_FUNCTION=fork ;;
 esac
 
 # Keep the source list in sync with usr.bin/bmake/Makefile.
-exec "${HOST_CC:-cc}" "$@" -I. -I"$root/usr.bin/bmake" \
+"${HOST_CC:-cc}" "$@" -I. -I"$root/usr.bin/bmake" \
     -DHAVE_CONFIG_H -DNO_PWD_OVERRIDE -DUSE_META \
     "-DMAKE_VERSION=\"$_MAKE_VERSION\"" \
     "-D_PATH_DEFSYSPATH=\"$root/share/mk\"" \
@@ -39,3 +46,4 @@ exec "${HOST_CC:-cc}" "$@" -I. -I"$root/usr.bin/bmake" \
     arch.c buf.c compat.c cond.c dir.c for.c hash.c job.c lst.c main.c \
     make.c make_malloc.c meta.c metachar.c parse.c str.c stresep.c suff.c \
     targ.c trace.c util.c var.c
+[ -L "$objdir/make" ] || ln -s bmake "$objdir/make"

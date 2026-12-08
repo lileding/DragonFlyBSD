@@ -40,4 +40,7 @@ MAKE
 	printf 'first\nsecond\n' >expected
 	# The recursive make must have consumed both prerequisites.
 	diff -u expected actual
+	if [ "$(uname -s)" != DragonFly ]; then
+		sh "$root/tools/bootstrap/test-host.sh" "$root" "$make"
+	fi
 )

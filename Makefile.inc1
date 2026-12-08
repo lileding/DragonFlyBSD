@@ -106,12 +106,12 @@ AUTO_BACKUP?=		${OBJTREE}/world_backup/${DESTDIR}
 .endif
 
 TARGET_ARCH?=	${MACHINE_ARCH}
-.if ${TARGET_ARCH} == ${MACHINE_ARCH}
+.if !defined(CROSSBUILD_HOST) && ${TARGET_ARCH} == ${MACHINE_ARCH}
 TARGET?=	${MACHINE}
 .else
 TARGET?=	${TARGET_ARCH}
 .endif
-.if make(buildworld)
+.if make(buildworld) && !defined(CROSSBUILD_HOST)
 BUILD_ARCH!=	sysctl -n hw.machine_arch
 .if ${MACHINE_ARCH} != ${BUILD_ARCH}
 .error To cross-build, set TARGET_ARCH.
@@ -179,6 +179,11 @@ WORLDDEST=	${DESTDIRBASE}/world_${TARGET_ARCH}
 # versions of certain utilities that the cross-tools stage might expect.
 #
 BTOOLSPATH= ${BTOOLSDEST}/usr/sbin:${BTOOLSDEST}/usr/bin:${BTOOLSDEST}/sbin:${BTOOLSDEST}/bin
+
+# Keep literal make calls on the bootstrap bmake in every stage.
+.if defined(CROSSBUILD_HOST)
+BTOOLSPATH:=	${_HOST_MAKE:H}:${BTOOLSPATH}
+.endif
 
 # The cross-tools path containing the cross-tools to cross build the
 # ultimate world.

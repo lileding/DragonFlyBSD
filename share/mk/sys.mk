@@ -166,6 +166,18 @@ COMPILE.s=	${AS} ${_AFLAGS_MODE.${.TARGET:E}} \
 .error "MACHINE_ARCH was not defined by make"
 .endif
 
+# The host OS stays the same when the world stage overrides MACHINE_ARCH.
+.if ${.MAKE.OS} != "DragonFly"
+CROSSBUILD_HOST=	${.MAKE.OS}
+MACHINE_PLATFORM?=	${CROSSBUILD_HOST:tl}
+# Resolve a bare invocation before recursive builds replace PATH.
+.if empty(.MAKE:M/*)
+_HOST_MAKE!=		command -v ${.MAKE:Q}
+.else
+_HOST_MAKE=		${.MAKE}
+.endif
+.endif
+
 # Backwards compatibility.  There was a time during 1.7 development
 # where we tried to rename MACHINE.  This failed and was reverted,
 # and MACHINE_PLATFORM was added to make the distinction.  These shims
