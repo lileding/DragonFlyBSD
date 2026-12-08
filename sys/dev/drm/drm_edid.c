@@ -28,13 +28,14 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include <linux/seq_file.h>
+#include <linux/kernel.h>
 #include <linux/bitfield.h>
 #include <linux/byteorder/generic.h>
 #include <linux/cec.h>
 #include <linux/export.h>
 #include <linux/hdmi.h>
 #include <linux/i2c.h>
-#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/seq_buf.h>
@@ -50,6 +51,7 @@
 #include "drm_crtc_internal.h"
 #include "drm_displayid_internal.h"
 #include "drm_internal.h"
+#include <linux/string_choices.h>
 
 static int oui(u8 first, u8 second, u8 third)
 {
@@ -2122,7 +2124,7 @@ static struct edid *edid_filter_invalid_blocks(struct edid *edid,
 	if (!new)
 		kfree(edid);
 #else
-	new = kmalloc(*alloc_size, GFP_KERNEL);
+	new = kmalloc(*alloc_size, M_DRM, GFP_KERNEL);
 	if (!new) {
 		kfree(edid);
 		return NULL;
@@ -2390,7 +2392,7 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 		goto ok;
 	}
 
-	edid = kmalloc(alloc_size, GFP_KERNEL);
+	edid = kmalloc(alloc_size, M_DRM, GFP_KERNEL);
 	if (!edid)
 		return NULL;
 
@@ -2424,7 +2426,7 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 	if (!new)
 		goto fail;
 #else
-	new = kmalloc(alloc_size, GFP_KERNEL);
+	new = kmalloc(alloc_size, M_DRM, GFP_KERNEL);
 	if (!new)
 		goto fail;
 	memcpy(new, edid, EDID_LENGTH);
@@ -2464,7 +2466,7 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 				if (!new)
 					goto fail;
 #else
-				new = kmalloc(alloc_size, GFP_KERNEL);
+				new = kmalloc(alloc_size, M_DRM, GFP_KERNEL);
 				if (!new)
 					goto fail;
 				memcpy(new, edid, EDID_LENGTH);
@@ -6060,7 +6062,7 @@ static void parse_cta_vdb(struct drm_connector *connector, const struct cea_db *
 	if (!vics)
 		return;
 #else
-	vics = kmalloc(info->vics_len + len, GFP_KERNEL);
+	vics = kmalloc(info->vics_len + len, M_DRM, GFP_KERNEL);
 	if (!vics)
 		return;
 	memcpy(vics, info->vics, info->vics_len);

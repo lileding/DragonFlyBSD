@@ -125,8 +125,8 @@ static inline int64_t abs64(int64_t x)
 #define DIV_ROUND_CLOSEST_ULL(ll, d)	\
  ({ unsigned long long _tmp = (ll)+(d)/2; do_div(_tmp, d); _tmp; })
 
-#define	upper_32_bits(n)	((u32)(((n) >> 16) >> 16))
-#define	lower_32_bits(n)	((u32)(n))
+#include <linux/wordpart.h>
+
 
 /* Byteorder compat layer */
 #if _BYTE_ORDER == _BIG_ENDIAN
@@ -135,6 +135,10 @@ static inline int64_t abs64(int64_t x)
 #define	__LITTLE_ENDIAN 1234
 #endif
 
+#define BITS_PER_TYPE(x) (8 * sizeof(x))
+#define cpu_to_le64(x) htole64(x)
+#define swab16(x) bswap16(x)
+#define swab32(x) bswap32(x)
 #define	cpu_to_le16(x)	htole16(x)
 #define	le16_to_cpu(x)	le16toh(x)
 #define	cpu_to_le32(x)	htole32(x)

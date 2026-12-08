@@ -88,7 +88,7 @@ void *drm_format_conv_state_reserve(struct drm_format_conv_state *state,
 	if (!mem)
 		return NULL;
 #else
-	mem = kmalloc(new_size, flags);
+	mem = kmalloc(new_size, M_DRM, flags);
 	if (!mem)
 		return NULL;
 	memcpy(mem, state->tmp.mem, state->tmp.size);

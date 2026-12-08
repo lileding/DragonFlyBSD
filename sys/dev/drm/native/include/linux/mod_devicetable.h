@@ -35,17 +35,19 @@ typedef unsigned long kernel_ulong_t;
 #define I2C_NAME_SIZE	20
 
 #define DMI_MATCH(a, b)		{(a), (b)}
-#define DMI_EXACT_MATCH(a, b)	{(a), (b)}
+#define DMI_EXACT_MATCH(a, b)	{(a), (b), true}
 
 struct dmi_strmatch {
 	unsigned char slot;
 	char substr[79];
+	bool exact_match;
 };
 
 struct dmi_system_id {
         int (*callback)(const struct dmi_system_id *);
         const char *ident;
         struct dmi_strmatch matches[4];
+        const void *driver_data;
 };
 
 int dmi_check_system(const struct dmi_system_id *);

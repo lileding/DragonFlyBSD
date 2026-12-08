@@ -235,10 +235,12 @@ void drm_panel_enable(struct drm_panel *panel)
 	}
 	panel->enabled = true;
 
+#if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
 	ret = backlight_enable(panel->backlight);
 	if (ret < 0)
 		DRM_DEV_INFO(panel->dev, "failed to enable backlight: %d\n",
 			     ret);
+#endif
 
 	list_for_each_entry(follower, &panel->followers, list) {
 		if (!follower->funcs->panel_enabled)
@@ -297,10 +299,12 @@ void drm_panel_disable(struct drm_panel *panel)
 				 follower->funcs->panel_disabling, ret);
 	}
 
+#if IS_ENABLED(CONFIG_BACKLIGHT_CLASS_DEVICE)
 	ret = backlight_disable(panel->backlight);
 	if (ret < 0)
 		DRM_DEV_INFO(panel->dev, "failed to disable backlight: %d\n",
 			     ret);
+#endif
 
 	if (panel->funcs && panel->funcs->disable) {
 		ret = panel->funcs->disable(panel);
@@ -406,7 +410,6 @@ void *__devm_drm_panel_alloc(struct device *dev, size_t size, size_t offset,
 {
 	void *container;
 	struct drm_panel *panel;
-	int err;
 
 	if (!funcs) {
 		dev_warn(dev, "Missing funcs pointer\n");
@@ -423,7 +426,7 @@ void *__devm_drm_panel_alloc(struct device *dev, size_t size, size_t offset,
 	kref_init(&panel->refcount);
 
 #ifdef notyet
-	err = devm_add_action_or_reset(dev, drm_panel_put_void, panel);
+	int err = devm_add_action_or_reset(dev, drm_panel_put_void, panel);
 	if (err)
 		return ERR_PTR(err);
 #else

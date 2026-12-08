@@ -3,8 +3,8 @@
 #ifndef _LINUX_BITFIELD_H
 #define _LINUX_BITFIELD_H
 
-#include <asm/byteorder.h>
-#include <linux/build_bug.h>
+#include <linux/kernel.h>
+#include <linux/bug.h>
 
 #define __bf_shf(x) (__builtin_ffsll(x) - 1)
 

@@ -39,6 +39,11 @@
 #define mutex_lock(lock)	lockmgr(lock, LK_EXCLUSIVE)
 #define mutex_unlock(lock)	lockmgr(lock, LK_RELEASE)
 
+#include <linux/cleanup.h>
+
+LINUX_DEFINE_CLASS(mutex, struct lock *, mutex_unlock(_T),
+    (mutex_lock(l), l), struct lock *l)
+
 #define mutex_trylock(lock)	lockmgr_try(lock, LK_EXCLUSIVE)
 
 static inline int

@@ -17,6 +17,7 @@
 #include <drm/display/drm_dsc_helper.h>
 #include <drm/drm_fixed.h>
 #include <drm/drm_print.h>
+#include <linux/string_choices.h>
 
 /**
  * DOC: dsc helpers

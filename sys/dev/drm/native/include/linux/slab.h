@@ -32,6 +32,7 @@
 
 MALLOC_DECLARE(M_DRM);
 
+#define ARCH_KMALLOC_MINALIGN __alignof__(long long)
 #define kzalloc(size, flags)	kmalloc(size, M_DRM, flags | M_ZERO)
 #define kvzalloc(size, flags)	kmalloc(size, M_DRM, (flags) | M_ZERO)
 

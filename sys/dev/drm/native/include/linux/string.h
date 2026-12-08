@@ -80,6 +80,12 @@ memchr_inv(const void *buffer, int c, size_t len)
 	return NULL;
 }
 
+static inline bool
+mem_is_zero(const void *buf, size_t len)
+{
+	return memchr_inv(buf, 0, len) == NULL;
+}
+
 void *kmemdup(const void *src, size_t len, gfp_t gfp);
 
 #include <asm/string_64.h>	/* for memset64() */

@@ -43,6 +43,7 @@
 #include <drm/drm_panel.h>
 
 #include "drm_dp_helper_internal.h"
+#include <linux/string_choices.h>
 
 DECLARE_DYNDBG_CLASSMAP(drm_debug_classes, DD_CLASS_TYPE_DISJOINT_BITS, 0,
 			"DRM_UT_CORE",
@@ -2348,12 +2349,8 @@ EXPORT_SYMBOL(drm_dp_remote_aux_init);
  */
 void drm_dp_aux_init(struct drm_dp_aux *aux)
 {
-	/*
-	 * witness does not understand mutex_lock_nest_lock()
-	 * order reversal in i915 with this lock
-	 */
-	rw_init_flags(&aux->hw_mutex, "drmdp", RWL_NOWITNESS);
-	rw_init(&aux->cec.lock, "drmcec");
+	lockinit(&aux->hw_mutex, "drmdp", 0, 0);
+	lockinit(&aux->cec.lock, "drmcec", 0, 0);
 	INIT_WORK(&aux->crc_work, drm_dp_aux_crc_work);
 
 	aux->ddc.algo = &drm_dp_i2c_algo;

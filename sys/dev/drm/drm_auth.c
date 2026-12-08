@@ -63,8 +63,8 @@
 
 static bool drm_is_current_master_locked(struct drm_file *fpriv)
 {
-	lockdep_assert_once(lockdep_is_held(&fpriv->master_lookup_lock) ||
-			    lockdep_is_held(&fpriv->minor->dev->master_mutex));
+	KKASSERT(lockowned(&fpriv->master_lookup_lock) ||
+		 lockowned(&fpriv->minor->dev->master_mutex));
 
 #ifdef notyet
 	return fpriv->is_master && drm_lease_owner(fpriv->master) == fpriv->minor->dev->master;
@@ -141,14 +141,14 @@ struct drm_master *drm_master_create(struct drm_device *dev)
 		return NULL;
 
 	kref_init(&master->refcount);
-	idr_init_base(&master->magic_map, 1);
+	idr_init(&master->magic_map);
 	master->dev = dev;
 
 	/* initialize the tree of output resource lessees */
 	INIT_LIST_HEAD(&master->lessees);
 	INIT_LIST_HEAD(&master->lessee_list);
 	idr_init(&master->leases);
-	idr_init_base(&master->lessee_idr, 1);
+	idr_init(&master->lessee_idr);
 
 	return master;
 }
@@ -168,7 +168,7 @@ static int drm_new_set_master(struct drm_device *dev, struct drm_file *fpriv)
 	struct drm_master *old_master;
 	struct drm_master *new_master;
 
-	lockdep_assert_held_once(&dev->master_mutex);
+	KKASSERT(lockowned(&dev->master_mutex));
 
 	WARN_ON(fpriv->is_master);
 	old_master = fpriv->master;

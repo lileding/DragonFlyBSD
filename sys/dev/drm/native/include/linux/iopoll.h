@@ -33,7 +33,7 @@
 #define	read_poll_timeout(_pollfp, _var, _cond, _us, _to, _early_sleep, ...)	\
 ({										\
 	struct timeval __now, __end;						\
-	if (_to) {								\
+	if ((_to) != 0) {								\
 		__end.tv_sec = (_to) / USEC_PER_SEC;				\
 		__end.tv_usec = (_to) % USEC_PER_SEC;				\
 		microtime(&__now);						\
@@ -46,7 +46,7 @@
 		(_var) = _pollfp(__VA_ARGS__);					\
 		if (_cond)							\
 			break;							\
-		if (_to) {							\
+		if ((_to) != 0) {							\
 			microtime(&__now);					\
 			if (timevalcmp(&__now, &__end, >))			\
 				break;						\
@@ -63,7 +63,7 @@
 #define	read_poll_timeout_atomic(_pollfp, _var, _cond, _us, _to, _early_sleep, ...)	\
 ({										\
 	struct timeval __now, __end;						\
-	if (_to) {								\
+	if ((_to) != 0) {								\
 		__end.tv_sec = (_to) / USEC_PER_SEC;				\
 		__end.tv_usec = (_to) % USEC_PER_SEC;				\
 		microtime(&__now);						\
@@ -76,7 +76,7 @@
 		(_var) = _pollfp(__VA_ARGS__);					\
 		if (_cond)							\
 			break;							\
-		if (_to) {							\
+		if ((_to) != 0) {							\
 			microtime(&__now);					\
 			if (timevalcmp(&__now, &__end, >))			\
 				break;						\

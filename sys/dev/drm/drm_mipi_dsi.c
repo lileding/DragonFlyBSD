@@ -418,13 +418,6 @@ int mipi_dsi_detach(struct mipi_dsi_device *dsi)
 }
 EXPORT_SYMBOL(mipi_dsi_detach);
 
-static void devm_mipi_dsi_detach(void *arg)
-{
-	struct mipi_dsi_device *dsi = arg;
-
-	mipi_dsi_detach(dsi);
-}
-
 /**
  * devm_mipi_dsi_attach - Attach a MIPI-DSI device to its DSI Host
  * @dev: device to tie the MIPI-DSI device attachment lifetime to
@@ -439,21 +432,8 @@ static void devm_mipi_dsi_detach(void *arg)
 int devm_mipi_dsi_attach(struct device *dev,
 			 struct mipi_dsi_device *dsi)
 {
-	int ret;
-
-	ret = mipi_dsi_attach(dsi);
-	if (ret)
-		return ret;
-
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	ret = devm_add_action_or_reset(dev, devm_mipi_dsi_detach, dsi);
-	if (ret)
-		return ret;
-
-	return 0;
-#endif
+	/* DragonFly has no device-managed DSI detach hook. */
+	return -EOPNOTSUPP;
 }
 EXPORT_SYMBOL_GPL(devm_mipi_dsi_attach);
 
@@ -1066,7 +1046,7 @@ ssize_t mipi_dsi_dcs_write(struct mipi_dsi_device *dsi, u8 cmd,
 
 	size = 1 + len;
 	if (len > ARRAY_SIZE(stack_tx) - 1) {
-		tx = kmalloc(size, GFP_KERNEL);
+		tx = kmalloc(size, M_DRM, GFP_KERNEL);
 		if (!tx)
 			return -ENOMEM;
 	} else {

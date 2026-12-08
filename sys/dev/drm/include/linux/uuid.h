@@ -45,7 +45,7 @@ guid_is_null(const guid_t *a)
 static inline void
 guid_gen(guid_t *a)
 {
-	arc4random_buf(&a->guid, sizeof(a->guid));
+	karc4random_buf(&a->guid, sizeof(a->guid));
 	a->guid[6] = (a->guid[6] & 0x0f) | 0x40;
 	a->guid[8] = (a->guid[8] & 0x3f) | 0x80;
 }

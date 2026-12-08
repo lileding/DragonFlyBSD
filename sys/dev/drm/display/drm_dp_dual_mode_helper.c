@@ -89,7 +89,7 @@ ssize_t drm_dp_dual_mode_read(struct i2c_adapter *adapter,
 	int ret;
 
 	if (offset) {
-		tmpbuf = kmalloc(size + offset, GFP_KERNEL);
+		tmpbuf = kmalloc(size + offset, M_DRM, GFP_KERNEL);
 		if (!tmpbuf)
 			return -ENOMEM;
 
@@ -136,7 +136,7 @@ ssize_t drm_dp_dual_mode_write(struct i2c_adapter *adapter,
 	void *data;
 	int ret;
 
-	data = kmalloc(msg.len, GFP_KERNEL);
+	data = kmalloc(msg.len, M_DRM, GFP_KERNEL);
 	if (!data)
 		return -ENOMEM;
 
@@ -521,7 +521,7 @@ int drm_lspcon_set_mode(const struct drm_device *dev, struct i2c_adapter *adapte
 			return ret;
 		} else {
 			if (current_mode != mode) {
-				drm_msleep(10);
+				msleep(10);
 				time_out -= 10;
 			} else {
 				drm_dbg_kms(dev, "LSPCON mode changed to %s\n",

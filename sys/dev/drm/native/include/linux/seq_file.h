@@ -39,6 +39,17 @@ struct seq_file {
 	size_t	size;
 };
 
+static inline int
+seq_write(struct seq_file *m, const void *buf, size_t len)
+{
+	if (len > m->size)
+		return -1;
+	memcpy(m->buf, buf, len);
+	m->buf += len;
+	m->size -= len;
+	return 0;
+}
+
 void seq_printf(struct seq_file *m, const char *f, ...);
 
 #define seq_puts(m, str)	ksnprintf((m)->buf, (m)->size, str)

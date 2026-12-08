@@ -3,7 +3,9 @@
 #include <sys/param.h>
 
 #define CONFIG_DRM_KMS_HELPER			1
+#ifndef __DragonFly__
 #define CONFIG_BACKLIGHT_CLASS_DEVICE		1
+#endif
 #define CONFIG_DRM_FBDEV_EMULATION		1
 #define CONFIG_DRM_CLIENT			1
 #define CONFIG_DRM_CLIENT_SETUP			1

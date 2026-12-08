@@ -34,6 +34,7 @@
 typedef uint16_t __le16;
 typedef uint16_t __be16;
 
+typedef uint64_t __le64;
 typedef __u32 __le32;
 typedef __u32 __be32;
 
