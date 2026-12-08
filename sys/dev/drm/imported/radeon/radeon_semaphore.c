@@ -27,22 +27,20 @@
  * Authors:
  *    Christian König <deathsimple@vodafone.de>
  */
-#include <drm/drmP.h>
+
 #include "radeon.h"
-#ifdef TRACE_TODO
 #include "radeon_trace.h"
-#endif
 
 int radeon_semaphore_create(struct radeon_device *rdev,
 			    struct radeon_semaphore **semaphore)
 {
 	int r;
 
-	*semaphore = kmalloc(sizeof(struct radeon_semaphore), M_DRM, GFP_KERNEL);
+	*semaphore = kmalloc(sizeof(struct radeon_semaphore), GFP_KERNEL);
 	if (*semaphore == NULL) {
 		return -ENOMEM;
 	}
-	r = radeon_sa_bo_new(rdev, &rdev->ring_tmp_bo,
+	r = radeon_sa_bo_new(&rdev->ring_tmp_bo,
 			     &(*semaphore)->sa_bo, 8, 8);
 	if (r) {
 		kfree(*semaphore);
@@ -62,9 +60,7 @@ bool radeon_semaphore_emit_signal(struct radeon_device *rdev, int ridx,
 {
 	struct radeon_ring *ring = &rdev->ring[ridx];
 
-#ifdef TRACE_TODO
 	trace_radeon_semaphore_signale(ridx, semaphore);
-#endif
 
 	if (radeon_semaphore_ring_emit(rdev, ridx, ring, semaphore, false)) {
 		--semaphore->waiters;
@@ -81,9 +77,7 @@ bool radeon_semaphore_emit_wait(struct radeon_device *rdev, int ridx,
 {
 	struct radeon_ring *ring = &rdev->ring[ridx];
 
-#ifdef TRACE_TODO
 	trace_radeon_semaphore_wait(ridx, semaphore);
-#endif
 
 	if (radeon_semaphore_ring_emit(rdev, ridx, ring, semaphore, true)) {
 		++semaphore->waiters;
@@ -106,7 +100,7 @@ void radeon_semaphore_free(struct radeon_device *rdev,
 		dev_err(rdev->dev, "semaphore %p has more waiters than signalers,"
 			" hardware lockup imminent!\n", *semaphore);
 	}
-	radeon_sa_bo_free(rdev, &(*semaphore)->sa_bo, fence);
+	radeon_sa_bo_free(&(*semaphore)->sa_bo, fence);
 	kfree(*semaphore);
 	*semaphore = NULL;
 }

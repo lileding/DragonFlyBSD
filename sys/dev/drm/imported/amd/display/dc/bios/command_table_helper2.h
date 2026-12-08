@@ -26,6 +26,9 @@
 #ifndef __DAL_COMMAND_TABLE_HELPER2_H__
 #define __DAL_COMMAND_TABLE_HELPER2_H__
 
+#if defined(CONFIG_DRM_AMD_DC_SI)
+#include "dce60/command_table_helper_dce60.h"
+#endif
 #include "dce80/command_table_helper_dce80.h"
 #include "dce110/command_table_helper_dce110.h"
 #include "dce112/command_table_helper2_dce112.h"
@@ -39,7 +42,7 @@ bool dal_cmd_table_helper_controller_id_to_atom2(
 	uint8_t *atom_id);
 
 uint32_t dal_cmd_table_helper_encoder_mode_bp_to_atom2(
-	enum signal_type s,
+	enum amd_signal_type s,
 	bool enable_dp_audio);
 
 bool dal_cmd_table_helper_clock_source_id_to_ref_clk_src2(

@@ -24,11 +24,8 @@
 #ifndef RADEON_ACPI_H
 #define RADEON_ACPI_H
 
-#include <contrib/dev/acpica/source/include/acpi.h>
-
 struct radeon_device;
-
-void radeon_atif_handler(struct radeon_device *rdev, UINT32 type);
+struct acpi_bus_event;
 
 /* AMD hw uses four ACPI control methods:
  * 1. ATIF
@@ -455,5 +452,14 @@ void radeon_atif_handler(struct radeon_device *rdev, UINT32 type);
  * WORD  - structure size in bytes (includes size field)
  * BYTE  - number of active lanes
  */
+
+#if defined(CONFIG_VGA_SWITCHEROO)
+void radeon_register_atpx_handler(void);
+void radeon_unregister_atpx_handler(void);
+bool radeon_has_atpx_dgpu_power_cntl(void);
+bool radeon_is_atpx_hybrid(void);
+bool radeon_has_atpx(void);
+bool radeon_atpx_dgpu_req_power_for_displays(void);
+#endif
 
 #endif

@@ -26,10 +26,11 @@
  */
 
 #include <linux/firmware.h>
-#include <drm/drmP.h>
+
 #include "radeon.h"
 #include "radeon_asic.h"
 #include "cikd.h"
+#include "vce.h"
 
 #define VCE_V2_0_FW_SIZE	(256 * 1024)
 #define VCE_V2_0_STACK_SIZE	(64 * 1024)
@@ -150,7 +151,7 @@ static void vce_v2_0_init_cg(struct radeon_device *rdev)
 
 unsigned vce_v2_0_bo_size(struct radeon_device *rdev)
 {
-	WARN_ON(rdev->vce_fw->datasize > VCE_V2_0_FW_SIZE);
+	WARN_ON(rdev->vce_fw->size > VCE_V2_0_FW_SIZE);
 	return VCE_V2_0_FW_SIZE + VCE_V2_0_STACK_SIZE + VCE_V2_0_DATA_SIZE;
 }
 

@@ -25,11 +25,13 @@
  *          Alex Deucher
  *          Jerome Glisse
  */
-#include <drm/drmP.h>
+
+#include <linux/pci.h>
+
+#include "atom.h"
 #include "radeon.h"
 #include "radeon_asic.h"
 #include "radeon_audio.h"
-#include "atom.h"
 #include "rs690d.h"
 
 int rs690_mc_wait_for_idle(struct radeon_device *rdev)
@@ -71,7 +73,7 @@ void rs690_pm_info(struct radeon_device *rdev)
 
 	if (atom_parse_data_header(rdev->mode_info.atom_context, index, NULL,
 				   &frev, &crev, &data_offset)) {
-		info = (union igp_info *)((uintptr_t)rdev->mode_info.atom_context->bios + data_offset);
+		info = (union igp_info *)(rdev->mode_info.atom_context->bios + data_offset);
 
 		/* Get various system informations from bios */
 		switch (crev) {
@@ -156,8 +158,8 @@ static void rs690_mc_init(struct radeon_device *rdev)
 	rdev->mc.vram_width = 128;
 	rdev->mc.real_vram_size = RREG32(RADEON_CONFIG_MEMSIZE);
 	rdev->mc.mc_vram_size = rdev->mc.real_vram_size;
-	rdev->mc.aper_base = pci_resource_start(rdev->pdev, 0);
-	rdev->mc.aper_size = pci_resource_len(rdev->pdev, 0);
+	rdev->mc.aper_base = rdev->fb_aper_offset;
+	rdev->mc.aper_size = rdev->fb_aper_size;
 	rdev->mc.visible_vram_size = rdev->mc.aper_size;
 	base = RREG32_MC(R_000100_MCCFG_FB_LOCATION);
 	base = G_000100_MC_FB_START(base) << 16;
@@ -173,25 +175,25 @@ static void rs690_mc_init(struct radeon_device *rdev)
 		rdev->mc.mc_vram_size = rdev->mc.real_vram_size;
 	}
 
-	/* Use K8 direct mapping for fast fb access. */
+	/* Use K8 direct mapping for fast fb access. */ 
 	rdev->fastfb_working = false;
 	h_addr = G_00005F_K8_ADDR_EXT(RREG32_MC(R_00005F_MC_MISC_UMA_CNTL));
 	l_addr = RREG32_MC(R_00001E_K8_FB_LOCATION);
 	k8_addr = ((unsigned long long)h_addr) << 32 | l_addr;
 #if defined(CONFIG_X86_32) && !defined(CONFIG_X86_PAE)
-	if (k8_addr + rdev->mc.visible_vram_size < 0x100000000ULL)
+	if (k8_addr + rdev->mc.visible_vram_size < 0x100000000ULL)	
 #endif
 	{
-		/* FastFB shall be used with UMA memory. Here it is simply disabled when sideport
+		/* FastFB shall be used with UMA memory. Here it is simply disabled when sideport 
 		 * memory is present.
 		 */
-		if (rdev->mc.igp_sideport_enabled == false && radeon_fastfb == 1) {
-			DRM_INFO("Direct mapping: aper base at 0x%llx, replaced by direct mapping base 0x%llx.\n",
+		if (!rdev->mc.igp_sideport_enabled && radeon_fastfb == 1) {
+			DRM_INFO("Direct mapping: aper base at 0x%llx, replaced by direct mapping base 0x%llx.\n", 
 					(unsigned long long)rdev->mc.aper_base, k8_addr);
 			rdev->mc.aper_base = (resource_size_t)k8_addr;
 			rdev->fastfb_working = true;
 		}
-	}
+	}  
 
 	rs690_pm_info(rdev);
 	radeon_vram_location(rdev, &rdev->mc, base);
@@ -279,7 +281,6 @@ static void rs690_crtc_bandwidth_compute(struct radeon_device *rdev,
 	fixed20_12 sclk, core_bandwidth, max_bandwidth;
 	u32 selected_sclk;
 
-	bzero(wm, sizeof(*wm));	/* avoid gcc warning */
 	if (!crtc->base.enabled) {
 		/* FIXME: wouldn't it better to set priority mark to maximum */
 		wm->lb_request_fifo_depth = 4;
@@ -649,24 +650,27 @@ void rs690_bandwidth_update(struct radeon_device *rdev)
 
 uint32_t rs690_mc_rreg(struct radeon_device *rdev, uint32_t reg)
 {
+	unsigned long flags;
 	uint32_t r;
 
-	lockmgr(&rdev->mc_idx_lock, LK_EXCLUSIVE);
+	spin_lock_irqsave(&rdev->mc_idx_lock, flags);
 	WREG32(R_000078_MC_INDEX, S_000078_MC_IND_ADDR(reg));
 	r = RREG32(R_00007C_MC_DATA);
 	WREG32(R_000078_MC_INDEX, ~C_000078_MC_IND_ADDR);
-	lockmgr(&rdev->mc_idx_lock, LK_RELEASE);
+	spin_unlock_irqrestore(&rdev->mc_idx_lock, flags);
 	return r;
 }
 
 void rs690_mc_wreg(struct radeon_device *rdev, uint32_t reg, uint32_t v)
 {
-	lockmgr(&rdev->mc_idx_lock, LK_EXCLUSIVE);
+	unsigned long flags;
+
+	spin_lock_irqsave(&rdev->mc_idx_lock, flags);
 	WREG32(R_000078_MC_INDEX, S_000078_MC_IND_ADDR(reg) |
 		S_000078_MC_IND_WR_EN(1));
 	WREG32(R_00007C_MC_DATA, v);
 	WREG32(R_000078_MC_INDEX, 0x7F);
-	lockmgr(&rdev->mc_idx_lock, LK_RELEASE);
+	spin_unlock_irqrestore(&rdev->mc_idx_lock, flags);
 }
 
 static void rs690_mc_program(struct radeon_device *rdev)
@@ -841,14 +845,12 @@ int rs690_init(struct radeon_device *rdev)
 		return -EINVAL;
 
 	/* Initialize clocks */
-	radeon_get_clock_info(rdev->ddev);
+	radeon_get_clock_info(rdev_to_drm(rdev));
 	/* initialize memory controller */
 	rs690_mc_init(rdev);
 	rv515_debugfs(rdev);
 	/* Fence driver */
-	r = radeon_fence_driver_init(rdev);
-	if (r)
-		return r;
+	radeon_fence_driver_init(rdev);
 	/* Memory manager */
 	r = radeon_bo_init(rdev);
 	if (r)

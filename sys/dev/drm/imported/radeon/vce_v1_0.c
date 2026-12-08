@@ -26,10 +26,11 @@
  */
 
 #include <linux/firmware.h>
-#include <drm/drmP.h>
+
 #include "radeon.h"
 #include "radeon_asic.h"
 #include "sid.h"
+#include "vce.h"
 
 #define VCE_V1_0_FW_SIZE	(256 * 1024)
 #define VCE_V1_0_STACK_SIZE	(64 * 1024)
@@ -99,7 +100,6 @@ void vce_v1_0_set_wptr(struct radeon_device *rdev,
 		WREG32(VCE_RB_WPTR2, ring->wptr);
 }
 
-void vce_v1_0_enable_mgcg(struct radeon_device *rdev, bool enable);
 void vce_v1_0_enable_mgcg(struct radeon_device *rdev, bool enable)
 {
 	u32 tmp;
@@ -157,7 +157,7 @@ static void vce_v1_0_init_cg(struct radeon_device *rdev)
 
 int vce_v1_0_load_fw(struct radeon_device *rdev, uint32_t *data)
 {
-	const struct vce_v1_0_fw_signature *sign = (const void*)rdev->vce_fw->data;
+	struct vce_v1_0_fw_signature *sign = (void*)rdev->vce_fw->data;
 	uint32_t chip_id;
 	int i;
 
@@ -169,7 +169,6 @@ int vce_v1_0_load_fw(struct radeon_device *rdev, uint32_t *data)
 		chip_id = 0x01000015;
 		break;
 	case CHIP_PITCAIRN:
-	case CHIP_OLAND:
 		chip_id = 0x01000016;
 		break;
 	case CHIP_ARUBA:
@@ -195,7 +194,7 @@ int vce_v1_0_load_fw(struct radeon_device *rdev, uint32_t *data)
 	data[4] = cpu_to_le32(le32_to_cpu(sign->len) + 64);
 
 	memset(&data[5], 0, 44);
-	memcpy(&data[16], &sign[1], rdev->vce_fw->datasize - sizeof(*sign));
+	memcpy(&data[16], &sign[1], rdev->vce_fw->size - sizeof(*sign));
 
 	data += (le32_to_cpu(sign->len) + 64) / 4;
 	data[0] = sign->val[i].sigval[0];
@@ -210,7 +209,7 @@ int vce_v1_0_load_fw(struct radeon_device *rdev, uint32_t *data)
 
 unsigned vce_v1_0_bo_size(struct radeon_device *rdev)
 {
-	WARN_ON(VCE_V1_0_FW_SIZE < rdev->vce_fw->datasize);
+	WARN_ON(VCE_V1_0_FW_SIZE < rdev->vce_fw->size);
 	return VCE_V1_0_FW_SIZE + VCE_V1_0_STACK_SIZE + VCE_V1_0_DATA_SIZE;
 }
 
