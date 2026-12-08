@@ -183,3 +183,11 @@
 
 /* Define to 1 if you need to in order for `stat' and other things to work. */
 /* #undef _POSIX_SOURCE */
+
+#ifdef __APPLE__
+#undef HAVE_DL_ITERATE_PHDR
+#undef HAVE_KERN_PROC
+#undef HAVE_KERN_PROC_ARGS
+#undef HAVE_LINK_H
+#define HAVE_MACH_O_DYLD_H 1
+#endif

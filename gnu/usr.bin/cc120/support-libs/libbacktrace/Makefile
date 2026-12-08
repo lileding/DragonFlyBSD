@@ -12,7 +12,11 @@ CFLAGS+=	-I${GCCDIR}/libbacktrace
 
 # From gcc-build/libbacktrace/Makefile
 BACKTRACE_FILE = backtrace.lo simple.lo
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+FORMAT_FILE = macho.lo
+.else
 FORMAT_FILE = elf.lo
+.endif
 VIEW_FILE = mmapio.lo
 ALLOC_FILE = mmap.lo
 # From libbacktrace/Makefile.am
