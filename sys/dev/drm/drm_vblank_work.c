@@ -124,9 +124,9 @@ int drm_vblank_work_schedule(struct drm_vblank_work *work,
 	if (work->cancelling)
 		goto out;
 
-	spin_lock(&dev->vbl_lock);
+	lockmgr(&dev->vbl_lock, LK_EXCLUSIVE);
 	inmodeset = vblank->inmodeset;
-	spin_unlock(&dev->vbl_lock);
+	lockmgr(&dev->vbl_lock, LK_RELEASE);
 	if (inmodeset)
 		goto out;
 

@@ -256,7 +256,7 @@ struct drm_panel {
 	 *
 	 * Lock for followers list.
 	 */
-	struct rwlock follower_lock;
+	struct lock follower_lock;
 
 	/**
 	 * @prepare_prev_first:

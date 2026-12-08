@@ -548,7 +548,7 @@ struct drm_plane_funcs {
 	 * False otherwise.
 	 */
 	bool (*format_mod_supported)(struct drm_plane *plane, uint32_t format,
-				     uint64_t modifier);
+				     u64 modifier);
 	/**
 	 * @format_mod_supported_async:
 	 *

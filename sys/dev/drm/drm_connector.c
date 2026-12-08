@@ -280,12 +280,12 @@ static int drm_connector_init_only(struct drm_device *dev,
 	INIT_LIST_HEAD(&connector->global_connector_list_entry);
 	INIT_LIST_HEAD(&connector->probed_modes);
 	INIT_LIST_HEAD(&connector->modes);
-	rw_init(&connector->mutex, "cnlk");
-	rw_init(&connector->cec.mutex, "ceclk");
-	rw_init(&connector->eld_mutex, "eldlk");
-	rw_init(&connector->edid_override_mutex, "eolk");
-	rw_init(&connector->hdmi.infoframes.lock, "hilk");
-	rw_init(&connector->hdmi_audio.lock, "halk");
+	lockinit(&connector->mutex, "cnlk", 0, 0);
+	lockinit(&connector->cec.mutex, "ceclk", 0, 0);
+	lockinit(&connector->eld_mutex, "eldlk", 0, 0);
+	lockinit(&connector->edid_override_mutex, "eolk", 0, 0);
+	lockinit(&connector->hdmi.infoframes.lock, "hilk", 0, 0);
+	lockinit(&connector->hdmi_audio.lock, "halk", 0, 0);
 	connector->edid_blob_ptr = NULL;
 	connector->epoch_counter = 0;
 	connector->tile_blob_ptr = NULL;

@@ -562,7 +562,7 @@ drm_property_create_blob(struct drm_device *dev, size_t length,
 	if (!length || length > INT_MAX - sizeof(struct drm_property_blob))
 		return ERR_PTR(-EINVAL);
 
-	blob = kvzalloc(sizeof(struct drm_property_blob) + length, GFP_KERNEL_ACCOUNT);
+	blob = kvzalloc(sizeof(struct drm_property_blob) + length, GFP_KERNEL);
 	if (!blob)
 		return ERR_PTR(-ENOMEM);
 
@@ -781,7 +781,7 @@ int drm_property_replace_blob_from_id(struct drm_device *dev,
 		new_blob = drm_property_lookup_blob(dev, blob_id);
 		if (new_blob == NULL) {
 			drm_dbg_atomic(dev,
-				       "cannot find blob ID %llu\n", blob_id);
+				       "cannot find blob ID %llu\n", (unsigned long long)blob_id);
 			return -EINVAL;
 		}
 

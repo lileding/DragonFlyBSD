@@ -3,18 +3,15 @@
  * Copyright © 2021 Intel Corporation
  */
 
-#include <kunit/test-bug.h>
 
 #include <linux/export.h>
-#include <linux/kmemleak.h>
 #include <linux/module.h>
 #include <linux/sizes.h>
+#include <linux/overflow.h>
 
-#include <sys/pool.h>
 
 #include <linux/gpu_buddy.h>
 
-static struct pool slab_blocks;
 
 static struct gpu_buddy_block *gpu_block_alloc(struct gpu_buddy *mm,
 					       struct gpu_buddy_block *parent,
@@ -25,11 +22,7 @@ static struct gpu_buddy_block *gpu_block_alloc(struct gpu_buddy *mm,
 
 	BUG_ON(order > GPU_BUDDY_MAX_ORDER);
 
-#ifdef __linux__
-	block = kmem_cache_zalloc(slab_blocks, GFP_KERNEL);
-#else
-	block = pool_get(&slab_blocks, PR_WAITOK | PR_ZERO);
-#endif
+	block = kzalloc(sizeof(*block), GFP_KERNEL | M_NULLOK);
 	if (!block)
 		return NULL;
 
@@ -46,11 +39,7 @@ static struct gpu_buddy_block *gpu_block_alloc(struct gpu_buddy *mm,
 static void gpu_block_free(struct gpu_buddy *mm,
 			   struct gpu_buddy_block *block)
 {
-#ifdef __linux__
-	kmem_cache_free(slab_blocks, block);
-#else
-	pool_put(&slab_blocks, block);
-#endif
+	kfree(block);
 }
 
 static enum gpu_buddy_free_tree
@@ -334,7 +323,7 @@ int gpu_buddy_init(struct gpu_buddy *mm, u64 size, u64 chunk_size)
 			goto out_free_tree;
 
 		for (j = 0; j <= mm->max_order; ++j)
-			mm->free_trees[i][j] = RB_ROOT;
+			mm->free_trees[i][j] = LINUX_RB_ROOT;
 	}
 
 	mm->n_roots = hweight64(size);
@@ -407,8 +396,7 @@ void gpu_buddy_fini(struct gpu_buddy *mm)
 		start = gpu_buddy_block_offset(mm->roots[i]);
 		__force_merge(mm, start, start + size, order);
 
-		if (WARN_ON(!gpu_buddy_block_is_free(mm->roots[i])))
-			kunit_fail_current_test("buddy_fini() root");
+		WARN_ON(!gpu_buddy_block_is_free(mm->roots[i]));
 
 		gpu_block_free(mm, mm->roots[i]);
 
@@ -1236,7 +1224,6 @@ int gpu_buddy_alloc_blocks(struct gpu_buddy *mm,
 		mm->avail -= gpu_buddy_block_size(mm, block);
 		if (gpu_buddy_block_is_clear(block))
 			mm->clear_avail -= gpu_buddy_block_size(mm, block);
-		kmemleak_update_trace(block);
 		list_add_tail(&block->link, &allocated);
 
 		pages -= BIT(order);
@@ -1335,32 +1322,3 @@ void gpu_buddy_print(struct gpu_buddy *mm)
 	}
 }
 EXPORT_SYMBOL(gpu_buddy_print);
-
-void gpu_buddy_module_exit(void)
-{
-#ifdef __linux__
-	kmem_cache_destroy(slab_blocks);
-#else
-	pool_destroy(&slab_blocks);
-#endif
-}
-
-int __init gpu_buddy_module_init(void)
-{
-#ifdef __linux__
-	slab_blocks = KMEM_CACHE(gpu_buddy_block, 0);
-	if (!slab_blocks)
-		return -ENOMEM;
-#else
-	pool_init(&slab_blocks, sizeof(struct gpu_buddy_block),
-	    CACHELINESIZE, IPL_NONE, 0, "gpubb", NULL);
-#endif
-
-	return 0;
-}
-
-module_init(gpu_buddy_module_init);
-module_exit(gpu_buddy_module_exit);
-
-MODULE_DESCRIPTION("GPU Buddy Allocator");
-MODULE_LICENSE("Dual MIT/GPL");

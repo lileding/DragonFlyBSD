@@ -3,6 +3,8 @@
 #ifndef _LINUX_IOSYS_MAP_H
 #define _LINUX_IOSYS_MAP_H
 
+#include <sys/param.h>
+#include <machine/bus_dma.h>
 #include <linux/io.h>
 #include <linux/string.h>
 

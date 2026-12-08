@@ -425,11 +425,11 @@ int drmm_mode_config_init(struct drm_device *dev)
 {
 	int ret;
 
-	rw_init(&dev->mode_config.mutex, "mcrwl");
+	lockinit(&dev->mode_config.mutex, "mcrwl", 0, 0);
 	drm_modeset_lock_init(&dev->mode_config.connection_mutex);
-	rw_init(&dev->mode_config.idr_mutex, "idrlk");
-	rw_init(&dev->mode_config.fb_lock, "fblk");
-	rw_init(&dev->mode_config.blob_lock, "mcblk");
+	lockinit(&dev->mode_config.idr_mutex, "idrlk", 0, 0);
+	lockinit(&dev->mode_config.fb_lock, "fblk", 0, 0);
+	lockinit(&dev->mode_config.blob_lock, "mcblk", 0, 0);
 	INIT_LIST_HEAD(&dev->mode_config.fb_list);
 	INIT_LIST_HEAD(&dev->mode_config.crtc_list);
 	INIT_LIST_HEAD(&dev->mode_config.connector_list);
@@ -438,10 +438,10 @@ int drmm_mode_config_init(struct drm_device *dev)
 	INIT_LIST_HEAD(&dev->mode_config.property_blob_list);
 	INIT_LIST_HEAD(&dev->mode_config.plane_list);
 	INIT_LIST_HEAD(&dev->mode_config.privobj_list);
-	idr_init_base(&dev->mode_config.object_idr, 1);
-	idr_init_base(&dev->mode_config.tile_idr, 1);
+	idr_init(&dev->mode_config.object_idr);
+	idr_init(&dev->mode_config.tile_idr);
 	ida_init(&dev->mode_config.connector_ida);
-	mtx_init(&dev->mode_config.connector_list_lock, IPL_TTY);
+	lockinit(&dev->mode_config.connector_list_lock, "drmkms", 0, 0);
 
 	init_llist_head(&dev->mode_config.connector_free_list);
 	INIT_WORK(&dev->mode_config.connector_free_work, drm_connector_free_work_fn);
@@ -473,7 +473,7 @@ int drmm_mode_config_init(struct drm_device *dev)
 		if (ret == -EDEADLK)
 			ret = drm_modeset_backoff(&modeset_ctx);
 
-		might_fault();
+		might_sleep();
 
 		ww_acquire_init(&resv_ctx, &reservation_ww_class);
 		ret = dma_resv_lock(&resv, &resv_ctx);

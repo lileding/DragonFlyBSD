@@ -368,7 +368,7 @@ struct drm_mode_config {
 	 *
 	 * The one important thing this protects is the use of @acquire_ctx.
 	 */
-	struct rwlock mutex;
+	struct lock mutex;
 
 	/**
 	 * @connection_mutex:
@@ -396,7 +396,7 @@ struct drm_mode_config {
 	 * Mutex for KMS ID allocation and management. Protects both @object_idr
 	 * and @tile_idr.
 	 */
-	struct rwlock idr_mutex;
+	struct lock idr_mutex;
 
 	/**
 	 * @object_idr:
@@ -415,7 +415,7 @@ struct drm_mode_config {
 	struct idr tile_idr;
 
 	/** @fb_lock: Mutex to protect fb the global @fb_list and @num_fb. */
-	struct rwlock fb_lock;
+	struct lock fb_lock;
 	/** @num_fb: Number of entries on @fb_list. */
 	int num_fb;
 	/** @fb_list: List of all &struct drm_framebuffer. */
@@ -498,7 +498,7 @@ struct drm_mode_config {
 	 * printing code must be protected against. See drm_panic_trylock(),
 	 * drm_panic_lock() and drm_panic_unlock().
 	 */
-	struct mutex panic_lock;
+	struct lock panic_lock;
 
 	/**
 	 * @num_crtc:
@@ -549,7 +549,7 @@ struct drm_mode_config {
 	 * Mutex for blob property allocation and management, protects
 	 * @property_blob_list and &drm_file.blobs.
 	 */
-	struct rwlock blob_lock;
+	struct lock blob_lock;
 
 	/**
 	 * @property_blob_list:

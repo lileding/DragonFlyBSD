@@ -3,10 +3,8 @@
  * Copyright © 2021 Intel Corporation
  */
 
-#include <kunit/test-bug.h>
 
 #include <linux/export.h>
-#include <linux/kmemleak.h>
 #include <linux/module.h>
 #include <linux/sizes.h>
 
@@ -72,6 +70,3 @@ void drm_buddy_print(struct gpu_buddy *mm, struct drm_printer *p)
 	}
 }
 EXPORT_SYMBOL(drm_buddy_print);
-
-MODULE_DESCRIPTION("DRM-specific GPU Buddy Allocator Print Helpers");
-MODULE_LICENSE("Dual MIT/GPL");

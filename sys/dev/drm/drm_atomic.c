@@ -635,7 +635,7 @@ static int drm_atomic_plane_check(const struct drm_plane_state *old_plane_state,
 		drm_dbg_atomic(plane->dev,
 			       "[PLANE:%d:%s] invalid pixel format %p4cc, modifier 0x%llx\n",
 			       plane->base.id, plane->name,
-			       &fb->format->format, fb->modifier);
+			       &fb->format->format, (unsigned long long)fb->modifier);
 		return -EINVAL;
 	}
 
@@ -851,7 +851,7 @@ drm_atomic_get_private_obj_state(struct drm_atomic_state *state,
 	if (!arr)
 		return ERR_PTR(-ENOMEM);
 #else
-	arr = kmalloc(size, GFP_KERNEL);
+	arr = kmalloc(size, M_DRM, GFP_KERNEL | M_NULLOK);
 	if (!arr)
 		return ERR_PTR(-ENOMEM);
 	memcpy(arr, state->private_objs,

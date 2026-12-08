@@ -5,6 +5,7 @@
 
 #include <linux/dma-resv.h>
 #include <linux/export.h>
+#include <linux/module.h>
 
 /**
  * DOC: Overview
@@ -167,7 +168,7 @@ static int drm_exec_obj_locked(struct drm_exec *exec,
 		if (!tmp)
 			return -ENOMEM;
 #else
-		tmp = kvmalloc(size + PAGE_SIZE, GFP_KERNEL);
+		tmp = kmalloc(size + PAGE_SIZE, M_DRM, GFP_KERNEL | M_NULLOK);
 		if (!tmp)
 			return -ENOMEM;
 		memcpy(tmp, exec->objects, size);

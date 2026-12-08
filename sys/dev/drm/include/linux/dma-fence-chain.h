@@ -10,9 +10,9 @@ struct dma_fence_chain {
 	struct dma_fence *fence;
 	struct dma_fence *prev;
 	uint64_t prev_seqno;
-	struct mutex lock;
+	struct lock lock;
 	union {
-		struct timeout to;
+		struct callout to;
 		struct dma_fence_cb cb;
 	};
 };
@@ -46,14 +46,14 @@ struct dma_fence *dma_fence_chain_walk(struct dma_fence *);
 static inline struct dma_fence_chain *
 dma_fence_chain_alloc(void)
 {
-	return malloc(sizeof(struct dma_fence_chain), M_DRM,
-	    M_WAITOK | M_CANFAIL);
+	return kmalloc(sizeof(struct dma_fence_chain), M_DRM,
+	    M_WAITOK | M_NULLOK);
 }
 
 static inline void
 dma_fence_chain_free(struct dma_fence_chain *dfc)
 {
-	free(dfc, M_DRM, sizeof(struct dma_fence_chain));
+	kfree(dfc);
 }
 
 static inline struct dma_fence *

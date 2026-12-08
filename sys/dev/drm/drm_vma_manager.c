@@ -86,7 +86,7 @@
 void drm_vma_offset_manager_init(struct drm_vma_offset_manager *mgr,
 				 unsigned long page_offset, unsigned long size)
 {
-	mtx_init(&mgr->vm_lock, IPL_NONE);
+	lockinit(&mgr->vm_lock, "drmvmm", 0, 0);
 	drm_mm_init(&mgr->vm_addr_space_mm, page_offset, size);
 }
 EXPORT_SYMBOL(drm_vma_offset_manager_init);
@@ -253,7 +253,7 @@ static int vma_node_allow(struct drm_vma_offset_node *node,
 	 * unlikely that an open-file is added twice to a single node so we
 	 * don't optimize for this case. OOM is checked below only if the entry
 	 * is actually used. */
-	new = kmalloc(sizeof(*entry), GFP_KERNEL);
+	new = kmalloc(sizeof(*entry), M_DRM, GFP_KERNEL | M_NULLOK);
 
 	write_lock(&node->vm_lock);
 

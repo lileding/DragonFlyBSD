@@ -49,7 +49,7 @@ static int drm_get_pci_domain(struct drm_device *dev)
 #ifdef __linux__
 	return pci_domain_nr(to_pci_dev(dev->dev)->bus);
 #else
-	return pci_domain_nr(dev->pdev->bus);
+	return pci_get_domain(dev->pdev->dev.bsddev);
 #endif
 }
 

@@ -40,6 +40,10 @@
 #define CONFIG_DRM_I915_PREEMPT_TIMEOUT_COMPUTE	7500	/* ms */
 #define CONFIG_DRM_I915_FORCE_PROBE		""
 
+#ifdef __DragonFly__
+#define CONFIG_PCI 1
+#define CONFIG_ACPI 1
+#else
 #ifdef __HAVE_ACPI
 #include "acpi.h"
 #if NACPI > 0
@@ -59,6 +63,8 @@
 #if NAGP > 0
 #define CONFIG_AGP				1
 #endif
+
+#endif /* __DragonFly__ */
 
 #if defined(__amd64__) || defined(__i386__)
 #define CONFIG_DMI				1

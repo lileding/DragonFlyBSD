@@ -3,6 +3,7 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_modeset_helper.h>
+#include <drm/drm_gem_framebuffer_helper.h>
 
 void
 drm_gem_fb_destroy(struct drm_framebuffer *fb)
@@ -12,7 +13,7 @@ drm_gem_fb_destroy(struct drm_framebuffer *fb)
 	for (i = 0; i < 4; i++)
 		drm_gem_object_put(fb->obj[i]);
 	drm_framebuffer_cleanup(fb);
-	free(fb, M_DRM, 0);
+	kfree(fb);
 }
 
 int
@@ -35,13 +36,14 @@ drm_gem_fb_create(struct drm_device *dev, struct drm_file *file,
 	struct drm_gem_object *gem_obj;
 	int error;
 
-	KASSERT(info->num_planes == 1);
+	if (info->num_planes != 1)
+		return ERR_PTR(-EINVAL);
 
 	gem_obj = drm_gem_object_lookup(file, cmd->handles[0]);
 	if (gem_obj == NULL)
 		return ERR_PTR(-ENOENT);
 
-	fb = malloc(sizeof(*fb), M_DRM, M_ZERO | M_WAITOK);
+	fb = kmalloc(sizeof(*fb), M_DRM, M_ZERO | M_WAITOK);
 
 	drm_helper_mode_fill_fb_struct(dev, fb, info, cmd);
 	fb->obj[0] = gem_obj;
@@ -54,7 +56,7 @@ drm_gem_fb_create(struct drm_device *dev, struct drm_file *file,
 
 dealloc:
 	drm_framebuffer_cleanup(fb);
-	free(fb, M_DRM, sizeof(*fb));
+	kfree(fb);
 	drm_gem_object_put(gem_obj);
 
 	return ERR_PTR(error);

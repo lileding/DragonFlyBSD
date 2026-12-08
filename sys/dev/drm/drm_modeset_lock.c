@@ -303,9 +303,7 @@ static inline int modeset_lock(struct drm_modeset_lock *lock,
 		__drm_stack_depot_print(ctx->stack_depot);
 
 	if (ctx->trylock_only) {
-		lockdep_assert_held(&ctx->ww_ctx);
-
-		if (!ww_mutex_trylock(&lock->mutex, NULL))
+		if (!ww_mutex_trylock(&lock->mutex))
 			return -EBUSY;
 		else
 			return 0;

@@ -30,6 +30,7 @@
 
 #include <sys/types.h>
 #include <sys/systm.h>
+#include <linux/sort.h>
 
 static __inline char	*med3(char *, char *, char *,
     int (*)(const void *, const void *, const void *), const void *);
@@ -174,6 +175,6 @@ sort_r(void *a, size_t n, size_t es,
     int (*cmp)(const void *, const void *, const void *), void *x,
     const void *p)
 {
-	KASSERT(x == NULL);
+	KKASSERT(x == NULL);
 	qsort_r(a, n, es, cmp, p);
 }

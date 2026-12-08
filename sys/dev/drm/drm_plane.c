@@ -23,6 +23,7 @@
 #include <linux/export.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/overflow.h>
 
 #include <drm/drm_plane.h>
 #include <drm/drm_drv.h>
@@ -963,7 +964,7 @@ static int __setplane_check(struct drm_plane *plane,
 	/* Check whether this plane supports the fb pixel format. */
 	if (!drm_plane_has_format(plane, fb->format->format, fb->modifier)) {
 		DRM_DEBUG_KMS("Invalid pixel format %p4cc, modifier 0x%llx\n",
-			      &fb->format->format, fb->modifier);
+			      &fb->format->format, (unsigned long long)fb->modifier);
 		return -EINVAL;
 	}
 

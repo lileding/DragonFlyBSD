@@ -886,7 +886,7 @@ int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb,
 #ifdef __linux__
 	strscpy(fb->comm, current->comm);
 #else
-	strlcpy(fb->comm, curproc->p_p->ps_comm, sizeof(fb->comm));
+	strlcpy(fb->comm, curproc->p_comm, sizeof(fb->comm));
 #endif
 
 	ret = __drm_mode_object_add(dev, &fb->base, DRM_MODE_OBJECT_FB,
@@ -1195,7 +1195,7 @@ void drm_framebuffer_print_info(struct drm_printer *p, unsigned int indent,
 	drm_printf_indent(p, indent, "refcount=%u\n",
 			  drm_framebuffer_read_refcount(fb));
 	drm_printf_indent(p, indent, "format=%p4cc\n", &fb->format->format);
-	drm_printf_indent(p, indent, "modifier=0x%llx\n", fb->modifier);
+	drm_printf_indent(p, indent, "modifier=0x%llx\n", (unsigned long long)fb->modifier);
 	drm_printf_indent(p, indent, "size=%ux%u\n", fb->width, fb->height);
 	drm_printf_indent(p, indent, "layers:\n");
 

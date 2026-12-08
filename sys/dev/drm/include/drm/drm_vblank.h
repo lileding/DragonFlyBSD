@@ -114,7 +114,7 @@ struct drm_vblank_crtc_timer {
 #ifdef __linux__
 	struct hrtimer timer;
 #else
-	struct timeout timer;
+	struct callout timer;
 #endif
 	/**
 	 * @interval_lock: Protects @interval
@@ -155,7 +155,7 @@ struct drm_vblank_crtc {
 	 * &drm_vblank_crtc_config.offdelay_ms and the setting of the
 	 * &drm_device.max_vblank_count value.
 	 */
-	struct timeout disable_timer;
+	struct callout disable_timer;
 
 	/**
 	 * @seqlock: Protect vblank count and time.

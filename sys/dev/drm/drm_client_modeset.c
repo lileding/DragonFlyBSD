@@ -48,7 +48,7 @@ int drm_client_modeset_create(struct drm_client_dev *client)
 	if (!client->modesets)
 		return -ENOMEM;
 
-	rw_init(&client->modeset_mutex, "clmdset");
+	lockinit(&client->modeset_mutex, "clmdset", 0, 0);
 
 	drm_for_each_crtc(crtc, dev)
 		client->modesets[i++].crtc = crtc;
@@ -845,7 +845,7 @@ int drm_client_modeset_probe(struct drm_client_dev *client, unsigned int width, 
 			goto free_connectors;
 		}
 #else
-		tmp = kmalloc((connector_count + 1) * sizeof(*connectors), GFP_KERNEL);
+		tmp = kmalloc((connector_count + 1) * sizeof(*connectors), M_DRM, GFP_KERNEL | M_NULLOK);
 		if (!tmp) {
 			ret = -ENOMEM;
 			goto free_connectors;

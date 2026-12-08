@@ -15,8 +15,10 @@ int drm_gem_dma_dumb_map_offset(struct drm_file *, struct drm_device *,
 struct drm_gem_dma_object *drm_gem_dma_create(struct drm_device *,
     size_t);
 
+#ifdef __OpenBSD__
 int drm_gem_dma_fault(struct drm_gem_object *, struct uvm_faultinfo *,
     off_t, vaddr_t, vm_page_t *, int, int, vm_prot_t, int);
+#endif
 
 struct sg_table *drm_gem_dma_get_sg_table(struct drm_gem_object *);
 

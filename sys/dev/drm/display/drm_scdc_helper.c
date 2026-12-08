@@ -119,7 +119,7 @@ ssize_t drm_scdc_write(struct i2c_adapter *adapter, u8 offset,
 	void *data;
 	int err;
 
-	data = kmalloc(1 + size, GFP_KERNEL);
+	data = kmalloc(1 + size, M_DRM, GFP_KERNEL | M_NULLOK);
 	if (!data)
 		return -ENOMEM;
 

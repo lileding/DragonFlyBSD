@@ -31,6 +31,7 @@
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <linux/list_sort.h>
 
 #include <machine/limits.h>
 
@@ -83,7 +84,7 @@ list_sort(void *arg, struct list_head *list,
 			 */
 			sorted = list_sort_merge(accum[logn], sorted, compare, arg);
 			accum[logn] = NULL;
-			KASSERT((logn + 1) < nitems(accum));
+			KKASSERT((logn + 1) < nitems(accum));
 		}
 
 		/* Remember the highest index seen so far.  */

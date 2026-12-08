@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 #include <linux/export.h>
+#include <linux/module.h>
+#include <linux/moduleparam.h>
 
 #include <drm/clients/drm_client_setup.h>
 #include <drm/drm_device.h>
@@ -11,7 +13,7 @@
 #include "drm_client_internal.h"
 
 static char drm_client_default[16] = CONFIG_DRM_CLIENT_DEFAULT;
-module_param_string(active, drm_client_default, sizeof(drm_client_default), 0444);
+TUNABLE_STR("drm.client.active", drm_client_default, sizeof(drm_client_default));
 MODULE_PARM_DESC(active,
 		 "Choose which drm client to start, default is "
 		 CONFIG_DRM_CLIENT_DEFAULT);

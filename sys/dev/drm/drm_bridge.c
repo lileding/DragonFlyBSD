@@ -306,7 +306,7 @@ void drm_bridge_add(struct drm_bridge *bridge)
 
 	drm_bridge_get(bridge);
 
-	rw_init(&bridge->hpd_mutex, "brhpd");
+	lockinit(&bridge->hpd_mutex, "brhpd", 0, 0);
 
 	if (bridge->ops & DRM_BRIDGE_OP_HDMI)
 		bridge->ycbcr_420_allowed = !!(bridge->supported_formats &
@@ -482,7 +482,7 @@ err_reset_bridge:
 		DRM_ERROR("failed to attach bridge %pOF to encoder %s: %d\n",
 			  bridge->of_node, encoder->name, ret);
 	else
-		dev_err_probe(encoder->dev->dev, -EPROBE_DEFER,
+		dev_dbg(encoder->dev->dev,
 			      "failed to attach bridge %pOF to encoder %s\n",
 			      bridge->of_node, encoder->name);
 
@@ -837,7 +837,7 @@ void drm_atomic_bridge_chain_pre_enable(struct drm_bridge *bridge,
 					struct drm_atomic_state *state)
 {
 	struct drm_encoder *encoder;
-	struct drm_bridge *iter, *next, *limit;
+	struct drm_bridge *iter, *next, *limit = bridge;
 
 	if (!bridge)
 		return;
@@ -1105,7 +1105,7 @@ drm_atomic_bridge_chain_select_bus_fmts(struct drm_bridge *bridge,
 			return -ENOMEM;
 	} else {
 		num_out_bus_fmts = 1;
-		out_bus_fmts = kmalloc(sizeof(*out_bus_fmts), GFP_KERNEL);
+		out_bus_fmts = kmalloc(sizeof(*out_bus_fmts), M_DRM, GFP_KERNEL | M_NULLOK);
 		if (!out_bus_fmts)
 			return -ENOMEM;
 
@@ -1512,14 +1512,18 @@ DEFINE_SHOW_ATTRIBUTE(encoder_bridges);
 
 void drm_bridge_debugfs_params(struct dentry *root)
 {
+#ifdef CONFIG_DEBUG_FS
 	debugfs_create_file("bridges", 0444, root, NULL, &allbridges_fops);
+#endif
 }
 
 void drm_bridge_debugfs_encoder_params(struct dentry *root,
 				       struct drm_encoder *encoder)
 {
 	/* bridges list */
+#ifdef CONFIG_DEBUG_FS
 	debugfs_create_file("bridges", 0444, root, encoder, &encoder_bridges_fops);
+#endif
 }
 
 MODULE_AUTHOR("Ajay Kumar <ajaykumar.rs@samsung.com>");

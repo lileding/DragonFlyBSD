@@ -64,7 +64,7 @@ void drm_panel_init(struct drm_panel *panel, struct device *dev,
 
 	INIT_LIST_HEAD(&panel->list);
 	INIT_LIST_HEAD(&panel->followers);
-	rw_init(&panel->follower_lock, "dpflk");
+	lockinit(&panel->follower_lock, "dpflk", 0, 0);
 	panel->dev = dev;
 	panel->funcs = funcs;
 	panel->connector_type = connector_type;

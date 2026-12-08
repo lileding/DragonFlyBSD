@@ -7,6 +7,7 @@
 
 #include <drm/drm_device.h>
 #include <drm/drm_managed.h>
+#include "drm_internal.h"
 
 struct drmm_node {
 	void *p;
@@ -19,20 +20,20 @@ void *
 drmm_kmalloc(struct drm_device *dev, size_t size, int flags)
 {
 	void *p;
-	struct drmm_node *node = malloc(sizeof(*node), M_DRM, flags | M_ZERO);
+	struct drmm_node *node = kmalloc(sizeof(*node), M_DRM, flags | M_ZERO);
 	if (node == NULL)
 		return NULL;
-	p = kmalloc(size, flags);
+	p = kmalloc(size, M_DRM, flags);
 	if (p == NULL) {
-		free(node, M_DRM, sizeof(*node));
+		kfree(node);
 		return NULL;
 	}
 	INIT_LIST_HEAD(&node->list);
 	node->p = p;
 	node->size = size;
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_add(&node->list, &dev->managed.resources);
-	mtx_leave(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_RELEASE);
 	return p;
 }
 
@@ -40,20 +41,20 @@ void *
 drmm_kzalloc(struct drm_device *dev, size_t size, int flags)
 {
 	void *p;
-	struct drmm_node *node = malloc(sizeof(*node), M_DRM, flags | M_ZERO);
+	struct drmm_node *node = kmalloc(sizeof(*node), M_DRM, flags | M_ZERO);
 	if (node == NULL)
 		return NULL;
 	p = kzalloc(size, flags);
 	if (p == NULL) {
-		free(node, M_DRM, sizeof(*node));
+		kfree(node);
 		return NULL;
 	}
 	INIT_LIST_HEAD(&node->list);
 	node->p = p;
 	node->size = size;
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_add(&node->list, &dev->managed.resources);
-	mtx_leave(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_RELEASE);
 	return p;
 }
 
@@ -61,20 +62,20 @@ void *
 drmm_kcalloc(struct drm_device *dev, size_t n, size_t size, int flags)
 {
 	void *p;
-	struct drmm_node *node = malloc(sizeof(*node), M_DRM, flags | M_ZERO);
+	struct drmm_node *node = kmalloc(sizeof(*node), M_DRM, flags | M_ZERO);
 	if (node == NULL)
 		return NULL;
 	p = kcalloc(n, size, flags);
 	if (p == NULL) {
-		free(node, M_DRM, sizeof(*node));
+		kfree(node);
 		return NULL;
 	}
 	INIT_LIST_HEAD(&node->list);
 	node->p = p;
 	node->size = n * size;
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_add(&node->list, &dev->managed.resources);
-	mtx_leave(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_RELEASE);
 	return p;
 }
 
@@ -82,20 +83,20 @@ char *
 drmm_kstrdup(struct drm_device *dev, const char *s, int flags)
 {
 	char *p;
-	struct drmm_node *node = malloc(sizeof(*node), M_DRM, flags | M_ZERO);
+	struct drmm_node *node = kmalloc(sizeof(*node), M_DRM, flags | M_ZERO);
 	if (node == NULL)
 		return NULL;
-	p = kstrdup(s, flags);
+	p = kstrdup(s, M_DRM);
 	if (p == NULL) {
-		free(node, M_DRM, sizeof(*node));
+		kfree(node);
 		return NULL;
 	}
 	INIT_LIST_HEAD(&node->list);
 	node->p = p;
 	node->size = strlen(s) + 1;
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_add(&node->list, &dev->managed.resources);
-	mtx_leave(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_RELEASE);
 	return p;
 }
 
@@ -107,34 +108,34 @@ drmm_kfree(struct drm_device *dev, void *p)
 	if (p == NULL)
 		return;
 
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_for_each_entry(n, &dev->managed.resources, list) {
-		if (n->p == p) {
+		if (!n->func && n->p == p) {
 			list_del(&n->list);
 			m = n;
 			break;
 		}
 	}
-	mtx_leave(&dev->managed.lock);
-	
+	lockmgr(&dev->managed.lock, LK_RELEASE);
+
 	if (m != NULL) {
-		free(m->p, M_DRM, m->size);
-		free(m, M_DRM, sizeof(*m));
+		kfree(m->p);
+		kfree(m);
 	}
 }
 
 int
 drmm_add_action(struct drm_device *dev, drmm_func_t f, void *cookie)
 {
-	struct drmm_node *node = malloc(sizeof(*node), M_DRM, M_WAITOK | M_ZERO);
+	struct drmm_node *node = kmalloc(sizeof(*node), M_DRM, M_WAITOK | M_ZERO);
 	if (node == NULL)
 		return -ENOMEM;
 	INIT_LIST_HEAD(&node->list);
 	node->func = f;
 	node->p = cookie;
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_add(&node->list, &dev->managed.resources);
-	mtx_leave(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_RELEASE);
 
 	return 0;
 }
@@ -142,7 +143,7 @@ drmm_add_action(struct drm_device *dev, drmm_func_t f, void *cookie)
 int
 drmm_add_action_or_reset(struct drm_device *dev, drmm_func_t f, void *cookie)
 {
-	struct drmm_node *node = malloc(sizeof(*node), M_DRM, M_WAITOK | M_ZERO);
+	struct drmm_node *node = kmalloc(sizeof(*node), M_DRM, M_WAITOK | M_ZERO);
 	if (node == NULL) {
 		f(dev, cookie);
 		return -ENOMEM;
@@ -150,9 +151,9 @@ drmm_add_action_or_reset(struct drm_device *dev, drmm_func_t f, void *cookie)
 	INIT_LIST_HEAD(&node->list);
 	node->func = f;
 	node->p = cookie;
-	mtx_enter(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
 	list_add(&node->list, &dev->managed.resources);
-	mtx_leave(&dev->managed.lock);
+	lockmgr(&dev->managed.lock, LK_RELEASE);
 
 	return 0;
 }
@@ -160,14 +161,22 @@ drmm_add_action_or_reset(struct drm_device *dev, drmm_func_t f, void *cookie)
 void
 drm_managed_release(struct drm_device *dev)
 {
-	struct drmm_node *n, *t;
-	list_for_each_entry_safe(n, t, &dev->managed.resources, list) {
-		list_del(&n->list);
+	struct drmm_node *n;
+
+	/* An action may remove another resource. Detach one at a time. */
+	for (;;) {
+		lockmgr(&dev->managed.lock, LK_EXCLUSIVE);
+		n = list_first_entry_or_null(&dev->managed.resources, struct drmm_node, list);
+		if (n)
+			list_del(&n->list);
+		lockmgr(&dev->managed.lock, LK_RELEASE);
+		if (!n)
+			break;
 		if (n->func)
 			n->func(dev, n->p);
 		else
-			free(n->p, M_DRM, n->size);
-		free(n, M_DRM, sizeof(*n));
+			kfree(n->p);
+		kfree(n);
 	}
 }
 
@@ -177,12 +186,17 @@ drmm_add_final_kfree(struct drm_device *dev, void *p)
 	dev->managed.final_kfree = p;
 }
 
-/* rwlocks have nothing to cleanup on exit */
-int
-drmm_mutex_init(struct drm_device *dev, struct rwlock *rwl)
+static void
+drmm_mutex_release(struct drm_device *dev, void *cookie)
 {
-	rw_init(rwl, "drm_mm");
-	return 0;
+	lockuninit(cookie);
+}
+
+int
+drmm_mutex_init(struct drm_device *dev, struct lock *lk)
+{
+	lockinit(lk, "drm_mm", 0, 0);
+	return drmm_add_action_or_reset(dev, drmm_mutex_release, lk);
 }
 
 void
@@ -202,7 +216,7 @@ drmm_alloc_ordered_workqueue(struct drm_device *dev, const char *fmt, int flags,
 	int r;
 
 	va_start(ap, flags);
-	vsnprintf(buf, sizeof(buf), fmt, ap);
+	kvsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
 
 	wq = alloc_ordered_workqueue(buf, flags);

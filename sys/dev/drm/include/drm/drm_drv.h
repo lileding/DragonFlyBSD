@@ -34,7 +34,7 @@
 
 #include <drm/drm_device.h>
 
-#include <uvm/uvm_extern.h>
+#include <vm/vm.h>
 
 struct dmem_cgroup_region;
 struct drm_fb_helper;
@@ -329,7 +329,7 @@ struct drm_driver {
 				struct sg_table *sgt);
 
 #ifdef __OpenBSD__
-	struct uvm_object *(*mmap)(struct file *, vm_prot_t, voff_t, vsize_t);
+	struct vm_object *(*mmap)(struct file *, vm_prot_t, vm_ooffset_t, vm_size_t);
 	size_t gem_size;
 #endif
 
@@ -374,7 +374,7 @@ struct drm_driver {
 	 */
 	int (*dumb_map_offset)(struct drm_file *file_priv,
 			       struct drm_device *dev, uint32_t handle,
-			       uint64_t *offset);
+			       u64 *offset);
 
 	/**
 	 * @fbdev_probe:

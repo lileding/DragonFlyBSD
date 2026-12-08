@@ -17,7 +17,7 @@ __free_##fn(void *p)			\
 #define no_free_ptr(p) \
 	({void *_p = (p); (p) = NULL; _p; })
 
-#define DEFINE_CLASS(_name, _type, _exit, _enter, _args...)	\
+#define LINUX_DEFINE_CLASS(_name, _type, _exit, _enter, _args...)	\
 typedef _type class_##_name##_t;				\
 static inline _type						\
 class_##_name##_constructor(_args)				\

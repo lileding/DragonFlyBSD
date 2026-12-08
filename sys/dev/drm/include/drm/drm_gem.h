@@ -192,7 +192,7 @@ struct drm_gem_object_funcs {
 #ifdef __linux__
 	int (*mmap)(struct drm_gem_object *obj, struct vm_area_struct *vma);
 #else
-	int (*mmap)(struct drm_gem_object *, vm_prot_t, voff_t, vsize_t);
+	int (*mmap)(struct drm_gem_object *, vm_prot_t, vm_ooffset_t, vm_size_t);
 #endif
 
 	/**
@@ -238,7 +238,7 @@ struct drm_gem_object_funcs {
 #ifdef __linux__
 	const struct vm_operations_struct *vm_ops;
 #else
-	const struct uvm_pagerops *vm_ops;
+	const struct cdev_pager_ops *vm_ops;
 #endif
 };
 
@@ -259,7 +259,7 @@ struct drm_gem_lru {
 	 * LRUs that the object can move between should be protected
 	 * by the same lock.
 	 */
-	struct rwlock *lock;
+	struct lock *lock;
 
 	/**
 	 * @count:
@@ -286,11 +286,9 @@ struct drm_gem_lru {
  * Buffer objects are often abbreviated to BO.
  */
 struct drm_gem_object {
-	/*
-	 * This must be first as uobj is cast to ttm_buffer_object for
-	 * radeon_ttm_fault() the first member of that struct is drm_gem_object
-	 */
-	struct uvm_object uobj;
+	/* The cdev pager owns a separate native VM object. */
+	struct vm_object *vm_obj;
+
 
 	/**
 	 * @refcount:
@@ -441,7 +439,7 @@ struct drm_gem_object {
 		 * do not allocate memory while holding this lock. Otherwise,
 		 * the &dma_resv lock should be used.
 		 */
-		struct rwlock lock;
+		struct lock lock;
 	} gpuva;
 
 	/**
@@ -470,7 +468,7 @@ struct drm_gem_object {
 	struct drm_gem_lru *lru;
 
 	SPLAY_ENTRY(drm_gem_object) entry;
-	struct uvm_object *uao;
+	struct vm_object *uao;
 };
 
 /**
@@ -529,7 +527,7 @@ int drm_gem_mmap_obj(struct drm_gem_object *obj, unsigned long obj_size,
 		     struct vm_area_struct *vma);
 int drm_gem_mmap(struct file *filp, struct vm_area_struct *vma);
 #else
-struct uvm_object *drm_gem_mmap(struct file *, vm_prot_t, voff_t, vsize_t);
+struct vm_object *drm_gem_mmap(struct file *, vm_prot_t, vm_ooffset_t, vm_size_t);
 #endif
 
 /**
@@ -596,7 +594,7 @@ void drm_gem_unlock_reservations(struct drm_gem_object **objs, int count,
 int drm_gem_dumb_map_offset(struct drm_file *file, struct drm_device *dev,
 			    u32 handle, u64 *offset);
 
-void drm_gem_lru_init(struct drm_gem_lru *lru, struct rwlock *lock);
+void drm_gem_lru_init(struct drm_gem_lru *lru, struct lock *lock);
 void drm_gem_lru_remove(struct drm_gem_object *obj);
 void drm_gem_lru_move_tail_locked(struct drm_gem_lru *lru, struct drm_gem_object *obj);
 void drm_gem_lru_move_tail(struct drm_gem_lru *lru, struct drm_gem_object *obj);
@@ -684,7 +682,7 @@ static inline void drm_gem_gpuva_init(struct drm_gem_object *obj)
 #define drm_gem_for_each_gpuvm_bo_safe(entry__, next__, obj__) \
 	list_for_each_entry_safe(entry__, next__, &(obj__)->gpuva.list, list.entry.gem)
 
-void drm_ref(struct uvm_object *);
-void drm_unref(struct uvm_object *);
+void drm_ref(struct vm_object *);
+void drm_unref(struct vm_object *);
 
 #endif /* __DRM_GEM_H__ */

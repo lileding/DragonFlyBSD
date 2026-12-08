@@ -10,6 +10,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 
+#include <linux/string.h>
 #include <drm/drm_client.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>

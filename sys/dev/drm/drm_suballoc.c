@@ -217,9 +217,9 @@ static bool drm_suballoc_event(struct drm_suballoc_manager *sa_manager,
 {
 	bool ret;
 
-	spin_lock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_EXCLUSIVE);
 	ret = __drm_suballoc_event(sa_manager, size, align);
-	spin_unlock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 	return ret;
 }
 
@@ -329,7 +329,7 @@ drm_suballoc_new(struct drm_suballoc_manager *sa_manager, size_t size,
 	if (!align)
 		align = sa_manager->align;
 
-	sa = kmalloc(sizeof(*sa), gfp);
+	sa = kmalloc(sizeof(*sa), M_DRM, gfp | M_NULLOK);
 	if (!sa)
 		return ERR_PTR(-ENOMEM);
 	sa->manager = sa_manager;
@@ -337,7 +337,7 @@ drm_suballoc_new(struct drm_suballoc_manager *sa_manager, size_t size,
 	INIT_LIST_HEAD(&sa->olist);
 	INIT_LIST_HEAD(&sa->flist);
 
-	spin_lock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_EXCLUSIVE);
 	do {
 		for (i = 0; i < DRM_SUBALLOC_MAX_QUEUES; ++i)
 			tries[i] = 0;
@@ -347,7 +347,7 @@ drm_suballoc_new(struct drm_suballoc_manager *sa_manager, size_t size,
 
 			if (drm_suballoc_try_alloc(sa_manager, sa,
 						   size, align)) {
-				spin_unlock(&sa_manager->wq.lock);
+				lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 				return sa;
 			}
 
@@ -361,7 +361,7 @@ drm_suballoc_new(struct drm_suballoc_manager *sa_manager, size_t size,
 		if (count) {
 			long t;
 
-			spin_unlock(&sa_manager->wq.lock);
+			lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 			t = dma_fence_wait_any_timeout(fences, count, intr,
 						       MAX_SCHEDULE_TIMEOUT,
 						       NULL);
@@ -369,22 +369,22 @@ drm_suballoc_new(struct drm_suballoc_manager *sa_manager, size_t size,
 				dma_fence_put(fences[i]);
 
 			r = (t > 0) ? 0 : t;
-			spin_lock(&sa_manager->wq.lock);
+			lockmgr(&sa_manager->wq.lock, LK_EXCLUSIVE);
 		} else if (intr) {
 			/* if we have nothing to wait for block */
 			r = wait_event_interruptible_locked
 				(sa_manager->wq,
 				 __drm_suballoc_event(sa_manager, size, align));
 		} else {
-			spin_unlock(&sa_manager->wq.lock);
+			lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 			wait_event(sa_manager->wq,
 				   drm_suballoc_event(sa_manager, size, align));
 			r = 0;
-			spin_lock(&sa_manager->wq.lock);
+			lockmgr(&sa_manager->wq.lock, LK_EXCLUSIVE);
 		}
 	} while (!r);
 
-	spin_unlock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 	kfree(sa);
 	return ERR_PTR(r);
 }
@@ -407,7 +407,7 @@ void drm_suballoc_free(struct drm_suballoc *suballoc,
 
 	sa_manager = suballoc->manager;
 
-	spin_lock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_EXCLUSIVE);
 	if (fence && !dma_fence_is_signaled(fence)) {
 		u32 idx;
 
@@ -418,7 +418,7 @@ void drm_suballoc_free(struct drm_suballoc *suballoc,
 		drm_suballoc_remove_locked(suballoc);
 	}
 	wake_up_all_locked(&sa_manager->wq);
-	spin_unlock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(drm_suballoc_free);
 
@@ -429,7 +429,7 @@ void drm_suballoc_dump_debug_info(struct drm_suballoc_manager *sa_manager,
 {
 	struct drm_suballoc *i;
 
-	spin_lock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_EXCLUSIVE);
 	list_for_each_entry(i, &sa_manager->olist, olist) {
 		unsigned long long soffset = i->soffset;
 		unsigned long long eoffset = i->eoffset;
@@ -450,10 +450,7 @@ void drm_suballoc_dump_debug_info(struct drm_suballoc_manager *sa_manager,
 
 		drm_puts(p, "\n");
 	}
-	spin_unlock(&sa_manager->wq.lock);
+	lockmgr(&sa_manager->wq.lock, LK_RELEASE);
 }
 EXPORT_SYMBOL(drm_suballoc_dump_debug_info);
 #endif
-MODULE_AUTHOR("Multiple");
-MODULE_DESCRIPTION("Range suballocator helper");
-MODULE_LICENSE("Dual MIT/GPL");

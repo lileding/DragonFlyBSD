@@ -14,7 +14,9 @@
 #define U8_MAX		UINT8_MAX
 #define U16_MAX		UINT16_MAX
 #define U32_MAX		UINT32_MAX
+#ifndef U64_C
 #define U64_C(x)	UINT64_C(x)
+#endif
 #define U64_MAX		UINT64_MAX
 
 #endif

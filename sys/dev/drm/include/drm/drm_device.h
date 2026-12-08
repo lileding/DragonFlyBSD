@@ -13,7 +13,7 @@
 
 #include <drm/drm_mode_config.h>
 
-#include <sys/pool.h>
+#include <sys/tree.h>
 
 struct drm_driver;
 struct drm_minor;
@@ -158,7 +158,7 @@ struct drm_device {
 	struct pci_dev  _pdev;
 	struct pci_dev *pdev;
 
-	struct mutex	quiesce_mtx;
+	struct lock	quiesce_mtx;
 	int		quiesce;
 	int		quiesce_count;
 
@@ -240,7 +240,7 @@ struct drm_device {
 	 *
 	 * Lock for &drm_minor.master and &drm_file.is_master
 	 */
-	struct rwlock master_mutex;
+	struct lock master_mutex;
 
 	/**
 	 * @open_count:
@@ -251,7 +251,7 @@ struct drm_device {
 	atomic_t open_count;
 
 	/** @filelist_mutex: Protects @filelist. */
-	struct rwlock filelist_mutex;
+	struct lock filelist_mutex;
 	/**
 	 * @filelist:
 	 *
@@ -276,7 +276,7 @@ struct drm_device {
 	 *
 	 * Protects &clientlist access.
 	 */
-	struct rwlock clientlist_mutex;
+	struct lock clientlist_mutex;
 
 	/**
 	 * @clientlist:
@@ -363,10 +363,10 @@ struct drm_device {
 	/** @mode_config: Current mode config */
 	struct drm_mode_config mode_config;
 
-	struct pool objpl;
+
 
 	/** @object_name_lock: GEM information */
-	struct rwlock object_name_lock;
+	struct lock object_name_lock;
 
 	/** @object_name_idr: GEM information */
 	struct idr object_name_idr;

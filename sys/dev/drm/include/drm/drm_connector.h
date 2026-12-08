@@ -1785,7 +1785,7 @@ struct drm_connector_hdmi_audio {
 	 *
 	 * Mutex to protect @last_state, @plugged_cb and @plugged_cb_dev.
 	 */
-	struct rwlock lock;
+	struct lock lock;
 
 	/**
 	 * @plugged_cb:
@@ -1854,7 +1854,7 @@ struct drm_connector_hdmi {
 		 * @lock: Mutex protecting against concurrent access to
 		 * the infoframes, most notably between KMS and ALSA.
 		 */
-		struct rwlock lock;
+		struct lock lock;
 
 		/**
 		 * @audio: Current Audio Infoframes structure. Protected
@@ -1871,7 +1871,7 @@ struct drm_connector_cec {
 	/**
 	 * @mutex: protects all fields in this structure.
 	 */
-	struct rwlock mutex;
+	struct lock mutex;
 
 	/**
 	 * @funcs: CEC Control Functions
@@ -1937,7 +1937,7 @@ struct drm_connector {
 	 * @registered. Most of the connector state is still protected by
 	 * &drm_mode_config.mutex.
 	 */
-	struct rwlock mutex;
+	struct lock mutex;
 
 	/**
 	 * @index: Compacted connector index, which matches the position inside
@@ -2159,7 +2159,7 @@ struct drm_connector {
 	/**
 	 * @edid_override_mutex: Protect access to edid_override.
 	 */
-	struct rwlock edid_override_mutex;
+	struct lock edid_override_mutex;
 
 	/** @epoch_counter: used to detect any other changes in connector, besides status */
 	u64 epoch_counter;
@@ -2183,7 +2183,7 @@ struct drm_connector {
 	/** @eld: EDID-like data, if present, protected by @eld_mutex */
 	uint8_t eld[MAX_ELD_BYTES];
 	/** @eld_mutex: protection for concurrenct access to @eld */
-	struct rwlock eld_mutex;
+	struct lock eld_mutex;
 
 	/** @latency_present: AV delay info from ELD, if found */
 	bool latency_present[2];

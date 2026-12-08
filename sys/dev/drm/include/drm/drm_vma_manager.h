@@ -50,14 +50,14 @@ struct drm_vma_offset_file {
 };
 
 struct drm_vma_offset_node {
-	struct mutex vm_lock;
+	struct lock vm_lock;
 	struct drm_mm_node vm_node;
 	struct rb_root vm_files;
 	void *driver_private;
 };
 
 struct drm_vma_offset_manager {
-	struct mutex vm_lock;
+	struct lock vm_lock;
 	struct drm_mm vm_addr_space_mm;
 };
 
@@ -148,8 +148,8 @@ static inline void drm_vma_offset_unlock_lookup(struct drm_vma_offset_manager *m
 static inline void drm_vma_node_reset(struct drm_vma_offset_node *node)
 {
 	memset(node, 0, sizeof(*node));
-	node->vm_files = RB_ROOT;
-	mtx_init(&node->vm_lock, IPL_NONE);
+	node->vm_files = LINUX_RB_ROOT;
+	lockinit(&node->vm_lock, "drmvma", 0, 0);
 }
 
 /**

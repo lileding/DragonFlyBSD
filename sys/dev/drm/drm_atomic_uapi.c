@@ -503,7 +503,7 @@ static int drm_atomic_plane_set_property(struct drm_plane *plane,
 		if (val && !crtc) {
 			drm_dbg_atomic(dev,
 				       "[PROP:%d:%s] cannot find CRTC with ID %llu\n",
-				       property->base.id, property->name, val);
+				       property->base.id, property->name, (unsigned long long)val);
 			return -EACCES;
 		}
 		return drm_atomic_set_crtc_for_plane(state, crtc);
@@ -531,7 +531,7 @@ static int drm_atomic_plane_set_property(struct drm_plane *plane,
 		if (!is_power_of_2(val & DRM_MODE_ROTATE_MASK)) {
 			drm_dbg_atomic(plane->dev,
 				       "[PLANE:%d:%s] bad rotation bitmask: 0x%llx\n",
-				       plane->base.id, plane->name, val);
+				       plane->base.id, plane->name, (unsigned long long)val);
 			return -EINVAL;
 		}
 		state->rotation = val;
@@ -558,7 +558,7 @@ static int drm_atomic_plane_set_property(struct drm_plane *plane,
 		if (plane->type != DRM_PLANE_TYPE_CURSOR) {
 			drm_dbg_atomic(plane->dev,
 				       "[PLANE:%d:%s] is not a cursor plane: 0x%llx\n",
-				       plane->base.id, plane->name, val);
+				       plane->base.id, plane->name, (unsigned long long)val);
 			return -EINVAL;
 		}
 		state->hotspot_x = val;
@@ -566,7 +566,7 @@ static int drm_atomic_plane_set_property(struct drm_plane *plane,
 		if (plane->type != DRM_PLANE_TYPE_CURSOR) {
 			drm_dbg_atomic(plane->dev,
 				       "[PLANE:%d:%s] is not a cursor plane: 0x%llx\n",
-				       plane->base.id, plane->name, val);
+				       plane->base.id, plane->name, (unsigned long long)val);
 			return -EINVAL;
 		}
 		state->hotspot_y = val;
@@ -683,7 +683,7 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
 		if (val && !crtc) {
 			drm_dbg_atomic(dev,
 				       "[PROP:%d:%s] cannot find CRTC with ID %llu\n",
-				       property->base.id, property->name, val);
+				       property->base.id, property->name, (unsigned long long)val);
 			return -EACCES;
 		}
 		return drm_atomic_set_crtc_for_connector(state, crtc);
@@ -1016,7 +1016,7 @@ int drm_atomic_set_property(struct drm_atomic_state *state,
 			    bool async_flip)
 {
 	struct drm_mode_object *ref;
-	u64 old_val;
+	uint64_t old_val;
 	int ret;
 
 	if (!drm_property_change_valid_get(prop, prop_value, &ref))
@@ -1254,7 +1254,7 @@ static int prepare_signaling(struct drm_device *dev,
 				goto err_free_event;
 #else
 			f = kmalloc(sizeof(**fence_state) *
-				     (*num_fences + 1), GFP_KERNEL);
+				     (*num_fences + 1), M_DRM, GFP_KERNEL | M_NULLOK);
 			if (!f)
 				goto err_free_event;
 			memcpy(f, *fence_state,
@@ -1303,7 +1303,7 @@ static int prepare_signaling(struct drm_device *dev,
 			return -ENOMEM;
 #else
 		f = kmalloc(sizeof(**fence_state) *
-			     (*num_fences + 1), GFP_KERNEL);
+			     (*num_fences + 1), M_DRM, GFP_KERNEL | M_NULLOK);
 		if (!f)
 			return -ENOMEM;
 		memcpy(f, *fence_state,

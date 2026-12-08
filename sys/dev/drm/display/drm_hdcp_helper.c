@@ -2,6 +2,7 @@
 
 #include <drm/drm_device.h>
 #include <drm/drm_connector.h>
+#include <drm/display/drm_hdcp_helper.h>
 
 int
 drm_connector_attach_content_protection_property(struct drm_connector *connector,

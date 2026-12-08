@@ -8,6 +8,7 @@
 #include <drm/drm_print.h>
 
 #include "drm_client_internal.h"
+#include <linux/module.h>
 
 /*
  * struct drm_client_funcs

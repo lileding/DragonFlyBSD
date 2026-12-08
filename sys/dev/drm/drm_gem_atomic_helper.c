@@ -7,6 +7,7 @@
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_gem.h>
 #include <linux/dma-resv.h>
+#include <drm/drm_gem_atomic_helper.h>
 
 int
 drm_gem_plane_helper_prepare_fb(struct drm_plane *dp,

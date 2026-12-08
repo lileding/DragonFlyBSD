@@ -39,7 +39,11 @@
 #define __user
 #endif
 
-#if defined(__KERNEL__) && defined(__linux__)
+#if defined(__DragonFly__) && defined(_KERNEL)
+#include <sys/ioccom.h>
+#include <linux/types.h>
+typedef unsigned int drm_handle_t;
+#elif defined(__KERNEL__) && defined(__linux__)
 
 #include <linux/types.h>
 #include <asm/ioctl.h>

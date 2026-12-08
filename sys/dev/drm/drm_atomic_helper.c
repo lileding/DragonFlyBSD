@@ -2382,7 +2382,7 @@ static int stall_checks(struct drm_crtc *crtc, bool nonblock)
 	int i;
 	long ret = 0;
 
-	spin_lock(&crtc->commit_lock);
+	lockmgr(&crtc->commit_lock, LK_EXCLUSIVE);
 	i = 0;
 	list_for_each_entry(commit, &crtc->commit_list, commit_entry) {
 		if (i == 0) {
@@ -2392,7 +2392,7 @@ static int stall_checks(struct drm_crtc *crtc, bool nonblock)
 			 * commit with nonblocking ones.
 			 */
 			if (!completed && nonblock) {
-				spin_unlock(&crtc->commit_lock);
+				lockmgr(&crtc->commit_lock, LK_RELEASE);
 				drm_dbg_atomic(crtc->dev,
 					       "[CRTC:%d:%s] busy with a previous commit\n",
 					       crtc->base.id, crtc->name);
@@ -2406,7 +2406,7 @@ static int stall_checks(struct drm_crtc *crtc, bool nonblock)
 
 		i++;
 	}
-	spin_unlock(&crtc->commit_lock);
+	lockmgr(&crtc->commit_lock, LK_RELEASE);
 
 	if (!stall_commit)
 		return 0;
@@ -2790,9 +2790,9 @@ void drm_atomic_helper_commit_cleanup_done(struct drm_atomic_state *state)
 		complete_all(&commit->cleanup_done);
 		WARN_ON(!try_wait_for_completion(&commit->hw_done));
 
-		spin_lock(&crtc->commit_lock);
+		lockmgr(&crtc->commit_lock, LK_EXCLUSIVE);
 		list_del(&commit->commit_entry);
-		spin_unlock(&crtc->commit_lock);
+		lockmgr(&crtc->commit_lock, LK_RELEASE);
 	}
 
 	if (state->fake_commit) {
@@ -3332,10 +3332,10 @@ int drm_atomic_helper_swap_state(struct drm_atomic_state *state,
 		crtc->state = new_crtc_state;
 
 		if (new_crtc_state->commit) {
-			spin_lock(&crtc->commit_lock);
+			lockmgr(&crtc->commit_lock, LK_EXCLUSIVE);
 			list_add(&new_crtc_state->commit->commit_entry,
 				 &crtc->commit_list);
-			spin_unlock(&crtc->commit_lock);
+			lockmgr(&crtc->commit_lock, LK_RELEASE);
 
 			new_crtc_state->commit->event = NULL;
 		}

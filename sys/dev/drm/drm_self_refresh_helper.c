@@ -60,7 +60,7 @@ struct drm_self_refresh_data {
 	struct drm_crtc *crtc;
 	struct delayed_work entry_work;
 
-	struct rwlock avg_mutex;
+	struct lock avg_mutex;
 	struct ewma_psr_time entry_avg_ms;
 	struct ewma_psr_time exit_avg_ms;
 };
@@ -245,7 +245,7 @@ int drm_self_refresh_helper_init(struct drm_crtc *crtc)
 	INIT_DELAYED_WORK(&sr_data->entry_work,
 			  drm_self_refresh_helper_entry_work);
 	sr_data->crtc = crtc;
-	rw_init(&sr_data->avg_mutex, "sravg");
+	lockinit(&sr_data->avg_mutex, "sravg", 0, 0);
 	ewma_psr_time_init(&sr_data->entry_avg_ms);
 	ewma_psr_time_init(&sr_data->exit_avg_ms);
 

@@ -38,7 +38,8 @@
 
 #include <drm/drm_prime.h>
 
-#include <sys/selinfo.h>
+#include <sys/event.h>
+#include <sys/tree.h>
 
 struct dma_fence;
 struct drm_file;
@@ -342,7 +343,7 @@ struct drm_file {
 	struct list_head fbs;
 
 	/** @fbs_lock: Protects @fbs. */
-	struct rwlock fbs_lock;
+	struct lock fbs_lock;
 
 	/**
 	 * @blobs:
@@ -388,7 +389,7 @@ struct drm_file {
 	int event_space;
 
 	/** @event_read_lock: Serializes drm_read(). */
-	struct rwlock event_read_lock;
+	struct lock event_read_lock;
 
 	/**
 	 * @prime:
@@ -398,7 +399,7 @@ struct drm_file {
 	struct drm_prime_file_private prime;
 
 #ifdef __OpenBSD__
-	struct selinfo rsel;
+	struct klist rsel;
 	SPLAY_ENTRY(drm_file) link;
 #endif
 
@@ -412,7 +413,7 @@ struct drm_file {
 	/**
 	 * @client_name_lock: Protects @client_name.
 	 */
-	struct rwlock client_name_lock;
+	struct lock client_name_lock;
 
 	/**
 	 * @debugfs_client:

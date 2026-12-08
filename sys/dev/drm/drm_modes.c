@@ -31,6 +31,8 @@
  */
 
 #include <linux/ctype.h>
+#include <linux/overflow.h>
+#include <linux/string.h>
 #include <linux/export.h>
 #include <linux/fb.h> /* for KHZ2PICOS() */
 #include <linux/list.h>
