@@ -58,7 +58,7 @@ MODULE_PARM_DESC(debug, "Enable debug output, where each bit enables a debug cat
 "\t\tBit 8 (0x100) will enable DP messages (displayport code)");
 
 #if !defined(CONFIG_DRM_USE_DYNAMIC_DEBUG)
-module_param_named(debug, __drm_debug, ulong, 0600);
+TUNABLE_ULONG("drm.debug", &__drm_debug);
 #else
 /* classnames must match vals of enum drm_debug_category */
 DECLARE_DYNDBG_CLASSMAP(drm_debug_classes, DD_CLASS_TYPE_DISJOINT_BITS, 0,
@@ -128,59 +128,27 @@ EXPORT_SYMBOL(__drm_puts_coredump);
 void __drm_printfn_coredump(struct drm_printer *p, struct va_format *vaf)
 {
 	struct drm_print_iterator *iterator = p->arg;
-	size_t len;
 	char *buf;
 
 	if (!iterator->remain)
 		return;
-
-	/* Figure out how big the string will be */
-	len = snprintf(NULL, 0, "%pV", vaf);
-
-	/* This is the easiest path, we've already advanced beyond the offset */
-	if (iterator->offset + len <= iterator->start) {
-		iterator->offset += len;
-		return;
+	buf = kvasprintf(M_NOWAIT | M_NULLOK, vaf->fmt, *vaf->va);
+	if (buf) {
+		__drm_puts_coredump(p, buf);
+		kfree(buf);
 	}
-
-	/* Then check if we can directly copy into the target buffer */
-	if ((iterator->offset >= iterator->start) && (len < iterator->remain)) {
-		ssize_t pos = iterator->offset - iterator->start;
-
-		if (iterator->data)
-			snprintf(((char *) iterator->data) + pos,
-				 iterator->remain, "%pV", vaf);
-
-		iterator->offset += len;
-		iterator->remain -= len;
-
-		return;
-	}
-
-	/*
-	 * Finally, hit the slow path and make a temporary string to copy over
-	 * using _drm_puts_coredump
-	 */
-	buf = kmalloc(len + 1, M_DRM, GFP_KERNEL | __GFP_NOWARN | __GFP_NORETRY | M_NULLOK);
-	if (!buf)
-		return;
-
-	snprintf(buf, len + 1, "%pV", vaf);
-	__drm_puts_coredump(p, (const char *) buf);
-
-	kfree(buf);
 }
 EXPORT_SYMBOL(__drm_printfn_coredump);
 
 void __drm_puts_seq_file(struct drm_printer *p, const char *str)
 {
-	seq_puts(p->arg, str);
+	seq_write(p->arg, str, strlen(str));
 }
 EXPORT_SYMBOL(__drm_puts_seq_file);
 
 void __drm_printfn_seq_file(struct drm_printer *p, struct va_format *vaf)
 {
-	seq_printf(p->arg, "%pV", vaf);
+	seq_vprintf(p->arg, vaf->fmt, *vaf->va);
 }
 EXPORT_SYMBOL(__drm_printfn_seq_file);
 
@@ -200,7 +168,7 @@ static void __drm_dev_vprintk(const struct device *dev, const char *level,
 		printk("%s" "[" DRM_NAME "]%s%s ",
 		       level, prefix_pad, prefix);
 	}
-	vprintf(vaf->fmt, *vaf->va);
+	kvprintf(vaf->fmt, *vaf->va);
 }
 
 #ifdef __linux__
@@ -238,24 +206,14 @@ EXPORT_SYMBOL(__drm_printfn_err);
 #else /* !__linux__ */
 void __drm_printfn_info(struct drm_printer *p, struct va_format *vaf)
 {
-#ifdef DRMDEBUG
-	printf("[" DRM_NAME "] ");
-	vprintf(vaf->fmt, *vaf->va);
-#endif
-}
-
-void __drm_printfn_debug(struct drm_printer *p, struct va_format *vaf)
-{
-#ifdef DRMDEBUG
-	printf("%s ", p->prefix);
-	vprintf(vaf->fmt, *vaf->va);
-#endif
+	kprintf("[" DRM_NAME "] ");
+	kvprintf(vaf->fmt, *vaf->va);
 }
 
 void __drm_printfn_err(struct drm_printer *p, struct va_format *vaf)
 {
-	printf("*ERROR* %s ", p->prefix);
-	vprintf(vaf->fmt, *vaf->va);
+	kprintf("*ERROR* %s ", p->prefix ?: "");
+	kvprintf(vaf->fmt, *vaf->va);
 }
 #endif /* !__linux__ */
 
@@ -266,10 +224,10 @@ void __drm_printfn_line(struct drm_printer *p, struct va_format *vaf)
 	const char *pad = p->prefix ? " " : "";
 
 	if (p->line.series)
-		drm_printf(p->arg, "%s%s%u.%u: %pV",
-			   prefix, pad, p->line.series, counter, vaf);
+		drm_printf(p->arg, "%s%s%u.%u: ", prefix, pad, p->line.series, counter);
 	else
-		drm_printf(p->arg, "%s%s%u: %pV", prefix, pad, counter, vaf);
+		drm_printf(p->arg, "%s%s%u: ", prefix, pad, counter);
+	drm_vprintf(p->arg, vaf->fmt, vaf->va);
 }
 EXPORT_SYMBOL(__drm_printfn_line);
 
@@ -404,7 +362,7 @@ void drm_dev_printk(const struct device *dev, const char *level,
 
 	va_start(args, format);
 	printk("[" DRM_NAME "] ");
-	vprintf(format, args);
+	kvprintf(format, args);
 	va_end(args);
 }
 
@@ -419,20 +377,7 @@ void __drm_dev_dbg(struct _ddebug *desc, const struct device *dev,
 	/* we know we are printing for either syslog, tracefs, or both */
 	va_start(args, format);
 	printk(KERN_DEBUG "[" DRM_NAME "] ");
-	vprintf(format, args);
-	va_end(args);
-}
-
-void ___drm_dbg(struct _ddebug *desc, enum drm_debug_category category, const char *format, ...)
-{
-	va_list args;
-
-	if (!__drm_debug_enabled(category))
-		return;
-
-	va_start(args, format);
-	printk(KERN_DEBUG "[" DRM_NAME "] ");
-	vprintf(format, args);
+	kvprintf(format, args);
 	va_end(args);
 }
 
@@ -442,7 +387,7 @@ void __drm_err(const char *format, ...)
 
 	va_start(args, format);
 	printk(KERN_ERR "[" DRM_NAME "] *ERROR* ");
-	vprintf(format, args);
+	kvprintf(format, args);
 	va_end(args);
 }
 #endif /* __linux__ */

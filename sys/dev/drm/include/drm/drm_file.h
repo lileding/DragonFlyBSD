@@ -30,6 +30,7 @@
 #ifndef _DRM_FILE_H_
 #define _DRM_FILE_H_
 
+#include <sys/event.h>
 #include <linux/types.h>
 #include <linux/completion.h>
 #include <linux/idr.h>
@@ -82,6 +83,7 @@ struct drm_minor {
 	/* private: */
 	int index;			/* Minor device number */
 	int type;                       /* Control or render or accel */
+	cdev_t node;
 	struct device *kdev;		/* Linux device */
 	struct drm_device *dev;
 
@@ -273,14 +275,11 @@ struct drm_file {
 	spinlock_t master_lookup_lock;
 
 	/**
-	 * @pid: Process that is using this file.
-	 *
-	 * Must only be dereferenced under a rcu_read_lock or equivalent.
-	 *
-	 * Updates are guarded with dev->filelist_mutex and reference must be
-	 * dropped after a RCU grace period to accommodate lockless readers.
+	 * @pid: DragonFly process ID, used for diagnostics only.
 	 */
-	struct pid __rcu *pid;
+	pid_t pid;
+	struct kqinfo dkq;
+	int event_bytes;
 
 	/** @client_id: A unique id for fdinfo */
 	u64 client_id;

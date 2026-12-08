@@ -40,7 +40,7 @@
 
 #include "drm_internal.h"
 
-MODULE_IMPORT_NS("DMA_BUF");
+
 
 /**
  * DOC: overview and lifetime rules
@@ -99,7 +99,7 @@ int drm_prime_add_buf_handle(struct drm_prime_file_private *prime_fpriv,
 	struct drm_prime_member *member;
 	struct rb_node **p, *rb;
 
-	member = kmalloc(sizeof(*member), GFP_KERNEL);
+	member = kmalloc(sizeof(*member), M_DRM, GFP_KERNEL);
 	if (!member)
 		return -ENOMEM;
 
@@ -212,9 +212,9 @@ void drm_prime_remove_buf_handle(struct drm_prime_file_private *prime_fpriv,
 
 void drm_prime_init_file_private(struct drm_prime_file_private *prime_fpriv)
 {
-	rw_init(&prime_fpriv->lock, "primlk");
-	prime_fpriv->dmabufs = RB_ROOT;
-	prime_fpriv->handles = RB_ROOT;
+	lockinit(&prime_fpriv->lock, "primlk", 0, 0);
+	prime_fpriv->dmabufs = LINUX_RB_ROOT;
+	prime_fpriv->handles = LINUX_RB_ROOT;
 }
 
 void drm_prime_destroy_file_private(struct drm_prime_file_private *prime_fpriv)
@@ -516,18 +516,16 @@ int drm_gem_prime_handle_to_fd(struct drm_device *dev,
 			       int *prime_fd)
 {
 	struct dma_buf *dmabuf;
-	int fd = get_unused_fd_flags(flags);
-
-	if (fd < 0)
-		return fd;
+	int fd;
 
 	dmabuf = drm_gem_prime_handle_to_dmabuf(dev, file_priv, handle, flags);
-	if (IS_ERR(dmabuf)) {
-		put_unused_fd(fd);
+	if (IS_ERR(dmabuf))
 		return PTR_ERR(dmabuf);
+	fd = dma_buf_fd(dmabuf, flags);
+	if (fd < 0) {
+		dma_buf_put(dmabuf);
+		return fd;
 	}
-
-	fd_install(fd, dmabuf->file);
 	*prime_fd = fd;
 	return 0;
 }
@@ -818,12 +816,13 @@ out:
 }
 EXPORT_SYMBOL(drm_gem_prime_mmap);
 #else
-struct uvm_object *
-drm_gem_prime_mmap(struct file *filp, vm_prot_t accessprot, voff_t off,
-    vsize_t size)
+struct vm_object *
+drm_gem_prime_mmap(struct file *filp, vm_prot_t prot, vm_ooffset_t off,
+    vm_size_t size)
 {
-	STUB();
-	return NULL;
+	struct dma_buf *buf = filp->private_data;
+
+	return drm_gem_object_mmap(buf->priv, prot, off, size);
 }
 #endif
 
@@ -879,30 +878,21 @@ static const struct dma_buf_ops drm_gem_prime_dmabuf_ops =  {
 struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev,
 				       struct vm_page **pages, unsigned int nr_pages)
 {
-	STUB();
-	return NULL;
-#ifdef notyet
-	struct sg_table *sg;
-	size_t max_segment = 0;
-	int err;
+	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+	struct scatterlist *sg;
+	unsigned int i;
 
-	sg = kmalloc(sizeof(struct sg_table), GFP_KERNEL);
-	if (!sg)
+	if (!sgt)
 		return ERR_PTR(-ENOMEM);
-
-	if (dev)
-		max_segment = dma_max_mapping_size(dev->dev);
-	if (max_segment == 0)
-		max_segment = UINT_MAX;
-	err = sg_alloc_table_from_pages_segment(sg, pages, nr_pages, 0,
-						(unsigned long)nr_pages << PAGE_SHIFT,
-						max_segment, GFP_KERNEL);
-	if (err) {
-		kfree(sg);
-		sg = ERR_PTR(err);
+	if (sg_alloc_table(sgt, nr_pages, GFP_KERNEL)) {
+		kfree(sgt);
+		return ERR_PTR(-ENOMEM);
 	}
-	return sg;
-#endif
+	for_each_sg(sgt->sgl, sg, nr_pages, i) {
+		sg_set_page(sg, (struct page *)pages[i], PAGE_SIZE, 0);
+		sg_dma_address(sg) = VM_PAGE_TO_PHYS(pages[i]);
+	}
+	return sgt;
 }
 EXPORT_SYMBOL(drm_prime_pages_to_sg);
 
@@ -923,7 +913,7 @@ unsigned long drm_prime_get_contiguous_size(struct sg_table *sgt)
 	unsigned long size = 0;
 	int i;
 
-	for_each_sgtable_dma_sg(sgt, sg, i) {
+	for_each_sg(sgt->sgl, sg, sgt->nents, i) {
 		unsigned int len = sg_dma_len(sg);
 
 		if (!len)
@@ -1004,12 +994,7 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 					    struct dma_buf *dma_buf,
 					    struct device *attach_dev)
 {
-	struct dma_buf_attachment *attach;
-#ifdef notyet
-	struct sg_table *sgt;
-#endif
 	struct drm_gem_object *obj;
-	int ret;
 
 	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf)) {
 		/*
@@ -1021,46 +1006,8 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 		return obj;
 	}
 
-#ifdef notyet
-	if (!dev->driver->gem_prime_import_sg_table)
-		return ERR_PTR(-EINVAL);
-#endif
-
-	attach = dma_buf_attach(dma_buf, attach_dev);
-	if (IS_ERR(attach))
-		return ERR_CAST(attach);
-
-#ifdef notyet
-	get_dma_buf(dma_buf);
-
-	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
-	if (IS_ERR(sgt)) {
-		ret = PTR_ERR(sgt);
-		goto fail_detach;
-	}
-
-	obj = dev->driver->gem_prime_import_sg_table(dev, attach, sgt);
-	if (IS_ERR(obj)) {
-		ret = PTR_ERR(obj);
-		goto fail_unmap;
-	}
-
-	obj->import_attach = attach;
-	obj->resv = dma_buf->resv;
-
-	return obj;
-
-fail_unmap:
-	dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
-fail_detach:
-	dma_buf_detach(dma_buf, attach);
-	dma_buf_put(dma_buf);
-
-	return ERR_PTR(ret);
-#else
-	ret = 0;
-	panic(__func__);
-#endif
+	/* No DragonFly attachment mapper for a foreign device yet. */
+	return ERR_PTR(-EOPNOTSUPP);
 }
 EXPORT_SYMBOL(drm_gem_prime_import_dev);
 
@@ -1096,23 +1043,19 @@ EXPORT_SYMBOL(drm_gem_prime_import);
  * The page array is only useful for page faults and those can corrupt fields
  * in the struct page if they are not handled by the exporting driver.
  */
-int __deprecated drm_prime_sg_to_page_array(struct sg_table *sgt,
+int drm_prime_sg_to_page_array(struct sg_table *sgt,
 					    struct vm_page **pages,
 					    int max_entries)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
 	struct sg_page_iter page_iter;
 	struct vm_page **p = pages;
 
-	for_each_sgtable_page(sgt, &page_iter, 0) {
+	for_each_sg_page(sgt->sgl, &page_iter, sgt->orig_nents, 0) {
 		if (WARN_ON(p - pages >= max_entries))
 			return -1;
-		*p++ = sg_page_iter_page(&page_iter);
+		*p++ = (vm_page_t)sg_page_iter_page(&page_iter);
 	}
 	return 0;
-#endif
 }
 EXPORT_SYMBOL(drm_prime_sg_to_page_array);
 
@@ -1130,19 +1073,15 @@ EXPORT_SYMBOL(drm_prime_sg_to_page_array);
 int drm_prime_sg_to_dma_addr_array(struct sg_table *sgt, dma_addr_t *addrs,
 				   int max_entries)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct sg_dma_page_iter dma_iter;
+	struct sg_page_iter dma_iter;
 	dma_addr_t *a = addrs;
 
-	for_each_sgtable_dma_page(sgt, &dma_iter, 0) {
+	for_each_sg_page(sgt->sgl, &dma_iter, sgt->orig_nents, 0) {
 		if (WARN_ON(a - addrs >= max_entries))
 			return -1;
 		*a++ = sg_page_iter_dma_address(&dma_iter);
 	}
 	return 0;
-#endif
 }
 EXPORT_SYMBOL(drm_prime_sg_to_dma_addr_array);
 

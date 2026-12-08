@@ -224,6 +224,12 @@ cb_cleanup:
 int
 dma_fence_signal_locked(struct dma_fence *fence)
 {
+	return dma_fence_signal_timestamp_locked(fence, ktime_get());
+}
+
+int
+dma_fence_signal_timestamp_locked(struct dma_fence *fence, ktime_t ts)
+{
 	struct dma_fence_cb *cur, *tmp;
 	struct list_head cb_list;
 
@@ -235,7 +241,7 @@ dma_fence_signal_locked(struct dma_fence *fence)
 
 	list_replace(&fence->cb_list, &cb_list);
 
-	fence->timestamp = ktime_get();
+	fence->timestamp = ts;
 	set_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags);
 
 	list_for_each_entry_safe(cur, tmp, &cb_list, node) {
@@ -249,6 +255,12 @@ dma_fence_signal_locked(struct dma_fence *fence)
 int
 dma_fence_signal(struct dma_fence *fence)
 {
+	return dma_fence_signal_timestamp(fence, ktime_get());
+}
+
+int
+dma_fence_signal_timestamp(struct dma_fence *fence, ktime_t ts)
+{
 	int r;
 
 	if (fence == NULL)
@@ -256,7 +268,7 @@ dma_fence_signal(struct dma_fence *fence)
 
 	crit_enter();
 	lockmgr(fence->lock, LK_EXCLUSIVE);
-	r = dma_fence_signal_locked(fence);
+	r = dma_fence_signal_timestamp_locked(fence, ts);
 	lockmgr(fence->lock, LK_RELEASE);
 	crit_exit();
 
@@ -340,4 +352,45 @@ void
 dma_fence_free(struct dma_fence *fence)
 {
 	kfree_rcu(fence, rcu);
+}
+
+static struct dma_fence dma_fence_stub;
+static struct lock dma_fence_stub_mtx = LOCK_INITIALIZER("dfstub", 0, 0);
+
+static const char *
+dma_fence_stub_get_name(struct dma_fence *fence)
+{
+	return "stub";
+}
+
+static const struct dma_fence_ops dma_fence_stub_ops = {
+	.get_driver_name = dma_fence_stub_get_name,
+	.get_timeline_name = dma_fence_stub_get_name,
+};
+
+struct dma_fence *
+dma_fence_get_stub(void)
+{
+	lockmgr(&dma_fence_stub_mtx, LK_EXCLUSIVE);
+	if (dma_fence_stub.ops == NULL) {
+		dma_fence_init(&dma_fence_stub, &dma_fence_stub_ops,
+		    &dma_fence_stub_mtx, 0, 0);
+		dma_fence_signal_locked(&dma_fence_stub);
+	}
+	lockmgr(&dma_fence_stub_mtx, LK_RELEASE);
+
+	return dma_fence_get(&dma_fence_stub);
+}
+
+
+struct dma_fence *
+dma_fence_allocate_private_stub(ktime_t ts)
+{
+	struct dma_fence *f = kzalloc(sizeof(*f), GFP_KERNEL);
+
+	if (f) {
+		dma_fence_init(f, &dma_fence_stub_ops, &dma_fence_stub_mtx, 0, 0);
+		dma_fence_signal_timestamp(f, ts);
+	}
+	return f;
 }

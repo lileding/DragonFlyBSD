@@ -57,7 +57,8 @@ static inline void drm_client_debugfs_init(struct drm_device *dev)
 #endif
 
 /* drm_file.c */
-extern struct rwlock drm_global_mutex;
+extern struct lock drm_global_mutex;
+extern struct dev_ops drm_cdevsw;
 bool drm_dev_needs_global_mutex(struct drm_device *dev);
 struct drm_file *drm_file_alloc(struct drm_minor *minor);
 void drm_file_free(struct drm_file *file);

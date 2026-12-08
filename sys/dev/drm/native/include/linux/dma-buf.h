@@ -61,7 +61,7 @@ struct dma_buf_ops {
 };
 
 struct dma_buf {
-	struct reservation_object *resv;
+	struct dma_resv *resv;
 	void *priv;
 	const struct dma_buf_ops *ops;
 	size_t size;
@@ -79,7 +79,7 @@ struct dma_buf_export_info {
 	size_t size;
 	int flags;
 	void *priv;
-	struct reservation_object *resv;
+	struct dma_resv *resv;
 };
 
 struct dma_buf *dma_buf_export(const struct dma_buf_export_info *exp_info);

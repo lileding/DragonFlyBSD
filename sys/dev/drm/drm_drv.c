@@ -28,10 +28,15 @@
 
 #include <sys/param.h>
 #include <sys/fcntl.h>
-#include <sys/specdev.h>
+#include <sys/conf.h>
+#include <sys/device.h>
+#include <sys/devfs.h>
+#include <sys/module.h>
+#include <sys/spinlock2.h>
+#include <sys/stat.h>
 #include <sys/vnode.h>
 
-#include <machine/bus.h>
+#include <sys/bus.h>
 
 #ifdef __HAVE_ACPI
 #include <dev/acpi/acpidev.h>
@@ -50,7 +55,6 @@
 #include <linux/pseudo_fs.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
-#include <linux/sprintf.h>
 #include <linux/srcu.h>
 #include <linux/xarray.h>
 #include <linux/suspend.h>
@@ -58,6 +62,9 @@
 #include <drm/drm_accel.h>
 #include <drm/drm_bridge.h>
 #include <drm/drm_cache.h>
+#include <drm/drm_sysfs.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_property.h>
 #include <drm/drm_client_event.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_drv.h>
@@ -77,7 +84,12 @@ MODULE_AUTHOR("Gareth Hughes, Leif Delgass, José Fonseca, Jon Smirl");
 MODULE_DESCRIPTION("DRM shared core routines");
 MODULE_LICENSE("GPL and additional rights");
 
-DEFINE_XARRAY_ALLOC(drm_minors_xa);
+struct xarray drm_minors_xa;
+static struct idr drm_minor_ids;
+#define DRM_MINORS_PER_TYPE 64
+static struct spinlock drm_access_lock = SPINLOCK_INITIALIZER(drm_access_lock, "drmaccess");
+static unsigned int drm_active[DRM_MINORS_PER_TYPE];
+
 
 /*
  * If the drm core fails to init for whatever reason,
@@ -92,42 +104,6 @@ static bool drm_core_init_complete;
 DEFINE_STATIC_SRCU(drm_unplug_srcu);
 #endif
 
-/*
- * Some functions are only called once on init regardless of how many times
- * drm attaches.  In linux this is handled via module_init()/module_exit()
- */
-int drm_refcnt; 
-
-struct drm_attach_args {
-	struct drm_device		*drm;
-	const struct drm_driver		*driver;
-	char				*busid;
-	bus_dma_tag_t			 dmat;
-	bus_space_tag_t			 bst;
-	size_t				 busid_len;
-	int				 is_agp;
-	struct pci_attach_args		*pa;
-	int				 primary;
-};
-
-void	drm_linux_init(void);
-void	drm_linux_exit(void);
-int	drm_linux_acpi_notify(struct aml_node *, int, void *);
-
-int	drm_dequeue_event(struct drm_device *, struct drm_file *, size_t,
-	    struct drm_pending_event **);
-
-int	drmprint(void *, const char *);
-int	drmsubmatch(struct device *, void *, void *);
-const struct pci_device_id *
-	drm_find_description(int, int, const struct pci_device_id *);
-
-int	drm_file_cmp(struct drm_file *, struct drm_file *);
-SPLAY_PROTOTYPE(drm_file_tree, drm_file, link, drm_file_cmp);
-
-#define DRMDEVCF_PRIMARY	0
-#define drmdevcf_primary	cf_loc[DRMDEVCF_PRIMARY]	/* spec'd as primary? */
-#define DRMDEVCF_PRIMARY_UNK	-1
 
 /*
  * DRM Minors
@@ -180,22 +156,10 @@ static void drm_minor_alloc_release(struct drm_device *dev, void *data)
 #endif
 
 	xa_erase(drm_minor_get_xa(minor->type), minor->index);
+	idr_remove(&drm_minor_ids, minor->index);
 }
 
-/*
- * DRM used to support 64 devices, for backwards compatibility we need to maintain the
- * minor allocation scheme where minors 0-63 are primary nodes, 64-127 are control nodes,
- * and 128-191 are render nodes.
- * After reaching the limit, we're allocating minors dynamically - first-come, first-serve.
- * Accel nodes are using a distinct major, so the minors are allocated in continuous 0-MAX
- * range.
- */
-#define DRM_MINOR_LIMIT(t) ({ \
-	typeof(t) _t = (t); \
-	_t == DRM_MINOR_ACCEL ? XA_LIMIT(0, ACCEL_MAX_MINORS) : XA_LIMIT(64 * _t, 64 * _t + 63); \
-})
-#define DRM_EXTENDED_MINOR_LIMIT XA_LIMIT(192, (1 << MINORBITS) - 1)
-
+/* Reserve IDs independently of publication in the lookup table. */
 static int drm_minor_alloc(struct drm_device *dev, enum drm_minor_type type)
 {
 	struct drm_minor *minor;
@@ -208,13 +172,13 @@ static int drm_minor_alloc(struct drm_device *dev, enum drm_minor_type type)
 	minor->type = type;
 	minor->dev = dev;
 
-	r = xa_alloc(drm_minor_get_xa(type), &minor->index,
-		     NULL, DRM_MINOR_LIMIT(type), GFP_KERNEL);
-	if (r == -EBUSY && (type == DRM_MINOR_PRIMARY || type == DRM_MINOR_RENDER))
-		r = xa_alloc(&drm_minors_xa, &minor->index,
-			     NULL, DRM_EXTENDED_MINOR_LIMIT, GFP_KERNEL);
+	if (type != DRM_MINOR_PRIMARY && type != DRM_MINOR_RENDER)
+		return -EOPNOTSUPP;
+	r = idr_alloc(&drm_minor_ids, minor, type * DRM_MINORS_PER_TYPE,
+	    (type + 1) * DRM_MINORS_PER_TYPE, GFP_KERNEL);
 	if (r < 0)
 		return r;
+	minor->index = r;
 
 	r = drmm_add_action_or_reset(dev, drm_minor_alloc_release, minor);
 	if (r)
@@ -263,6 +227,14 @@ static int drm_minor_register(struct drm_device *dev, enum drm_minor_type type)
 		goto err_debugfs;
 	}
 	WARN_ON(entry);
+	minor->node = reference_dev(make_dev(&drm_cdevsw, minor->index, UID_ROOT, GID_VIDEO,
+	    0660, type == DRM_MINOR_RENDER ? "dri/renderD%d" : "dri/card%d",
+	    minor->index));
+	if (!minor->node) {
+		xa_erase(drm_minor_get_xa(type), minor->index);
+		ret = -ENOMEM;
+		goto err_debugfs;
+	}
 
 	DRM_DEBUG("new minor registered %d\n", minor->index);
 	return 0;
@@ -285,12 +257,16 @@ static void drm_minor_unregister(struct drm_device *dev, enum drm_minor_type typ
 		return;
 
 	/* replace @minor with NULL so lookups will fail from now on */
-	xa_store(drm_minor_get_xa(type), minor->index, NULL, GFP_KERNEL);
+	xa_erase(drm_minor_get_xa(type), minor->index);
+	if (minor->node) {
+		destroy_dev(minor->node);
+		minor->node = NULL;
+	}
 
 #ifdef __linux__
 	device_del(minor->kdev);
+	dev_set_drvdata(minor->kdev, NULL);
 #endif
-	dev_set_drvdata(minor->kdev, NULL); /* safety belt */
 	drm_debugfs_unregister(minor);
 }
 
@@ -308,9 +284,9 @@ struct drm_minor *drm_minor_acquire(struct xarray *minor_xa, unsigned int minor_
 	struct drm_minor *minor;
 
 	xa_lock(minor_xa);
-	minor = xa_load(minor_xa, minor_id);
-	if (minor)
-		drm_dev_get(minor->dev);
+	minor = __xa_load(minor_xa, minor_id);
+	if (minor && !kref_get_unless_zero(&minor->dev->ref))
+		minor = NULL;
 	xa_unlock(minor_xa);
 
 	if (!minor) {
@@ -515,15 +491,15 @@ EXPORT_SYMBOL(drm_put_dev);
  */
 bool drm_dev_enter(struct drm_device *dev, int *idx)
 {
-#ifdef notyet
-	*idx = srcu_read_lock(&drm_unplug_srcu);
-
-	if (dev->unplugged) {
-		srcu_read_unlock(&drm_unplug_srcu, *idx);
+	spin_lock(&drm_access_lock);
+	if (dev->unplugged || dev->primary == NULL) {
+		spin_unlock(&drm_access_lock);
 		return false;
 	}
-#endif
-
+	*idx = dev->primary->index;
+	KKASSERT((unsigned int)*idx < DRM_MINORS_PER_TYPE);
+	drm_active[*idx]++;
+	spin_unlock(&drm_access_lock);
 	return true;
 }
 EXPORT_SYMBOL(drm_dev_enter);
@@ -537,9 +513,14 @@ EXPORT_SYMBOL(drm_dev_enter);
  */
 void drm_dev_exit(int idx)
 {
-#ifdef notyet
-	srcu_read_unlock(&drm_unplug_srcu, idx);
-#endif
+	bool drained;
+
+	spin_lock(&drm_access_lock);
+	KKASSERT((unsigned int)idx < DRM_MINORS_PER_TYPE && drm_active[idx]);
+	drained = --drm_active[idx] == 0;
+	spin_unlock(&drm_access_lock);
+	if (drained)
+		wakeup(&drm_active[idx]);
 }
 EXPORT_SYMBOL(drm_dev_exit);
 
@@ -549,16 +530,24 @@ EXPORT_SYMBOL(drm_dev_exit);
  */
 static void drm_dev_synchronize_unplug(struct drm_device *dev)
 {
-	/*
-	 * After synchronizing any critical read section is guaranteed to see
-	 * the new value of ->unplugged, and any critical section which might
-	 * still have seen the old value of ->unplugged is guaranteed to have
-	 * finished.
-	 */
+	struct drm_file *priv;
+	unsigned int idx = dev->primary->index;
+
+	spin_lock(&drm_access_lock);
 	dev->unplugged = true;
-#ifdef notyet
-	synchronize_srcu(&drm_unplug_srcu);
-#endif
+	while (drm_active[idx]) {
+		tsleep_interlock(&drm_active[idx], 0);
+		spin_unlock(&drm_access_lock);
+		tsleep(&drm_active[idx], PINTERLOCKED, "drmdrain", 0);
+		spin_lock(&drm_access_lock);
+	}
+	spin_unlock(&drm_access_lock);
+	mutex_lock(&dev->filelist_mutex);
+	list_for_each_entry(priv, &dev->filelist, lhead) {
+		wake_up_interruptible(&priv->event_wait);
+		KNOTE(&priv->dkq.ki_note, 0);
+	}
+	mutex_unlock(&dev->filelist_mutex);
 }
 
 /**
@@ -573,14 +562,7 @@ static void drm_dev_synchronize_unplug(struct drm_device *dev)
  */
 void drm_dev_unplug(struct drm_device *dev)
 {
-	drm_dev_synchronize_unplug(dev);
 	drm_dev_unregister(dev);
-
-	STUB();
-#ifdef notyet
-	/* Clear all CPU mappings pointing to this device */
-	unmap_mapping_range(dev->anon_inode->i_mapping, 0, 0, 1);
-#endif
 }
 EXPORT_SYMBOL(drm_dev_unplug);
 
@@ -596,13 +578,7 @@ EXPORT_SYMBOL(drm_dev_unplug);
  */
 void drm_dev_set_dma_dev(struct drm_device *dev, struct device *dma_dev)
 {
-	STUB();
-#ifdef notyet
-	dma_dev = get_device(dma_dev);
-
-	put_device(dev->dma_dev);
 	dev->dma_dev = dma_dev;
-#endif
 }
 EXPORT_SYMBOL(drm_dev_set_dma_dev);
 
@@ -682,7 +658,11 @@ int drm_dev_wedged_event(struct drm_device *dev, unsigned long method,
 		envp[2] = comm_string;
 	}
 
-	return kobject_uevent_env(&dev->primary->kdev->kobj, KOBJ_CHANGE, envp);
+	char data[128];
+	ksnprintf(data, sizeof(data), "card=%d %s %s %s", dev->primary->index,
+	    event_string, envp[1] ?: "", envp[2] ?: "");
+	devctl_notify("DRM", "KMS", "WEDGED", data);
+	return 0;
 }
 EXPORT_SYMBOL(drm_dev_wedged_event);
 
@@ -790,15 +770,14 @@ static void drm_dev_init_release(struct drm_device *dev, void *res)
 	mutex_destroy(&dev->master_mutex);
 	mutex_destroy(&dev->clientlist_mutex);
 	mutex_destroy(&dev->filelist_mutex);
+	mutex_destroy(&dev->event_lock);
+	mutex_destroy(&dev->mode_config.panic_lock);
 }
-
-#ifdef notyet
 
 static int drm_dev_init(struct drm_device *dev,
 			const struct drm_driver *driver,
 			struct device *parent)
 {
-	struct inode *inode;
 	int ret;
 
 	if (!drm_core_init_complete) {
@@ -806,15 +785,15 @@ static int drm_dev_init(struct drm_device *dev,
 		return -ENODEV;
 	}
 
-	if (WARN_ON(!parent))
+	if (WARN_ON(!parent || !driver))
 		return -EINVAL;
 
 	kref_init(&dev->ref);
-	dev->dev = get_device(parent);
+	dev->dev = parent;
 	dev->driver = driver;
 
 	INIT_LIST_HEAD(&dev->managed.resources);
-	spin_lock_init(&dev->managed.lock);
+	lockinit(&dev->managed.lock, "drmdev", 0, 0);
 
 	/* no per-device feature limits by default */
 	dev->driver_features = ~0u;
@@ -831,24 +810,15 @@ static int drm_dev_init(struct drm_device *dev,
 	INIT_LIST_HEAD(&dev->clientlist);
 	INIT_LIST_HEAD(&dev->vblank_event_list);
 
-	spin_lock_init(&dev->event_lock);
-	mutex_init(&dev->filelist_mutex);
-	mutex_init(&dev->clientlist_mutex);
-	mutex_init(&dev->master_mutex);
-	raw_spin_lock_init(&dev->mode_config.panic_lock);
+	lockinit(&dev->event_lock, "drmdev", 0, 0);
+	lockinit(&dev->filelist_mutex, "drmdev", 0, 0);
+	lockinit(&dev->clientlist_mutex, "drmdev", 0, 0);
+	lockinit(&dev->master_mutex, "drmdev", 0, 0);
+	lockinit(&dev->mode_config.panic_lock, "drmdev", 0, 0);
 
 	ret = drmm_add_action_or_reset(dev, drm_dev_init_release, NULL);
 	if (ret)
 		return ret;
-
-	inode = drm_fs_inode_new();
-	if (IS_ERR(inode)) {
-		ret = PTR_ERR(inode);
-		DRM_ERROR("Cannot allocate anonymous inode: %d\n", ret);
-		goto err;
-	}
-
-	dev->anon_inode = inode;
 
 	if (drm_core_check_feature(dev, DRIVER_COMPUTE_ACCEL)) {
 		ret = drm_minor_alloc(dev, DRM_MINOR_ACCEL);
@@ -890,56 +860,13 @@ err:
 	return ret;
 }
 
-static void devm_drm_dev_init_release(void *data)
-{
-	drm_dev_put(data);
-}
-
-static int devm_drm_dev_init(struct device *parent,
-			     struct drm_device *dev,
-			     const struct drm_driver *driver)
-{
-	int ret;
-
-	ret = drm_dev_init(dev, driver, parent);
-	if (ret)
-		return ret;
-
-	return devm_add_action_or_reset(parent,
-					devm_drm_dev_init_release, dev);
-}
-
-#endif
-
 void *__devm_drm_dev_alloc(struct device *parent,
-			   const struct drm_driver *driver,
-			   size_t size, size_t offset)
+    const struct drm_driver *driver, size_t size, size_t offset)
 {
-	void *container;
-	struct drm_device *drm;
-#ifdef notyet
-	int ret;
-#endif
-
-	container = kzalloc(size, GFP_KERNEL);
-	if (!container)
-		return ERR_PTR(-ENOMEM);
-
-	drm = container + offset;
-#ifdef notyet
-	ret = devm_drm_dev_init(parent, drm, driver);
-	if (ret) {
-		kfree(container);
-		return ERR_PTR(ret);
-	}
-	drmm_add_final_kfree(drm, container);
-#endif
-
-	return container;
+	/* The bus driver must drop the initial reference at detach. */
+	return __drm_dev_alloc(parent, driver, size, offset);
 }
-EXPORT_SYMBOL(__devm_drm_dev_alloc);
 
-#ifdef notyet
 
 /**
  * __drm_dev_alloc - Allocation of a &drm_device instance
@@ -966,6 +893,8 @@ void *__drm_dev_alloc(struct device *parent,
 	struct drm_device *drm;
 	int ret;
 
+	if (offset > size || sizeof(*drm) > size - offset)
+		return ERR_PTR(-EINVAL);
 	container = kzalloc(size, GFP_KERNEL);
 	if (!container)
 		return ERR_PTR(-ENOMEM);
@@ -1001,8 +930,6 @@ struct drm_device *drm_dev_alloc(const struct drm_driver *driver,
 }
 EXPORT_SYMBOL(drm_dev_alloc);
 
-#endif
-
 static void drm_dev_release(struct kref *ref)
 {
 	struct drm_device *dev = container_of(ref, struct drm_device, ref);
@@ -1014,7 +941,7 @@ static void drm_dev_release(struct kref *ref)
 		dev->driver->release(dev);
 
 	drm_managed_release(dev);
-
+	mutex_destroy(&dev->managed.lock);
 	kfree(dev->managed.final_kfree);
 }
 
@@ -1082,62 +1009,6 @@ struct dmem_cgroup_region *drmm_cgroup_register_region(struct drm_device *dev, c
 }
 EXPORT_SYMBOL_GPL(drmm_cgroup_register_region);
 
-static int create_compat_control_link(struct drm_device *dev)
-{
-	struct drm_minor *minor;
-	char *name;
-	int ret;
-
-	if (!drm_core_check_feature(dev, DRIVER_MODESET))
-		return 0;
-
-	minor = *drm_minor_get_slot(dev, DRM_MINOR_PRIMARY);
-	if (!minor)
-		return 0;
-
-	/*
-	 * Some existing userspace out there uses the existing of the controlD*
-	 * sysfs files to figure out whether it's a modeset driver. It only does
-	 * readdir, hence a symlink is sufficient (and the least confusing
-	 * option). Otherwise controlD* is entirely unused.
-	 *
-	 * Old controlD chardev have been allocated in the range
-	 * 64-127.
-	 */
-	name = kasprintf(GFP_KERNEL, "controlD%d", minor->index + 64);
-	if (!name)
-		return -ENOMEM;
-
-	ret = sysfs_create_link(minor->kdev->kobj.parent,
-				&minor->kdev->kobj,
-				name);
-
-	kfree(name);
-
-	return ret;
-}
-
-static void remove_compat_control_link(struct drm_device *dev)
-{
-	struct drm_minor *minor;
-	char *name;
-
-	if (!drm_core_check_feature(dev, DRIVER_MODESET))
-		return;
-
-	minor = *drm_minor_get_slot(dev, DRM_MINOR_PRIMARY);
-	if (!minor)
-		return;
-
-	name = kasprintf(GFP_KERNEL, "controlD%d", minor->index + 64);
-	if (!name)
-		return;
-
-	sysfs_remove_link(minor->kdev->kobj.parent, name);
-
-	kfree(name);
-}
-
 /**
  * drm_dev_register - Register DRM device
  * @dev: Device to register
@@ -1163,7 +1034,7 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 	const struct drm_driver *driver = dev->driver;
 	int ret;
 
-	if (!driver->load)
+	if (!driver->load && drm_core_check_feature(dev, DRIVER_MODESET))
 		drm_mode_config_validate(dev);
 
 #ifdef notyet
@@ -1171,8 +1042,7 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 	WARN_ON(!dev->managed.final_kfree);
 #endif
 
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_lock(&drm_global_mutex);
+	mutex_lock(&drm_global_mutex);
 
 	if (drm_core_check_feature(dev, DRIVER_COMPUTE_ACCEL))
 		accel_debugfs_register(dev);
@@ -1191,9 +1061,6 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 	if (ret)
 		goto err_minors;
 
-	ret = create_compat_control_link(dev);
-	if (ret)
-		goto err_minors;
 
 	dev->registered = true;
 	dev->unplugged = false;
@@ -1230,13 +1097,11 @@ err_minors:
 	 */
 	drm_dev_synchronize_unplug(dev);
 
-	remove_compat_control_link(dev);
 	drm_minor_unregister(dev, DRM_MINOR_ACCEL);
 	drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
 	drm_minor_unregister(dev, DRM_MINOR_RENDER);
 out_unlock:
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
+	mutex_unlock(&drm_global_mutex);
 	return ret;
 }
 EXPORT_SYMBOL(drm_dev_register);
@@ -1259,6 +1124,7 @@ EXPORT_SYMBOL(drm_dev_register);
  */
 void drm_dev_unregister(struct drm_device *dev)
 {
+	drm_dev_synchronize_unplug(dev);
 	dev->registered = false;
 
 	drm_panic_unregister(dev);
@@ -1271,7 +1137,6 @@ void drm_dev_unregister(struct drm_device *dev)
 	if (dev->driver->unload)
 		dev->driver->unload(dev);
 
-	remove_compat_control_link(dev);
 	drm_minor_unregister(dev, DRM_MINOR_ACCEL);
 	drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
 	drm_minor_unregister(dev, DRM_MINOR_RENDER);
@@ -1337,879 +1202,70 @@ static const struct file_operations drm_stub_fops = {
 };
 #endif /* __linux__ */
 
-static void drm_core_exit(void)
+
+static int
+drm_modevent(module_t mod, int type, void *data)
 {
-	drm_privacy_screen_lookup_exit();
-	drm_panic_exit();
-	accel_core_exit();
-#ifdef __linux__
-	unregister_chrdev(DRM_MAJOR, "drm");
-	drm_debugfs_remove_root();
-	drm_sysfs_destroy();
-#endif
-	WARN_ON(!xa_empty(&drm_minors_xa));
-	drm_connector_ida_destroy();
-}
-
-static int __init drm_core_init(void)
-{
-#ifdef __linux__
-	int ret;
-#endif
-
-	drm_connector_ida_init();
-	drm_memcpy_init_early();
-
-#ifdef __linux__
-	ret = drm_sysfs_init();
-	if (ret < 0) {
-		DRM_ERROR("Cannot create DRM class: %d\n", ret);
-		goto error;
-	}
-
-	drm_debugfs_init_root();
-	drm_debugfs_bridge_params();
-
-	ret = register_chrdev(DRM_MAJOR, "drm", &drm_stub_fops);
-	if (ret < 0)
-		goto error;
-
-	ret = accel_core_init();
-	if (ret < 0)
-		goto error;
-#endif
-
-	drm_panic_init();
-
-	drm_privacy_screen_lookup_init();
-
-	drm_core_init_complete = true;
-
-	DRM_DEBUG("Initialized\n");
-	return 0;
-#ifdef __linux__
-error:
-	drm_core_exit();
-	return ret;
-#endif
-}
-
-#ifdef __linux__
-module_init(drm_core_init);
-module_exit(drm_core_exit);
-#endif
-
-void drm_lastclose(struct drm_device *dev);
-
-void
-drm_attach_platform(struct drm_driver *driver, bus_space_tag_t iot,
-    bus_dma_tag_t dmat, struct device *dev, struct drm_device *drm)
-{
-	struct drm_attach_args arg;
-
-	memset(&arg, 0, sizeof(arg));
-	arg.driver = driver;
-	arg.bst = iot;
-	arg.dmat = dmat;
-	arg.drm = drm;
-
-	arg.busid = dev->dv_xname;
-	arg.busid_len = strlen(dev->dv_xname) + 1;
-	config_found_sm(dev, &arg, drmprint, drmsubmatch);
-}
-
-struct drm_device *
-drm_attach_pci(const struct drm_driver *driver, struct pci_attach_args *pa,
-    int is_agp, int primary, struct device *dev, struct drm_device *drm)
-{
-	struct drm_attach_args arg;
-	struct drm_softc *sc;
-
-	arg.drm = drm;
-	arg.driver = driver;
-	arg.dmat = pa->pa_dmat;
-	arg.bst = pa->pa_memt;
-	arg.is_agp = is_agp;
-	arg.primary = primary;
-	arg.pa = pa;
-
-	arg.busid_len = 20;
-	arg.busid = malloc(arg.busid_len + 1, M_DRM, M_NOWAIT);
-	if (arg.busid == NULL) {
-		printf("%s: no memory for drm\n", dev->dv_xname);
-		return (NULL);
-	}
-	snprintf(arg.busid, arg.busid_len, "pci:%04x:%02x:%02x.%1x",
-	    pa->pa_domain, pa->pa_bus, pa->pa_device, pa->pa_function);
-
-	sc = (struct drm_softc *)config_found_sm(dev, &arg, drmprint, drmsubmatch);
-	if (sc == NULL)
-		return NULL;
-	
-	return sc->sc_drm;
-}
-
-int
-drmprint(void *aux, const char *pnp)
-{
-	if (pnp != NULL)
-		printf("drm at %s", pnp);
-	return (UNCONF);
-}
-
-int
-drmsubmatch(struct device *parent, void *match, void *aux)
-{
-	extern struct cfdriver drm_cd;
-	struct cfdata *cf = match;
-
-	/* only allow drm to attach */
-	if (cf->cf_driver == &drm_cd)
-		return ((*cf->cf_attach->ca_match)(parent, match, aux));
-	return (0);
-}
-
-int
-drm_pciprobe(struct pci_attach_args *pa, const struct pci_device_id *idlist)
-{
-	const struct pci_device_id *id_entry;
-
-	id_entry = drm_find_description(PCI_VENDOR(pa->pa_id),
-	    PCI_PRODUCT(pa->pa_id), idlist);
-	if (id_entry != NULL)
-		return 1;
-
-	return 0;
-}
-
-int
-drm_probe(struct device *parent, void *match, void *aux)
-{
-	struct cfdata *cf = match;
-	struct drm_attach_args *da = aux;
-
-	if (cf->drmdevcf_primary != DRMDEVCF_PRIMARY_UNK) {
-		/*
-		 * If primary-ness of device specified, either match
-		 * exactly (at high priority), or fail.
-		 */
-		if (cf->drmdevcf_primary != 0 && da->primary != 0)
-			return (10);
-		else
-			return (0);
-	}
-
-	/* If primary-ness unspecified, it wins. */
-	return (1);
-}
-
-int gpu_buddy_module_init(void);
-void gpu_buddy_module_exit(void);
-
-void
-drm_attach(struct device *parent, struct device *self, void *aux)
-{
-	struct drm_softc *sc = (struct drm_softc *)self;
-	struct drm_attach_args *da = aux;
-	struct drm_device *dev = da->drm;
-	int ret;
-
-	if (drm_refcnt == 0) {
-		drm_linux_init();
-		drm_core_init();
-		gpu_buddy_module_init();
-	}
-	drm_refcnt++;
-
-	if (dev == NULL) {
-		dev = malloc(sizeof(struct drm_device), M_DRM,
-		    M_WAITOK | M_ZERO);
-		sc->sc_allocated = 1;
-	}
-
-	sc->sc_drm = dev;
-
-	kref_init(&dev->ref);
-	dev->dev = self;
-	dev->dev_private = parent;
-	dev->driver = da->driver;
-
-	INIT_LIST_HEAD(&dev->managed.resources);
-	mtx_init(&dev->managed.lock, IPL_TTY);
-
-	/* no per-device feature limits by default */
-	dev->driver_features = ~0u;
-
-	dev->dmat = da->dmat;
-	dev->bst = da->bst;
-	dev->unique = da->busid;
-
-	if (da->pa) {
-		struct pci_attach_args *pa = da->pa;
-		pcireg_t subsys;
-
-		subsys = pci_conf_read(pa->pa_pc, pa->pa_tag,
-		    PCI_SUBSYS_ID_REG);
-
-		dev->pdev = &dev->_pdev;
-		dev->pdev->vendor = PCI_VENDOR(pa->pa_id);
-		dev->pdev->device = PCI_PRODUCT(pa->pa_id);
-		dev->pdev->subsystem_vendor = PCI_VENDOR(subsys);
-		dev->pdev->subsystem_device = PCI_PRODUCT(subsys);
-		dev->pdev->revision = PCI_REVISION(pa->pa_class);
-		dev->pdev->class = (PCI_CLASS(pa->pa_class) << 16) |
-		    (PCI_SUBCLASS(pa->pa_class) << 8) |
-		    PCI_INTERFACE(pa->pa_class);
-
-		dev->pdev->devfn = PCI_DEVFN(pa->pa_device, pa->pa_function);
-		dev->pdev->bus = &dev->pdev->_bus;
-		dev->pdev->bus->pc = pa->pa_pc;
-		dev->pdev->bus->number = pa->pa_bus;
-		dev->pdev->bus->domain_nr = pa->pa_domain;
-		dev->pdev->bus->bridgetag = pa->pa_bridgetag;
-
-		if (pa->pa_bridgetag != NULL) {
-			dev->pdev->bus->self = malloc(sizeof(struct pci_dev),
-			    M_DRM, M_WAITOK | M_ZERO);
-			dev->pdev->bus->self->pc = pa->pa_pc;
-			dev->pdev->bus->self->tag = *pa->pa_bridgetag;
-		}
-
-		dev->pdev->pc = pa->pa_pc;
-		dev->pdev->tag = pa->pa_tag;
-		dev->pdev->pci = (struct pci_softc *)parent->dv_parent;
-		dev->pdev->_dev = parent;
-
-#ifdef CONFIG_ACPI
-		dev->pdev->dev.node = acpi_find_pci(pa->pa_pc, pa->pa_tag);
-		aml_register_notify(dev->pdev->dev.node, NULL,
-		    drm_linux_acpi_notify, NULL, ACPIDEV_NOPOLL);
-#endif
-	}
-
-	mtx_init(&dev->quiesce_mtx, IPL_NONE);
-	mtx_init(&dev->event_lock, IPL_TTY);
-	rw_init(&dev->filelist_mutex, "drmflist");
-	rw_init(&dev->clientlist_mutex, "drmclist");
-	rw_init(&dev->master_mutex, "drmmast");
-
-	ret = drmm_add_action(dev, drm_dev_init_release, NULL);
-	if (ret)
-		goto error;
-
-	SPLAY_INIT(&dev->files);
-	INIT_LIST_HEAD(&dev->filelist_internal);
-	INIT_LIST_HEAD(&dev->clientlist);
-	INIT_LIST_HEAD(&dev->vblank_event_list);
-
-	if (drm_core_check_feature(dev, DRIVER_RENDER)) {
-		ret = drm_minor_alloc(dev, DRM_MINOR_RENDER);
-		if (ret)
-			goto error;
-	}
-
-	ret = drm_minor_alloc(dev, DRM_MINOR_PRIMARY);
-	if (ret)
-		goto error;
-
-#ifdef CONFIG_DRM_LEGACY
-	if (drm_core_check_feature(dev, DRIVER_USE_AGP)) {
-#if IS_ENABLED(CONFIG_AGP)
-		if (da->is_agp)
-			dev->agp = drm_agp_init();
-#endif
-		if (dev->agp != NULL) {
-			if (drm_mtrr_add(dev->agp->info.ai_aperture_base,
-			    dev->agp->info.ai_aperture_size, DRM_MTRR_WC) == 0)
-				dev->agp->mtrr = 1;
-		}
-	}
-#endif
-
-	if (dev->driver->gem_size > 0) {
-		KASSERT(dev->driver->gem_size >= sizeof(struct drm_gem_object));
-		/* XXX unique name */
-		pool_init(&dev->objpl, dev->driver->gem_size, 0, IPL_NONE, 0,
-		    "drmobjpl", NULL);
-	}
-
-	if (drm_core_check_feature(dev, DRIVER_GEM)) {
-		ret = drm_gem_init(dev);
-		if (ret) {
-			DRM_ERROR("Cannot initialize graphics execution manager (GEM)\n");
-			goto error;
-		}
-	}
-
-	drmm_add_final_kfree(dev, NULL);
-
-	printf("\n");
-	return;
-
-error:
-	drm_managed_release(dev);
-	dev->dev_private = NULL;
-}
-
-int
-drm_detach(struct device *self, int flags)
-{
-	struct drm_softc *sc = (struct drm_softc *)self;
-	struct drm_device *dev = sc->sc_drm;
-
-	drm_dev_put(dev);
-
-	drm_refcnt--;
-	if (drm_refcnt == 0) {
-		gpu_buddy_module_exit();
-		drm_core_exit();
-		drm_linux_exit();
-	}
-
-	drm_lastclose(dev);
-
-	if (drm_core_check_feature(dev, DRIVER_GEM)) {
-		if (dev->driver->gem_size > 0)
-			pool_destroy(&dev->objpl);
-	}
-
-#ifdef CONFIG_DRM_LEGACY
-	if (dev->agp && dev->agp->mtrr) {
-		int retcode;
-
-		retcode = drm_mtrr_del(0, dev->agp->info.ai_aperture_base,
-		    dev->agp->info.ai_aperture_size, DRM_MTRR_WC);
-		DRM_DEBUG("mtrr_del = %d", retcode);
-	}
-
-	free(dev->agp, M_DRM, 0);
-#endif
-	if (dev->pdev && dev->pdev->bus)
-		free(dev->pdev->bus->self, M_DRM, sizeof(struct pci_dev));
-
-	if (sc->sc_allocated)
-		free(dev, M_DRM, sizeof(struct drm_device));
-
-	return 0;
-}
-
-void
-drm_quiesce(struct drm_device *dev)
-{
-	mtx_enter(&dev->quiesce_mtx);
-	dev->quiesce = 1;
-	while (dev->quiesce_count > 0) {
-		msleep_nsec(&dev->quiesce_count, &dev->quiesce_mtx,
-		    PZERO, "drmqui", INFSLP);
-	}
-	mtx_leave(&dev->quiesce_mtx);
-}
-
-void
-drm_wakeup(struct drm_device *dev)
-{
-	mtx_enter(&dev->quiesce_mtx);
-	dev->quiesce = 0;
-	wakeup(&dev->quiesce);
-	mtx_leave(&dev->quiesce_mtx);
-}
-
-int
-drm_activate(struct device *self, int act)
-{
-	struct drm_softc *sc = (struct drm_softc *)self;
-	struct drm_device *dev = sc->sc_drm;
-
-	switch (act) {
-	case DVACT_QUIESCE:
-#ifdef CONFIG_ACPI
-		if (acpi_softc) {
-			switch (acpi_softc->sc_state) {
-			case ACPI_STATE_S0:
-				pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
-				break;
-			case ACPI_STATE_S3:
-				pm_suspend_target_state = PM_SUSPEND_MEM;
-				break;
-			}
-		}
-#else
-		pm_suspend_target_state = PM_SUSPEND_TO_IDLE;
-#endif
-		drm_quiesce(dev);
-		break;
-	case DVACT_WAKEUP:
-		drm_wakeup(dev);
-		pm_suspend_target_state = PM_SUSPEND_ON;
-		break;
-	}
-
-	return (0);
-}
-
-const struct cfattach drm_ca = {
-	sizeof(struct drm_softc), drm_probe, drm_attach,
-	drm_detach, drm_activate
-};
-
-struct cfdriver drm_cd = {
-	NULL, "drm", DV_DULL
-};
-
-const struct pci_device_id *
-drm_find_description(int vendor, int device, const struct pci_device_id *idlist)
-{
-	int i = 0;
-	
-	for (i = 0; idlist[i].vendor != 0; i++) {
-		if ((idlist[i].vendor == vendor) &&
-		    (idlist[i].device == device ||
-		     idlist[i].device == PCI_ANY_ID) &&
-		    (idlist[i].subvendor == PCI_ANY_ID) &&
-		    (idlist[i].subdevice == PCI_ANY_ID))
-			return &idlist[i];
-	}
-	return NULL;
-}
-
-int
-drm_file_cmp(struct drm_file *f1, struct drm_file *f2)
-{
-	return (f1->fminor < f2->fminor ? -1 : f1->fminor > f2->fminor);
-}
-
-SPLAY_GENERATE(drm_file_tree, drm_file, link, drm_file_cmp);
-
-struct drm_file *
-drm_find_file_by_minor(struct drm_device *dev, int minor)
-{
-	struct drm_file	key;
-	
-	key.fminor = minor;
-	return (SPLAY_FIND(drm_file_tree, &dev->files, &key));
-}
-
-struct drm_device *
-drm_get_device_from_kdev(dev_t kdev)
-{
-	int unit = minor(kdev) & ((1 << CLONE_SHIFT) - 1);
-	/* render */
-	if (unit >= 128)
-		unit -= 128;
-	struct drm_softc *sc;
-
-	if (unit < drm_cd.cd_ndevs) {
-		sc = (struct drm_softc *)drm_cd.cd_devs[unit];
-		if (sc)
-			return sc->sc_drm;
-	}
-
-	return NULL;
-}
-
-void
-filt_drmdetach(struct knote *kn)
-{
-	struct drm_device *dev = kn->kn_hook;
-	int s;
-
-	s = spltty();
-	klist_remove_locked(&dev->note, kn);
-	splx(s);
-}
-
-int
-filt_drmkms(struct knote *kn, long hint)
-{
-	if (kn->kn_sfflags & hint)
-		kn->kn_fflags |= hint;
-	return (kn->kn_fflags != 0);
-}
-
-void
-filt_drmreaddetach(struct knote *kn)
-{
-	struct drm_file		*file_priv = kn->kn_hook;
-	int s;
-
-	s = spltty();
-	klist_remove_locked(&file_priv->rsel.si_note, kn);
-	splx(s);
-}
-
-int
-filt_drmread(struct knote *kn, long hint)
-{
-	struct drm_file		*file_priv = kn->kn_hook;
-	int			 val = 0;
-
-	if ((hint & NOTE_SUBMIT) == 0)
-		mtx_enter(&file_priv->minor->dev->event_lock);
-	val = !list_empty(&file_priv->event_list);
-	if ((hint & NOTE_SUBMIT) == 0)
-		mtx_leave(&file_priv->minor->dev->event_lock);
-	return (val);
-}
-
-const struct filterops drm_filtops = {
-	.f_flags	= FILTEROP_ISFD,
-	.f_attach	= NULL,
-	.f_detach	= filt_drmdetach,
-	.f_event	= filt_drmkms,
-};
-
-const struct filterops drmread_filtops = {
-	.f_flags	= FILTEROP_ISFD,
-	.f_attach	= NULL,
-	.f_detach	= filt_drmreaddetach,
-	.f_event	= filt_drmread,
-};
-
-int
-drmkqfilter(dev_t kdev, struct knote *kn)
-{
-	struct drm_device	*dev = NULL;
-	struct drm_file		*file_priv = NULL;
-	int			 s;
-
-	dev = drm_get_device_from_kdev(kdev);
-	if (dev == NULL || dev->dev_private == NULL)
-		return (ENXIO);
-
-	switch (kn->kn_filter) {
-	case EVFILT_READ:
-		mutex_lock(&dev->filelist_mutex);
-		file_priv = drm_find_file_by_minor(dev, minor(kdev));
-		mutex_unlock(&dev->filelist_mutex);
-		if (file_priv == NULL)
-			return (ENXIO);
-
-		kn->kn_fop = &drmread_filtops;
-		kn->kn_hook = file_priv;
-
-		s = spltty();
-		klist_insert_locked(&file_priv->rsel.si_note, kn);
-		splx(s);
-		break;
-	case EVFILT_DEVICE:
-		kn->kn_fop = &drm_filtops;
-		kn->kn_hook = dev;
-
-		s = spltty();
-		klist_insert_locked(&dev->note, kn);
-		splx(s);
-		break;
+	switch (type) {
+	case MOD_LOAD:
+		xa_init(&drm_minors_xa);
+		idr_init(&drm_minor_ids);
+		drm_connector_ida_init();
+		drm_memcpy_init_early();
+		linux_task_drop_callback = linux_task_drop;
+		linux_proc_drop_callback = linux_proc_drop;
+		drm_core_init_complete = true;
+		return 0;
+	case MOD_UNLOAD:
+		/* Global task and RCU callbacks still point into this module. */
+		return EBUSY;
 	default:
-		return (EINVAL);
+		return 0;
 	}
-
-	return (0);
 }
 
-int
-drmopen(dev_t kdev, int flags, int fmt, struct proc *p)
+static moduledata_t drm_mod = { "drm", drm_modevent, NULL };
+DECLARE_MODULE(drm, drm_mod, SI_SUB_DRIVERS, SI_ORDER_FIRST);
+MODULE_VERSION(drm, 1);
+MODULE_DEPEND(drm, pci, 1, 1, 1);
+
+/* DragonFly exposes device changes to userland through devctl. */
+static void
+drm_notify(struct drm_device *dev, struct drm_connector *connector,
+    struct drm_property *property)
 {
-	struct drm_device	*dev = NULL;
-	struct drm_file		*file_priv;
-	struct drm_minor	*dm;
-	int			 ret = 0;
-	int			 dminor, realminor, minor_type;
+	char data[96];
 
-	dev = drm_get_device_from_kdev(kdev);
-	if (dev == NULL || dev->dev_private == NULL)
-		return (ENXIO);
-
-	DRM_DEBUG("open_count = %d\n", atomic_read(&dev->open_count));
-
-	if (flags & O_EXCL)
-		return (EBUSY); /* No exclusive opens */
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_lock(&drm_global_mutex);
-
-	atomic_fetch_inc(&dev->open_count);
-
-	dminor = minor(kdev);
-	realminor =  dminor & ((1 << CLONE_SHIFT) - 1);
-	if (realminor < 64)
-		minor_type = DRM_MINOR_PRIMARY;
-	else if (realminor >= 128 && realminor < 192)
-		minor_type = DRM_MINOR_RENDER;
-	else {
-		ret = ENXIO;
-		goto err;
-	}
-
-	dm = *drm_minor_get_slot(dev, minor_type);
-	if (dm == NULL) {
-		ret = ENXIO;
-		goto err;
-	}
-	dm->index = minor(kdev);
-
-	file_priv = drm_file_alloc(dm);
-	if (IS_ERR(file_priv)) {
-		ret = ENOMEM;
-		goto err;
-	}
-
-	/* first opener automatically becomes master */
-	if (drm_is_primary_client(file_priv)) {
-		ret = drm_master_open(file_priv);
-		if (ret != 0)
-			goto out_file_free;
-	}
-
-	file_priv->filp = (void *)file_priv;
-	file_priv->fminor = minor(kdev);
-
-	mutex_lock(&dev->filelist_mutex);
-	SPLAY_INSERT(drm_file_tree, &dev->files, file_priv);
-	mutex_unlock(&dev->filelist_mutex);
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
-
-	return 0;
-
-out_file_free:
-	drm_file_free(file_priv);
-err:
-	atomic_dec(&dev->open_count);
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
-	return (ret);
-}
-
-int
-drmclose(dev_t kdev, int flags, int fmt, struct proc *p)
-{
-	struct drm_device		*dev = drm_get_device_from_kdev(kdev);
-	struct drm_file			*file_priv;
-	int				 retcode = 0;
-
-	if (dev == NULL)
-		return (ENXIO);
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_lock(&drm_global_mutex);
-
-	DRM_DEBUG("open_count = %d\n", atomic_read(&dev->open_count));
-
-	mutex_lock(&dev->filelist_mutex);
-	file_priv = drm_find_file_by_minor(dev, minor(kdev));
-	if (file_priv == NULL) {
-		DRM_ERROR("can't find authenticator\n");
-		retcode = EINVAL;
-		mutex_unlock(&dev->filelist_mutex);
-		goto done;
-	}
-
-	if (dev->driver->file_close)
-		dev->driver->file_close(file_priv);
-
-	SPLAY_REMOVE(drm_file_tree, &dev->files, file_priv);
-	mutex_unlock(&dev->filelist_mutex);
-	drm_file_free(file_priv);
-done:
-	if (atomic_dec_and_test(&dev->open_count))
-		drm_lastclose(dev);
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
-
-	return (retcode);
-}
-
-int
-drmread(dev_t kdev, struct uio *uio, int ioflag)
-{
-	struct drm_device		*dev = drm_get_device_from_kdev(kdev);
-	struct drm_file			*file_priv;
-	struct drm_pending_event	*ev;
-	int		 		 error = 0;
-
-	if (dev == NULL)
-		return (ENXIO);
-
-	mutex_lock(&dev->filelist_mutex);
-	file_priv = drm_find_file_by_minor(dev, minor(kdev));
-	mutex_unlock(&dev->filelist_mutex);
-	if (file_priv == NULL)
-		return (ENXIO);
-
-	/*
-	 * The semantics are a little weird here. We will wait until we
-	 * have events to process, but as soon as we have events we will
-	 * only deliver as many as we have.
-	 * Note that events are atomic, if the read buffer will not fit in
-	 * a whole event, we won't read any of it out.
-	 */
-	mtx_enter(&dev->event_lock);
-	while (error == 0 && list_empty(&file_priv->event_list)) {
-		if (ioflag & IO_NDELAY) {
-			mtx_leave(&dev->event_lock);
-			return (EAGAIN);
-		}
-		error = msleep_nsec(&file_priv->event_wait, &dev->event_lock,
-		    PWAIT | PCATCH, "drmread", INFSLP);
-	}
-	if (error) {
-		mtx_leave(&dev->event_lock);
-		return (error);
-	}
-	while (drm_dequeue_event(dev, file_priv, uio->uio_resid, &ev)) {
-		MUTEX_ASSERT_UNLOCKED(&dev->event_lock);
-		/* XXX we always destroy the event on error. */
-		error = uiomove(ev->event, ev->event->length, uio);
-		kfree(ev);
-		if (error)
-			break;
-		mtx_enter(&dev->event_lock);
-	}
-	MUTEX_ASSERT_UNLOCKED(&dev->event_lock);
-
-	return (error);
-}
-
-/*
- * Deqeue an event from the file priv in question. returning 1 if an
- * event was found. We take the resid from the read as a parameter because
- * we will only dequeue and event if the read buffer has space to fit the
- * entire thing.
- *
- * We are called locked, but we will *unlock* the queue on return so that
- * we may sleep to copyout the event.
- */
-int
-drm_dequeue_event(struct drm_device *dev, struct drm_file *file_priv,
-    size_t resid, struct drm_pending_event **out)
-{
-	struct drm_pending_event *e = NULL;
-	int gotone = 0;
-
-	MUTEX_ASSERT_LOCKED(&dev->event_lock);
-
-	*out = NULL;
-	if (list_empty(&file_priv->event_list))
-		goto out;
-	e = list_first_entry(&file_priv->event_list,
-			     struct drm_pending_event, link);
-	if (e->event->length > resid)
-		goto out;
-
-	file_priv->event_space += e->event->length;
-	list_del(&e->link);
-	*out = e;
-	gotone = 1;
-
-out:
-	mtx_leave(&dev->event_lock);
-
-	return (gotone);
-}
-
-paddr_t
-drmmmap(dev_t kdev, off_t offset, int prot)
-{
-	return -1;
-}
-
-struct drm_dmamem *
-drm_dmamem_alloc(bus_dma_tag_t dmat, bus_size_t size, bus_size_t alignment,
-    int nsegments, bus_size_t maxsegsz, int mapflags, int loadflags)
-{
-	struct drm_dmamem	*mem;
-	size_t			 strsize;
-	/*
-	 * segs is the last member of the struct since we modify the size 
-	 * to allow extra segments if more than one are allowed.
-	 */
-	strsize = sizeof(*mem) + (sizeof(bus_dma_segment_t) * (nsegments - 1));
-	mem = malloc(strsize, M_DRM, M_NOWAIT | M_ZERO);
-	if (mem == NULL)
-		return (NULL);
-
-	mem->size = size;
-
-	if (bus_dmamap_create(dmat, size, nsegments, maxsegsz, 0,
-	    BUS_DMA_NOWAIT | BUS_DMA_ALLOCNOW, &mem->map) != 0)
-		goto strfree;
-
-	if (bus_dmamem_alloc(dmat, size, alignment, 0, mem->segs, nsegments,
-	    &mem->nsegs, BUS_DMA_NOWAIT | BUS_DMA_ZERO) != 0)
-		goto destroy;
-
-	if (bus_dmamem_map(dmat, mem->segs, mem->nsegs, size, 
-	    &mem->kva, BUS_DMA_NOWAIT | mapflags) != 0)
-		goto free;
-
-	if (bus_dmamap_load(dmat, mem->map, mem->kva, size,
-	    NULL, BUS_DMA_NOWAIT | loadflags) != 0)
-		goto unmap;
-
-	return (mem);
-
-unmap:
-	bus_dmamem_unmap(dmat, mem->kva, size);
-free:
-	bus_dmamem_free(dmat, mem->segs, mem->nsegs);
-destroy:
-	bus_dmamap_destroy(dmat, mem->map);
-strfree:
-	free(mem, M_DRM, 0);
-
-	return (NULL);
+	if (!dev->primary)
+		return;
+	ksnprintf(data, sizeof(data), "card=%d connector=%u property=%u",
+	    dev->primary->index, connector ? connector->base.id : 0,
+	    property ? property->base.id : 0);
+	devctl_notify("DRM", "KMS", property ? "PROPERTY" : "HOTPLUG", data);
 }
 
 void
-drm_dmamem_free(bus_dma_tag_t dmat, struct drm_dmamem *mem)
+drm_sysfs_hotplug_event(struct drm_device *dev)
 {
-	if (mem == NULL)
-		return;
-
-	bus_dmamap_unload(dmat, mem->map);
-	bus_dmamem_unmap(dmat, mem->kva, mem->size);
-	bus_dmamem_free(dmat, mem->segs, mem->nsegs);
-	bus_dmamap_destroy(dmat, mem->map);
-	free(mem, M_DRM, 0);
+	drm_notify(dev, NULL, NULL);
 }
 
-/*
- * Compute order.  Can be made faster.
- */
-int
-drm_order(unsigned long size)
+void
+drm_sysfs_connector_hotplug_event(struct drm_connector *connector)
 {
-	int order;
-	unsigned long tmp;
-
-	for (order = 0, tmp = size; tmp >>= 1; ++order)
-		;
-
-	if (size & ~(1 << order))
-		++order;
-
-	return order;
+	drm_notify(connector->dev, connector, NULL);
 }
 
-int
-drm_getpciinfo(struct drm_device *dev, void *data, struct drm_file *file_priv)
+void
+drm_sysfs_connector_status_event(struct drm_connector *connector,
+    struct drm_property *property)
 {
-	struct drm_pciinfo *info = data;
+	drm_notify(connector->dev, connector, property);
+}
 
-	if (dev->pdev == NULL)
-		return -ENOTTY;
-
-	info->domain = dev->pdev->bus->domain_nr;
-	info->bus = dev->pdev->bus->number;
-	info->dev = PCI_SLOT(dev->pdev->devfn);
-	info->func = PCI_FUNC(dev->pdev->devfn);
-	info->vendor_id = dev->pdev->vendor;
-	info->device_id = dev->pdev->device;
-	info->subvendor_id = dev->pdev->subsystem_vendor;
-	info->subdevice_id = dev->pdev->subsystem_device;
-	info->revision_id = 0;
-
-	return 0;
+void
+drm_sysfs_connector_property_event(struct drm_connector *connector,
+    struct drm_property *property)
+{
+	drm_notify(connector->dev, connector, property);
 }

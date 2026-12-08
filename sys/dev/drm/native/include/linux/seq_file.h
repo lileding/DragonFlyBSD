@@ -50,8 +50,9 @@ seq_write(struct seq_file *m, const void *buf, size_t len)
 	return 0;
 }
 
+void seq_vprintf(struct seq_file *, const char *, __va_list);
 void seq_printf(struct seq_file *m, const char *f, ...);
 
-#define seq_puts(m, str)	ksnprintf((m)->buf, (m)->size, str)
+#define seq_puts(m, str) seq_printf((m), "%s", (str))
 
 #endif	/* _LINUX_SEQ_FILE_H_ */

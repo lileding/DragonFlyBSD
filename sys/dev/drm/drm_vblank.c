@@ -252,7 +252,7 @@ static void drm_reset_vblank_timestamp(struct drm_device *dev, unsigned int pipe
 	ktime_t t_vblank;
 	int count = DRM_TIMESTAMP_MAXRETRIES;
 
-	spin_lock(&dev->vblank_time_lock);
+	lockmgr(&dev->vblank_time_lock, LK_EXCLUSIVE);
 
 	/*
 	 * sample the current counter to avoid random jumps
@@ -277,7 +277,7 @@ static void drm_reset_vblank_timestamp(struct drm_device *dev, unsigned int pipe
 	 */
 	store_vblank(dev, pipe, 1, t_vblank, cur_vblank);
 
-	spin_unlock(&dev->vblank_time_lock);
+	lockmgr(&dev->vblank_time_lock, LK_RELEASE);
 }
 
 /*
@@ -494,9 +494,9 @@ out:
 	spin_unlock_irqrestore(&dev->vblank_time_lock, irqflags);
 }
 
-static void vblank_disable_fn(void *arg)
+static void vblank_disable_fn(unsigned long arg)
 {
-	struct drm_vblank_crtc *vblank = arg;
+	struct drm_vblank_crtc *vblank = (void *)arg;
 	struct drm_device *dev = vblank->dev;
 	unsigned int pipe = vblank->pipe;
 	unsigned long irqflags;
@@ -520,7 +520,7 @@ static void drm_vblank_init_release(struct drm_device *dev, void *ptr)
 		hrtimer_cancel(&vblank->vblank_timer.timer);
 
 	drm_vblank_destroy_worker(vblank);
-	timer_delete_sync(&vblank->disable_timer);
+	del_timer_sync(&vblank->disable_timer);
 }
 
 /**
@@ -540,8 +540,8 @@ int drm_vblank_init(struct drm_device *dev, unsigned int num_crtcs)
 	int ret;
 	unsigned int i;
 
-	mtx_init(&dev->vbl_lock, IPL_TTY);
-	mtx_init(&dev->vblank_time_lock, IPL_TTY);
+	lockinit(&dev->vbl_lock, "drm", 0, 0);
+	lockinit(&dev->vblank_time_lock, "drm", 0, 0);
 
 	dev->vblank = drmm_kcalloc(dev, num_crtcs, sizeof(*dev->vblank), GFP_KERNEL);
 	if (!dev->vblank)
@@ -555,12 +555,9 @@ int drm_vblank_init(struct drm_device *dev, unsigned int num_crtcs)
 		vblank->dev = dev;
 		vblank->pipe = i;
 		init_waitqueue_head(&vblank->queue);
-#ifdef __linux__
-		timer_setup(&vblank->disable_timer, vblank_disable_fn, 0);
-#else
-		timeout_set(&vblank->disable_timer, vblank_disable_fn, vblank);
-#endif
-		seqlock_init(&vblank->seqlock, IPL_TTY);
+		setup_timer(&vblank->disable_timer, vblank_disable_fn,
+		    (unsigned long)vblank);
+		seqlock_init(&vblank->seqlock);
 
 		ret = drmm_add_action_or_reset(dev, drm_vblank_init_release,
 					       vblank);
@@ -1178,7 +1175,7 @@ static int drm_vblank_enable(struct drm_device *dev, unsigned int pipe)
 
 	assert_spin_locked(&dev->vbl_lock);
 
-	spin_lock(&dev->vblank_time_lock);
+	lockmgr(&dev->vblank_time_lock, LK_EXCLUSIVE);
 
 	if (!vblank->enabled) {
 		/*
@@ -1204,7 +1201,7 @@ static int drm_vblank_enable(struct drm_device *dev, unsigned int pipe)
 		}
 	}
 
-	spin_unlock(&dev->vblank_time_lock);
+	lockmgr(&dev->vblank_time_lock, LK_RELEASE);
 
 	return ret;
 }
@@ -1268,7 +1265,7 @@ void drm_vblank_put(struct drm_device *dev, unsigned int pipe)
 		if (!vblank_offdelay)
 			return;
 		else if (vblank_offdelay < 0)
-			vblank_disable_fn(vblank);
+			vblank_disable_fn((unsigned long)vblank);
 		else if (!vblank->config.disable_immediate)
 			mod_timer(&vblank->disable_timer,
 				  jiffies + ((vblank_offdelay * HZ) / 1000));
@@ -1382,7 +1379,7 @@ void drm_crtc_vblank_off(struct drm_crtc *crtc)
 	 */
 	spin_lock_irq(&dev->event_lock);
 
-	spin_lock(&dev->vbl_lock);
+	lockmgr(&dev->vbl_lock, LK_EXCLUSIVE);
 	drm_dbg_vbl(dev, "crtc %d, vblank enabled %d, inmodeset %d\n",
 		    pipe, vblank->enabled, vblank->inmodeset);
 
@@ -1401,7 +1398,7 @@ void drm_crtc_vblank_off(struct drm_crtc *crtc)
 		atomic_inc(&vblank->refcount);
 		vblank->inmodeset = 1;
 	}
-	spin_unlock(&dev->vbl_lock);
+	lockmgr(&dev->vbl_lock, LK_RELEASE);
 
 	/* Send any queued vblank events, lest the natives grow disquiet */
 	seq = drm_vblank_count_and_time(dev, pipe, &now);
@@ -1961,18 +1958,18 @@ bool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 	 * vblank enable/disable, as this would cause inconsistent
 	 * or corrupted timestamps and vblank counts.
 	 */
-	spin_lock(&dev->vblank_time_lock);
+	lockmgr(&dev->vblank_time_lock, LK_EXCLUSIVE);
 
 	/* Vblank irq handling disabled. Nothing to do. */
 	if (!vblank->enabled) {
-		spin_unlock(&dev->vblank_time_lock);
+		lockmgr(&dev->vblank_time_lock, LK_RELEASE);
 		spin_unlock_irqrestore(&dev->event_lock, irqflags);
 		return false;
 	}
 
 	drm_update_vblank_count(dev, pipe, true);
 
-	spin_unlock(&dev->vblank_time_lock);
+	lockmgr(&dev->vblank_time_lock, LK_RELEASE);
 
 	wake_up(&vblank->queue);
 
@@ -1991,7 +1988,7 @@ bool drm_handle_vblank(struct drm_device *dev, unsigned int pipe)
 	spin_unlock_irqrestore(&dev->event_lock, irqflags);
 
 	if (disable_irq)
-		vblank_disable_fn(vblank);
+		vblank_disable_fn((unsigned long)vblank);
 
 	return true;
 }
@@ -2194,32 +2191,37 @@ err_free:
  * VBLANK timer
  */
 
-static void drm_vblank_timer_function(void *arg)
+static enum hrtimer_restart drm_vblank_timer_function(struct hrtimer *timer)
 {
-	struct drm_vblank_crtc_timer *vtimer = arg;
+	struct drm_vblank_crtc_timer *vtimer =
+	    container_of(timer, struct drm_vblank_crtc_timer, timer);
 	struct drm_crtc *crtc = vtimer->crtc;
 	const struct drm_crtc_helper_funcs *crtc_funcs = crtc->helper_private;
 	struct drm_device *dev = crtc->dev;
 	unsigned long flags;
-	ktime_t interval;
+	ktime_t interval, now;
 	u64 ret_overrun;
 	bool succ;
 
 	spin_lock_irqsave(&vtimer->interval_lock, flags);
 	interval = vtimer->interval;
+	if (!interval) {
+		spin_unlock_irqrestore(&vtimer->interval_lock, flags);
+		return HRTIMER_NORESTART;
+	}
+	now = ktime_get();
+	ret_overrun = now > vtimer->expires ? (now - vtimer->expires) / interval + 1 : 1;
+	vtimer->expires += ret_overrun * interval;
+	timer->timeout_us = max_t(s64, 500, (vtimer->expires - now) / 1000);
 	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
-
-	if (!interval)
-		return;
-
-	ret_overrun = hrtimer_forward_now(&vtimer->timer, interval);
-	if (ret_overrun != 1)
+	if (ret_overrun > 1)
 		drm_dbg_vbl(dev, "vblank timer overrun\n");
 
-	if (crtc_funcs->handle_vblank_timeout)
+	if (crtc_funcs && crtc_funcs->handle_vblank_timeout)
 		succ = crtc_funcs->handle_vblank_timeout(crtc);
 	else
 		succ = drm_crtc_handle_vblank(crtc);
+	return succ ? HRTIMER_RESTART : HRTIMER_NORESTART;
 }
 
 /**
@@ -2244,34 +2246,20 @@ int drm_crtc_vblank_start_timer(struct drm_crtc *crtc)
 		 * Set up the data structures on the first invocation.
 		 */
 		vtimer->crtc = crtc;
-#ifdef __linux__
-		spin_lock_init(&vtimer->interval_lock);
-		hrtimer_setup(&vtimer->timer, drm_vblank_timer_function,
-			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-#else
-		mtx_init(&vtimer->interval_lock, IPL_TTY);
-		timeout_set(&vtimer->timer, drm_vblank_timer_function, vtimer);
-#endif
-	} else {
-		/*
-		 * Timer should not be active. If it is, wait for the
-		 * previous cancel operations to finish.
-		 */
-		while (hrtimer_active(&vtimer->timer))
-			hrtimer_try_to_cancel(&vtimer->timer);
+		lockinit(&vtimer->interval_lock, "vbltimer", 0, 0);
+		hrtimer_init(&vtimer->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+		vtimer->timer.function = drm_vblank_timer_function;
 	}
 
 	drm_calc_timestamping_constants(crtc, &crtc->mode);
 
 	spin_lock_irqsave(&vtimer->interval_lock, flags);
 	vtimer->interval = ns_to_ktime(vblank->framedur_ns);
+	vtimer->expires = ktime_get() + vtimer->interval;
 	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
 
-#ifdef __linux__
-	hrtimer_start(&vtimer->timer, vtimer->interval, HRTIMER_MODE_REL);
-#else
-	timeout_add_nsec(&vtimer->timer, ktime_to_ns(vtimer->interval));
-#endif
+	if (!hrtimer_active(&vtimer->timer))
+		hrtimer_start(&vtimer->timer, vtimer->interval, HRTIMER_MODE_REL);
 
 	return 0;
 }
@@ -2297,11 +2285,13 @@ void drm_crtc_vblank_cancel_timer(struct drm_crtc *crtc)
 	 * will cancel itself on the next invocation.
 	 */
 
+	if (!vtimer->crtc)
+		return;
 	spin_lock_irqsave(&vtimer->interval_lock, flags);
 	vtimer->interval = 0;
 	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
 
-	hrtimer_try_to_cancel(&vtimer->timer);
+	/* The pending callback observes interval == 0. Teardown drains it. */
 }
 EXPORT_SYMBOL(drm_crtc_vblank_cancel_timer);
 
@@ -2334,10 +2324,10 @@ void drm_crtc_vblank_get_vblank_timeout(struct drm_crtc *crtc, ktime_t *vblank_t
 	 */
 	do {
 		cur_count = drm_crtc_vblank_count_and_time(crtc, &cur_time);
-		*vblank_time = READ_ONCE(vtimer->timer.to_time);
+		*vblank_time = READ_ONCE(vtimer->expires);
 	} while (cur_count != drm_crtc_vblank_count_and_time(crtc, &cur_time));
 
-	if (drm_WARN_ON(crtc->dev, !ktime_compare(*vblank_time, cur_time)))
+	if (drm_WARN_ON(crtc->dev, *vblank_time == cur_time))
 		return; /* Already expired */
 
 	/*

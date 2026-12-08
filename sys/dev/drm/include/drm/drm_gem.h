@@ -527,6 +527,8 @@ int drm_gem_mmap_obj(struct drm_gem_object *obj, unsigned long obj_size,
 		     struct vm_area_struct *vma);
 int drm_gem_mmap(struct file *filp, struct vm_area_struct *vma);
 #else
+struct vm_object *drm_gem_object_mmap(struct drm_gem_object *, vm_prot_t,
+    vm_ooffset_t, vm_size_t);
 struct vm_object *drm_gem_mmap(struct file *, vm_prot_t, vm_ooffset_t, vm_size_t);
 #endif
 

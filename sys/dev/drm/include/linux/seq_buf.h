@@ -26,6 +26,7 @@ static inline void
 seq_buf_clear(struct seq_buf *s)
 {
 	s->pos = 0;
+	s->overflowed = false;
 	s->buf[0] = '\0';
 }
 

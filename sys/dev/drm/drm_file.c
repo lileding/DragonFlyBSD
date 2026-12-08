@@ -31,6 +31,7 @@
  * OTHER DEALINGS IN THE SOFTWARE.
  */
 
+#include <sys/uio.h>
 #include <linux/anon_inodes.h>
 #include <linux/dma-fence.h>
 #include <linux/export.h>
@@ -50,6 +51,9 @@
 
 #include "drm_crtc_internal.h"
 #include "drm_internal.h"
+#include <sys/conf.h>
+#include <sys/device.h>
+#include <drm/drm_ioctl.h>
 
 /* from BKL pushdown */
 DEFINE_MUTEX(drm_global_mutex);
@@ -131,7 +135,7 @@ bool drm_dev_needs_global_mutex(struct drm_device *dev)
  */
 struct drm_file *drm_file_alloc(struct drm_minor *minor)
 {
-	static atomic64_t ident = ATOMIC64_INIT(0);
+	static atomic64_t ident;
 	struct drm_device *dev = minor->dev;
 	struct drm_file *file;
 	int ret;
@@ -146,22 +150,23 @@ struct drm_file *drm_file_alloc(struct drm_minor *minor)
 	rcu_assign_pointer(file->pid, get_pid(task_tgid(current)));
 #endif
 	file->minor = minor;
+	file->pid = curproc->p_pid;
 
 	/* for compatibility root is always authenticated */
 	file->authenticated = capable(CAP_SYS_ADMIN);
 
 	INIT_LIST_HEAD(&file->lhead);
 	INIT_LIST_HEAD(&file->fbs);
-	rw_init(&file->fbs_lock, "fbslk");
+	lockinit(&file->fbs_lock, "fbslk", 0, 0);
 	INIT_LIST_HEAD(&file->blobs);
 	INIT_LIST_HEAD(&file->pending_event_list);
 	INIT_LIST_HEAD(&file->event_list);
 	init_waitqueue_head(&file->event_wait);
 	file->event_space = 4096; /* set aside 4k for event buffer */
 
-	mtx_init(&file->master_lookup_lock, IPL_NONE);
-	rw_init(&file->event_read_lock, "evread");
-	rw_init(&file->client_name_lock, "fclnm");
+	lockinit(&file->master_lookup_lock, "drm", 0, 0);
+	lockinit(&file->event_read_lock, "evread", 0, 0);
+	lockinit(&file->client_name_lock, "fclnm", 0, 0);
 
 	if (drm_core_check_feature(dev, DRIVER_GEM))
 		drm_gem_open(dev, file);
@@ -192,7 +197,11 @@ out_prime_destroy:
 	if (!drm_core_check_feature(dev, DRIVER_COMPUTE_ACCEL))
 		drm_debugfs_clients_remove(file);
 
-	put_pid(rcu_access_pointer(file->pid));
+	mutex_destroy(&file->event_wait.lock);
+	mutex_destroy(&file->event_read_lock);
+	mutex_destroy(&file->master_lookup_lock);
+	mutex_destroy(&file->fbs_lock);
+	mutex_destroy(&file->client_name_lock);
 	kfree(file);
 
 	return ERR_PTR(ret);
@@ -248,7 +257,7 @@ void drm_file_free(struct drm_file *file)
 		     atomic_read(&dev->open_count));
 #else
 	drm_dbg_core(dev, "pid=%d, dev=0x%lx, open_count=%d\n",
-		     curproc->p_p->ps_pid, (long)&dev->dev,
+		     curproc->p_pid, (long)&dev->dev,
 		     atomic_read(&dev->open_count));
 #endif
 
@@ -278,7 +287,10 @@ void drm_file_free(struct drm_file *file)
 
 	WARN_ON(!list_empty(&file->event_list));
 
-	put_pid(rcu_access_pointer(file->pid));
+	mutex_destroy(&file->event_wait.lock);
+	mutex_destroy(&file->event_read_lock);
+	mutex_destroy(&file->master_lookup_lock);
+	mutex_destroy(&file->fbs_lock);
 
 	mutex_destroy(&file->client_name_lock);
 	kfree(file->client_name);
@@ -286,387 +298,230 @@ void drm_file_free(struct drm_file *file)
 	kfree(file);
 }
 
-#ifdef __linux__
-
-static void drm_close_helper(struct file *filp)
+void drm_file_update_pid(struct drm_file *priv)
 {
-	struct drm_file *file_priv = filp->private_data;
-	struct drm_device *dev = file_priv->minor->dev;
-
-	mutex_lock(&dev->filelist_mutex);
-	list_del(&file_priv->lhead);
-	mutex_unlock(&dev->filelist_mutex);
-
-	drm_file_free(file_priv);
+	if (!priv->was_master)
+		WRITE_ONCE(priv->pid, curproc->p_pid);
 }
 
-/*
- * Check whether DRI will run on this CPU.
- *
- * \return non-zero if the DRI will run on this CPU, or zero otherwise.
- */
-static int drm_cpu_valid(void)
+/* devfs owns one drm_file for the lifetime of each open file description. */
+static int
+drm_open_native(struct dev_open_args *ap)
 {
-#if defined(__sparc__) && !defined(__sparc_v9__)
-	return 0;		/* No cmpxchg before v9 sparc. */
-#endif
-	return 1;
-}
-
-/*
- * Called whenever a process opens a drm node
- *
- * \param filp file pointer.
- * \param minor acquired minor-object.
- * \return zero on success or a negative number on failure.
- *
- * Creates and initializes a drm_file structure for the file private data in \p
- * filp and add it into the double linked list in \p dev.
- */
-int drm_open_helper(struct file *filp, struct drm_minor *minor)
-{
-	struct drm_device *dev = minor->dev;
+	struct file *fp = ap->a_fpp ? *ap->a_fpp : NULL;
+	struct drm_minor *node;
+	struct drm_device *dev;
 	struct drm_file *priv;
-	int ret;
+	int ret, idx;
 
-	if (filp->f_flags & O_EXCL)
-		return -EBUSY;	/* No exclusive opens */
-	if (!drm_cpu_valid())
-		return -EINVAL;
-	if (dev->switch_power_state != DRM_SWITCH_POWER_ON &&
-	    dev->switch_power_state != DRM_SWITCH_POWER_DYNAMIC_OFF)
-		return -EINVAL;
-	if (WARN_ON_ONCE(!(filp->f_op->fop_flags & FOP_UNSIGNED_OFFSET)))
-		return -EINVAL;
-
-	drm_dbg_core(dev, "comm=\"%s\", pid=%d, minor=%d\n",
-		     current->comm, task_pid_nr(current), minor->index);
-
-	priv = drm_file_alloc(minor);
-	if (IS_ERR(priv))
-		return PTR_ERR(priv);
-
+	if (!fp || (ap->a_oflags & O_EXCL))
+		return EINVAL;
+	node = drm_minor_acquire(&drm_minors_xa, minor(ap->a_head.a_dev));
+	if (IS_ERR(node))
+		return -PTR_ERR(node);
+	dev = node->dev;
+	mutex_lock(&drm_global_mutex);
+	if (node->node != ap->a_head.a_dev || !dev->registered ||
+	    !drm_dev_enter(dev, &idx)) {
+		mutex_unlock(&drm_global_mutex);
+		drm_minor_release(node);
+		return ENODEV;
+	}
+	priv = drm_file_alloc(node);
+	if (IS_ERR(priv)) {
+		ret = PTR_ERR(priv);
+		goto out;
+	}
+	priv->filp = fp;
 	if (drm_is_primary_client(priv)) {
 		ret = drm_master_open(priv);
 		if (ret) {
 			drm_file_free(priv);
-			return ret;
+			goto out;
 		}
 	}
-
-	filp->private_data = priv;
-	priv->filp = filp;
-
+	fp->private_data = priv;
 	mutex_lock(&dev->filelist_mutex);
 	list_add(&priv->lhead, &dev->filelist);
 	mutex_unlock(&dev->filelist_mutex);
-
-	return 0;
-}
-
-#endif /* __linux__ */
-
-/**
- * drm_open - open method for DRM file
- * @inode: device inode
- * @filp: file pointer.
- *
- * This function must be used by drivers as their &file_operations.open method.
- * It looks up the correct DRM device and instantiates all the per-file
- * resources for it. It also calls the &drm_driver.open driver callback.
- *
- * RETURNS:
- * 0 on success or negative errno value on failure.
- */
-#ifdef __linux__
-int drm_open(struct inode *inode, struct file *filp)
-{
-	struct drm_device *dev;
-	struct drm_minor *minor;
-	int retcode;
-
-	minor = drm_minor_acquire(&drm_minors_xa, iminor(inode));
-	if (IS_ERR(minor))
-		return PTR_ERR(minor);
-
-	dev = minor->dev;
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_lock(&drm_global_mutex);
-
-	atomic_fetch_inc(&dev->open_count);
-
-	/* share address_space across all char-devs of a single device */
-	filp->f_mapping = dev->anon_inode->i_mapping;
-
-	retcode = drm_open_helper(filp, minor);
-	if (retcode)
-		goto err_undo;
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
-
-	return 0;
-
-err_undo:
-	atomic_dec(&dev->open_count);
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
-	drm_minor_release(minor);
-	return retcode;
-}
-EXPORT_SYMBOL(drm_open);
-#endif
-
-void drm_lastclose(struct drm_device *dev)
-{
-	drm_client_dev_restore(dev, false);
-
-	if (dev_is_pci(dev->dev))
-		vga_switcheroo_process_delayed_switch();
-}
-
-/**
- * drm_release - release method for DRM file
- * @inode: device inode
- * @filp: file pointer.
- *
- * This function must be used by drivers as their &file_operations.release
- * method. It frees any resources associated with the open file. If this
- * is the last open file for the DRM device, it also restores the active
- * in-kernel DRM client.
- *
- * RETURNS:
- * Always succeeds and returns 0.
- */
-int drm_release(struct inode *inode, struct file *filp)
-{
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct drm_file *file_priv = filp->private_data;
-	struct drm_minor *minor = file_priv->minor;
-	struct drm_device *dev = minor->dev;
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_lock(&drm_global_mutex);
-
-	drm_dbg_core(dev, "open_count = %d\n", atomic_read(&dev->open_count));
-
-	drm_close_helper(filp);
-
-	if (atomic_dec_and_test(&dev->open_count))
-		drm_lastclose(dev);
-
-	if (drm_dev_needs_global_mutex(dev))
-		mutex_unlock(&drm_global_mutex);
-
-	drm_minor_release(minor);
-
-	return 0;
-#endif
-}
-EXPORT_SYMBOL(drm_release);
-
-void drm_file_update_pid(struct drm_file *filp)
-{
-#ifdef notyet
-	struct drm_device *dev;
-	struct pid *pid, *old;
-#endif
-
-	/*
-	 * Master nodes need to keep the original ownership in order for
-	 * drm_master_check_perm to keep working correctly. (See comment in
-	 * drm_auth.c.)
-	 */
-	if (filp->was_master)
-		return;
-
-	STUB();
-#ifdef notyet
-	pid = task_tgid(current);
-
-	/*
-	 * Quick unlocked check since the model is a single handover followed by
-	 * exclusive repeated use.
-	 */
-	if (pid == rcu_access_pointer(filp->pid))
-		return;
-
-	dev = filp->minor->dev;
-	mutex_lock(&dev->filelist_mutex);
-	get_pid(pid);
-	old = rcu_replace_pointer(filp->pid, pid, 1);
-	mutex_unlock(&dev->filelist_mutex);
-
-	synchronize_rcu();
-	put_pid(old);
-#endif
-}
-
-/**
- * drm_release_noglobal - release method for DRM file
- * @inode: device inode
- * @filp: file pointer.
- *
- * This function may be used by drivers as their &file_operations.release
- * method. It frees any resources associated with the open file prior to taking
- * the drm_global_mutex. If this is the last open file for the DRM device, it
- * then restores the active in-kernel DRM client.
- *
- * RETURNS:
- * Always succeeds and returns 0.
- */
-int drm_release_noglobal(struct inode *inode, struct file *filp)
-{
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct drm_file *file_priv = filp->private_data;
-	struct drm_minor *minor = file_priv->minor;
-	struct drm_device *dev = minor->dev;
-
-	drm_close_helper(filp);
-
-	if (atomic_dec_and_mutex_lock(&dev->open_count, &drm_global_mutex)) {
-		drm_lastclose(dev);
-		mutex_unlock(&drm_global_mutex);
-	}
-
-	drm_minor_release(minor);
-
-	return 0;
-#endif
-}
-EXPORT_SYMBOL(drm_release_noglobal);
-
-/**
- * drm_read - read method for DRM file
- * @filp: file pointer
- * @buffer: userspace destination pointer for the read
- * @count: count in bytes to read
- * @offset: offset to read
- *
- * This function must be used by drivers as their &file_operations.read
- * method if they use DRM events for asynchronous signalling to userspace.
- * Since events are used by the KMS API for vblank and page flip completion this
- * means all modern display drivers must use it.
- *
- * @offset is ignored, DRM events are read like a pipe. Polling support is
- * provided by drm_poll().
- *
- * This function will only ever read a full event. Therefore userspace must
- * supply a big enough buffer to fit any event to ensure forward progress. Since
- * the maximum event space is currently 4K it's recommended to just use that for
- * safety.
- *
- * RETURNS:
- * Number of bytes read (always aligned to full events, and can be 0) or a
- * negative error code on failure.
- */
-ssize_t drm_read(struct file *filp, char __user *buffer,
-		 size_t count, loff_t *offset)
-{
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct drm_file *file_priv = filp->private_data;
-	struct drm_device *dev = file_priv->minor->dev;
-	ssize_t ret;
-
-	ret = mutex_lock_interruptible(&file_priv->event_read_lock);
+	atomic_inc(&dev->open_count);
+	if (dev->dev->bsddev)
+		device_busy(dev->dev->bsddev);
+	ret = 0;
+out:
+	mutex_unlock(&drm_global_mutex);
+	drm_dev_exit(idx);
 	if (ret)
-		return ret;
-
-	for (;;) {
-		struct drm_pending_event *e = NULL;
-
-		spin_lock_irq(&dev->event_lock);
-		if (!list_empty(&file_priv->event_list)) {
-			e = list_first_entry(&file_priv->event_list,
-					struct drm_pending_event, link);
-			file_priv->event_space += e->event->length;
-			list_del(&e->link);
-		}
-		spin_unlock_irq(&dev->event_lock);
-
-		if (e == NULL) {
-			if (ret)
-				break;
-
-			if (filp->f_flags & O_NONBLOCK) {
-				ret = -EAGAIN;
-				break;
-			}
-
-			mutex_unlock(&file_priv->event_read_lock);
-			ret = wait_event_interruptible(file_priv->event_wait,
-						       !list_empty(&file_priv->event_list));
-			if (ret >= 0)
-				ret = mutex_lock_interruptible(&file_priv->event_read_lock);
-			if (ret)
-				return ret;
-		} else {
-			unsigned length = e->event->length;
-
-			if (length > count - ret) {
-put_back_event:
-				spin_lock_irq(&dev->event_lock);
-				file_priv->event_space -= length;
-				list_add(&e->link, &file_priv->event_list);
-				spin_unlock_irq(&dev->event_lock);
-				wake_up_interruptible_poll(&file_priv->event_wait,
-					EPOLLIN | EPOLLRDNORM);
-				break;
-			}
-
-			if (copy_to_user(buffer + ret, e->event, length)) {
-				if (ret == 0)
-					ret = -EFAULT;
-				goto put_back_event;
-			}
-
-			ret += length;
-			kfree(e);
-		}
-	}
-	mutex_unlock(&file_priv->event_read_lock);
-
-	return ret;
-#endif
+		drm_minor_release(node);
+	return ret < 0 ? -ret : ret;
 }
-EXPORT_SYMBOL(drm_read);
 
-#ifdef notyet
-/**
- * drm_poll - poll method for DRM file
- * @filp: file pointer
- * @wait: poll waiter table
- *
- * This function must be used by drivers as their &file_operations.read method
- * if they use DRM events for asynchronous signalling to userspace.  Since
- * events are used by the KMS API for vblank and page flip completion this means
- * all modern display drivers must use it.
- *
- * See also drm_read().
- *
- * RETURNS:
- * Mask of POLL flags indicating the current status of the file.
- */
-__poll_t drm_poll(struct file *filp, struct poll_table_struct *wait)
+static int
+drm_close_native(struct dev_close_args *ap)
 {
-	struct drm_file *file_priv = filp->private_data;
-	__poll_t mask = 0;
+	struct drm_file *priv = ap->a_fp ? ap->a_fp->private_data : NULL;
+	if (!priv)
+		return 0;
+	struct drm_minor *minor = priv->minor;
+	struct drm_device *dev = minor->dev;
 
-	poll_wait(filp, &file_priv->event_wait, wait);
-
-	if (!list_empty(&file_priv->event_list))
-		mask |= EPOLLIN | EPOLLRDNORM;
-
-	return mask;
+	mutex_lock(&drm_global_mutex);
+	ap->a_fp->private_data = NULL;
+	mutex_lock(&dev->filelist_mutex);
+	list_del(&priv->lhead);
+	mutex_unlock(&dev->filelist_mutex);
+	drm_file_free(priv);
+	if (atomic_dec_and_test(&dev->open_count) && !dev->unplugged)
+		drm_client_dev_restore(dev, false);
+	if (dev->dev->bsddev)
+		device_unbusy(dev->dev->bsddev);
+	mutex_unlock(&drm_global_mutex);
+	drm_minor_release(minor);
+	return 0;
 }
-EXPORT_SYMBOL(drm_poll);
-#endif
+
+static int
+drm_read_native(struct dev_read_args *ap)
+{
+	struct drm_file *priv = ap->a_fp->private_data;
+	struct drm_device *dev = priv->minor->dev;
+	struct uio *uio = ap->a_uio;
+	size_t initial = uio->uio_resid;
+	int ret = 0;
+
+	if (!initial)
+		return 0;
+	ret = mutex_lock_interruptible(&priv->event_read_lock);
+	if (ret)
+		return -ret;
+	for (;;) {
+		struct drm_pending_event *e;
+		unsigned int len;
+
+		mutex_lock(&dev->event_lock);
+		if (list_empty(&priv->event_list)) {
+			mutex_unlock(&dev->event_lock);
+			if (uio->uio_resid != initial || dev->unplugged)
+				break;
+			if (ap->a_fp->f_flag & O_NONBLOCK) {
+				ret = EAGAIN;
+				break;
+			}
+			mutex_unlock(&priv->event_read_lock);
+			ret = wait_event_interruptible(priv->event_wait,
+			    READ_ONCE(priv->event_bytes) || READ_ONCE(dev->unplugged));
+			if (ret)
+				return -ret;
+			ret = mutex_lock_interruptible(&priv->event_read_lock);
+			if (ret)
+				return -ret;
+			continue;
+		}
+		e = list_first_entry(&priv->event_list, struct drm_pending_event, link);
+		len = e->event->length;
+		if (len > uio->uio_resid) {
+			mutex_unlock(&dev->event_lock);
+			break;
+		}
+		list_del(&e->link);
+		priv->event_bytes -= len;
+		mutex_unlock(&dev->event_lock);
+		ret = uiomove((caddr_t)e->event, len, uio);
+		mutex_lock(&dev->event_lock);
+		if (ret) {
+			list_add(&e->link, &priv->event_list);
+			priv->event_bytes += len;
+			mutex_unlock(&dev->event_lock);
+			break;
+		}
+		priv->event_space += len;
+		mutex_unlock(&dev->event_lock);
+		kfree(e);
+	}
+	mutex_unlock(&priv->event_read_lock);
+	return ret;
+}
+
+static int
+drm_read_ready(struct knote *kn, long hint)
+{
+	struct drm_file *priv = (void *)kn->kn_hook;
+
+	kn->kn_data = READ_ONCE(priv->event_bytes);
+	if (READ_ONCE(priv->minor->dev->unplugged))
+		kn->kn_flags |= EV_EOF;
+	return kn->kn_data || (kn->kn_flags & EV_EOF);
+}
+
+static void
+drm_read_detach(struct knote *kn)
+{
+	struct drm_file *priv = (void *)kn->kn_hook;
+
+	knote_remove(&priv->dkq.ki_note, kn);
+}
+
+static int
+drm_kqfilter_native(struct dev_kqfilter_args *ap)
+{
+	static struct filterops ops = {
+		FILTEROP_MPSAFE | FILTEROP_ISFD, NULL, drm_read_detach, drm_read_ready
+	};
+	struct drm_file *priv = ap->a_fp->private_data;
+	struct knote *kn = ap->a_kn;
+
+	if (kn->kn_filter != EVFILT_READ) {
+		ap->a_result = EOPNOTSUPP;
+		return 0;
+	}
+	kn->kn_fop = &ops;
+	kn->kn_hook = (caddr_t)priv;
+	knote_insert(&priv->dkq.ki_note, kn);
+	ap->a_result = 0;
+	return 0;
+}
+
+static int
+drm_ioctl_native(struct dev_ioctl_args *ap)
+{
+	struct drm_file *priv = ap->a_fp->private_data;
+	int idx, ret;
+
+	if (!drm_dev_enter(priv->minor->dev, &idx))
+		return ENODEV;
+	ret = drm_ioctl(ap->a_fp, ap->a_cmd, (unsigned long)ap->a_data);
+	drm_dev_exit(idx);
+	return ret < 0 ? -ret : ret;
+}
+
+static int
+drm_mmap_native(struct dev_mmap_single_args *ap)
+{
+	struct drm_file *priv = ap->a_fp->private_data;
+	struct drm_device *dev = priv->minor->dev;
+	int idx;
+
+	if (!drm_core_check_feature(dev, DRIVER_GEM) || !dev->vma_offset_manager ||
+	    !drm_dev_enter(dev, &idx))
+		return ENODEV;
+	*ap->a_object = drm_gem_mmap(ap->a_fp, ap->a_nprot,
+	    *ap->a_offset, ap->a_size);
+	drm_dev_exit(idx);
+	if (!*ap->a_object)
+		return EINVAL;
+	*ap->a_offset = 0;
+	return 0;
+}
+
+struct dev_ops drm_cdevsw = {
+	{ "drm", 0, D_TRACKCLOSE | D_MPSAFE },
+	.d_open = drm_open_native,
+	.d_close = drm_close_native,
+	.d_read = drm_read_native,
+	.d_ioctl = drm_ioctl_native,
+	.d_kqfilter = drm_kqfilter_native,
+	.d_mmap_single = drm_mmap_native,
+};
 
 /**
  * drm_event_reserve_init_locked - init a DRM event and reserve space for it
@@ -803,11 +658,9 @@ static void drm_send_event_helper(struct drm_device *dev,
 	list_del(&e->pending_link);
 	list_add_tail(&e->link,
 		      &e->file_priv->event_list);
-	wake_up_interruptible_poll(&e->file_priv->event_wait,
-		EPOLLIN | EPOLLRDNORM);
-#ifdef __OpenBSD__
-	selwakeup(&e->file_priv->rsel);
-#endif
+	e->file_priv->event_bytes += e->event->length;
+	wake_up_interruptible(&e->file_priv->event_wait);
+	KNOTE(&e->file_priv->dkq.ki_note, 0);
 }
 
 /**
@@ -888,9 +741,9 @@ void drm_fdinfo_print_size(struct drm_printer *p,
 	unsigned u;
 
 	for (u = 0; u < ARRAY_SIZE(units) - 1; u++) {
-		if (sz == 0 || !IS_ALIGNED(sz, SZ_1K))
+		if (sz == 0 || !IS_ALIGNED(sz, 1024))
 			break;
-		sz = div_u64(sz, SZ_1K);
+		sz = div_u64(sz, 1024);
 	}
 
 	drm_printf(p, "%s-%s-%s:\t%llu%s\n",
@@ -955,7 +808,7 @@ void drm_show_memory_stats(struct drm_printer *p, struct drm_file *file)
 	enum drm_gem_object_status supported_status = 0;
 	int id;
 
-	spin_lock(&file->table_lock);
+	lockmgr(&file->table_lock, LK_EXCLUSIVE);
 	idr_for_each_entry (&file->object_idr, obj, id) {
 		enum drm_gem_object_status s = 0;
 		size_t add_size = (obj->funcs && obj->funcs->rss) ?
@@ -991,7 +844,7 @@ void drm_show_memory_stats(struct drm_printer *p, struct drm_file *file)
 		if (s & DRM_GEM_OBJECT_PURGEABLE)
 			status.purgeable += add_size;
 	}
-	spin_unlock(&file->table_lock);
+	lockmgr(&file->table_lock, LK_RELEASE);
 
 	drm_print_memory_stats(p, &status, supported_status, "memory");
 }
@@ -1051,43 +904,17 @@ EXPORT_SYMBOL(drm_show_fdinfo);
  * Helper function for clients which needs to log process details such
  * as name and pid etc along with user logs.
  */
-void drm_file_err(struct drm_file *file_priv, const char *fmt, ...)
+void drm_file_err(struct drm_file *priv, const char *fmt, ...)
 {
 	va_list args;
-	struct va_format vaf;
-	struct pid *pid;
-#ifdef __linux__
-	struct task_struct *task;
-#else
-	struct proc *task;
-#endif
-	struct drm_device *dev = file_priv->minor->dev;
 
+	mutex_lock(&priv->client_name_lock);
+	kprintf("[drm] pid %d client %llu (%s): ", READ_ONCE(priv->pid),
+	    priv->client_id, priv->client_name ?: "Unset");
 	va_start(args, fmt);
-	vaf.fmt = fmt;
-	vaf.va = &args;
-
-	mutex_lock(&file_priv->client_name_lock);
-	rcu_read_lock();
-	pid = rcu_dereference(file_priv->pid);
-#ifdef __linux__
-	task = pid_task(pid, PIDTYPE_TGID);
-
-	drm_err(dev, "comm: %s pid: %d client-id:%llu client: %s ... %pV",
-		task ? task->comm : "Unset",
-		task ? task->pid : 0, file_priv->client_id,
-		file_priv->client_name ?: "Unset", &vaf);
-#else
-	task = NULL;
-	drm_err(dev, "comm: %s pid: %d client-id:%llu client: %s ... ",
-		task ? task->p_p->ps_comm : "Unset",
-		task ? task->p_p->ps_pid : 0, file_priv->client_id,
-		file_priv->client_name ?: "Unset");
-	vprintf(fmt, args);
-#endif
+	kvprintf(fmt, args);
 	va_end(args);
-	rcu_read_unlock();
-	mutex_unlock(&file_priv->client_name_lock);
+	mutex_unlock(&priv->client_name_lock);
 }
 EXPORT_SYMBOL(drm_file_err);
 

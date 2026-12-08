@@ -11,7 +11,7 @@ int drm_gem_dma_dumb_create(struct drm_file *, struct drm_device *,
 int drm_gem_dma_dumb_create_internal(struct drm_file *, struct drm_device *,
     struct drm_mode_create_dumb *);
 int drm_gem_dma_dumb_map_offset(struct drm_file *, struct drm_device *,
-    uint32_t, uint64_t *);
+    uint32_t, u64 *);
 struct drm_gem_dma_object *drm_gem_dma_create(struct drm_device *,
     size_t);
 
@@ -22,6 +22,8 @@ int drm_gem_dma_fault(struct drm_gem_object *, struct uvm_faultinfo *,
 
 struct sg_table *drm_gem_dma_get_sg_table(struct drm_gem_object *);
 
+struct drm_gem_object *drm_gem_dma_prime_import_sg_table(struct drm_device *,
+    struct dma_buf_attachment *, struct sg_table *);
 int drm_gem_dma_vmap(struct drm_gem_object *, struct iosys_map *);
 
 struct drm_gem_dma_object {
@@ -41,7 +43,6 @@ struct drm_gem_dma_object {
 #define DEFINE_DRM_GEM_DMA_FOPS(name) struct file_operations name = {};
 
 #define DRM_GEM_DMA_DRIVER_OPS_WITH_DUMB_CREATE(x)	\
-	.dumb_create = (x),				\
-	.gem_fault = drm_gem_dma_fault
+	.dumb_create = (x)
 
 #endif

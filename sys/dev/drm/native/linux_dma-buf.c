@@ -130,6 +130,7 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 	fp->f_type = DTYPE_DMABUF;
 	fp->f_ops = &dmabuf_fileops;
 	fp->private_data = dmabuf;
+	dmabuf->resv = exp_info->resv;
 	dmabuf->priv = exp_info->priv;
 	dmabuf->ops = exp_info->ops;
 	dmabuf->size = exp_info->size;

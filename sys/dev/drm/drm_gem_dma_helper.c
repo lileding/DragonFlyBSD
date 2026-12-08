@@ -32,107 +32,95 @@
 #include <drm/drm_device.h>
 #include <drm/drm_gem_dma_helper.h>
 
-#include <uvm/uvm_extern.h>
+#include <linux/dma-mapping.h>
+#include <linux/slab.h>
+#include <drm/drm_prime.h>
+#include <drm/drm_drv.h>
+#include <vm/vm_pager.h>
+#include <vm/vm_page2.h>
+
+static int
+drm_dma_pager_ctor(void *handle, vm_ooffset_t size, vm_prot_t prot,
+    vm_ooffset_t off, struct ucred *cred, u_short *color)
+{
+	struct drm_gem_object *gem = handle;
+
+	if (off > gem->size || size > gem->size - off)
+		return EINVAL;
+	drm_dev_get(gem->dev);
+	drm_gem_object_get(gem);
+	*color = 0;
+	return 0;
+}
+
+static void
+drm_dma_pager_dtor(void *handle)
+{
+	struct drm_gem_object *gem = handle;
+	struct drm_device *dev = gem->dev;
+
+	drm_gem_object_put(gem);
+	drm_dev_put(dev);
+}
+
+static int
+drm_dma_pager_fault(vm_object_t vm, vm_ooffset_t off, int prot, vm_page_t *out)
+{
+	struct drm_gem_object *gem = vm->handle;
+	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(gem);
+	vm_page_t page;
+
+	if (off >= obj->dmasize || *out)
+		return VM_PAGER_BAD;
+	page = PHYS_TO_VM_PAGE(obj->dma_addr + off);
+	vm_page_busy_wait(page, TRUE, "drmdma");
+	page->valid = VM_PAGE_BITS_ALL;
+	*out = page;
+	return VM_PAGER_OK;
+}
+
+static struct cdev_pager_ops drm_dma_pager_ops = {
+	.cdev_pg_ctor = drm_dma_pager_ctor,
+	.cdev_pg_dtor = drm_dma_pager_dtor,
+	.cdev_pg_fault = drm_dma_pager_fault,
+};
 
 static const struct drm_gem_object_funcs drm_gem_dma_default_funcs = {
 	.free = drm_gem_dma_free_object,
 	.get_sg_table = drm_gem_dma_get_sg_table,
 	.vmap = drm_gem_dma_vmap,
-//	.mmap = drm_gem_dma_mmap,
+	.vm_ops = &drm_dma_pager_ops,
 };
-
-static struct drm_gem_dma_object *
-drm_gem_dma_create_internal(struct drm_device *ddev, size_t size,
-    struct sg_table *sgt)
-{
-	struct drm_gem_dma_object *obj;
-	int error, nsegs;
-
-	obj = malloc(sizeof(*obj), M_DRM, M_WAITOK | M_ZERO);
-	obj->dmat = ddev->dmat;
-	obj->dmasize = size;
-	obj->base.funcs = &drm_gem_dma_default_funcs;
-
-	if (sgt) {
-		STUB();
-#ifdef notyet
-		error = -drm_prime_sg_to_bus_dmamem(obj->dmat, obj->dmasegs, 1,
-		    &nsegs, sgt);
-#endif
-		error = -ENOMEM;
-	} else {
-		error = bus_dmamem_alloc(obj->dmat, obj->dmasize,
-		    PAGE_SIZE, 0, obj->dmasegs, 1, &nsegs,
-		    BUS_DMA_WAITOK);
-	}
-	if (error)
-		goto failed;
-	error = bus_dmamem_map(obj->dmat, obj->dmasegs, nsegs,
-	    obj->dmasize, &obj->vaddr,
-	    BUS_DMA_WAITOK | BUS_DMA_NOCACHE);
-	if (error)
-		goto free;
-	error = bus_dmamap_create(obj->dmat, obj->dmasize, 1,
-	    obj->dmasize, 0, BUS_DMA_WAITOK, &obj->dmamap);
-	if (error)
-		goto unmap;
-	error = bus_dmamap_load(obj->dmat, obj->dmamap, obj->vaddr,
-	    obj->dmasize, NULL, BUS_DMA_WAITOK);
-	if (error)
-		goto destroy;
-
-#ifdef notyet
-	if (!sgt)
-#endif
-		memset(obj->vaddr, 0, obj->dmasize);
-
-	error = drm_gem_object_init(ddev, &obj->base, size);
-	if (error)
-		goto unload;
-
-	obj->dma_addr = obj->dmamap->dm_segs[0].ds_addr;
-	return obj;
-
-unload:
-	bus_dmamap_unload(obj->dmat, obj->dmamap);
-destroy:
-	bus_dmamap_destroy(obj->dmat, obj->dmamap);
-unmap:
-	bus_dmamem_unmap(obj->dmat, obj->vaddr, obj->dmasize);
-free:
-#ifdef notyet
-	if (obj->sgt)
-		drm_prime_sg_free(obj->sgt);
-	else
-#endif
-		bus_dmamem_free(obj->dmat, obj->dmasegs, nsegs);
-failed:
-	free(obj, M_DRM, sizeof(*obj));
-
-	return NULL;
-}
 
 struct drm_gem_dma_object *
 drm_gem_dma_create(struct drm_device *ddev, size_t size)
 {
+	struct drm_gem_dma_object *obj;
 
-	return drm_gem_dma_create_internal(ddev, size, NULL);
+	if (!size || size > UINT32_MAX - PAGE_MASK)
+		return NULL;
+	size = round_page(size);
+	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	if (!obj)
+		return NULL;
+	obj->vaddr = dma_alloc_coherent(ddev->dev, size, &obj->dma_addr, GFP_KERNEL);
+	if (!obj->vaddr) {
+		kfree(obj);
+		return NULL;
+	}
+	memset(obj->vaddr, 0, size);
+	obj->dmasize = size;
+	obj->base.funcs = &drm_gem_dma_default_funcs;
+	drm_gem_private_object_init(ddev, &obj->base, size);
+	return obj;
 }
 
 static void
 drm_gem_dma_obj_free(struct drm_gem_dma_object *obj)
 {
-
-	bus_dmamap_unload(obj->dmat, obj->dmamap);
-	bus_dmamap_destroy(obj->dmat, obj->dmamap);
-	bus_dmamem_unmap(obj->dmat, obj->vaddr, obj->dmasize);
-#ifdef notyet
-	if (obj->sgt)
-		drm_prime_sg_free(obj->sgt);
-	else
-#endif
-		bus_dmamem_free(obj->dmat, obj->dmasegs, 1);
-	free(obj, M_DRM, sizeof(*obj));
+	dma_free_coherent(obj->base.dev->dev, obj->dmasize, obj->vaddr,
+	    obj->dma_addr);
+	kfree(obj);
 }
 
 void
@@ -140,7 +128,6 @@ drm_gem_dma_free_object(struct drm_gem_object *gem_obj)
 {
 	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(gem_obj);
 
-	drm_gem_free_mmap_offset(gem_obj);
 	drm_gem_object_release(gem_obj);
 	drm_gem_dma_obj_free(obj);
 }
@@ -161,10 +148,8 @@ drm_gem_dma_dumb_create_internal(struct drm_file *file_priv,
 
 	error = drm_gem_handle_create(file_priv, &obj->base, &handle);
 	drm_gem_object_put(&obj->base);
-	if (error) {
-		drm_gem_dma_obj_free(obj);
+	if (error)
 		return error;
-	}
 
 	args->handle = handle;
 
@@ -175,85 +160,47 @@ int
 drm_gem_dma_dumb_create(struct drm_file *file_priv, struct drm_device *ddev,
     struct drm_mode_create_dumb *args)
 {
-	args->pitch = args->width * ((args->bpp + 7) / 8);
-	args->size = args->pitch * args->height;
-	args->size = roundup(args->size, PAGE_SIZE);
+	u64 pitch = (u64)args->width * (((u64)args->bpp + 7) / 8);
+
+	if (!pitch || !args->height || pitch > UINT32_MAX ||
+	    pitch * args->height > UINT32_MAX - PAGE_MASK)
+		return -EINVAL;
+	args->pitch = pitch;
+	args->size = round_page(pitch * args->height);
 
 	return drm_gem_dma_dumb_create_internal(file_priv, ddev, args);
 }
 
 int
-drm_gem_dma_fault(struct drm_gem_object *gem_obj, struct uvm_faultinfo *ufi,
-    off_t offset, vaddr_t vaddr, vm_page_t *pps, int npages, int centeridx,
-    vm_prot_t access_type, int flags)
+drm_gem_dma_dumb_map_offset(struct drm_file *file, struct drm_device *dev,
+    uint32_t handle, u64 *offset)
 {
-	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(gem_obj);
-	struct uvm_object *uobj = &obj->base.uobj;
-	paddr_t paddr;
-	int lcv, retval;
-	vm_prot_t mapprot;
-
-	offset -= drm_vma_node_offset_addr(&obj->base.vma_node);
-	mapprot = ufi->entry->protection;
-
-	retval = 0;
-	for (lcv = 0; lcv < npages; lcv++, offset += PAGE_SIZE,
-	    vaddr += PAGE_SIZE) {
-		if ((flags & PGO_ALLPAGES) == 0 && lcv != centeridx)
-			continue;
-
-		if (pps[lcv] == PGO_DONTCARE)
-			continue;
-
-		paddr = bus_dmamem_mmap(obj->dmat, obj->dmasegs, 1,
-		    offset, access_type, BUS_DMA_NOCACHE);
-		if (paddr == -1) {
-			retval = EACCES;
-			break;
-		}
-
-		if (pmap_enter(ufi->orig_map->pmap, vaddr, paddr,
-		    mapprot, PMAP_CANFAIL | mapprot) != 0) {
-			pmap_update(ufi->orig_map->pmap);
-			uvmfault_unlockall(ufi, ufi->entry->aref.ar_amap,
-			    uobj);
-			uvm_wait("drm_gem_dma_fault");
-			return ERESTART;
-		}
-	}
-
-	pmap_update(ufi->orig_map->pmap);
-	uvmfault_unlockall(ufi, ufi->entry->aref.ar_amap, uobj);
-
-	return retval;
+	return drm_gem_dumb_map_offset(file, dev, handle, offset);
 }
 
 struct sg_table *
 drm_gem_dma_get_sg_table(struct drm_gem_object *gem_obj)
 {
-	return NULL;
-#ifdef notyet
 	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(gem_obj);
+	struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
 
-	return drm_prime_bus_dmamem_to_sg(obj->dmat, obj->dmasegs, 1);
-#endif
+	if (!sgt)
+		return ERR_PTR(-ENOMEM);
+	if (sg_alloc_table(sgt, 1, GFP_KERNEL)) {
+		kfree(sgt);
+		return ERR_PTR(-ENOMEM);
+	}
+	sg_set_page(sgt->sgl, (struct page *)PHYS_TO_VM_PAGE(obj->dma_addr),
+	    obj->dmasize, 0);
+	sg_dma_address(sgt->sgl) = obj->dma_addr;
+	return sgt;
 }
 
 struct drm_gem_object *
 drm_gem_dma_prime_import_sg_table(struct drm_device *ddev,
     struct dma_buf_attachment *attach, struct sg_table *sgt)
 {
-	return NULL;
-#ifdef notyet
-	size_t size = drm_prime_sg_size(sgt);
-	struct drm_gem_dma_object *obj;
-
-	obj = drm_gem_dma_create_internal(ddev, size, sgt);
-	if (obj == NULL)
-		return ERR_PTR(-ENOMEM);
-
-	return &obj->base;
-#endif
+	return ERR_PTR(-EOPNOTSUPP);
 }
 
 int

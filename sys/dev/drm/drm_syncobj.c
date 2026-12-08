@@ -208,17 +208,14 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_print.h>
 #include <drm/drm_syncobj.h>
+#include <linux/dma-fence-array.h>
 #include <drm/drm_utils.h>
 
 #include "drm_internal.h"
 
 struct syncobj_wait_entry {
 	struct list_head node;
-#ifdef __linux__
 	struct task_struct *task;
-#else
-	struct proc *task;
-#endif
 	struct dma_fence *fence;
 	struct dma_fence_cb fence_cb;
 	u64    point;
@@ -254,14 +251,14 @@ struct drm_syncobj *drm_syncobj_find(struct drm_file *file_private,
 {
 	struct drm_syncobj *syncobj;
 
-	spin_lock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_EXCLUSIVE);
 
 	/* Check if we currently have a reference on the object */
 	syncobj = idr_find(&file_private->syncobj_idr, handle);
 	if (syncobj)
 		drm_syncobj_get(syncobj);
 
-	spin_unlock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_RELEASE);
 
 	return syncobj;
 }
@@ -275,7 +272,7 @@ static void drm_syncobj_fence_add_wait(struct drm_syncobj *syncobj,
 	if (wait->fence)
 		return;
 
-	spin_lock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_EXCLUSIVE);
 	/* We've already tried once to get a fence and failed.  Now that we
 	 * have the lock, try one more time just to be sure we don't add a
 	 * callback when a fence has already been set.
@@ -289,7 +286,7 @@ static void drm_syncobj_fence_add_wait(struct drm_syncobj *syncobj,
 	} else {
 		wait->fence = fence;
 	}
-	spin_unlock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_RELEASE);
 }
 
 static void drm_syncobj_remove_wait(struct drm_syncobj *syncobj,
@@ -298,9 +295,9 @@ static void drm_syncobj_remove_wait(struct drm_syncobj *syncobj,
 	if (!wait->node.next)
 		return;
 
-	spin_lock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_EXCLUSIVE);
 	list_del_init(&wait->node);
-	spin_unlock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_RELEASE);
 }
 
 static void
@@ -320,10 +317,10 @@ static void
 drm_syncobj_add_eventfd(struct drm_syncobj *syncobj,
 			struct syncobj_eventfd_entry *entry)
 {
-	spin_lock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_EXCLUSIVE);
 	list_add_tail(&entry->node, &syncobj->ev_fd_list);
 	syncobj_eventfd_entry_func(syncobj, entry);
-	spin_unlock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_RELEASE);
 }
 #endif
 
@@ -347,7 +344,7 @@ void drm_syncobj_add_point(struct drm_syncobj *syncobj,
 
 	dma_fence_get(fence);
 
-	spin_lock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_EXCLUSIVE);
 
 	prev = drm_syncobj_fence_get(syncobj);
 	/* You are adding an unorder point to timeline, which could cause payload returned from query_ioctl is 0! */
@@ -360,7 +357,7 @@ void drm_syncobj_add_point(struct drm_syncobj *syncobj,
 		syncobj_wait_syncobj_func(syncobj, wait_cur);
 	list_for_each_entry_safe(ev_fd_cur, ev_fd_tmp, &syncobj->ev_fd_list, node)
 		syncobj_eventfd_entry_func(syncobj, ev_fd_cur);
-	spin_unlock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_RELEASE);
 
 	/* Walk the chain once to trigger garbage collection */
 	dma_fence_chain_for_each(fence, prev);
@@ -385,7 +382,7 @@ void drm_syncobj_replace_fence(struct drm_syncobj *syncobj,
 	if (fence)
 		dma_fence_get(fence);
 
-	spin_lock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_EXCLUSIVE);
 
 	old_fence = rcu_dereference_protected(syncobj->fence,
 					      lockdep_is_held(&syncobj->lock));
@@ -398,7 +395,7 @@ void drm_syncobj_replace_fence(struct drm_syncobj *syncobj,
 			syncobj_eventfd_entry_func(syncobj, ev_fd_cur);
 	}
 
-	spin_unlock(&syncobj->lock);
+	lockmgr(&syncobj->lock, LK_RELEASE);
 
 	dma_fence_put(old_fence);
 }
@@ -462,7 +459,7 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 	 */
 	if (flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT) {
 		might_sleep();
-		lockdep_assert_none_held_once();
+
 	}
 
 	*fence = drm_syncobj_fence_get(syncobj);
@@ -489,11 +486,7 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 		goto out;
 
 	memset(&wait, 0, sizeof(wait));
-#ifdef __linux__
 	wait.task = current;
-#else
-	wait.task = curproc;
-#endif
 	wait.point = point;
 	drm_syncobj_fence_add_wait(syncobj, &wait);
 
@@ -576,7 +569,7 @@ int drm_syncobj_create(struct drm_syncobj **out_syncobj, uint32_t flags,
 	kref_init(&syncobj->refcount);
 	INIT_LIST_HEAD(&syncobj->cb_list);
 	INIT_LIST_HEAD(&syncobj->ev_fd_list);
-	mtx_init(&syncobj->lock, IPL_NONE);
+	lockinit(&syncobj->lock, "drm", 0, 0);
 
 	if (flags & DRM_SYNCOBJ_CREATE_SIGNALED) {
 		ret = drm_syncobj_assign_null_handle(syncobj);
@@ -614,9 +607,9 @@ int drm_syncobj_get_handle(struct drm_file *file_private,
 	drm_syncobj_get(syncobj);
 
 	idr_preload(GFP_KERNEL);
-	spin_lock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_EXCLUSIVE);
 	ret = idr_alloc(&file_private->syncobj_idr, syncobj, 1, 0, GFP_NOWAIT);
-	spin_unlock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_RELEASE);
 
 	idr_preload_end();
 
@@ -650,9 +643,9 @@ static int drm_syncobj_destroy(struct drm_file *file_private,
 {
 	struct drm_syncobj *syncobj;
 
-	spin_lock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_EXCLUSIVE);
 	syncobj = idr_remove(&file_private->syncobj_idr, handle);
-	spin_unlock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_RELEASE);
 
 	if (!syncobj)
 		return -EINVAL;
@@ -748,9 +741,9 @@ static int drm_syncobj_fd_to_handle(struct drm_file *file_private,
 	drm_syncobj_get(syncobj);
 
 	idr_preload(GFP_KERNEL);
-	spin_lock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_EXCLUSIVE);
 	ret = idr_alloc(&file_private->syncobj_idr, syncobj, 1, 0, GFP_NOWAIT);
-	spin_unlock(&file_private->syncobj_table_lock);
+	lockmgr(&file_private->syncobj_table_lock, LK_RELEASE);
 	idr_preload_end();
 
 	if (ret > 0) {
@@ -836,8 +829,8 @@ err_put_fd:
 void
 drm_syncobj_open(struct drm_file *file_private)
 {
-	idr_init_base(&file_private->syncobj_idr, 1);
-	mtx_init(&file_private->syncobj_table_lock, IPL_NONE);
+	idr_init(&file_private->syncobj_idr);
+	lockinit(&file_private->syncobj_table_lock, "drm", 0, 0);
 }
 
 static int
@@ -1135,7 +1128,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 	if (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
 		     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) {
 		might_sleep();
-		lockdep_assert_none_held_once();
+
 	}
 
 	points = kmalloc_array(count, sizeof(*points), GFP_KERNEL);
@@ -1165,11 +1158,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 	for (i = 0; i < count; ++i) {
 		struct dma_fence *fence;
 
-#ifdef __linux__
 		entries[i].task = current;
-#else
-		entries[i].task = curproc;
-#endif
 		entries[i].point = points[i];
 		fence = drm_syncobj_fence_get(syncobjs[i]);
 		if (!fence || dma_fence_chain_find_seqno(&fence, points[i])) {

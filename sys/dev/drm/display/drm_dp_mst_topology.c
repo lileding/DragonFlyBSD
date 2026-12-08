@@ -3241,7 +3241,7 @@ int drm_dp_send_query_stream_enc_status(struct drm_dp_mst_topology_mgr *mgr,
 		goto out_get_port;
 	}
 
-	get_random_bytes(nonce, sizeof(nonce));
+	karc4random_buf(nonce, sizeof(nonce));
 
 	drm_modeset_lock(&mgr->base.lock, NULL);
 	state = to_drm_dp_mst_topology_state(mgr->base.state);
@@ -4820,7 +4820,7 @@ int drm_dp_calc_pbn_mode(int clock, int bpp)
 					  DRM_DP_BW_OVERHEAD_MST |
 					  DRM_DP_BW_OVERHEAD_SSC_REF_CLK);
 
-	return DIV64_U64_ROUND_UP(mul_u32_u32(clock * bpp, 64 * overhead >> 4),
+	return DIV_ROUND_UP(mul_u32_u32(clock * bpp, 64 * overhead >> 4),
 				  1000000ULL * 8 * 54 * 1000);
 }
 EXPORT_SYMBOL(drm_dp_calc_pbn_mode);
@@ -5007,7 +5007,7 @@ void drm_dp_mst_dump_topology(struct seq_file *m,
 		seq_printf(m, "branch oui: %*phN devid: ", 3, buf);
 
 		for (i = 0x3; i < 0x8 && buf[i]; i++)
-			seq_putc(m, buf[i]);
+			seq_write(m, &buf[i], 1);
 		seq_printf(m, " revision: hw: %x.%x sw: %x.%x\n",
 			   buf[0x9] >> 4, buf[0x9] & 0xf, buf[0xa], buf[0xb]);
 		if (dump_dp_payload_table(mgr, buf))
@@ -5724,13 +5724,13 @@ int drm_dp_mst_topology_mgr_init(struct drm_dp_mst_topology_mgr *mgr,
 {
 	struct drm_dp_mst_topology_state *mst_state;
 
-	rw_init(&mgr->lock, "mst");
-	rw_init(&mgr->qlock, "mstq");
-	rw_init(&mgr->delayed_destroy_lock, "mstdc");
-	rw_init(&mgr->up_req_lock, "mstup");
-	rw_init(&mgr->probe_lock, "mstprb");
+	lockinit(&mgr->lock, "mst", 0, 0);
+	lockinit(&mgr->qlock, "mstq", 0, 0);
+	lockinit(&mgr->delayed_destroy_lock, "mstdc", 0, 0);
+	lockinit(&mgr->up_req_lock, "mstup", 0, 0);
+	lockinit(&mgr->probe_lock, "mstprb", 0, 0);
 #if IS_ENABLED(CONFIG_DRM_DEBUG_DP_MST_TOPOLOGY_REFS)
-	rw_init(&mgr->topology_ref_history_lock, "msttr");
+	lockinit(&mgr->topology_ref_history_lock, "msttr", 0, 0);
 	stack_depot_init();
 #endif
 	INIT_LIST_HEAD(&mgr->tx_msg_downq);
@@ -5982,9 +5982,7 @@ static const struct i2c_algorithm drm_dp_mst_i2c_algo = {
 static int drm_dp_mst_register_i2c_bus(struct drm_dp_mst_port *port)
 {
 	struct drm_dp_aux *aux = &port->aux;
-#ifdef __linux__
 	struct device *parent_dev = port->mgr->dev->dev;
-#endif
 
 	aux->ddc.algo = &drm_dp_mst_i2c_algo;
 	aux->ddc.algo_data = aux;

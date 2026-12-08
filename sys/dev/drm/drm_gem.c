@@ -54,161 +54,8 @@
 #include "drm_internal.h"
 
 #include <sys/conf.h>
-#include <uvm/uvm.h>
-
-void drm_unref(struct uvm_object *);
-void drm_ref(struct uvm_object *);
-boolean_t drm_flush(struct uvm_object *, voff_t, voff_t, int);
-int drm_fault(struct uvm_faultinfo *, vaddr_t, vm_page_t *, int, int,
-    vm_fault_t, vm_prot_t, int);
-
-const struct uvm_pagerops drm_pgops = {
-	.pgo_reference = drm_ref,
-	.pgo_detach = drm_unref,
-	.pgo_fault = drm_fault,
-	.pgo_flush = drm_flush,
-};
-
-void
-drm_ref(struct uvm_object *uobj)
-{
-	struct drm_gem_object *obj =
-	    container_of(uobj, struct drm_gem_object, uobj);
-
-	drm_gem_object_get(obj);
-}
-
-void
-drm_unref(struct uvm_object *uobj)
-{
-	struct drm_gem_object *obj =
-	    container_of(uobj, struct drm_gem_object, uobj);
-
-	drm_gem_object_put(obj);
-}
-
-int
-drm_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr, vm_page_t *pps,
-    int npages, int centeridx, vm_fault_t fault_type,
-    vm_prot_t access_type, int flags)
-{
-	struct vm_map_entry *entry = ufi->entry;
-	struct uvm_object *uobj = entry->object.uvm_obj;
-	struct drm_gem_object *obj =
-	    container_of(uobj, struct drm_gem_object, uobj);
-	struct drm_device *dev = obj->dev;
-	int ret;
-
-	/*
-	 * we do not allow device mappings to be mapped copy-on-write
-	 * so we kill any attempt to do so here.
-	 */
-	if (UVM_ET_ISCOPYONWRITE(entry)) {
-		uvmfault_unlockall(ufi, ufi->entry->aref.ar_amap, uobj);
-		return EACCES;
-	}
-
-	/*
-	 * We could end up here as the result of a copyin(9) or
-	 * copyout(9) while handling an ioctl.  So we must be careful
-	 * not to deadlock.  Therefore we only block if the quiesce
-	 * count is zero, which guarantees we didn't enter from within
-	 * an ioctl code path.
-	 */
-	mtx_enter(&dev->quiesce_mtx);
-	if (dev->quiesce && dev->quiesce_count == 0) {
-		mtx_leave(&dev->quiesce_mtx);
-		uvmfault_unlockall(ufi, ufi->entry->aref.ar_amap, uobj);
-		mtx_enter(&dev->quiesce_mtx);
-		while (dev->quiesce) {
-			msleep_nsec(&dev->quiesce, &dev->quiesce_mtx,
-			    PZERO, "drmflt", INFSLP);
-		}
-		mtx_leave(&dev->quiesce_mtx);
-		return ERESTART;
-	}
-	dev->quiesce_count++;
-	mtx_leave(&dev->quiesce_mtx);
-
-	/* Call down into driver to do the magic */
-	ret = dev->driver->gem_fault(obj, ufi, entry->offset + (vaddr -
-	    entry->start), vaddr, pps, npages, centeridx,
-	    access_type, flags);
-
-	mtx_enter(&dev->quiesce_mtx);
-	dev->quiesce_count--;
-	if (dev->quiesce)
-		wakeup(&dev->quiesce_count);
-	mtx_leave(&dev->quiesce_mtx);
-
-	return ret;
-}
-
-boolean_t	
-drm_flush(struct uvm_object *uobj, voff_t start, voff_t stop, int flags)
-{
-	return (TRUE);
-}
-
-struct uvm_object *
-udv_attach_drm(dev_t device, vm_prot_t accessprot, voff_t off, vsize_t size)
-{
-	struct drm_device *dev = drm_get_device_from_kdev(device);
-	struct drm_gem_object *obj = NULL;
-	struct drm_vma_offset_node *node;
-	struct drm_file *priv;
-	struct file *filp;
-
-	if (cdevsw[major(device)].d_mmap != drmmmap)
-		return NULL;
-
-	if (dev == NULL)
-		return NULL;
-
-	mutex_lock(&dev->filelist_mutex);
-	priv = drm_find_file_by_minor(dev, minor(device));
-	if (priv == NULL) {
-		mutex_unlock(&dev->filelist_mutex);
-		return NULL;
-	}
-	filp = priv->filp;
-	mutex_unlock(&dev->filelist_mutex);
-
-	if (dev->driver->mmap)
-		return dev->driver->mmap(filp, accessprot, off, size);
-
-	drm_vma_offset_lock_lookup(dev->vma_offset_manager);
-	node = drm_vma_offset_exact_lookup_locked(dev->vma_offset_manager,
-						  off >> PAGE_SHIFT,
-						  atop(round_page(size)));
-	if (likely(node)) {
-		obj = container_of(node, struct drm_gem_object, vma_node);
-		/*
-		 * When the object is being freed, after it hits 0-refcnt it
-		 * proceeds to tear down the object. In the process it will
-		 * attempt to remove the VMA offset and so acquire this
-		 * mgr->vm_lock.  Therefore if we find an object with a 0-refcnt
-		 * that matches our range, we know it is in the process of being
-		 * destroyed and will be freed as soon as we release the lock -
-		 * so we have to check for the 0-refcnted object and treat it as
-		 * invalid.
-		 */
-		if (!kref_get_unless_zero(&obj->refcount))
-			obj = NULL;
-	}
-	drm_vma_offset_unlock_lookup(dev->vma_offset_manager);
-
-	if (!obj)
-		return NULL;
-
-	if (!drm_vma_node_is_allowed(node, priv)) {
-		drm_gem_object_put(obj);
-		return NULL;
-	}
-
-	return &obj->uobj;
-}
-
+#include <vm/vm_pager.h>
+#include <vm/vm_page2.h>
 /** @file drm_gem.c
  *
  * This file provides some of the base ioctls and library routines for
@@ -241,6 +88,8 @@ static void
 drm_gem_init_release(struct drm_device *dev, void *ptr)
 {
 	drm_vma_offset_manager_destroy(dev->vma_offset_manager);
+	idr_destroy(&dev->object_name_idr);
+	mutex_destroy(&dev->object_name_lock);
 }
 
 /**
@@ -252,8 +101,8 @@ drm_gem_init(struct drm_device *dev)
 {
 	struct drm_vma_offset_manager *vma_offset_manager;
 
-	rw_init(&dev->object_name_lock, "drmonl");
-	idr_init_base(&dev->object_name_idr, 1);
+	lockinit(&dev->object_name_lock, "drmonl", 0, 0);
+	idr_init(&dev->object_name_idr);
 
 	vma_offset_manager = drmm_kzalloc(dev, sizeof(*vma_offset_manager),
 					  GFP_KERNEL);
@@ -331,14 +180,12 @@ int drm_gem_object_init(struct drm_device *dev,
 {
 	drm_gem_private_object_init(dev, obj, size);
 
-	if (size > (1536 * 1024 * 1024)) {
-		printf("%s size too big %lu\n", __func__, size);
+	obj->uao = vm_object_allocate(OBJT_DEFAULT, OFF_TO_IDX(size));
+	if (!obj->uao) {
+		drm_gem_private_object_fini(obj);
 		return -ENOMEM;
 	}
-	
-	obj->uao = uao_create(size, 0);
-	uvm_obj_init(&obj->uobj, &drm_pgops, 1);
-	
+
 	return 0;
 }
 
@@ -364,13 +211,13 @@ void drm_gem_private_object_init(struct drm_device *dev,
 	obj->filp = NULL;
 #else
 	obj->uao = NULL;
-	obj->uobj.pgops = NULL;
+	obj->vm_obj = NULL;
 #endif
 
 	kref_init(&obj->refcount);
 	obj->handle_count = 0;
 	obj->size = size;
-	rw_init(&obj->gpuva.lock, "gpuva");
+	lockinit(&obj->gpuva.lock, "gpuva", 0, 0);
 	dma_resv_init(&obj->_resv);
 	if (!obj->resv)
 		obj->resv = &obj->_resv;
@@ -544,11 +391,11 @@ drm_gem_handle_delete(struct drm_file *filp, u32 handle)
 {
 	struct drm_gem_object *obj;
 
-	spin_lock(&filp->table_lock);
+	lockmgr(&filp->table_lock, LK_EXCLUSIVE);
 
 	/* Check if we currently have a reference on the object */
 	obj = idr_replace(&filp->object_idr, NULL, handle);
-	spin_unlock(&filp->table_lock);
+	lockmgr(&filp->table_lock, LK_RELEASE);
 	if (IS_ERR_OR_NULL(obj))
 		return -EINVAL;
 
@@ -556,9 +403,9 @@ drm_gem_handle_delete(struct drm_file *filp, u32 handle)
 	drm_gem_object_release_handle(handle, obj, filp);
 
 	/* And finally make the handle available for future allocations. */
-	spin_lock(&filp->table_lock);
+	lockmgr(&filp->table_lock, LK_EXCLUSIVE);
 	idr_remove(&filp->object_idr, handle);
-	spin_unlock(&filp->table_lock);
+	lockmgr(&filp->table_lock, LK_RELEASE);
 
 	return 0;
 }
@@ -637,11 +484,11 @@ drm_gem_handle_create_tail(struct drm_file *file_priv,
 	 * allocation under our spinlock.
 	 */
 	idr_preload(GFP_KERNEL);
-	spin_lock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_EXCLUSIVE);
 
 	ret = idr_alloc(&file_priv->object_idr, NULL, 1, 0, GFP_NOWAIT);
 
-	spin_unlock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_RELEASE);
 	idr_preload_end();
 
 	mutex_unlock(&dev->object_name_lock);
@@ -661,19 +508,19 @@ drm_gem_handle_create_tail(struct drm_file *file_priv,
 	}
 
 	/* mirrors drm_gem_handle_delete to avoid races */
-	spin_lock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_EXCLUSIVE);
 	obj = idr_replace(&file_priv->object_idr, obj, handle);
 	WARN_ON(obj != NULL);
-	spin_unlock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_RELEASE);
 	*handlep = handle;
 	return 0;
 
 err_revoke:
 	drm_vma_node_revoke(&obj->vma_node, file_priv);
 err_remove:
-	spin_lock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_EXCLUSIVE);
 	idr_remove(&file_priv->object_idr, handle);
-	spin_unlock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_RELEASE);
 err_unref:
 	drm_gem_object_handle_put_unlocked(obj);
 	return ret;
@@ -809,73 +656,24 @@ static void drm_gem_check_release_batch(struct folio_batch *fbatch)
  */
 struct vm_page **drm_gem_get_pages(struct drm_gem_object *obj)
 {
-	STUB();
-	return ERR_PTR(-ENOSYS);
-#ifdef notyet
-	struct address_space *mapping;
 	struct vm_page **pages;
-	struct folio *folio;
-	struct folio_batch fbatch;
-	unsigned long i, j, npages;
+	unsigned long n = atop(obj->size), i;
 
-	if (WARN_ON(!obj->filp))
+	if (!obj->uao)
 		return ERR_PTR(-EINVAL);
-
-	/* This is the shared memory object that backs the GEM resource */
-	mapping = obj->filp->f_mapping;
-
-	/* We already BUG_ON() for non-page-aligned sizes in
-	 * drm_gem_object_init(), so we should never hit this unless
-	 * driver author is doing something really wrong:
-	 */
-	WARN_ON((obj->size & (PAGE_SIZE - 1)) != 0);
-
-	npages = obj->size >> PAGE_SHIFT;
-
-	pages = kvmalloc_array(npages, sizeof(struct vm_page *), GFP_KERNEL);
-	if (pages == NULL)
+	pages = kmalloc_array(n, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
 		return ERR_PTR(-ENOMEM);
-
-	mapping_set_unevictable(mapping);
-
-	i = 0;
-	while (i < npages) {
-		unsigned long nr;
-		folio = shmem_read_folio_gfp(mapping, i,
-				mapping_gfp_mask(mapping));
-		if (IS_ERR(folio))
-			goto fail;
-		nr = min(npages - i, folio_nr_pages(folio));
-		for (j = 0; j < nr; j++, i++)
-			pages[i] = folio_file_page(folio, i);
-
-		/* Make sure shmem keeps __GFP_DMA32 allocated pages in the
-		 * correct region during swapin. Note that this requires
-		 * __GFP_DMA32 to be set in mapping_gfp_mask(inode->i_mapping)
-		 * so shmem can relocate pages during swapin if required.
-		 */
-		BUG_ON(mapping_gfp_constraint(mapping, __GFP_DMA32) &&
-				(folio_pfn(folio) >= 0x00100000UL));
+	for (i = 0; i < n; ++i) {
+		pages[i] = (vm_page_t)shmem_read_mapping_page(obj->uao, i);
+		if (IS_ERR(pages[i])) {
+			while (i)
+				put_page((struct page *)pages[--i]);
+			kfree(pages);
+			return ERR_PTR(-ENOMEM);
+		}
 	}
-
 	return pages;
-
-fail:
-	mapping_clear_unevictable(mapping);
-	folio_batch_init(&fbatch);
-	j = 0;
-	while (j < i) {
-		struct folio *f = page_folio(pages[j]);
-		if (!folio_batch_add(&fbatch, f))
-			drm_gem_check_release_batch(&fbatch);
-		j += folio_nr_pages(f);
-	}
-	if (fbatch.nr)
-		drm_gem_check_release_batch(&fbatch);
-
-	kvfree(pages);
-	return ERR_CAST(folio);
-#endif
 }
 EXPORT_SYMBOL(drm_gem_get_pages);
 
@@ -889,47 +687,14 @@ EXPORT_SYMBOL(drm_gem_get_pages);
 void drm_gem_put_pages(struct drm_gem_object *obj, struct vm_page **pages,
 		bool dirty, bool accessed)
 {
-	STUB();
-#ifdef notyet
-	int i, npages;
-	struct address_space *mapping;
-	struct folio_batch fbatch;
-
-	mapping = file_inode(obj->filp)->i_mapping;
-	mapping_clear_unevictable(mapping);
-
-	/* We already BUG_ON() for non-page-aligned sizes in
-	 * drm_gem_object_init(), so we should never hit this unless
-	 * driver author is doing something really wrong:
-	 */
-	WARN_ON((obj->size & (PAGE_SIZE - 1)) != 0);
-
-	npages = obj->size >> PAGE_SHIFT;
-
-	folio_batch_init(&fbatch);
-	for (i = 0; i < npages; i++) {
-		struct folio *folio;
-
-		if (!pages[i])
-			continue;
-		folio = page_folio(pages[i]);
-
+	for (unsigned long i = 0; i < atop(obj->size); ++i) {
 		if (dirty)
-			folio_mark_dirty(folio);
-
+			vm_page_dirty(pages[i]);
 		if (accessed)
-			folio_mark_accessed(folio);
-
-		/* Undo the reference we took when populating the table */
-		if (!folio_batch_add(&fbatch, folio))
-			drm_gem_check_release_batch(&fbatch);
-		i += folio_nr_pages(folio) - 1;
+			vm_page_flag_set(pages[i], PG_REFERENCED);
+		put_page((struct page *)pages[i]);
 	}
-	if (folio_batch_count(&fbatch))
-		drm_gem_check_release_batch(&fbatch);
-
-	kvfree(pages);
-#endif
+	kfree(pages);
 }
 EXPORT_SYMBOL(drm_gem_put_pages);
 
@@ -939,7 +704,7 @@ static int objects_lookup(struct drm_file *filp, u32 *handle, int count,
 	int i, ret = 0;
 	struct drm_gem_object *obj;
 
-	spin_lock(&filp->table_lock);
+	lockmgr(&filp->table_lock, LK_EXCLUSIVE);
 
 	for (i = 0; i < count; i++) {
 		/* Check if we currently have a reference on the object */
@@ -951,7 +716,7 @@ static int objects_lookup(struct drm_file *filp, u32 *handle, int count,
 		drm_gem_object_get(obj);
 		objs[i] = obj;
 	}
-	spin_unlock(&filp->table_lock);
+	lockmgr(&filp->table_lock, LK_RELEASE);
 
 	return ret;
 }
@@ -1189,32 +954,32 @@ int drm_gem_change_handle_ioctl(struct drm_device *dev, void *data,
 		return 0;
 
 	mutex_lock(&file_priv->prime.lock);
-	spin_lock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_EXCLUSIVE);
 	ret = idr_alloc(&file_priv->object_idr, NULL, new_handle, new_handle + 1,
 			GFP_NOWAIT);
 
 	if (ret < 0) {
-		spin_unlock(&file_priv->table_lock);
+		lockmgr(&file_priv->table_lock, LK_RELEASE);
 		goto out_unlock;
 	}
 
 	obj = idr_replace(&file_priv->object_idr, NULL, args->handle);
 	if (IS_ERR_OR_NULL(obj)) {
 		idr_remove(&file_priv->object_idr, new_handle);
-		spin_unlock(&file_priv->table_lock);
+		lockmgr(&file_priv->table_lock, LK_RELEASE);
 		ret = -ENOENT;
 		goto out_unlock;
 	}
-	spin_unlock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_RELEASE);
 
 	if (obj->dma_buf) {
 		ret = drm_prime_add_buf_handle(&file_priv->prime, obj->dma_buf,
 					       new_handle);
 		if (ret < 0) {
-			spin_lock(&file_priv->table_lock);
+			lockmgr(&file_priv->table_lock, LK_EXCLUSIVE);
 			idr_remove(&file_priv->object_idr, new_handle);
 			idr_replace(&file_priv->object_idr, obj, args->handle);
-			spin_unlock(&file_priv->table_lock);
+			lockmgr(&file_priv->table_lock, LK_RELEASE);
 			goto out_unlock;
 		}
 
@@ -1223,10 +988,10 @@ int drm_gem_change_handle_ioctl(struct drm_device *dev, void *data,
 
 	ret = 0;
 
-	spin_lock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_EXCLUSIVE);
 	idr_remove(&file_priv->object_idr, args->handle);
 	obj = idr_replace(&file_priv->object_idr, obj, new_handle);
-	spin_unlock(&file_priv->table_lock);
+	lockmgr(&file_priv->table_lock, LK_RELEASE);
 	WARN_ON(obj != NULL);
 
 out_unlock:
@@ -1246,8 +1011,8 @@ out_unlock:
 void
 drm_gem_open(struct drm_device *dev, struct drm_file *file_private)
 {
-	idr_init_base(&file_private->object_idr, 1);
-	mtx_init(&file_private->table_lock, IPL_NONE);
+	idr_init(&file_private->object_idr);
+	lockinit(&file_private->table_lock, "drm", 0, 0);
 }
 
 /**
@@ -1282,9 +1047,7 @@ drm_gem_object_release(struct drm_gem_object *obj)
 		fput(obj->filp);
 #else
 	if (obj->uao)
-		uao_detach(obj->uao);
-	if (obj->uobj.pgops)
-		uvm_obj_destroy(&obj->uobj);
+		vm_object_deallocate(obj->uao);
 #endif
 
 	drm_gem_private_object_fini(obj);
@@ -1479,72 +1242,36 @@ int drm_gem_mmap(struct file *filp, struct vm_area_struct *vma)
 EXPORT_SYMBOL(drm_gem_mmap);
 #else /* ! __linux__ */
 
-int drm_gem_mmap_obj(struct drm_gem_object *obj, unsigned long obj_size,
-		     vm_prot_t accessprot, voff_t off, vsize_t size)
+struct vm_object *
+drm_gem_object_mmap(struct drm_gem_object *obj, vm_prot_t prot,
+    vm_ooffset_t off, vm_size_t size)
 {
-	int ret;
-
-	/* Check for valid size. */
-	if (obj_size < size)
-		return -EINVAL;
-
-	/* Take a ref for this mapping of the object, so that the fault
-	 * handler can dereference the mmap offset's pointer to the object.
-	 * This reference is cleaned up by the corresponding vm_close
-	 * (which should happen whether the vma was created by this call, or
-	 * by a vm_open due to mremap or partial unmap or whatever).
-	 */
-	drm_gem_object_get(obj);
-
-#ifdef __linux__
-	vma->vm_private_data = obj;
-	vma->vm_ops = obj->funcs->vm_ops;
-#else
-	if (obj->uobj.pgops == NULL)
-		uvm_obj_init(&obj->uobj, obj->funcs->vm_ops, 1);
-#endif
-
-	if (obj->funcs->mmap) {
-		ret = obj->funcs->mmap(obj, accessprot, off, size);
-		if (ret)
-			goto err_drm_gem_object_put;
-#ifdef notyet
-		WARN_ON(!(vma->vm_flags & VM_DONTEXPAND));
-#endif
-	} else {
-#ifdef notyet
-		if (!vma->vm_ops) {
-			ret = -EINVAL;
-			goto err_drm_gem_object_put;
-		}
-
-		vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
-		vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
-		vma->vm_page_prot = pgprot_decrypted(vma->vm_page_prot);
-#else
-		ret = -EINVAL;
-		goto err_drm_gem_object_put;
-#endif
-	}
-
-	return 0;
-
-err_drm_gem_object_put:
-	drm_gem_object_put(obj);
-	return ret;
+	if (!size || (off & PAGE_MASK) || off > obj->size || size > obj->size - off)
+		return NULL;
+	if (obj->funcs && obj->funcs->mmap &&
+	    obj->funcs->mmap(obj, prot, off, size))
+		return NULL;
+	if (obj->funcs && obj->funcs->vm_ops)
+		return cdev_pager_allocate(obj, OBJT_MGTDEVICE,
+		    (struct cdev_pager_ops *)obj->funcs->vm_ops, size, prot,
+		    off, curthread->td_ucred);
+	if (obj->uao)
+		vm_object_reference_quick(obj->uao);
+	return obj->uao;
 }
 
-struct uvm_object *
-drm_gem_mmap(struct file *filp, vm_prot_t accessprot, voff_t off,
-    vsize_t size)
+struct vm_object *
+drm_gem_mmap(struct file *filp, vm_prot_t accessprot, vm_ooffset_t off,
+    vm_size_t size)
 {
-	struct drm_file *priv = (void *)filp;
+	struct drm_file *priv = filp->private_data;
 	struct drm_device *dev = priv->minor->dev;
 	struct drm_gem_object *obj = NULL;
 	struct drm_vma_offset_node *node;
-	int ret;
+	vm_object_t mapping;
 
-	if (drm_dev_is_unplugged(dev))
+	if ((off & PAGE_MASK) || !size || size > SIZE_MAX - PAGE_MASK ||
+	    drm_dev_is_unplugged(dev))
 		return NULL;
 
 	drm_vma_offset_lock_lookup(dev->vma_offset_manager);
@@ -1576,12 +1303,9 @@ drm_gem_mmap(struct file *filp, vm_prot_t accessprot, voff_t off,
 		return NULL;
 	}
 
-	ret = drm_gem_mmap_obj(obj, drm_vma_node_size(node) << PAGE_SHIFT,
-			       accessprot, off, size);
-
+	mapping = drm_gem_object_mmap(obj, accessprot, 0, size);
 	drm_gem_object_put(obj);
-
-	return &obj->uobj;
+	return mapping;
 }
 
 #endif /* __linux__ */
@@ -1753,7 +1477,7 @@ EXPORT_SYMBOL(drm_gem_unlock_reservations);
  * @lock: The lock protecting the LRU
  */
 void
-drm_gem_lru_init(struct drm_gem_lru *lru, struct rwlock *lock)
+drm_gem_lru_init(struct drm_gem_lru *lru, struct lock *lock)
 {
 	lru->lock = lock;
 	lru->count = 0;
@@ -1802,7 +1526,7 @@ EXPORT_SYMBOL(drm_gem_lru_remove);
 void
 drm_gem_lru_move_tail_locked(struct drm_gem_lru *lru, struct drm_gem_object *obj)
 {
-	lockdep_assert_held_once(lru->lock);
+	lockdep_assert_held(lru->lock);
 
 	if (obj->lru)
 		drm_gem_lru_remove_locked(obj);

@@ -32,6 +32,7 @@
 #include <linux/console.h>
 #include <linux/export.h>
 #include <linux/sysrq.h>
+#include <linux/moduleparam.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
@@ -45,36 +46,10 @@
 #include "drm_internal.h"
 #include "drm_crtc_internal.h"
 
-static bool drm_fbdev_emulation = true;
-module_param_named(fbdev_emulation, drm_fbdev_emulation, bool, 0600);
-MODULE_PARM_DESC(fbdev_emulation,
-		 "Enable legacy fbdev emulation [default=true]");
-
+static int drm_fbdev_emulation = 1;
+TUNABLE_INT("drm.fbdev_emulation", &drm_fbdev_emulation);
 static int drm_fbdev_overalloc = CONFIG_DRM_FBDEV_OVERALLOC;
-module_param(drm_fbdev_overalloc, int, 0444);
-MODULE_PARM_DESC(drm_fbdev_overalloc,
-		 "Overallocation of the fbdev buffer (%) [default="
-		 __MODULE_STRING(CONFIG_DRM_FBDEV_OVERALLOC) "]");
-
-/*
- * In order to keep user-space compatibility, we want in certain use-cases
- * to keep leaking the fbdev physical address to the user-space program
- * handling the fbdev buffer.
- *
- * This is a bad habit, essentially kept to support closed-source OpenGL
- * drivers that should really be moved into open-source upstream projects
- * instead of using legacy physical addresses in user space to communicate
- * with other out-of-tree kernel modules.
- *
- * This module_param *should* be removed as soon as possible and be
- * considered as a broken and legacy behaviour from a modern fbdev device.
- */
-static bool drm_leak_fbdev_smem;
-#if IS_ENABLED(CONFIG_DRM_FBDEV_LEAK_PHYS_SMEM)
-module_param_unsafe(drm_leak_fbdev_smem, bool, 0600);
-MODULE_PARM_DESC(drm_leak_fbdev_smem,
-		 "Allow unsafe leaking fbdev physical smem address [default=false]");
-#endif
+TUNABLE_INT("drm.fbdev_overalloc", &drm_fbdev_overalloc);
 
 static DRM_LIST_HEAD(kernel_fb_helper_list);
 static DEFINE_MUTEX(kernel_fb_helper_lock);
@@ -196,7 +171,7 @@ int drm_fb_helper_debug_leave(struct fb_info *info)
 			continue;
 
 		if (!fb) {
-			drm_err(dev, "no fb to restore?\n");
+			drm_err(crtc->dev, "no fb to restore?\n");
 			continue;
 		}
 
@@ -306,8 +281,6 @@ static const struct sysrq_key_op sysrq_drm_fb_helper_restore_op = {
 	.help_msg = "force-fb(v)",
 	.action_msg = "Restore framebuffer console",
 };
-#else
-static const struct sysrq_key_op sysrq_drm_fb_helper_restore_op = { };
 #endif
 
 static void drm_fb_helper_dpms(struct fb_info *info, int dpms_mode)
@@ -439,11 +412,11 @@ void drm_fb_helper_prepare(struct drm_device *dev, struct drm_fb_helper *helper,
 		preferred_bpp = 32;
 
 	INIT_LIST_HEAD(&helper->kernel_fb_list);
-	mtx_init(&helper->damage_lock, IPL_TTY);
+	lockinit(&helper->damage_lock, "drm", 0, 0);
 	INIT_WORK(&helper->resume_work, drm_fb_helper_resume_worker);
 	INIT_WORK(&helper->damage_work, drm_fb_helper_damage_work);
 	helper->damage_clip.x1 = helper->damage_clip.y1 = ~0;
-	rw_init(&helper->lock, "fbhlk");
+	lockinit(&helper->lock, "fbhlk", 0, 0);
 	helper->funcs = funcs;
 	helper->dev = dev;
 	helper->preferred_bpp = preferred_bpp;
@@ -502,34 +475,13 @@ static struct fb_info *drm_fb_helper_alloc_info(struct drm_fb_helper *fb_helper)
 {
 	struct device *dev = fb_helper->dev->dev;
 	struct fb_info *info;
-#ifdef __linux__
-	int ret;
-#endif
-
-	info = framebuffer_alloc(0, dev);
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
 	if (!info)
 		return ERR_PTR(-ENOMEM);
-
-	if (!drm_leak_fbdev_smem)
-		info->flags |= FBINFO_HIDE_SMEM_START;
-
-#ifdef __linux__
-	ret = fb_alloc_cmap(&info->cmap, 256, 0);
-	if (ret)
-		goto err_release;
-#endif
-
+	info->device = dev->bsddev;
 	fb_helper->info = info;
-	info->skip_vt_switch = true;
-
-	info->skip_panic = drm_panic_is_enabled(fb_helper->dev);
 	return info;
 
-#ifdef __linux__
-err_release:
-	framebuffer_release(info);
-	return ERR_PTR(ret);
-#endif
 }
 
 static void drm_fb_helper_release_info(struct drm_fb_helper *fb_helper)
@@ -545,7 +497,12 @@ static void drm_fb_helper_release_info(struct drm_fb_helper *fb_helper)
 	if (info->cmap.len)
 		fb_dealloc_cmap(&info->cmap);
 #endif
-	framebuffer_release(info);
+	if (fb_helper->buffer) {
+		drm_client_buffer_delete(fb_helper->buffer);
+		fb_helper->buffer = NULL;
+		fb_helper->fb = NULL;
+	}
+	kfree(info);
 }
 
 /**
@@ -586,8 +543,6 @@ void drm_fb_helper_fini(struct drm_fb_helper *fb_helper)
 	mutex_lock(&kernel_fb_helper_lock);
 	if (!list_empty(&fb_helper->kernel_fb_list)) {
 		list_del(&fb_helper->kernel_fb_list);
-		if (list_empty(&kernel_fb_helper_list))
-			unregister_sysrq_key('v', &sysrq_drm_fb_helper_restore_op);
 	}
 	mutex_unlock(&kernel_fb_helper_lock);
 
@@ -755,7 +710,8 @@ void drm_fb_helper_set_suspend(struct drm_fb_helper *fb_helper, bool suspend)
 	if (fb_helper->funcs->fb_set_suspend)
 		fb_helper->funcs->fb_set_suspend(fb_helper, suspend);
 	else
-		fb_set_suspend(fb_helper->info, suspend);
+		drm_fb_helper_blank(suspend ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK,
+		    fb_helper->info);
 }
 EXPORT_SYMBOL(drm_fb_helper_set_suspend);
 
@@ -1733,8 +1689,10 @@ static void drm_fb_helper_fill_var(struct fb_info *info,
 	drm_fb_helper_fill_pixel_fmt(&info->var, format);
 #endif
 
-	info->var.xres = fb_width;
-	info->var.yres = fb_height;
+	info->width = fb_width;
+	info->height = fb_height;
+	info->stride = fb_helper->fb->pitches[0];
+	info->depth = fb_helper->fb->format->cpp[0] * 8;
 }
 
 /**
@@ -1787,60 +1745,14 @@ EXPORT_SYMBOL(drm_fb_helper_fill_info);
 static void drm_setup_crtcs_fb(struct drm_fb_helper *fb_helper)
 {
 	struct drm_client_dev *client = &fb_helper->client;
-	struct drm_connector_list_iter conn_iter;
-	struct fb_info *info = fb_helper->info;
-	unsigned int rotation, sw_rotations = 0;
-	struct drm_connector *connector;
 	struct drm_mode_set *modeset;
 
 	mutex_lock(&client->modeset_mutex);
 	drm_client_for_each_modeset(modeset, client) {
-		if (!modeset->num_connectors)
-			continue;
-
-		modeset->fb = fb_helper->fb;
-
-		if (drm_client_rotation(modeset, &rotation))
-			/* Rotating in hardware, fbcon should not rotate */
-			sw_rotations |= DRM_MODE_ROTATE_0;
-		else
-			sw_rotations |= rotation;
+		if (modeset->num_connectors)
+			modeset->fb = fb_helper->fb;
 	}
 	mutex_unlock(&client->modeset_mutex);
-
-	drm_connector_list_iter_begin(fb_helper->dev, &conn_iter);
-	drm_client_for_each_connector_iter(connector, &conn_iter) {
-
-		/* use first connected connector for the physical dimensions */
-		if (connector->status == connector_status_connected) {
-			info->var.width = connector->display_info.width_mm;
-			info->var.height = connector->display_info.height_mm;
-			break;
-		}
-	}
-	drm_connector_list_iter_end(&conn_iter);
-
-	switch (sw_rotations) {
-	case DRM_MODE_ROTATE_0:
-		info->fbcon_rotate_hint = FB_ROTATE_UR;
-		break;
-	case DRM_MODE_ROTATE_90:
-		info->fbcon_rotate_hint = FB_ROTATE_CCW;
-		break;
-	case DRM_MODE_ROTATE_180:
-		info->fbcon_rotate_hint = FB_ROTATE_UD;
-		break;
-	case DRM_MODE_ROTATE_270:
-		info->fbcon_rotate_hint = FB_ROTATE_CW;
-		break;
-	default:
-		/*
-		 * Multiple bits are set / multiple rotations requested
-		 * fbcon cannot handle separate rotation settings per
-		 * output, so fallback to unrotated.
-		 */
-		info->fbcon_rotate_hint = FB_ROTATE_UR;
-	}
 }
 
 /* Note: Drops fb_helper->lock before returning. */
@@ -1877,7 +1789,12 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 
 	fb_helper->deferred_setup = false;
 
-	info->var.pixclock = 0;
+	if (!info->vaddr || !info->width || !info->height || !info->stride ||
+	    fb_helper->fb->pitches[0] > UINT16_MAX || info->depth > 32) {
+		mutex_unlock(&fb_helper->lock);
+		ret = -EINVAL;
+		goto err_drm_fb_helper_release_info;
+	}
 
 	/* Need to drop locks to avoid recursive deadlock in
 	 * register_framebuffer. This is ok because the only thing left to do is
@@ -1894,8 +1811,6 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 #endif
 
 	mutex_lock(&kernel_fb_helper_lock);
-	if (list_empty(&kernel_fb_helper_list))
-		register_sysrq_key('v', &sysrq_drm_fb_helper_restore_op);
 
 	list_add(&fb_helper->kernel_fb_list, &kernel_fb_helper_list);
 	mutex_unlock(&kernel_fb_helper_lock);
@@ -2011,8 +1926,8 @@ int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
 	mutex_unlock(&fb_helper->lock);
 
 	fbi = fb_helper->info;
-	if (fbi->fbops && fbi->fbops->fb_set_par)
-		fbi->fbops->fb_set_par(fbi);
+	if (fbi->fbops.fb_set_par)
+		fbi->fbops.fb_set_par(fbi);
 	else
 		drm_fb_helper_set_par(fb_helper->info);
 

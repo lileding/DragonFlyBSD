@@ -154,7 +154,7 @@ static int drm_set_busid(struct drm_device *dev, struct drm_file *file_priv)
 #ifdef __linux__
 	if (dev->dev && dev_is_pci(dev->dev)) {
 #else
-	if (1) {
+	if (dev->pdev && dev->pdev->bus && dev->pdev->dev.bsddev) {
 #endif
 		ret = drm_pci_set_busid(dev, master);
 		if (ret) {
@@ -163,9 +163,10 @@ static int drm_set_busid(struct drm_device *dev, struct drm_file *file_priv)
 		}
 	} else {
 		WARN_ON(!dev->unique);
-		master->unique = kstrdup(dev->unique, GFP_KERNEL);
-		if (master->unique)
-			master->unique_len = strlen(dev->unique);
+		master->unique = kstrdup(dev->unique, M_DRM);
+		if (!master->unique)
+			return -ENOMEM;
+		master->unique_len = strlen(dev->unique);
 	}
 
 	return 0;
@@ -206,7 +207,7 @@ int drm_getclient(struct drm_device *dev, void *data,
 		client->pid = task_pid_vnr(current);
 		client->uid = overflowuid;
 #else
-		client->pid = curproc->p_p->ps_pid;
+		client->pid = curproc->p_pid;
 		client->uid = 0xfffe;
 #endif
 		client->magic = 0;
@@ -353,7 +354,7 @@ drm_setclientcap(struct drm_device *dev, void *data, struct drm_file *file_priv)
 #ifdef __linux__
 		if (current->comm[0] == 'X' && req->value == 1) {
 #else
-		if (curproc->p_p->ps_comm[0] == 'X' && req->value == 1) {
+		if (curproc->p_comm[0] == 'X' && req->value == 1) {
 #endif
 			pr_info("broken atomic modeset userspace detected, disabling atomic\n");
 			return -EOPNOTSUPP;
@@ -564,7 +565,7 @@ static int drm_validate_value_string(const char *value, size_t len)
 	int i;
 
 	for (i = 0; i < len; i++) {
-		if (!isascii(value[i]) || !isgraph(value[i]))
+		if (value[i] < 0x21 || value[i] > 0x7e)
 			return -EINVAL;
 	}
 	return 0;
@@ -583,9 +584,12 @@ static int drm_set_client_name(struct drm_device *dev, void *data,
 	} else if (len) {
 		user_ptr = u64_to_user_ptr(name->name);
 
-		new_name = memdup_user_nul(user_ptr, len);
-		if (IS_ERR(new_name))
-			return PTR_ERR(new_name);
+		new_name = kmalloc(len + 1, M_DRM, M_WAITOK);
+		if (copyin(user_ptr, new_name, len)) {
+			kfree(new_name);
+			return -EFAULT;
+		}
+		new_name[len] = '\0';
 
 		if (strlen(new_name) != len ||
 		    drm_validate_value_string(new_name, len) < 0) {
@@ -657,14 +661,8 @@ static const struct drm_ioctl_desc drm_ioctls[] = {
 	DRM_IOCTL_DEF(DRM_IOCTL_GET_PCIINFO, drm_getpciinfo, DRM_RENDER_ALLOW),
 #endif
 
-#ifdef __linux__
 	DRM_IOCTL_DEF(DRM_IOCTL_SET_MASTER, drm_setmaster_ioctl, 0),
 	DRM_IOCTL_DEF(DRM_IOCTL_DROP_MASTER, drm_dropmaster_ioctl, 0),
-#else
-	/* On OpenBSD xorg privdrop has already occurred before this point */
-	DRM_IOCTL_DEF(DRM_IOCTL_SET_MASTER, drm_noop, 0),
-	DRM_IOCTL_DEF(DRM_IOCTL_DROP_MASTER, drm_noop, 0),
-#endif
 
 	DRM_IOCTL_DEF(DRM_IOCTL_ADD_DRAW, drm_noop, DRM_AUTH|DRM_MASTER|DRM_ROOT_ONLY),
 	DRM_IOCTL_DEF(DRM_IOCTL_RM_DRAW, drm_noop, DRM_AUTH|DRM_MASTER|DRM_ROOT_ONLY),
@@ -757,44 +755,6 @@ static const struct drm_ioctl_desc drm_ioctls[] = {
 
 #define DRM_CORE_IOCTL_COUNT	ARRAY_SIZE(drm_ioctls)
 
-int
-pledge_ioctl_drm(struct proc *p, long com, dev_t device)
-{
-	struct drm_device *dev = drm_get_device_from_kdev(device);
-	unsigned int nr = DRM_IOCTL_NR(com);
-	const struct drm_ioctl_desc *ioctl;
-
-	if (dev == NULL)
-		return EPERM;
-
-	if (nr < DRM_CORE_IOCTL_COUNT &&
-	    ((nr < DRM_COMMAND_BASE || nr >= DRM_COMMAND_END)))
-		ioctl = &drm_ioctls[nr];
-	else if (nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END &&
-	    nr < DRM_COMMAND_BASE + dev->driver->num_ioctls)
-		ioctl = &dev->driver->ioctls[nr - DRM_COMMAND_BASE];
-	else
-		return EPERM;
-
-	if (ioctl->flags & DRM_RENDER_ALLOW)
-		return 0;
-
-	/*
-	 * These are dangerous, but we have to allow them until we
-	 * have prime/dma-buf support.
-	 */
-	switch (com) {
-	case DRM_IOCTL_GET_MAGIC:
-	case DRM_IOCTL_GEM_OPEN:
-		return 0;
-	}
-
-	/* for amdgpu libdrm */
-	if (com == DRM_IOCTL_GET_CLIENT)
-		return 0;
-
-	return EPERM;
-}
 
 /**
  * DOC: driver specific ioctls
@@ -847,9 +807,6 @@ pledge_ioctl_drm(struct proc *p, long com, dev_t device)
 long drm_ioctl_kernel(struct file *file, drm_ioctl_t *func, void *kdata,
 		      u32 flags)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
 	struct drm_file *file_priv = file->private_data;
 	struct drm_device *dev = file_priv->minor->dev;
 	int ret;
@@ -881,109 +838,51 @@ EXPORT_SYMBOL(drm_ioctl_kernel);
  * Returns:
  * Zero on success, negative error code on failure.
  */
-long drm_ioctl(struct file *filp,
-	      unsigned int cmd, unsigned long arg)
+long drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct drm_file *file_priv = filp->private_data;
-	struct drm_device *dev;
-	const struct drm_ioctl_desc *ioctl = NULL;
-	drm_ioctl_t *func;
+	struct drm_file *priv = filp->private_data;
+	struct drm_device *dev = priv->minor->dev;
+	const struct drm_ioctl_desc *desc;
 	unsigned int nr = DRM_IOCTL_NR(cmd);
-	int retcode = -EINVAL;
-	char stack_kdata[128];
-	char *kdata = NULL;
-	unsigned int in_size, out_size, drv_size, ksize;
-	bool is_driver_ioctl;
+	size_t usize = IOCPARM_LEN(cmd), size;
+	void *data = (void *)arg, *buf;
+	long error;
 
-	dev = file_priv->minor->dev;
-
-	if (drm_dev_is_unplugged(dev))
-		return -ENODEV;
-
-	if (DRM_IOCTL_TYPE(cmd) != DRM_IOCTL_BASE)
+	if (cmd == FIONBIO)
+		return 0;
+	if (IOCGROUP(cmd) != DRM_IOCTL_BASE || (usize && !(cmd & IOC_INOUT)))
 		return -ENOTTY;
-
-	is_driver_ioctl = nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END;
-
-	if (is_driver_ioctl) {
-		/* driver ioctl */
-		unsigned int index = nr - DRM_COMMAND_BASE;
-
-		if (index >= dev->driver->num_ioctls)
-			goto err_i1;
-		index = array_index_nospec(index, dev->driver->num_ioctls);
-		ioctl = &dev->driver->ioctls[index];
+	if (nr >= DRM_COMMAND_BASE && nr < DRM_COMMAND_END) {
+		nr -= DRM_COMMAND_BASE;
+		if (!dev->driver->ioctls || nr >= dev->driver->num_ioctls)
+			return -EINVAL;
+		desc = &dev->driver->ioctls[nr];
 	} else {
-		/* core ioctl */
 		if (nr >= DRM_CORE_IOCTL_COUNT)
-			goto err_i1;
-		nr = array_index_nospec(nr, DRM_CORE_IOCTL_COUNT);
-		ioctl = &drm_ioctls[nr];
+			return -EINVAL;
+		desc = &drm_ioctls[nr];
 	}
+	if (!desc->func)
+		return -EINVAL;
 
-	drv_size = _IOC_SIZE(ioctl->cmd);
-	out_size = in_size = _IOC_SIZE(cmd);
-	if ((cmd & ioctl->cmd & IOC_IN) == 0)
-		in_size = 0;
-	if ((cmd & ioctl->cmd & IOC_OUT) == 0)
-		out_size = 0;
-	ksize = max(max(in_size, out_size), drv_size);
-
-	drm_dbg_core(dev, "comm=\"%s\" pid=%d, dev=0x%lx, auth=%d, %s\n",
-		     current->comm, task_pid_nr(current),
-		     (long)old_encode_dev(file_priv->minor->kdev->devt),
-		     file_priv->authenticated, ioctl->name);
-
-	/* Do not trust userspace, use our own definition */
-	func = ioctl->func;
-
-	if (unlikely(!func)) {
-		drm_dbg_core(dev, "no function\n");
-		retcode = -EINVAL;
-		goto err_i1;
+	/* devfs has already copied the encoded argument. Never let a caller
+	 * shorten a kernel structure or expose bytes beyond its definition. */
+	size = IOCPARM_LEN(desc->cmd);
+	if (size == usize && (cmd & IOC_DIRMASK) == (desc->cmd & IOC_DIRMASK))
+		return drm_ioctl_kernel(filp, desc->func, data, desc->flags);
+	buf = size ? kzalloc(size, GFP_KERNEL) : NULL;
+	if (size && !buf)
+		return -ENOMEM;
+	if (size && usize && (cmd & desc->cmd & IOC_IN))
+		memcpy(buf, data, min(size, usize));
+	error = drm_ioctl_kernel(filp, desc->func, buf, desc->flags);
+	if (!error && usize && (cmd & IOC_OUT)) {
+		memset(data, 0, usize);
+		if (size && (desc->cmd & IOC_OUT))
+			memcpy(data, buf, min(size, usize));
 	}
-
-	if (ksize <= sizeof(stack_kdata)) {
-		kdata = stack_kdata;
-	} else {
-		kdata = kmalloc(ksize, GFP_KERNEL);
-		if (!kdata) {
-			retcode = -ENOMEM;
-			goto err_i1;
-		}
-	}
-
-	if (copy_from_user(kdata, (void __user *)arg, in_size) != 0) {
-		retcode = -EFAULT;
-		goto err_i1;
-	}
-
-	if (ksize > in_size)
-		memset(kdata + in_size, 0, ksize - in_size);
-
-	retcode = drm_ioctl_kernel(filp, func, kdata, ioctl->flags);
-	if (copy_to_user((void __user *)arg, kdata, out_size) != 0)
-		retcode = -EFAULT;
-
-      err_i1:
-	if (!ioctl)
-		drm_dbg_core(dev,
-			     "invalid ioctl: comm=\"%s\", pid=%d, dev=0x%lx, auth=%d, cmd=0x%02x, nr=0x%02x\n",
-			     current->comm, task_pid_nr(current),
-			     (long)old_encode_dev(file_priv->minor->kdev->devt),
-			     file_priv->authenticated, cmd, nr);
-
-	if (kdata != stack_kdata)
-		kfree(kdata);
-	if (retcode)
-		drm_dbg_core(dev, "comm=\"%s\", pid=%d, ret=%d\n",
-			     current->comm, task_pid_nr(current), retcode);
-	return retcode;
-#endif
-#endif
+	kfree(buf);
+	return error;
 }
 EXPORT_SYMBOL(drm_ioctl);
 
@@ -1012,110 +911,3 @@ bool drm_ioctl_flags(unsigned int nr, unsigned int *flags)
 	return true;
 }
 EXPORT_SYMBOL(drm_ioctl_flags);
-
-int
-drm_do_ioctl(struct drm_device *dev, int minor, u_long cmd, caddr_t data)
-{
-	struct drm_file *file_priv;
-	const struct drm_ioctl_desc *ioctl;
-	drm_ioctl_t *func;
-	unsigned int nr = DRM_IOCTL_NR(cmd);
-	int retcode = -EINVAL;
-	unsigned int usize, asize;
-	caddr_t adata = data;
-
-	mutex_lock(&dev->filelist_mutex);
-	file_priv = drm_find_file_by_minor(dev, minor);
-	mutex_unlock(&dev->filelist_mutex);
-	if (file_priv == NULL) {
-		DRM_ERROR("can't find authenticator\n");
-		return -EINVAL;
-	}
-
-	DRM_DEBUG("pid=%d, cmd=0x%02lx, nr=0x%02x, dev 0x%lx, auth=%d\n",
-	    curproc->p_p->ps_pid, cmd, (u_int)DRM_IOCTL_NR(cmd), (long)&dev->dev,
-	    file_priv->authenticated);
-
-	switch (cmd) {
-	case FIOASYNC:
-		return 0;
-	}
-
-	if ((nr >= DRM_CORE_IOCTL_COUNT) &&
-	    ((nr < DRM_COMMAND_BASE) || (nr >= DRM_COMMAND_END)))
-		return (-EINVAL);
-	if ((nr >= DRM_COMMAND_BASE) && (nr < DRM_COMMAND_END) &&
-	    (nr < DRM_COMMAND_BASE + dev->driver->num_ioctls)) {
-		uint32_t drv_size;
-		ioctl = &dev->driver->ioctls[nr - DRM_COMMAND_BASE];
-		drv_size = IOCPARM_LEN(ioctl->cmd);
-		usize = asize = IOCPARM_LEN(cmd);
-		if (drv_size > asize)
-			asize = drv_size;
-	} else if ((nr >= DRM_COMMAND_END) || (nr < DRM_COMMAND_BASE)) {
-		uint32_t drv_size;
-		ioctl = &drm_ioctls[nr];
-
-		drv_size = IOCPARM_LEN(ioctl->cmd);
-		usize = asize = IOCPARM_LEN(cmd);
-		if (drv_size > asize)
-			asize = drv_size;
-		cmd = ioctl->cmd;
-	} else
-		return (-EINVAL);
-
-	func = ioctl->func;
-	if (!func) {
-		DRM_DEBUG("no function\n");
-		return (-EINVAL);
-	}
-
-	retcode = drm_ioctl_permit(ioctl->flags, file_priv);
-	if (unlikely(retcode))
-		return retcode;
-
-	if (asize > usize) {
-		adata = malloc(asize, M_DRM, M_WAITOK | M_ZERO);
-		memcpy(adata, data, usize);
-	}
-
-	retcode = func(dev, adata, file_priv);
-
-	if (asize > usize) {
-		memcpy(data, adata, usize);
-		free(adata, M_DRM, asize);
-	}
-
-	return (retcode);
-}
-
-/* drmioctl is called whenever a process performs an ioctl on /dev/drm.
- */
-int
-drmioctl(dev_t kdev, u_long cmd, caddr_t data, int flags, struct proc *p)
-{
-	struct drm_device *dev = drm_get_device_from_kdev(kdev);
-	int error;
-
-	if (dev == NULL)
-		return ENODEV;
-
-	mtx_enter(&dev->quiesce_mtx);
-	while (dev->quiesce)
-		msleep_nsec(&dev->quiesce, &dev->quiesce_mtx, PZERO, "drmioc",
-		    INFSLP);
-	dev->quiesce_count++;
-	mtx_leave(&dev->quiesce_mtx);
-
-	error = -drm_do_ioctl(dev, minor(kdev), cmd, data);
-	if (error < 0 && error != ERESTART && error != EJUSTRETURN)
-		printf("%s: cmd 0x%lx errno %d\n", __func__, cmd, error);
-
-	mtx_enter(&dev->quiesce_mtx);
-	dev->quiesce_count--;
-	if (dev->quiesce)
-		wakeup(&dev->quiesce_count);
-	mtx_leave(&dev->quiesce_mtx);
-
-	return (error);
-}
