@@ -102,6 +102,26 @@ dma_unmap_sg(struct device *dev, struct scatterlist *sg,
 {
 }
 
+static inline int
+dma_map_sgtable(struct device *dev, struct sg_table *sgt,
+    enum dma_data_direction dir, unsigned long attrs)
+{
+	int nents;
+
+	nents = dma_map_sg_attrs(dev, sgt->sgl, sgt->orig_nents, dir, attrs);
+	if (nents == 0)
+		return -EIO;
+	sgt->nents = nents;
+	return 0;
+}
+
+static inline void
+dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
+    enum dma_data_direction dir, unsigned long attrs)
+{
+	dma_unmap_sg(dev, sgt->sgl, sgt->orig_nents, dir);
+}
+
 void *
 dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
 		   gfp_t flag);

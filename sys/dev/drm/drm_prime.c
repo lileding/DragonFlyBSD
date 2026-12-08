@@ -451,14 +451,12 @@ struct dma_buf *drm_gem_prime_handle_to_dmabuf(struct drm_device *dev,
 	}
 
 	mutex_lock(&dev->object_name_lock);
-#ifdef notyet
 	/* re-export the original imported object */
 	if (obj->import_attach) {
 		dmabuf = obj->import_attach->dmabuf;
 		get_dma_buf(dmabuf);
 		goto out_have_obj;
 	}
-#endif
 
 	if (obj->dma_buf) {
 		get_dma_buf(obj->dma_buf);
@@ -609,12 +607,8 @@ int drm_gem_map_attach(struct dma_buf *dma_buf,
 	 * drm_gem_map_dma_buf() requires obj->get_sg_table(), but drivers
 	 * that implement their own ->map_dma_buf() do not.
 	 */
-#ifdef notyet
 	if (dma_buf->ops->map_dma_buf == drm_gem_map_dma_buf &&
 	    !obj->funcs->get_sg_table)
-#else
-	if (!obj->funcs->get_sg_table)
-#endif
 		return -ENOSYS;
 
 	if (!obj->funcs->pin)
@@ -655,8 +649,6 @@ void drm_gem_map_detach(struct dma_buf *dma_buf,
 	dma_resv_unlock(obj->resv);
 }
 EXPORT_SYMBOL(drm_gem_map_detach);
-
-#ifdef notyet
 
 /**
  * drm_gem_map_dma_buf - map_dma_buf implementation for GEM
@@ -719,8 +711,6 @@ void drm_gem_unmap_dma_buf(struct dma_buf_attachment *attach,
 	kfree(sgt);
 }
 EXPORT_SYMBOL(drm_gem_unmap_dma_buf);
-
-#endif /* notyet */
 
 /**
  * drm_gem_dmabuf_vmap - dma_buf vmap implementation for GEM
@@ -849,12 +839,10 @@ EXPORT_SYMBOL(drm_gem_dmabuf_mmap);
 #endif /* notyet */
 
 static const struct dma_buf_ops drm_gem_prime_dmabuf_ops =  {
-#ifdef notyet
 	.attach = drm_gem_map_attach,
 	.detach = drm_gem_map_detach,
 	.map_dma_buf = drm_gem_map_dma_buf,
 	.unmap_dma_buf = drm_gem_unmap_dma_buf,
-#endif
 	.release = drm_gem_dmabuf_release,
 #ifdef notyet
 	.mmap = drm_gem_dmabuf_mmap,
@@ -994,7 +982,10 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 					    struct dma_buf *dma_buf,
 					    struct device *attach_dev)
 {
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
 	struct drm_gem_object *obj;
+	int ret;
 
 	if (drm_gem_is_prime_exported_dma_buf(dev, dma_buf)) {
 		/*
@@ -1006,8 +997,39 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 		return obj;
 	}
 
-	/* No DragonFly attachment mapper for a foreign device yet. */
-	return ERR_PTR(-EOPNOTSUPP);
+	if (!dev->driver->gem_prime_import_sg_table)
+		return ERR_PTR(-EINVAL);
+
+	attach = dma_buf_attach(dma_buf, attach_dev);
+	if (IS_ERR(attach))
+		return ERR_CAST(attach);
+
+	get_dma_buf(dma_buf);
+
+	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt)) {
+		ret = PTR_ERR(sgt);
+		goto fail_detach;
+	}
+
+	obj = dev->driver->gem_prime_import_sg_table(dev, attach, sgt);
+	if (IS_ERR(obj)) {
+		ret = PTR_ERR(obj);
+		goto fail_unmap;
+	}
+
+	obj->import_attach = attach;
+	obj->resv = dma_buf->resv;
+
+	return obj;
+
+fail_unmap:
+	dma_buf_unmap_attachment_unlocked(attach, sgt, DMA_BIDIRECTIONAL);
+fail_detach:
+	dma_buf_detach(dma_buf, attach);
+	dma_buf_put(dma_buf);
+
+	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL(drm_gem_prime_import_dev);
 
@@ -1095,8 +1117,6 @@ EXPORT_SYMBOL(drm_prime_sg_to_dma_addr_array);
  */
 void drm_prime_gem_destroy(struct drm_gem_object *obj, struct sg_table *sg)
 {
-	STUB();
-#ifdef notyet
 	struct dma_buf_attachment *attach;
 	struct dma_buf *dma_buf;
 
@@ -1107,6 +1127,5 @@ void drm_prime_gem_destroy(struct drm_gem_object *obj, struct sg_table *sg)
 	dma_buf_detach(attach->dmabuf, attach);
 	/* remove the reference */
 	dma_buf_put(dma_buf);
-#endif
 }
 EXPORT_SYMBOL(drm_prime_gem_destroy);

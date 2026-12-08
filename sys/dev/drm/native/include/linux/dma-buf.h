@@ -93,12 +93,12 @@ struct sg_table * dma_buf_map_attachment(struct dma_buf_attachment *,
 void dma_buf_unmap_attachment(struct dma_buf_attachment *,
 				struct sg_table *, enum dma_data_direction);
 
-static inline struct dma_buf_attachment *
-dma_buf_attach(struct dma_buf *dmabuf, struct device *dev)
-{
-	STUB();
-	return NULL;
-}
+struct dma_buf_attachment *dma_buf_attach(struct dma_buf *, struct device *);
+void dma_buf_detach(struct dma_buf *, struct dma_buf_attachment *);
+struct sg_table *dma_buf_map_attachment_unlocked(struct dma_buf_attachment *,
+    enum dma_data_direction);
+void dma_buf_unmap_attachment_unlocked(struct dma_buf_attachment *,
+    struct sg_table *, enum dma_data_direction);
 
 static inline void
 get_dma_buf(struct dma_buf *dmabuf)
@@ -121,12 +121,5 @@ dma_buf_put(struct dma_buf *dmabuf)
 int dma_buf_fd(struct dma_buf *dmabuf, int flags);
 
 struct dma_buf *dma_buf_get(int fd);
-
-static inline void
-dma_buf_detach(struct dma_buf *dmabuf,
-	       struct dma_buf_attachment *dmabuf_attach)
-{
-	panic("dma_buf_attach is not implemented");
-}
 
 #endif /* LINUX_DMA_BUF_H */

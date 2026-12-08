@@ -33,6 +33,7 @@
 #include <drm/drm_gem_dma_helper.h>
 
 #include <linux/dma-mapping.h>
+#include <linux/dma-buf.h>
 #include <linux/slab.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_drv.h>
@@ -118,8 +119,11 @@ drm_gem_dma_create(struct drm_device *ddev, size_t size)
 static void
 drm_gem_dma_obj_free(struct drm_gem_dma_object *obj)
 {
-	dma_free_coherent(obj->base.dev->dev, obj->dmasize, obj->vaddr,
-	    obj->dma_addr);
+	if (obj->base.import_attach)
+		drm_prime_gem_destroy(&obj->base, obj->sgt);
+	else
+		dma_free_coherent(obj->base.dev->dev, obj->dmasize, obj->vaddr,
+		    obj->dma_addr);
 	kfree(obj);
 }
 
@@ -200,7 +204,25 @@ struct drm_gem_object *
 drm_gem_dma_prime_import_sg_table(struct drm_device *ddev,
     struct dma_buf_attachment *attach, struct sg_table *sgt)
 {
-	return ERR_PTR(-EOPNOTSUPP);
+	/* Imported DMA addresses are not local CPU or pager mappings. */
+	static const struct drm_gem_object_funcs import_funcs = {
+		.free = drm_gem_dma_free_object,
+	};
+	struct drm_gem_dma_object *obj;
+	size_t size = attach->dmabuf->size;
+
+	if (!size || (size & PAGE_MASK) || !sgt->nents ||
+	    drm_prime_get_contiguous_size(sgt) < size)
+		return ERR_PTR(-EINVAL);
+	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+	if (!obj)
+		return ERR_PTR(-ENOMEM);
+	obj->base.funcs = &import_funcs;
+	obj->dmasize = size;
+	obj->dma_addr = sg_dma_address(sgt->sgl);
+	obj->sgt = sgt;
+	drm_gem_private_object_init(ddev, &obj->base, size);
+	return &obj->base;
 }
 
 int

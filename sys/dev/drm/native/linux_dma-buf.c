@@ -27,6 +27,7 @@
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
+#include <linux/dma-resv.h>
 #include <linux/dma-fence.h>
 #include <linux/export.h>
 #include <linux/module.h>
@@ -189,29 +190,83 @@ dma_buf_get(int fd)
 	return dmabuf;
 }
 
-struct sg_table *
-dma_buf_map_attachment(struct dma_buf_attachment *attach,
-				enum dma_data_direction direction)
+struct dma_buf_attachment *
+dma_buf_attach(struct dma_buf *buf, struct device *dev)
 {
-STUB();
-	struct sg_table *sg_table;
+	struct dma_buf_attachment *attach;
+	int ret;
 
-	if (attach == NULL)
+	if (!buf || !dev || !buf->resv)
 		return ERR_PTR(-EINVAL);
+	if (!buf->ops->map_dma_buf || !buf->ops->unmap_dma_buf)
+		return ERR_PTR(-EOPNOTSUPP);
 
-	if (attach->dmabuf == NULL)
-		return ERR_PTR(-EINVAL);
-
-	sg_table = attach->dmabuf->ops->map_dma_buf(attach, direction);
-	if (sg_table == NULL)
+	attach = kzalloc(sizeof(*attach), GFP_KERNEL);
+	if (!attach)
 		return ERR_PTR(-ENOMEM);
-
-	return sg_table;
+	attach->dmabuf = buf;
+	attach->dev = dev;
+	if (buf->ops->attach) {
+		ret = buf->ops->attach(buf, attach);
+		if (ret) {
+			kfree(attach);
+			return ERR_PTR(ret);
+		}
+	}
+	return attach;
 }
 
-void dma_buf_unmap_attachment(struct dma_buf_attachment *attach,
-				struct sg_table *sg_table,
-				enum dma_data_direction direction)
+void
+dma_buf_detach(struct dma_buf *buf, struct dma_buf_attachment *attach)
 {
-STUB();
+	if (buf->ops->detach)
+		buf->ops->detach(buf, attach);
+	kfree(attach);
+}
+
+struct sg_table *
+dma_buf_map_attachment(struct dma_buf_attachment *attach,
+    enum dma_data_direction dir)
+{
+	struct sg_table *sgt;
+
+	if (!attach || !attach->dmabuf || dir == DMA_NONE)
+		return ERR_PTR(-EINVAL);
+	sgt = attach->dmabuf->ops->map_dma_buf(attach, dir);
+	return sgt ? sgt : ERR_PTR(-ENOMEM);
+}
+
+void
+dma_buf_unmap_attachment(struct dma_buf_attachment *attach,
+    struct sg_table *sgt, enum dma_data_direction dir)
+{
+	attach->dmabuf->ops->unmap_dma_buf(attach, sgt, dir);
+}
+
+struct sg_table *
+dma_buf_map_attachment_unlocked(struct dma_buf_attachment *attach,
+    enum dma_data_direction dir)
+{
+	struct dma_resv *resv = attach->dmabuf->resv;
+	struct sg_table *sgt;
+	int ret;
+
+	ret = dma_resv_lock(resv, NULL);
+	if (ret)
+		return ERR_PTR(ret);
+	sgt = dma_buf_map_attachment(attach, dir);
+	dma_resv_unlock(resv);
+	return sgt;
+}
+
+void
+dma_buf_unmap_attachment_unlocked(struct dma_buf_attachment *attach,
+    struct sg_table *sgt, enum dma_data_direction dir)
+{
+	struct dma_resv *resv = attach->dmabuf->resv;
+
+	/* No acquire context and no interruptible wait during teardown. */
+	dma_resv_lock(resv, NULL);
+	dma_buf_unmap_attachment(attach, sgt, dir);
+	dma_resv_unlock(resv);
 }
