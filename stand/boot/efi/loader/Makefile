@@ -55,6 +55,25 @@ CFLAGS+=	-I${.CURDIR}/../../common
 FILES+=	loader.efi
 FILESMODE_loader.efi=	${BINMODE}
 
+# The menu, the help and the defaults.  The pc32 loader installs them on
+# x86; aarch64 has only this loader.
+.if ${MACHINE_ARCH} == "aarch64"
+.PATH:		${.CURDIR}/../../dloader
+FILES+=	loader.help loader.conf loader-bootp.conf dloader.menu
+FILESDIR_loader.conf=	/boot/defaults
+FILESDIR_loader-bootp.conf=	/boot/defaults
+FILESDIR_dloader.menu=	/boot/defaults
+.if !exists(${DESTDIR}/boot/dloader.rc)
+FILES+=	${.CURDIR}/../../pc32/loader/dloader.rc
+.endif
+CLEANFILES+=	loader.help
+
+all: loader.help
+
+loader.help: help.common
+	cat ${.ALLSRC} | awk -f ${.CURDIR}/../../common/merge_help.awk > ${.TARGET}
+.endif
+
 LDSCRIPT=	${.CURDIR}/arch/${MACHINE}/ldscript.${MACHINE}
 LDFLAGS+=	-Wl,-T${LDSCRIPT} -Wl,-Bsymbolic -shared
 # This is a shared link, but the loader has no dynamic linker to resolve
