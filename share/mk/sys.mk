@@ -95,7 +95,11 @@ LDFLAGS		?=
 NXCFLAGS	?=	${CROSS_CFLAGS} ${CFLAGS:N-mtune*:N-mcpu*:N-march*:N-flto}
 NXCXXFLAGS	?=	${CROSS_CFLAGS} ${CXXFLAGS:N-mtune*:N-mcpu*:N-march*:N-flto}
 NXLDLIBS	?=	${LDLIBS}
+.if ${.MAKE.OS} == "DragonFly"
 NXLDFLAGS	?=	-static ${LDFLAGS}
+.else
+NXLDFLAGS	?=	${LDFLAGS}
+.endif
 
 LINT		?=	lint
 LINTFLAGS	?=	-chapbx

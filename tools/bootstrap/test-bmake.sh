@@ -42,5 +42,8 @@ MAKE
 	diff -u expected actual
 	if [ "$(uname -s)" != DragonFly ]; then
 		sh "$root/tools/bootstrap/test-host.sh" "$root" "$make"
+		if [ "$(uname -s)" = Darwin ]; then
+			sh "$root/tools/bootstrap/test-tools.sh" "$root" "$make"
+		fi
 	fi
 )

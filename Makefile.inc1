@@ -227,9 +227,18 @@ TMPPID!=	echo $$$$
 #	utilities.
 #
 
+# Foreign host tools use the system runtime and compiler warning defaults.
+.if defined(CROSSBUILD_HOST)
+_HOST_TOOL_FLAGS=	-DNO_WARNS NOSHARED=no
+_HOST_TOOL_ENV=		MKDEPCMD="sh ${.CURDIR}/usr.bin/mkdep/mkdep.sh"
+.else
+_HOST_TOOL_FLAGS=	-DNOSHARED
+.endif
+
 # bootstrap-tool stage
 #
-BMAKEENV=	MAKEOBJDIRPREFIX=${BTOOLSDEST} \
+BMAKEENV=	${_HOST_TOOL_ENV} \
+		MAKEOBJDIRPREFIX=${BTOOLSDEST} \
 		OBJTREE=${OBJTREE} \
 		DESTDIR=${BTOOLSDEST} \
 		LC_ALL=C \
@@ -239,7 +248,7 @@ BMAKEENV=	MAKEOBJDIRPREFIX=${BTOOLSDEST} \
 		INSTALL="sh ${.CURDIR}/tools/install.sh"
 
 BMAKE=		${BMAKEENV} make -f Makefile.inc1 -DBOOTSTRAPPING \
-		-DNOMAN -DNOPIC -DNOPROFILE -DNOSHARED \
+		-DNOMAN -DNOPIC -DNOPROFILE ${_HOST_TOOL_FLAGS} \
 		-DNO_WERROR -DNO_NLS -DSYSBUILD
 
 # cross-tool stage
@@ -249,7 +258,8 @@ BMAKE=		${BMAKEENV} make -f Makefile.inc1 -DBOOTSTRAPPING \
 #	holding the target environment (and also determines where cross-built
 #	libraries, crt*.o, and include files are installed).
 #
-XMAKEENV=	MAKEOBJDIRPREFIX=${CTOOLSDEST} \
+XMAKEENV=	${_HOST_TOOL_ENV} \
+		MAKEOBJDIRPREFIX=${CTOOLSDEST} \
 		OBJTREE=${OBJTREE} \
 		DESTDIR=${CTOOLSDEST} \
 		LC_ALL=C \
@@ -262,7 +272,7 @@ XMAKEENV=	MAKEOBJDIRPREFIX=${CTOOLSDEST} \
 		PATH=${BTOOLSPATH}:${PATH}
 
 XMAKE=		${XMAKEENV} make -f Makefile.inc1 -DNO_GDB \
-		-DBOOTSTRAPPING -DNOMAN -DNOSHARED -DSYSBUILD
+		-DBOOTSTRAPPING -DNOMAN ${_HOST_TOOL_FLAGS} -DSYSBUILD
 
 # world stage, note the strict path and note that TOOLS_PREFIX is left
 # unset and USRDATA_PREFIX (which defaults to TOOLS_PREFIX) is set to empty,
@@ -321,16 +331,26 @@ _cleantmp:
 	rm -f ${OBJTREE}${.CURDIR}/usr.bin/truss/ioctl.c
 .endif
 
+_USR_DIST=	${.CURDIR}/etc/mtree/BSD.usr.dist
+.if ${.MAKE.OS} == "Darwin"
+_USR_DIST=	${DESTDIRBASE}/BSD.usr.dist
+.endif
+
 _mtreetmp:
 	@echo
 	@echo "--------------------------------------------------------------"
 	@echo ">>> Rebuilding the temporary build tree"
 	@echo "--------------------------------------------------------------"
 	mkdir -p ${DESTDIRBASE} ${BTOOLSDEST} ${CTOOLSDEST} ${WORLDDEST}
+.if ${.MAKE.OS} == "Darwin"
+	# Darwin mtree does not recognize the nochange keyword.
+	sed 's/[[:space:]][[:space:]]*nochange$$//' \
+	    ${.CURDIR}/etc/mtree/BSD.usr.dist > ${_USR_DIST}
+.endif
 .for _dir in ${WORLDDEST} ${BTOOLSDEST} ${CTOOLSDEST}
 	mtree -deU -f ${.CURDIR}/etc/mtree/BSD.root.dist	\
 		-p ${_dir}/  > /dev/null
-	mtree -deU -f ${.CURDIR}/etc/mtree/BSD.usr.dist		\
+	mtree -deU -f ${_USR_DIST}		\
 		-p ${_dir}/usr > /dev/null
 .endfor
 	mtree -deU -f ${.CURDIR}/etc/mtree/BSD.include.dist	\
