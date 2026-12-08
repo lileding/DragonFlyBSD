@@ -41,30 +41,6 @@
 #include <vm/vm_page2.h>
 
 static int
-drm_dma_pager_ctor(void *handle, vm_ooffset_t size, vm_prot_t prot,
-    vm_ooffset_t off, struct ucred *cred, u_short *color)
-{
-	struct drm_gem_object *gem = handle;
-
-	if (off > gem->size || size > gem->size - off)
-		return EINVAL;
-	drm_dev_get(gem->dev);
-	drm_gem_object_get(gem);
-	*color = 0;
-	return 0;
-}
-
-static void
-drm_dma_pager_dtor(void *handle)
-{
-	struct drm_gem_object *gem = handle;
-	struct drm_device *dev = gem->dev;
-
-	drm_gem_object_put(gem);
-	drm_dev_put(dev);
-}
-
-static int
 drm_dma_pager_fault(vm_object_t vm, vm_ooffset_t off, int prot, vm_page_t *out)
 {
 	struct drm_gem_object *gem = vm->handle;
@@ -81,8 +57,8 @@ drm_dma_pager_fault(vm_object_t vm, vm_ooffset_t off, int prot, vm_page_t *out)
 }
 
 static struct cdev_pager_ops drm_dma_pager_ops = {
-	.cdev_pg_ctor = drm_dma_pager_ctor,
-	.cdev_pg_dtor = drm_dma_pager_dtor,
+	.cdev_pg_ctor = drm_gem_pager_ctor,
+	.cdev_pg_dtor = drm_gem_pager_dtor,
 	.cdev_pg_fault = drm_dma_pager_fault,
 };
 

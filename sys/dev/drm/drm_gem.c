@@ -1242,6 +1242,31 @@ int drm_gem_mmap(struct file *filp, struct vm_area_struct *vma)
 EXPORT_SYMBOL(drm_gem_mmap);
 #else /* ! __linux__ */
 
+/* cdev_pager_allocate calls the constructor once per VM object. */
+int
+drm_gem_pager_ctor(void *handle, vm_ooffset_t size, vm_prot_t prot,
+    vm_ooffset_t off, struct ucred *cred, u_short *color)
+{
+	struct drm_gem_object *gem = handle;
+
+	if (off > gem->size || size > gem->size - off)
+		return EINVAL;
+	drm_dev_get(gem->dev);
+	drm_gem_object_get(gem);
+	*color = 0;
+	return 0;
+}
+
+void
+drm_gem_pager_dtor(void *handle)
+{
+	struct drm_gem_object *gem = handle;
+	struct drm_device *dev = gem->dev;
+
+	drm_gem_object_put(gem);
+	drm_dev_put(dev);
+}
+
 struct vm_object *
 drm_gem_object_mmap(struct drm_gem_object *obj, vm_prot_t prot,
     vm_ooffset_t off, vm_size_t size)

@@ -419,6 +419,7 @@ void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map);
 void *ttm_bo_kmap_try_from_panic(struct ttm_buffer_object *bo, unsigned long page);
 int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map);
 void ttm_bo_vunmap(struct ttm_buffer_object *bo, struct iosys_map *map);
+extern const struct cdev_pager_ops ttm_bo_vm_ops;
 void ttm_bo_release_mmap(struct ttm_buffer_object *);
 int ttm_bo_mmap(struct file *, struct vm_area_struct *, struct ttm_device *);
 int ttm_bo_fault_object(struct ttm_buffer_object *, vm_object_t,

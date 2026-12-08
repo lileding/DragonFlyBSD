@@ -70,6 +70,14 @@ ttm_bo_mmap(struct file *fp, struct vm_area_struct *vma, struct ttm_device *bdev
 	return 0;
 }
 
+/* Only the exporter may manage CPU mappings of non-mappable imports. */
+static bool
+ttm_bo_mappable(struct ttm_buffer_object *bo)
+{
+	return !bo->ttm || !(bo->ttm->page_flags & TTM_TT_FLAG_EXTERNAL) ||
+	    (bo->ttm->page_flags & TTM_TT_FLAG_EXTERNAL_MAPPABLE);
+}
+
 static vm_page_t
 ttm_bo_page(struct ttm_buffer_object *bo, unsigned long i)
 {
@@ -103,6 +111,10 @@ ttm_bo_fault_object(struct ttm_buffer_object *bo, vm_object_t obj,
 retry:
 	if (ttm_bo_reserve(bo, true, false, NULL))
 		goto out;
+	if (!ttm_bo_mappable(bo)) {
+		status = VM_PAGER_BAD;
+		goto unlock;
+	}
 	if (!bo->resource || ttm_bo_wait_ctx(bo, &ctx) ||
 	    ttm_mem_io_reserve(bo->bdev, bo->resource))
 		goto unlock;
@@ -128,10 +140,43 @@ out:
 	return status;
 }
 
+static int
+ttm_bo_vm_fault_dfly(vm_object_t vm, vm_ooffset_t offset, int prot,
+    vm_page_t *mres)
+{
+	struct drm_gem_object *gem = vm->handle;
+	struct ttm_buffer_object *bo =
+	    container_of(gem, struct ttm_buffer_object, base);
+
+	return ttm_bo_fault_object(bo, vm, offset, prot, mres);
+}
+
+static void
+ttm_bo_vm_dtor(void *handle)
+{
+	struct drm_gem_object *gem = handle;
+	struct ttm_buffer_object *bo =
+	    container_of(gem, struct ttm_buffer_object, base);
+
+	if (ttm_bo_reserve(bo, false, true, NULL) == 0) {
+		ttm_bo_unmap_virtual(bo);
+		ttm_bo_unreserve(bo);
+	}
+	drm_gem_pager_dtor(gem);
+}
+
+const struct cdev_pager_ops ttm_bo_vm_ops = {
+	.cdev_pg_ctor = drm_gem_pager_ctor,
+	.cdev_pg_dtor = ttm_bo_vm_dtor,
+	.cdev_pg_fault = ttm_bo_vm_fault_dfly,
+};
+
 void
 ttm_bo_release_mmap(struct ttm_buffer_object *bo)
 {
 	dma_resv_assert_held(bo->base.resv);
+	if (!ttm_bo_mappable(bo))
+		return;
 	for (unsigned long i = 0; i < PFN_UP(bo->base.size); i++) {
 		vm_page_t m = ttm_bo_page(bo, i);
 
