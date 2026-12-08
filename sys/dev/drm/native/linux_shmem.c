@@ -53,12 +53,8 @@ shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 	if (object->type == OBJT_MGTDEVICE) {
 		m = NULL;
 		rv = vm_pager_get_page(object, pindex, &m, 1);
-		if (m == NULL)
-			return ERR_PTR(-ENOMEM);
-		if (rv != VM_PAGER_OK) {
-			vm_page_free(m);
-			return ERR_PTR(-ENOMEM);
-		}
+		if (rv != VM_PAGER_OK || m == NULL)
+			goto fail;
 	} else {
 		m = vm_page_grab(object, pindex,
 				 VM_ALLOC_NORMAL | VM_ALLOC_RETRY);
@@ -67,10 +63,10 @@ shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 				rv = vm_pager_get_page(object, pindex, &m, 1);
 				m = vm_page_lookup(object, pindex);
 				if (m == NULL)
-					return ERR_PTR(-ENOMEM);
+					goto fail;
 				if (rv != VM_PAGER_OK) {
 					vm_page_free(m);
-					return ERR_PTR(-ENOMEM);
+					goto fail;
 				}
 			} else {
 				pmap_zero_page(VM_PAGE_TO_PHYS(m));
@@ -84,6 +80,9 @@ shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 	VM_OBJECT_UNLOCK(object);
 
 	return (struct page *)m;
+fail:
+	VM_OBJECT_UNLOCK(object);
+	return ERR_PTR(-ENOMEM);
 }
 
 struct page *
