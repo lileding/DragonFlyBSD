@@ -1,70 +1,124 @@
-/*
- * Copyright (c) 2015-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_FB_H_
-#define _LINUX_FB_H_
+#ifndef _LINUX_FB_H
+#define _LINUX_FB_H
 
-#include <linux/kgdb.h>
-#include <uapi/linux/fb.h>
+#include <sys/types.h>
+#include <linux/i2c.h> /* via uapi/linux/fb.h */
 
-#include <linux/fs.h>
-#include <linux/init.h>
-#include <linux/workqueue.h>
-#include <linux/notifier.h>
-#include <linux/list.h>
-#include <linux/backlight.h>
-#include <asm/io.h>
+struct fb_cmap;
+struct fb_fillrect;
+struct fb_copyarea;
+struct fb_image;
+struct fb_info;
 
-#include <machine/framebuffer.h>
+struct apertures_struct;
+struct backlight_device;
 
-struct videomode;
-
-#define	KHZ2PICOS(a)	(1000000000UL/(a))
-
-struct apertures_struct {
-	unsigned int count;
-	struct aperture {
-		resource_size_t base;
-		resource_size_t size;
-	} ranges[0];
+struct fb_var_screeninfo {
+	int pixclock;
+	uint32_t xres;
+	uint32_t yres;
+	uint32_t width;
+	uint32_t height;
 };
 
-extern int remove_conflicting_framebuffers(struct apertures_struct *a,
-					   const char *name, bool primary);
+struct fb_ops {
+	int (*fb_set_par)(struct fb_info *);
+	int (*fb_blank)(int, struct fb_info *);
+};
 
-extern void fb_set_suspend(struct fb_info *info, int state);
+struct fb_fix_screeninfo {
+	paddr_t	smem_start;
+	psize_t smem_len;
+};
 
-extern int fb_get_options(const char *name, char **option);
+struct fb_info {
+	struct fb_var_screeninfo var;
+	struct fb_fix_screeninfo fix;
+	const struct fb_ops *fbops;
+	char *screen_buffer;
+	char *screen_base;
+	bus_size_t screen_size;
+	void *par;
+	int fbcon_rotate_hint;
+	bool skip_vt_switch;
+	bool skip_panic;
+	int flags;
+};
+
+#define KHZ2PICOS(a)	(1000000000UL/(a))
+
+#define FB_BLANK_UNBLANK	0
+#define FB_BLANK_NORMAL		1
+#define FB_BLANK_HSYNC_SUSPEND	2
+#define FB_BLANK_VSYNC_SUSPEND	3
+#define FB_BLANK_POWERDOWN	4
 
 #define FBINFO_STATE_RUNNING	0
 #define FBINFO_STATE_SUSPENDED	1
 
-struct device_node;
+#define FBINFO_VIRTFB		0x0001
+#define FBINFO_READS_FAST	0x0002
+#define FBINFO_HIDE_SMEM_START	0x0004
 
-struct fb_info * framebuffer_alloc(size_t size, struct device *dev);
-void framebuffer_release(struct fb_info *info);
+#define FB_ROTATE_UR		0
+#define FB_ROTATE_CW		1
+#define FB_ROTATE_UD		2
+#define FB_ROTATE_CCW		3
 
-#endif	/* _LINUX_FB_H_ */
+#define FB_GEN_DEFAULT_DEFERRED_IOMEM_OPS(a, b, c)
+#define FB_GEN_DEFAULT_DEFERRED_DMAMEM_OPS(a, b, c)
+#define FB_GEN_DEFAULT_DEFERRED_SYSMEM_OPS(a, b, c)
+
+static inline struct fb_info *
+framebuffer_alloc(size_t size, void *dev)
+{
+	return kzalloc(sizeof(struct fb_info) + size, GFP_KERNEL);
+}
+
+static inline void
+fb_set_suspend(struct fb_info *fbi, int s)
+{
+}
+
+static inline void
+framebuffer_release(struct fb_info *fbi)
+{
+	kfree(fbi);
+}
+
+static inline int
+fb_get_options(const char *name, char **opt)
+{
+	return 0;
+}
+
+static inline int
+fb_blank(struct fb_info *fbi, int b)
+{
+	int r = 0;
+	if (fbi->fbops && fbi->fbops->fb_blank)
+		r = fbi->fbops->fb_blank(b, fbi);
+	return r;
+}
+
+static inline int
+register_framebuffer(struct fb_info *fbi)
+{
+	if (fbi->fbops && fbi->fbops->fb_set_par)
+		fbi->fbops->fb_set_par(fbi);
+	return 0;
+}
+
+static inline void
+unregister_framebuffer(struct fb_info *fbi)
+{
+}
+
+static inline void
+fb_deferred_io_cleanup(struct fb_info *fbi)
+{
+}
+
+#endif

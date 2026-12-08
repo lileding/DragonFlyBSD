@@ -1,107 +1,103 @@
-/*-
- * Copyright (c) 2010 Isilon Systems, Inc.
- * Copyright (c) 2010 iX Systems, Inc.
- * Copyright (c) 2010 Panasas, Inc.
- * Copyright (c) 2013-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
+/*	$OpenBSD: kref.h,v 1.6 2023/03/21 09:44:35 jsg Exp $	*/
+/*
+ * Copyright (c) 2015 Mark Kettenis
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-#ifndef _LINUX_KREF_H_
-#define _LINUX_KREF_H_
+#ifndef _LINUX_KREF_H
+#define _LINUX_KREF_H
 
-#include <linux/spinlock.h>
+#include <sys/types.h>
+#include <sys/rwlock.h>
 #include <linux/refcount.h>
+#include <linux/spinlock.h>
 
 struct kref {
-	refcount_t refcount;
+	uint32_t refcount;
 };
 
 static inline void
-kref_init(struct kref *kref)
+kref_init(struct kref *ref)
 {
-	atomic_set(&kref->refcount.refs, 1);
+	atomic_set(&ref->refcount, 1);
 }
 
 static inline unsigned int
-kref_read(const struct kref *kref)
+kref_read(const struct kref *ref)
 {
-	return atomic_read(&kref->refcount.refs);
+	return atomic_read(&ref->refcount);
 }
 
 static inline void
-kref_get(struct kref *kref)
+kref_get(struct kref *ref)
 {
-	refcount_inc(&kref->refcount);
+	atomic_inc_int(&ref->refcount);
 }
 
 static inline int
-kref_put(struct kref *kref, void (*release)(struct kref *kref))
+kref_get_unless_zero(struct kref *ref)
 {
-	if (atomic_dec_and_test(&kref->refcount.refs)) {
-		release(kref);
-		return 1;
+	if (ref->refcount != 0) {
+		atomic_inc_int(&ref->refcount);
+		return (1);
+	} else {
+		return (0);
 	}
-
-	return 0;
 }
 
-#if 0
 static inline int
-kref_sub(struct kref *kref, unsigned int count,
-	     void (*rel)(struct kref *kref))
+kref_put(struct kref *ref, void (*release)(struct kref *ref))
 {
-	if (refcount_release_n(&kref->refcount.counter, count)) {
-		rel(kref);
+	if (atomic_dec_int_nv(&ref->refcount) == 0) {
+		release(ref);
 		return 1;
 	}
 	return 0;
 }
-#endif
 
-/*
- * kref_get_unless_zero: Increment refcount for object unless it is zero.
- */
-static inline int __must_check kref_get_unless_zero(struct kref *kref)
+static inline int
+kref_put_mutex(struct kref *kref, void (*release)(struct kref *kref),
+    struct rwlock *lock)
 {
-	return atomic_add_unless(&kref->refcount.refs, 1, 0);
-}
-
-static inline int kref_put_mutex(struct kref *kref,
-				 void (*release)(struct kref *kref),
-				 struct lock *lock)
-{
-	if (!atomic_add_unless(&kref->refcount.refs, -1, 1)) {
-		mutex_lock(lock);
-		if (likely(atomic_dec_and_test(&kref->refcount.refs))) {
+	if (!atomic_add_unless(&kref->refcount, -1, 1)) {
+		rw_enter_write(lock);
+		if (likely(atomic_dec_and_test(&kref->refcount))) {
 			release(kref);
 			return 1;
 		}
-		mutex_unlock(lock);
+		rw_exit_write(lock);
 		return 0;
 	}
 
 	return 0;
 }
 
-#endif /* _LINUX_KREF_H_ */
+static inline int
+kref_put_lock(struct kref *kref, void (*release)(struct kref *kref),
+    struct mutex *lock)
+{
+	if (!atomic_add_unless(&kref->refcount, -1, 1)) {
+		mtx_enter(lock);
+		if (likely(atomic_dec_and_test(&kref->refcount))) {
+			release(kref);
+			return 1;
+		}
+		mtx_leave(lock);
+		return 0;
+	}
+
+	return 0;
+}
+
+#endif

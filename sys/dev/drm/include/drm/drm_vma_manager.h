@@ -29,6 +29,18 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
+/* We make up offsets for buffer objects so we can recognize them at
+ * mmap time. pgoff in mmap is an unsigned long, so we need to make sure
+ * that the faked up offset will fit
+ */
+#if BITS_PER_LONG == 64
+#define DRM_FILE_PAGE_OFFSET_START ((0xFFFFFFFFUL >> PAGE_SHIFT) + 1)
+#define DRM_FILE_PAGE_OFFSET_SIZE ((0xFFFFFFFFUL >> PAGE_SHIFT) * 256)
+#else
+#define DRM_FILE_PAGE_OFFSET_START ((0xFFFFFFFUL >> PAGE_SHIFT) + 1)
+#define DRM_FILE_PAGE_OFFSET_SIZE ((0xFFFFFFFUL >> PAGE_SHIFT) * 16)
+#endif
+
 struct drm_file;
 
 struct drm_vma_offset_file {
@@ -38,14 +50,14 @@ struct drm_vma_offset_file {
 };
 
 struct drm_vma_offset_node {
-	struct lock vm_lock;
+	struct mutex vm_lock;
 	struct drm_mm_node vm_node;
 	struct rb_root vm_files;
-	bool readonly:1;
+	void *driver_private;
 };
 
 struct drm_vma_offset_manager {
-	struct lock vm_lock;
+	struct mutex vm_lock;
 	struct drm_mm vm_addr_space_mm;
 };
 
@@ -62,6 +74,7 @@ void drm_vma_offset_remove(struct drm_vma_offset_manager *mgr,
 			   struct drm_vma_offset_node *node);
 
 int drm_vma_node_allow(struct drm_vma_offset_node *node, struct drm_file *tag);
+int drm_vma_node_allow_once(struct drm_vma_offset_node *node, struct drm_file *tag);
 void drm_vma_node_revoke(struct drm_vma_offset_node *node,
 			 struct drm_file *tag);
 bool drm_vma_node_is_allowed(struct drm_vma_offset_node *node,
@@ -108,7 +121,7 @@ drm_vma_offset_exact_lookup_locked(struct drm_vma_offset_manager *mgr,
  */
 static inline void drm_vma_offset_lock_lookup(struct drm_vma_offset_manager *mgr)
 {
-	lockmgr(&mgr->vm_lock, LK_EXCLUSIVE);
+	read_lock(&mgr->vm_lock);
 }
 
 /**
@@ -119,7 +132,7 @@ static inline void drm_vma_offset_lock_lookup(struct drm_vma_offset_manager *mgr
  */
 static inline void drm_vma_offset_unlock_lookup(struct drm_vma_offset_manager *mgr)
 {
-	lockmgr(&mgr->vm_lock, LK_RELEASE);
+	read_unlock(&mgr->vm_lock);
 }
 
 /**
@@ -135,8 +148,8 @@ static inline void drm_vma_offset_unlock_lookup(struct drm_vma_offset_manager *m
 static inline void drm_vma_node_reset(struct drm_vma_offset_node *node)
 {
 	memset(node, 0, sizeof(*node));
-	node->vm_files = LINUX_RB_ROOT;
-	lockinit(&node->vm_lock, "vmlock", 0, LK_CANRECURSE);
+	node->vm_files = RB_ROOT;
+	mtx_init(&node->vm_lock, IPL_NONE);
 }
 
 /**
@@ -192,7 +205,6 @@ static inline __u64 drm_vma_node_offset_addr(struct drm_vma_offset_node *node)
 	return ((__u64)node->vm_node.start) << PAGE_SHIFT;
 }
 
-#if 0
 /**
  * drm_vma_node_unmap() - Unmap offset node
  * @node: Offset node
@@ -205,6 +217,7 @@ static inline __u64 drm_vma_node_offset_addr(struct drm_vma_offset_node *node)
  * This call is unlocked. The caller must guarantee that drm_vma_offset_remove()
  * is not called on this node concurrently.
  */
+#ifdef __linux__
 static inline void drm_vma_node_unmap(struct drm_vma_offset_node *node,
 				      struct address_space *file_mapping)
 {

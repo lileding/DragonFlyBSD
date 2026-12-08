@@ -1,75 +1,74 @@
+/*	$OpenBSD: highmem.h,v 1.6 2026/03/09 23:58:03 jsg Exp $	*/
 /*
- * Copyright (c) 2014-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
+ * Copyright (c) 2013, 2014, 2015 Mark Kettenis
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-#ifndef _LINUX_HIGHMEM_H_
-#define _LINUX_HIGHMEM_H_
+#ifndef _LINUX_HIGHMEM_H
+#define _LINUX_HIGHMEM_H
 
-#include <machine/vmparam.h>
-
-#include <linux/kernel.h>
-#include <linux/bug.h>
-#include <linux/mm.h>
+#include <sys/param.h>
+#include <uvm/uvm_extern.h>
 #include <linux/uaccess.h>
-#include <linux/hardirq.h>
+#include <asm/pgtable.h>
 
-#include <asm/cacheflush.h>
+void	*kmap(struct vm_page *);
+void	kunmap_va(void *addr);
 
-static inline struct page *
-kmap_to_page(void *addr)
+#define kmap_to_page(ptr)	(ptr)
+
+void	*kmap_atomic_prot(struct vm_page *, pgprot_t);
+void	kunmap_atomic(void *);
+
+static inline void *
+kmap_atomic(struct vm_page *pg)
 {
-	if (addr == NULL)
-		return NULL;
-
-	return (struct page *)PHYS_TO_VM_PAGE(vtophys(addr));
-}
-
-static inline void *kmap(struct page *pg)
-{
-	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS( (struct vm_page *)pg ));
-}
-
-static inline void kunmap(struct page *pg)
-{
-	/* Nothing to do on systems with a direct memory map */
-}
-
-static inline void *kmap_atomic(struct page *pg)
-{
-	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS( (struct vm_page *)pg ));
+	return kmap_atomic_prot(pg, PAGE_KERNEL);
 }
 
 static inline void *
-kmap_atomic_prot(struct page *pg, pgprot_t prot)
+kmap_local_page(struct vm_page *pg)
 {
 	return kmap_atomic(pg);
 }
 
-static inline void kunmap_atomic(void *vaddr)
+static inline void *
+kmap_local_page_try_from_panic(struct vm_page *pg)
 {
-	/* Nothing to do on systems with a direct memory map */
+	return kmap_atomic(pg);
 }
 
-#endif	/* _LINUX_HIGHMEM_H_ */
+static inline void
+kunmap_local(void *addr)
+{
+	kunmap_atomic(addr);
+}
+
+static inline void
+memcpy_from_page(char *dst, struct vm_page *page, size_t off, size_t len)
+{
+	void *src = kmap_atomic(page);
+	memcpy(dst, src + off, len);
+	kunmap_atomic(src);
+}
+
+static inline void
+memcpy_to_page(struct vm_page *page, size_t off, const char *src, size_t len)
+{
+	char *dst = kmap_atomic(page);
+	memcpy(dst + off, src, len);
+	kunmap_atomic(dst);
+}
+
+#endif

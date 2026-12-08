@@ -27,17 +27,17 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <sys/cdefs.h>
+/* $FreeBSD: head/sys/compat/linuxkpi/common/src/linux_radix.c 334483 2018-06-01 11:42:09Z hselasky $ */
 
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/malloc.h>
 #include <sys/kernel.h>
 #include <sys/sysctl.h>
 
-#include <linux/slab.h>
-#include <linux/kernel.h>
 #include <linux/radix-tree.h>
-#include <linux/err.h>
+
+#define M_RADIX M_DRM
 
 static inline unsigned long
 radix_max(struct radix_tree_root *root)
@@ -144,7 +144,7 @@ radix_tree_delete(struct radix_tree_root *root, unsigned long index)
 			node->count--;
 			if (node->count > 0)
 				break;
-			kfree(node);
+			free(node, M_RADIX, sizeof(*node));
 			if (node == root->rnode) {
 				root->rnode = NULL;
 				root->height = 0;
@@ -182,7 +182,7 @@ radix_tree_insert(struct radix_tree_root *root, unsigned long index, void *item)
 
 	/* allocate root node, if any */
 	if (node == NULL) {
-		node = kmalloc(sizeof(*node), M_DRM, root->gfp_mask | M_ZERO);
+		node = malloc(sizeof(*node), M_RADIX, root->gfp_mask | M_ZERO);
 		if (node == NULL)
 			return (-ENOMEM);
 		root->rnode = node;
@@ -201,7 +201,7 @@ radix_tree_insert(struct radix_tree_root *root, unsigned long index, void *item)
 		 * allocate a new radix level:
 		 */
 		if (node->count != 0) {
-			node = kmalloc(sizeof(*node), M_DRM, root->gfp_mask | M_ZERO);
+			node = malloc(sizeof(*node), M_RADIX, root->gfp_mask | M_ZERO);
 			if (node == NULL)
 				return (-ENOMEM);
 			node->slots[0] = root->rnode;
@@ -224,14 +224,14 @@ radix_tree_insert(struct radix_tree_root *root, unsigned long index, void *item)
 
 	/* allocate the missing radix levels, if any */
 	for (idx = 0; idx != height; idx++) {
-		temp[idx] = kmalloc(sizeof(*node), M_DRM,
+		temp[idx] = malloc(sizeof(*node), M_RADIX,
 		    root->gfp_mask | M_ZERO);
 		if (temp[idx] == NULL) {
 			while(idx--)
-				kfree(temp[idx]);
+				free(temp[idx], M_RADIX, sizeof(*node));
 			/* Check if we should free the root node as well. */
 			if (root->rnode->count == 0) {
-				kfree(root->rnode);
+				free(root->rnode, M_RADIX, sizeof(*root->rnode));
 				root->rnode = NULL;
 				root->height = 0;
 			}

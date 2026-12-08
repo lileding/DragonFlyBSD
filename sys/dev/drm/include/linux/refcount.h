@@ -1,62 +1,55 @@
-/*
- * Copyright (c) 2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_REFCOUNT_H_
-#define _LINUX_REFCOUNT_H_
+#ifndef _LINUX_REFCOUNT_H
+#define _LINUX_REFCOUNT_H
 
+#include <sys/types.h>
 #include <linux/atomic.h>
-#include <linux/mutex.h>
-#include <linux/spinlock.h>
-#include <linux/kernel.h>
 
-typedef struct refcount_struct {
-	atomic_t refs;
-} refcount_t;
+typedef atomic_t refcount_t;
 
-#define REFCOUNT_SATURATED	(INT_MIN / 2)
-
-static inline void
-refcount_set(refcount_t *r, unsigned int n)
+static inline bool
+refcount_dec_and_test(uint32_t *p)
 {
-	atomic_set(&r->refs, n);
+	return atomic_dec_and_test(p);
 }
 
 static inline bool
-refcount_dec_and_test(refcount_t *r)
+refcount_inc(uint32_t *p)
 {
-	return atomic_dec_and_test(&r->refs);
+	return atomic_inc(p);
+}
+
+static inline bool
+refcount_inc_not_zero(uint32_t *p)
+{
+	return atomic_inc_not_zero(p);
 }
 
 static inline void
-refcount_inc(refcount_t *r)
+refcount_set(uint32_t *p, int v)
 {
-	int old_value = atomic_fetchadd_int(&r->refs.counter, 1);
-
-	if (old_value <= 0)
-		refcount_set(r, REFCOUNT_SATURATED);
+	atomic_set(p, v);
 }
 
-#endif	/* _LINUX_REFCOUNT_H_ */
+static inline bool
+refcount_dec_and_lock_irqsave(volatile int *v, struct mutex *lock,
+    unsigned long *flags)
+{
+	if (atomic_add_unless(v, -1, 1))
+		return false;
+
+	mtx_enter(lock);
+	if (atomic_dec_return(v) == 0)
+		return true;
+	mtx_leave(lock);
+	return false;
+}
+
+static inline uint32_t
+refcount_read(uint32_t *p)
+{
+	return atomic_read(p);
+}
+
+#endif

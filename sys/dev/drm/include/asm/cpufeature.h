@@ -1,53 +1,57 @@
-/*
- * Copyright (c) 2016-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _ASM_CPUFEATURE_H_
-#define _ASM_CPUFEATURE_H_
+#ifndef _ASM_CPUFEATURE_H
+#define _ASM_CPUFEATURE_H
 
-#include <asm/cpufeatures.h>
-#include <asm/processor.h>
+#if defined(__amd64__) || defined(__i386__)
 
-#include <machine/specialreg.h>
-#include <machine/md_var.h>
+#include <sys/param.h>
+
+#define X86_FEATURE_CLFLUSH	1
+#define X86_FEATURE_XMM4_1	2
+#define X86_FEATURE_PAT		3
+#define X86_FEATURE_HYPERVISOR	4
 
 static inline bool
-static_cpu_has(uint16_t feature)
+static_cpu_has(uint16_t f)
 {
-	switch(feature) {
+	switch (f) {
+	case X86_FEATURE_XMM4_1:
+		return (cpu_ecxfeature & CPUIDECX_SSE41) != 0;
+#ifdef __amd64__
 	case X86_FEATURE_CLFLUSH:
-		return ((cpu_feature & CPUID_CLFSH) != 0);
 	case X86_FEATURE_PAT:
-		return ((cpu_feature & CPUID_PAT) != 0);
+		return true;
+#else
+	case X86_FEATURE_CLFLUSH:
+		return curcpu()->ci_cflushsz != 0;
+	case X86_FEATURE_PAT:
+		return (curcpu()->ci_feature_flags & CPUID_PAT) != 0;
+#endif
 	case X86_FEATURE_HYPERVISOR:
-		return ((cpu_feature2 & CPUID2_VMM) != 0);
+		return (cpu_ecxfeature & CPUIDECX_HV) != 0;
 	default:
 		return false;
 	}
 }
 
-#define boot_cpu_has(bit)	static_cpu_has(bit)
+static inline bool
+pat_enabled(void)
+{
+	return static_cpu_has(X86_FEATURE_PAT);
+}
 
-#endif	/* _ASM_CPUFEATURE_H_ */
+#define boot_cpu_has(x) static_cpu_has(x)
+
+static inline void
+clflushopt(volatile void *addr)
+{
+	if (curcpu()->ci_feature_sefflags_ebx & SEFF0EBX_CLFLUSHOPT)
+		__asm volatile("clflushopt %0" : "+m" (*(volatile char *)addr));
+	else
+		__asm volatile("clflush %0" : "+m" (*(volatile char *)addr));
+}
+
+#endif
+
+#endif

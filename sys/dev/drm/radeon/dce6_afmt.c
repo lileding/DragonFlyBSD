@@ -21,7 +21,9 @@
  *
  */
 #include <linux/hdmi.h>
-#include <drm/drmP.h>
+#include <drm/drm_edid.h>
+
+#include "dce6_afmt.h"
 #include "radeon.h"
 #include "radeon_audio.h"
 #include "sid.h"
@@ -30,26 +32,15 @@
 #define DCE8_DCCG_AUDIO_DTO1_MODULE	0x05bc
 
 u32 dce6_endpoint_rreg(struct radeon_device *rdev,
-			      u32 block_offset, u32 reg);
-void dce6_endpoint_wreg(struct radeon_device *rdev,
-			       u32 block_offset, u32 reg, u32 v);
-void dce6_afmt_select_pin(struct drm_encoder *encoder);
-void dce6_afmt_write_latency_fields(struct drm_encoder *encoder,
-		struct drm_connector *connector, struct drm_display_mode *mode);
-void dce6_afmt_write_speaker_allocation(struct drm_encoder *encoder);
-void dce6_afmt_write_sad_regs(struct drm_encoder *encoder,
-	struct cea_sad *sads, int sad_count);
-void dce6_audio_fini(struct radeon_device *rdev);
-
-u32 dce6_endpoint_rreg(struct radeon_device *rdev,
 			      u32 block_offset, u32 reg)
 {
+	unsigned long flags;
 	u32 r;
 
-	lockmgr(&rdev->end_idx_lock, LK_EXCLUSIVE);
+	spin_lock_irqsave(&rdev->end_idx_lock, flags);
 	WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + block_offset, reg);
 	r = RREG32(AZ_F0_CODEC_ENDPOINT_DATA + block_offset);
-	lockmgr(&rdev->end_idx_lock, LK_RELEASE);
+	spin_unlock_irqrestore(&rdev->end_idx_lock, flags);
 
 	return r;
 }
@@ -57,14 +48,16 @@ u32 dce6_endpoint_rreg(struct radeon_device *rdev,
 void dce6_endpoint_wreg(struct radeon_device *rdev,
 			       u32 block_offset, u32 reg, u32 v)
 {
-	lockmgr(&rdev->end_idx_lock, LK_EXCLUSIVE);
+	unsigned long flags;
+
+	spin_lock_irqsave(&rdev->end_idx_lock, flags);
 	if (ASIC_IS_DCE8(rdev))
 		WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + block_offset, reg);
 	else
 		WREG32(AZ_F0_CODEC_ENDPOINT_INDEX + block_offset,
 		       AZ_ENDPOINT_REG_WRITE_EN | AZ_ENDPOINT_REG_INDEX(reg));
 	WREG32(AZ_F0_CODEC_ENDPOINT_DATA + block_offset, v);
-	lockmgr(&rdev->end_idx_lock, LK_RELEASE);
+	spin_unlock_irqrestore(&rdev->end_idx_lock, flags);
 }
 
 static void dce6_afmt_get_connected_pins(struct radeon_device *rdev)
@@ -98,7 +91,7 @@ struct r600_audio_pin *dce6_audio_get_pin(struct radeon_device *rdev)
 			pin = &rdev->audio.pin[i];
 			pin_count = 0;
 
-			list_for_each_entry(encoder, &rdev->ddev->mode_config.encoder_list, head) {
+			list_for_each_entry(encoder, &rdev_to_drm(rdev)->mode_config.encoder_list, head) {
 				if (radeon_encoder_is_digital(encoder)) {
 					radeon_encoder = to_radeon_encoder(encoder);
 					dig = radeon_encoder->enc_priv;
@@ -159,8 +152,6 @@ void dce6_afmt_write_latency_fields(struct drm_encoder *encoder,
 }
 
 void dce6_afmt_hdmi_write_speaker_allocation(struct drm_encoder *encoder,
-					     u8 *sadb, int sad_count);
-void dce6_afmt_hdmi_write_speaker_allocation(struct drm_encoder *encoder,
 					     u8 *sadb, int sad_count)
 {
 	struct radeon_device *rdev = encoder->dev->dev_private;
@@ -185,8 +176,6 @@ void dce6_afmt_hdmi_write_speaker_allocation(struct drm_encoder *encoder,
 			AZ_F0_CODEC_PIN_CONTROL_CHANNEL_SPEAKER, tmp);
 }
 
-void dce6_afmt_dp_write_speaker_allocation(struct drm_encoder *encoder,
-					   u8 *sadb, int sad_count);
 void dce6_afmt_dp_write_speaker_allocation(struct drm_encoder *encoder,
 					   u8 *sadb, int sad_count)
 {
@@ -279,8 +268,6 @@ void dce6_audio_enable(struct radeon_device *rdev,
 }
 
 void dce6_hdmi_audio_set_dto(struct radeon_device *rdev,
-			     struct radeon_crtc *crtc, unsigned int clock);
-void dce6_hdmi_audio_set_dto(struct radeon_device *rdev,
 			     struct radeon_crtc *crtc, unsigned int clock)
 {
 	/* Two dtos; generally use dto0 for HDMI */
@@ -299,8 +286,6 @@ void dce6_hdmi_audio_set_dto(struct radeon_device *rdev,
 	WREG32(DCCG_AUDIO_DTO0_MODULE, clock);
 }
 
-void dce6_dp_audio_set_dto(struct radeon_device *rdev,
-			   struct radeon_crtc *crtc, unsigned int clock);
 void dce6_dp_audio_set_dto(struct radeon_device *rdev,
 			   struct radeon_crtc *crtc, unsigned int clock)
 {

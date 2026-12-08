@@ -26,12 +26,13 @@
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  *
- * $FreeBSD$
+ * $FreeBSD: head/sys/compat/linuxkpi/common/include/linux/radix-tree.h 334483 2018-06-01 11:42:09Z hselasky $
  */
 #ifndef	_LINUX_RADIX_TREE_H_
 #define	_LINUX_RADIX_TREE_H_
 
 #include <linux/types.h>
+#include <linux/xarray.h>
 
 #define	RADIX_TREE_MAP_SHIFT	6
 #define	RADIX_TREE_MAP_SIZE	(1UL << RADIX_TREE_MAP_SHIFT)
@@ -40,8 +41,6 @@
 	howmany(sizeof(long) * NBBY, RADIX_TREE_MAP_SHIFT)
 
 #define	RADIX_TREE_ENTRY_MASK 3UL
-#define	RADIX_TREE_EXCEPTIONAL_ENTRY 2UL
-#define	RADIX_TREE_EXCEPTIONAL_SHIFT 2
 
 struct radix_tree_node {
 	void		*slots[RADIX_TREE_MAP_SIZE];

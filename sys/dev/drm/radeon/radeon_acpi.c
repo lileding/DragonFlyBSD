@@ -19,19 +19,30 @@
  * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
  * OTHER DEALINGS IN THE SOFTWARE.
  *
- * $FreeBSD: head/sys/dev/drm2/radeon/radeon_acpi.c 254885 2013-08-25 19:37:15Z dumbbell $
  */
 
-#include <linux/pci.h>
 #include <linux/acpi.h>
-#include <linux/power_supply.h>
+#include <linux/backlight.h>
+#include <linux/pci.h>
 #include <linux/pm_runtime.h>
+#include <linux/power_supply.h>
+#include <linux/slab.h>
+
+#include <acpi/acpi_bus.h>
 #include <acpi/video.h>
-#include <drm/drmP.h>
-#include <drm/drm_crtc_helper.h>
+
+#include <drm/drm_probe_helper.h>
+
+#include "atom.h"
 #include "radeon.h"
 #include "radeon_acpi.h"
-#include "atom.h"
+#include "radeon_pm.h"
+
+#if defined(CONFIG_VGA_SWITCHEROO)
+bool radeon_atpx_dgpu_req_power_for_displays(void);
+#else
+static inline bool radeon_atpx_dgpu_req_power_for_displays(void) { return false; }
+#endif
 
 #define ACPI_AC_CLASS           "ac_adapter"
 
@@ -100,41 +111,41 @@ struct atcs_pref_req_output {
  * Executes the requested ATIF function (all asics).
  * Returns a pointer to the acpi output buffer.
  */
-static ACPI_OBJECT *radeon_atif_call(ACPI_HANDLE handle, int function,
-		ACPI_BUFFER *params)
+static union acpi_object *radeon_atif_call(acpi_handle handle, int function,
+		struct acpi_buffer *params)
 {
-	ACPI_STATUS status;
-	ACPI_OBJECT atif_arg_elements[2];
-	ACPI_OBJECT_LIST atif_arg;
-	ACPI_BUFFER buffer = { ACPI_ALLOCATE_BUFFER, NULL };
+	acpi_status status;
+	union acpi_object atif_arg_elements[2];
+	struct acpi_object_list atif_arg;
+	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
 
-	atif_arg.Count = 2;
-	atif_arg.Pointer = &atif_arg_elements[0];
+	atif_arg.count = 2;
+	atif_arg.pointer = &atif_arg_elements[0];
 
-	atif_arg_elements[0].Type = ACPI_TYPE_INTEGER;
-	atif_arg_elements[0].Integer.Value = function;
+	atif_arg_elements[0].type = ACPI_TYPE_INTEGER;
+	atif_arg_elements[0].integer.value = function;
 
 	if (params) {
-		atif_arg_elements[1].Type = ACPI_TYPE_BUFFER;
-		atif_arg_elements[1].Buffer.Length = params->Length;
-		atif_arg_elements[1].Buffer.Pointer = params->Pointer;
+		atif_arg_elements[1].type = ACPI_TYPE_BUFFER;
+		atif_arg_elements[1].buffer.length = params->length;
+		atif_arg_elements[1].buffer.pointer = params->pointer;
 	} else {
 		/* We need a second fake parameter */
-		atif_arg_elements[1].Type = ACPI_TYPE_INTEGER;
-		atif_arg_elements[1].Integer.Value = 0;
+		atif_arg_elements[1].type = ACPI_TYPE_INTEGER;
+		atif_arg_elements[1].integer.value = 0;
 	}
 
-	status = AcpiEvaluateObject(handle, "ATIF", &atif_arg, &buffer);
+	status = acpi_evaluate_object(handle, "ATIF", &atif_arg, &buffer);
 
 	/* Fail only if calling the method fails and ATIF is supported */
 	if (ACPI_FAILURE(status) && status != AE_NOT_FOUND) {
 		DRM_DEBUG_DRIVER("failed to evaluate ATIF got %s\n",
-				 AcpiFormatException(status));
-		AcpiOsFree(buffer.Pointer);
+				 acpi_format_exception(status));
+		kfree(buffer.pointer);
 		return NULL;
 	}
 
-	return buffer.Pointer;
+	return buffer.pointer;
 }
 
 /**
@@ -195,10 +206,10 @@ static void radeon_atif_parse_functions(struct radeon_atif_functions *f, u32 mas
  * (all asics).
  * returns 0 on success, error on failure.
  */
-static int radeon_atif_verify_interface(ACPI_HANDLE handle,
+static int radeon_atif_verify_interface(acpi_handle handle,
 		struct radeon_atif *atif)
 {
-	ACPI_OBJECT *info;
+	union acpi_object *info;
 	struct atif_verify_interface output;
 	size_t size;
 	int err = 0;
@@ -209,7 +220,7 @@ static int radeon_atif_verify_interface(ACPI_HANDLE handle,
 
 	memset(&output, 0, sizeof(output));
 
-	size = *(u16 *) info->Buffer.Pointer;
+	size = *(u16 *) info->buffer.pointer;
 	if (size < 12) {
 		DRM_INFO("ATIF buffer is too small: %zu\n", size);
 		err = -EINVAL;
@@ -217,7 +228,7 @@ static int radeon_atif_verify_interface(ACPI_HANDLE handle,
 	}
 	size = min(sizeof(output), size);
 
-	memcpy(&output, info->Buffer.Pointer, size);
+	memcpy(&output, info->buffer.pointer, size);
 
 	/* TODO: check version? */
 	DRM_DEBUG_DRIVER("ATIF version %u\n", output.version);
@@ -226,7 +237,7 @@ static int radeon_atif_verify_interface(ACPI_HANDLE handle,
 	radeon_atif_parse_functions(&atif->functions, output.function_bits);
 
 out:
-	AcpiOsFree(info);
+	kfree(info);
 	return err;
 }
 
@@ -242,10 +253,10 @@ out:
  * where n is specified in the result if a notifier is used.
  * Returns 0 on success, error on failure.
  */
-static int radeon_atif_get_notification_params(ACPI_HANDLE handle,
+static int radeon_atif_get_notification_params(acpi_handle handle,
 		struct radeon_atif_notification_cfg *n)
 {
-	ACPI_OBJECT *info;
+	union acpi_object *info;
 	struct atif_system_params params;
 	size_t size;
 	int err = 0;
@@ -256,7 +267,7 @@ static int radeon_atif_get_notification_params(ACPI_HANDLE handle,
 		goto out;
 	}
 
-	size = *(u16 *) info->Buffer.Pointer;
+	size = *(u16 *) info->buffer.pointer;
 	if (size < 10) {
 		err = -EINVAL;
 		goto out;
@@ -264,7 +275,7 @@ static int radeon_atif_get_notification_params(ACPI_HANDLE handle,
 
 	memset(&params, 0, sizeof(params));
 	size = min(sizeof(params), size);
-	memcpy(&params, info->Buffer.Pointer, size);
+	memcpy(&params, info->buffer.pointer, size);
 
 	DRM_DEBUG_DRIVER("SYSTEM_PARAMS: mask = %#x, flags = %#x\n",
 			params.flags, params.valid_mask);
@@ -289,7 +300,7 @@ out:
 	DRM_DEBUG_DRIVER("Notification %s, command code = %#x\n",
 			(n->enabled ? "enabled" : "disabled"),
 			n->command_code);
-	AcpiOsFree(info);
+	kfree(info);
 	return err;
 }
 
@@ -304,10 +315,10 @@ out:
  * (all asics).
  * Returns 0 on success, error on failure.
  */
-static int radeon_atif_get_sbios_requests(ACPI_HANDLE handle,
+static int radeon_atif_get_sbios_requests(acpi_handle handle,
 		struct atif_sbios_requests *req)
 {
-	ACPI_OBJECT *info;
+	union acpi_object *info;
 	size_t size;
 	int count = 0;
 
@@ -315,7 +326,7 @@ static int radeon_atif_get_sbios_requests(ACPI_HANDLE handle,
 	if (!info)
 		return -EIO;
 
-	size = *(u16 *)info->Buffer.Pointer;
+	size = *(u16 *)info->buffer.pointer;
 	if (size < 0xd) {
 		count = -EINVAL;
 		goto out;
@@ -323,13 +334,13 @@ static int radeon_atif_get_sbios_requests(ACPI_HANDLE handle,
 	memset(req, 0, sizeof(*req));
 
 	size = min(sizeof(*req), size);
-	memcpy(req, info->Buffer.Pointer, size);
+	memcpy(req, info->buffer.pointer, size);
 	DRM_DEBUG_DRIVER("SBIOS pending requests: %#x\n", req->pending);
 
 	count = hweight32(req->pending);
 
 out:
-	AcpiOsFree(info);
+	kfree(info);
 	return count;
 }
 
@@ -343,28 +354,31 @@ out:
  * handles it.
  * Returns NOTIFY code
  */
-void radeon_atif_handler(struct radeon_device *rdev,
-    UINT32 type)
+static int radeon_atif_handler(struct radeon_device *rdev,
+		struct acpi_bus_event *event)
 {
 	struct radeon_atif *atif = &rdev->atif;
 	struct atif_sbios_requests req;
-	ACPI_HANDLE handle;
+	acpi_handle handle;
 	int count;
 
-	DRM_DEBUG_DRIVER("event, type = %#x\n",
-			type);
+	DRM_DEBUG_DRIVER("event, device_class = %s, type = %#x\n",
+			event->device_class, event->type);
+
+	if (strcmp(event->device_class, ACPI_VIDEO_CLASS) != 0)
+		return NOTIFY_DONE;
 
 	if (!atif->notification_cfg.enabled ||
-			type != atif->notification_cfg.command_code)
+			event->type != atif->notification_cfg.command_code)
 		/* Not our event */
-		return;
+		return NOTIFY_DONE;
 
 	/* Check pending SBIOS requests */
-	handle = rdev->acpi.handle;
+	handle = ACPI_HANDLE(&rdev->pdev->dev);
 	count = radeon_atif_get_sbios_requests(handle, &req);
 
 	if (count <= 0)
-		return;
+		return NOTIFY_DONE;
 
 	DRM_DEBUG_DRIVER("ATIF: %d pending SBIOS requests\n", count);
 
@@ -377,7 +391,6 @@ void radeon_atif_handler(struct radeon_device *rdev,
 
 			radeon_set_backlight_level(rdev, enc, req.backlight_level);
 
-#ifdef DUMBBELL_WIP
 			if (rdev->is_atom_bios) {
 				struct radeon_encoder_atom_dig *dig = enc->enc_priv;
 				backlight_force_update(dig->bl_dev,
@@ -387,7 +400,16 @@ void radeon_atif_handler(struct radeon_device *rdev,
 				backlight_force_update(dig->bl_dev,
 						       BACKLIGHT_UPDATE_HOTKEY);
 			}
-#endif /* DUMBBELL_WIP */
+		}
+	}
+	if (req.pending & ATIF_DGPU_DISPLAY_EVENT) {
+		if ((rdev->flags & RADEON_IS_PX) &&
+		    radeon_atpx_dgpu_req_power_for_displays()) {
+			pm_runtime_get_sync(rdev_to_drm(rdev)->dev);
+			/* Just fire off a uevent and let userspace tell us what to do */
+			drm_helper_hpd_irq_event(rdev_to_drm(rdev));
+			pm_runtime_mark_last_busy(rdev_to_drm(rdev)->dev);
+			pm_runtime_put_autosuspend(rdev_to_drm(rdev)->dev);
 		}
 	}
 	/* TODO: check other events */
@@ -397,6 +419,7 @@ void radeon_atif_handler(struct radeon_device *rdev,
 	 * userspace if the event was generated only to signal a SBIOS
 	 * request.
 	 */
+	return NOTIFY_BAD;
 }
 
 /* Call the ATCS method
@@ -411,41 +434,41 @@ void radeon_atif_handler(struct radeon_device *rdev,
  * Executes the requested ATCS function (all asics).
  * Returns a pointer to the acpi output buffer.
  */
-static union acpi_object *radeon_atcs_call(ACPI_HANDLE handle, int function,
-					   ACPI_BUFFER *params)
+static union acpi_object *radeon_atcs_call(acpi_handle handle, int function,
+					   struct acpi_buffer *params)
 {
-	ACPI_STATUS status;
-	ACPI_OBJECT atcs_arg_elements[2];
-	ACPI_OBJECT_LIST atcs_arg;
-	ACPI_BUFFER buffer = { ACPI_ALLOCATE_BUFFER, NULL };
+	acpi_status status;
+	union acpi_object atcs_arg_elements[2];
+	struct acpi_object_list atcs_arg;
+	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL };
 
-	atcs_arg.Count = 2;
-	atcs_arg.Pointer = &atcs_arg_elements[0];
+	atcs_arg.count = 2;
+	atcs_arg.pointer = &atcs_arg_elements[0];
 
-	atcs_arg_elements[0].Type = ACPI_TYPE_INTEGER;
-	atcs_arg_elements[0].Integer.Value = function;
+	atcs_arg_elements[0].type = ACPI_TYPE_INTEGER;
+	atcs_arg_elements[0].integer.value = function;
 
 	if (params) {
-		atcs_arg_elements[1].Type = ACPI_TYPE_BUFFER;
-		atcs_arg_elements[1].Buffer.Length = params->Length;
-		atcs_arg_elements[1].Buffer.Pointer = params->Pointer;
+		atcs_arg_elements[1].type = ACPI_TYPE_BUFFER;
+		atcs_arg_elements[1].buffer.length = params->length;
+		atcs_arg_elements[1].buffer.pointer = params->pointer;
 	} else {
 		/* We need a second fake parameter */
-		atcs_arg_elements[1].Type = ACPI_TYPE_INTEGER;
-		atcs_arg_elements[1].Integer.Value = 0;
+		atcs_arg_elements[1].type = ACPI_TYPE_INTEGER;
+		atcs_arg_elements[1].integer.value = 0;
 	}
 
-	status = AcpiEvaluateObject(handle, "ATCS", &atcs_arg, &buffer);
+	status = acpi_evaluate_object(handle, "ATCS", &atcs_arg, &buffer);
 
 	/* Fail only if calling the method fails and ATIF is supported */
 	if (ACPI_FAILURE(status) && status != AE_NOT_FOUND) {
 		DRM_DEBUG_DRIVER("failed to evaluate ATCS got %s\n",
-				 AcpiFormatException(status));
-		AcpiOsFree(buffer.Pointer);
+				 acpi_format_exception(status));
+		kfree(buffer.pointer);
 		return NULL;
 	}
 
-	return buffer.Pointer;
+	return buffer.pointer;
 }
 
 /**
@@ -477,10 +500,10 @@ static void radeon_atcs_parse_functions(struct radeon_atcs_functions *f, u32 mas
  * (all asics).
  * returns 0 on success, error on failure.
  */
-static int radeon_atcs_verify_interface(ACPI_HANDLE handle,
+static int radeon_atcs_verify_interface(acpi_handle handle,
 					struct radeon_atcs *atcs)
 {
-	ACPI_OBJECT *info;
+	union acpi_object *info;
 	struct atcs_verify_interface output;
 	size_t size;
 	int err = 0;
@@ -491,7 +514,7 @@ static int radeon_atcs_verify_interface(ACPI_HANDLE handle,
 
 	memset(&output, 0, sizeof(output));
 
-	size = *(u16 *) info->Buffer.Pointer;
+	size = *(u16 *) info->buffer.pointer;
 	if (size < 8) {
 		DRM_INFO("ATCS buffer is too small: %zu\n", size);
 		err = -EINVAL;
@@ -499,7 +522,7 @@ static int radeon_atcs_verify_interface(ACPI_HANDLE handle,
 	}
 	size = min(sizeof(output), size);
 
-	memcpy(&output, info->Buffer.Pointer, size);
+	memcpy(&output, info->buffer.pointer, size);
 
 	/* TODO: check version? */
 	DRM_DEBUG_DRIVER("ATCS version %u\n", output.version);
@@ -507,7 +530,7 @@ static int radeon_atcs_verify_interface(ACPI_HANDLE handle,
 	radeon_atcs_parse_functions(&atcs->functions, output.function_bits);
 
 out:
-	AcpiOsFree(info);
+	kfree(info);
 	return err;
 }
 
@@ -541,13 +564,12 @@ bool radeon_acpi_is_pcie_performance_request_supported(struct radeon_device *rde
  */
 int radeon_acpi_pcie_notify_device_ready(struct radeon_device *rdev)
 {
-#ifdef MN_TODO
 	acpi_handle handle;
 	union acpi_object *info;
 	struct radeon_atcs *atcs = &rdev->atcs;
 
 	/* Get the device handle */
-	handle = DEVICE_ACPI_HANDLE(&rdev->pdev->dev);
+	handle = ACPI_HANDLE(&rdev->pdev->dev);
 	if (!handle)
 		return -EINVAL;
 
@@ -561,9 +583,6 @@ int radeon_acpi_pcie_notify_device_ready(struct radeon_device *rdev)
 	kfree(info);
 
 	return 0;
-#else
-	return -EINVAL;
-#endif
 }
 
 /**
@@ -580,7 +599,6 @@ int radeon_acpi_pcie_notify_device_ready(struct radeon_device *rdev)
 int radeon_acpi_pcie_performance_request(struct radeon_device *rdev,
 					 u8 perf_req, bool advertise)
 {
-#ifdef MN_TODO
 	acpi_handle handle;
 	union acpi_object *info;
 	struct radeon_atcs *atcs = &rdev->atcs;
@@ -591,7 +609,7 @@ int radeon_acpi_pcie_performance_request(struct radeon_device *rdev,
 	u32 retry = 3;
 
 	/* Get the device handle */
-	handle = DEVICE_ACPI_HANDLE(&rdev->pdev->dev);
+	handle = ACPI_HANDLE(&rdev->pdev->dev);
 	if (!handle)
 		return -EINVAL;
 
@@ -600,7 +618,7 @@ int radeon_acpi_pcie_performance_request(struct radeon_device *rdev,
 
 	atcs_input.size = sizeof(struct atcs_pref_req_input);
 	/* client id (bit 2-0: func num, 7-3: dev num, 15-8: bus num) */
-	atcs_input.client_id = rdev->pdev->devfn | (rdev->pdev->bus->number << 8);
+	atcs_input.client_id = pci_dev_id(rdev->pdev);
 	atcs_input.valid_flags_mask = ATCS_VALID_FLAGS_MASK;
 	atcs_input.flags = ATCS_WAIT_FOR_COMPLETION;
 	if (advertise)
@@ -643,9 +661,6 @@ int radeon_acpi_pcie_performance_request(struct radeon_device *rdev,
 	}
 
 	return 0;
-#else
-	return -EINVAL;
-#endif
 }
 
 /**
@@ -659,12 +674,13 @@ int radeon_acpi_pcie_performance_request(struct radeon_device *rdev,
  * acpi events.
  * Returns NOTIFY code
  */
-static void radeon_acpi_event(ACPI_HANDLE handle, UINT32 type,
-    void *context)
+static int radeon_acpi_event(struct notifier_block *nb,
+			     unsigned long val,
+			     void *data)
 {
-	struct radeon_device *rdev = (struct radeon_device *)context;
+	struct radeon_device *rdev = container_of(nb, struct radeon_device, acpi_nb);
+	struct acpi_bus_event *entry = (struct acpi_bus_event *)data;
 
-#ifdef DUMBBELL_WIP
 	if (strcmp(entry->device_class, ACPI_AC_CLASS) == 0) {
 		if (power_supply_is_system_supplied() > 0)
 			DRM_DEBUG_DRIVER("pm: AC\n");
@@ -673,10 +689,9 @@ static void radeon_acpi_event(ACPI_HANDLE handle, UINT32 type,
 
 		radeon_pm_acpi_event_handler(rdev);
 	}
-#endif /* DUMBBELL_WIP */
 
 	/* Check for pending SBIOS requests */
-	radeon_atif_handler(rdev, type);
+	return radeon_atif_handler(rdev, entry);
 }
 
 /* Call all ACPI methods here */
@@ -691,13 +706,13 @@ static void radeon_acpi_event(ACPI_HANDLE handle, UINT32 type,
  */
 int radeon_acpi_init(struct radeon_device *rdev)
 {
-	ACPI_HANDLE handle;
+	acpi_handle handle;
 	struct radeon_atif *atif = &rdev->atif;
 	struct radeon_atcs *atcs = &rdev->atcs;
 	int ret;
 
 	/* Get the device handle */
-	handle = acpi_get_handle(rdev->dev->bsddev);
+	handle = ACPI_HANDLE(&rdev->pdev->dev);
 
 	/* No need to proceed if we're sure that ATIF is not supported */
 	if (!ASIC_IS_AVIVO(rdev) || !rdev->bios || !handle)
@@ -721,7 +736,7 @@ int radeon_acpi_init(struct radeon_device *rdev)
 		struct radeon_encoder *target = NULL;
 
 		/* Find the encoder controlling the brightness */
-		list_for_each_entry(tmp, &rdev->ddev->mode_config.encoder_list,
+		list_for_each_entry(tmp, &rdev_to_drm(rdev)->mode_config.encoder_list,
 				head) {
 			struct radeon_encoder *enc = to_radeon_encoder(tmp);
 
@@ -766,10 +781,8 @@ int radeon_acpi_init(struct radeon_device *rdev)
 	}
 
 out:
-	rdev->acpi.handle = handle;
-	rdev->acpi.notifier_call = radeon_acpi_event;
-	AcpiInstallNotifyHandler(handle, ACPI_DEVICE_NOTIFY,
-	    rdev->acpi.notifier_call, rdev);
+	rdev->acpi_nb.notifier_call = radeon_acpi_event;
+	register_acpi_notifier(&rdev->acpi_nb);
 
 	return ret;
 }
@@ -783,6 +796,5 @@ out:
  */
 void radeon_acpi_fini(struct radeon_device *rdev)
 {
-	AcpiRemoveNotifyHandler(rdev->acpi.handle, ACPI_DEVICE_NOTIFY,
-	    rdev->acpi.notifier_call);
+	unregister_acpi_notifier(&rdev->acpi_nb);
 }

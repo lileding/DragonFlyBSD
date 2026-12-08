@@ -1,235 +1,539 @@
-/*-
- * Copyright (c) 2010 Isilon Systems, Inc.
- * Copyright (c) 2010 iX Systems, Inc.
- * Copyright (c) 2010 Panasas, Inc.
- * Copyright (c) 2013-2017 Mellanox Technologies, Ltd.
- * Copyright (c) 2013-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+/* $OpenBSD: atomic.h,v 1.35 2026/10/29 10:48:53 jsg Exp $ */
+/**
+ * \file drm_atomic.h
+ * Atomic operations used in the DRM which may or may not be provided by the OS.
+ * 
+ * \author Eric Anholt <anholt@FreeBSD.org>
  */
 
-#ifndef	_LINUX_ATOMIC_H_
-#define	_LINUX_ATOMIC_H_
+/*-
+ * Copyright 2004 Eric Anholt
+ * All Rights Reserved.
+ *
+ * Permission is hereby granted, free of charge, to any person obtaining a
+ * copy of this software and associated documentation files (the "Software"),
+ * to deal in the Software without restriction, including without limitation
+ * the rights to use, copy, modify, merge, publish, distribute, sublicense,
+ * and/or sell copies of the Software, and to permit persons to whom the
+ * Software is furnished to do so, subject to the following conditions:
+ *
+ * The above copyright notice and this permission notice (including the next
+ * paragraph) shall be included in all copies or substantial portions of the
+ * Software.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
+ * VA LINUX SYSTEMS AND/OR ITS SUPPLIERS BE LIABLE FOR ANY CLAIM, DAMAGES OR
+ * OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+ * ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+ * OTHER DEALINGS IN THE SOFTWARE.
+ */
 
-#include <asm/atomic.h>
-#include <asm/barrier.h>
+#ifndef _DRM_LINUX_ATOMIC_H_
+#define _DRM_LINUX_ATOMIC_H_
+
+#include <sys/types.h>
+#include <sys/mutex.h>
+#include <machine/intr.h>
+#include <linux/types.h>
+#include <linux/compiler.h>	/* via x86/include/asm/atomic.h */
+
+#define ATOMIC_INIT(x)		(x)
+
+#define atomic_set(p, v)	WRITE_ONCE(*(p), (v))
+#define atomic_read(p)		READ_ONCE(*(p))
+#define atomic_inc(p)		__sync_fetch_and_add(p, 1)
+#define atomic_dec(p)		__sync_fetch_and_sub(p, 1)
+#define atomic_add(n, p)	__sync_fetch_and_add(p, n)
+#define atomic_sub(n, p)	__sync_fetch_and_sub(p, n)
+#define atomic_and(n, p)	__sync_fetch_and_and(p, n)
+#define atomic_or(n, p)		atomic_setbits_int(p, n)
+#define atomic_add_return(n, p) __sync_add_and_fetch(p, n)
+#define atomic_sub_return(n, p) __sync_sub_and_fetch(p, n)
+#define atomic_sub_and_test(n, p)	(atomic_sub_return(n, p) == 0)
+#define atomic_inc_return(v)	atomic_add_return(1, (v))
+#define atomic_dec_return(v)	atomic_sub_return(1, (v))
+#define atomic_dec_and_test(v)	(atomic_dec_return(v) == 0)
+#define atomic_inc_and_test(v)	(atomic_inc_return(v) == 0)
+#define atomic_cmpxchg(p, o, n)	__sync_val_compare_and_swap(p, o, n)
+#define cmpxchg(p, o, n)	__sync_val_compare_and_swap(p, o, n)
+#define cmpxchg64(p, o, n)	__sync_val_compare_and_swap(p, o, n)
+#define atomic_andnot(bits, p)		atomic_clearbits_int(p,bits)
+#define atomic_fetch_inc(p)		__sync_fetch_and_add(p, 1)
+#define atomic_fetch_xor(n, p)		__sync_fetch_and_xor(p, n)
+#define atomic_fetch_or(n, p)		__sync_fetch_and_or(p, n)
+
+#define try_cmpxchg(p, op, n)						\
+({									\
+	__typeof(p) __op = (__typeof((p)))(op);				\
+	__typeof(*(p)) __o = *__op;					\
+	__typeof(*(p)) __p = __sync_val_compare_and_swap((p), (__o), (n)); \
+	if (__p != __o)							\
+		*__op = __p;						\
+	(__p == __o);							\
+})
+
+#define try_cmpxchg64(p, op, n)	try_cmpxchg(p, op, n)
+
+static inline bool
+atomic_try_cmpxchg(volatile int *p, int *op, int n)
+{
+	return try_cmpxchg(p, op, n);
+}
+
+static inline int
+atomic_xchg(volatile int *v, int n)
+{
+	__sync_synchronize();
+	return __sync_lock_test_and_set(v, n);
+}
+
+#define xchg(v, n)	__sync_lock_test_and_set(v, n)
+
+static inline int
+atomic_add_unless(volatile int *v, int n, int u)
+{
+	int o;
+
+	do {
+		o = *v;
+		if (o == u)
+			return 0;
+	} while (__sync_val_compare_and_swap(v, o, o +n) != o);
+
+	return 1;
+}
+
+#define atomic_inc_not_zero(v)	atomic_add_unless((v), 1, 0)
+
+static inline int
+atomic_dec_if_positive(volatile int *v)
+{
+	int r, o;
+
+	do {
+		o = *v;
+		r = o - 1;
+		if (r < 0)
+			break;
+	} while (__sync_val_compare_and_swap(v, o, r) != o);
+
+	return r;
+}
+
+#define atomic_long_read(p)	READ_ONCE(*(p))
+
+/* 32 bit powerpc lacks 64 bit atomics */
+#if !defined(__powerpc__) || defined(__powerpc64__)
+
+typedef int64_t atomic64_t __aligned(8);
+
+#define ATOMIC64_INIT(x)	(x)
+
+#define atomic64_set(p, v)	WRITE_ONCE(*(p), (v))
+#define atomic64_read(p)	READ_ONCE(*(p))
+
+static inline int64_t
+atomic64_xchg(atomic64_t *v, int64_t n)
+{
+	__sync_synchronize();
+	return __sync_lock_test_and_set(v, n);
+}
+
+static inline int64_t
+atomic64_cmpxchg(atomic64_t *v, int64_t o, int64_t n)
+{
+	return __sync_val_compare_and_swap(v, o, n);
+}
+
+#define atomic64_add(n, p)	__sync_fetch_and_add_8(p, n)
+#define atomic64_sub(n, p)	__sync_fetch_and_sub_8(p, n)
+#define atomic64_inc(p)		__sync_fetch_and_add_8(p, 1)
+#define atomic64_add_return(n, p) __sync_add_and_fetch_8(p, n)
+#define atomic64_inc_return(p)	__sync_add_and_fetch_8(p, 1)
+
+#else
+
+extern struct mutex atomic64_mtx;
 
 typedef struct {
-	volatile u_int counter;
-} atomic_t;
+	volatile int64_t val;
+} atomic64_t;
 
-#define	atomic_add(i, v)		atomic_add_return((i), (v))
-#define	atomic_sub(i, v)		atomic_sub_return((i), (v))
-#define	atomic_inc_return(v)		atomic_add_return(1, (v))
-#define	atomic_add_negative(i, v)	(atomic_add_return((i), (v)) < 0)
-#define	atomic_sub_and_test(i, v)	(atomic_sub_return((i), (v)) == 0)
-#define	atomic_dec_and_test(v)		(atomic_sub_return(1, (v)) == 0)
-#define	atomic_inc_and_test(v)		(atomic_add_return(1, (v)) == 0)
-#define atomic_dec_return(v)             atomic_sub_return(1, (v))
-#define	atomic_fetch_inc(v)		(atomic_inc_return(v) - 1)
-
-#define	atomic64_add(i, v)		atomic_add_return_long((i), (v))
-#define	atomic64_sub(i, v)		atomic_sub_return_long((i), (v))
-
-#define atomic_xchg(p, v)		atomic_swap_int(&((p)->counter), v)
-#define atomic64_xchg(p, v)		atomic_swap_long(&((p)->counter), v)
-
-#define atomic_cmpset(p, o, n)		atomic_cmpset_32(&((p)->counter), o, n)
-
-#define atomic64_cmpxchg(p, o, n)						\
-	(atomic_cmpset_long((volatile uint64_t *)(p),(o),(n)) ? (o) : (0))
-
-static inline int
-atomic_add_return(int i, atomic_t *v)
-{
-	return i + atomic_fetchadd_int(&v->counter, i);
-}
-
-static inline int64_t
-atomic_add_return_long(int64_t i, atomic64_t *v)
-{
-	return i + atomic_fetchadd_long(&v->counter, i);
-}
-
-static inline int
-atomic_sub_return(int i, atomic_t *v)
-{
-	return atomic_fetchadd_int(&v->counter, -i) - i;
-}
-
-static inline int64_t
-atomic_sub_return_long(int64_t i, atomic64_t *v)
-{
-	return atomic_fetchadd_long(&v->counter, -i) - i;
-}
+#define ATOMIC64_INIT(x)	{ (x) }
 
 static inline void
-atomic_set(atomic_t *v, int i)
+atomic64_set(atomic64_t *v, int64_t i)
 {
-	atomic_store_rel_int(&v->counter, i);
-}
-
-static inline void
-atomic64_set(atomic64_t *v, long i)
-{
-	atomic_store_rel_long(&v->counter, i);
-}
-
-static inline int
-atomic_read(const atomic_t *v)
-{
-	return READ_ONCE(v->counter);
+	mtx_enter(&atomic64_mtx);
+	v->val = i;
+	mtx_leave(&atomic64_mtx);
 }
 
 static inline int64_t
 atomic64_read(atomic64_t *v)
 {
-	return atomic_load_acq_long(&v->counter);
-}
+	int64_t val;
 
-static inline int
-atomic_inc(atomic_t *v)
-{
-	return atomic_fetchadd_int(&v->counter, 1) + 1;
-}
-
-static inline int
-atomic_dec(atomic_t *v)
-{
-	return atomic_fetchadd_int(&v->counter, -1) - 1;
-}
-
-static inline int atomic_cmpxchg(atomic_t *v, int old, int new)
-{
-	return atomic_cmpxchg_int(&v->counter, old, new);
-}
-
-static inline int atomic_add_unless(atomic_t *v, int add, int unless)
-{
-        int c, old;
-        c = atomic_read(v);
-        for (;;) {
-                if (unlikely(c == unless))
-                        break;
-                old = atomic_cmpxchg_int(&v->counter, c, c + add);
-                if (likely(old == c))
-                        break;
-                c = old;
-        }
-        return c != unless;
-}
-
-#define atomic_inc_not_zero(v) atomic_add_unless((v), 1, 0)
-
-/* atomic_clear_mask: atomically clears a variable from the bit set in mask */
-#define atomic_clear_mask(mask, addr)		\
-	/* atomic *addr &= ~mask; */		\
-	__asm __volatile("lock andl %0, %1"	\
-		:				\
-		: "r" (~mask), "m" (*addr)	\
-		: "memory");
-
-#define smp_mb__before_atomic()	cpu_ccfence()
-#define smp_mb__after_atomic()	cpu_ccfence()
-
-static inline void
-atomic_andnot(int i, atomic_t *v)
-{
-	/* v->counter = v->counter & ~i; */
-	atomic_clear_int(&v->counter, i);
-}
-
-#define cmpxchg(ptr, old, new) ({					\
-	__typeof(*(ptr)) __ret;						\
-									\
-	CTASSERT(sizeof(__ret) == 1 || sizeof(__ret) == 2 ||		\
-	    sizeof(__ret) == 4 || sizeof(__ret) == 8);			\
-									\
-	__ret = (old);							\
-	switch (sizeof(__ret)) {					\
-	case 1:								\
-		while (!atomic_fcmpset_8((volatile int8_t *)(ptr),	\
-		    (int8_t *)&__ret, (u64)(new)) && __ret == (old))	\
-			;						\
-		break;							\
-	case 2:								\
-		while (!atomic_fcmpset_16((volatile int16_t *)(ptr),	\
-		    (int16_t *)&__ret, (u64)(new)) && __ret == (old))	\
-			;						\
-		break;							\
-	case 4:								\
-		while (!atomic_fcmpset_32((volatile int32_t *)(ptr),	\
-		    (int32_t *)&__ret, (u64)(new)) && __ret == (old))	\
-			;						\
-		break;							\
-	case 8:								\
-		while (!atomic_fcmpset_64((volatile int64_t *)(ptr),	\
-		    (int64_t *)&__ret, (u64)(new)) && __ret == (old))	\
-			;						\
-		break;							\
-	}								\
-	__ret;								\
-})
-
-#define cmpxchg_relaxed(...)	cmpxchg(__VA_ARGS__)
-
-#define atomic64_inc_return(p)	__sync_add_and_fetch_8(p, 1)
-
-static inline void
-atomic_set_release(atomic_t *v, int i)
-{
-	atomic_store_rel_int(&v->counter, i);
-}
-
-/* Returns the old value of v->counter */
-static inline int
-atomic_fetch_xor(int i, atomic_t *v)
-{
-	int val = READ_ONCE(v->counter);
-
-	while (atomic_cmpxchg_int(&v->counter, val, val ^ i) == 0) {
-	}
+	mtx_enter(&atomic64_mtx);
+	val = v->val;
+	mtx_leave(&atomic64_mtx);
 
 	return val;
 }
 
-static inline int
-atomic_dec_if_positive(atomic_t *v)
+static inline int64_t
+atomic64_xchg(atomic64_t *v, int64_t n)
 {
-	int retval;
-	int old;
+	int64_t val;
 
-	old = atomic_read(v);
-	for (;;) {
-		retval = old - 1;
-		if (unlikely(retval < 0))
-			break;
-		if (likely(atomic_fcmpset_int(&v->counter, &old, retval)))
-			break;
-	}
-	return (retval);
+	mtx_enter(&atomic64_mtx);
+	val = v->val;
+	v->val = n;
+	mtx_leave(&atomic64_mtx);
+
+	return val;
 }
 
-#include <asm-generic/atomic-long.h>
+static inline void
+atomic64_add(int i, atomic64_t *v)
+{
+	mtx_enter(&atomic64_mtx);
+	v->val += i;
+	mtx_leave(&atomic64_mtx);
+}
 
-#endif	/* _LINUX_ATOMIC_H_ */
+#define atomic64_inc(p)		atomic64_add(p, 1)
+
+static inline int64_t
+atomic64_add_return(int i, atomic64_t *v)
+{
+	int64_t val;
+
+	mtx_enter(&atomic64_mtx);
+	val = v->val + i;
+	v->val = val;
+	mtx_leave(&atomic64_mtx);
+
+	return val;
+}
+
+#define atomic64_inc_return(p)		atomic64_add_return(1, p)
+
+static inline void
+atomic64_sub(int i, atomic64_t *v)
+{
+	mtx_enter(&atomic64_mtx);
+	v->val -= i;
+	mtx_leave(&atomic64_mtx);
+}
+#endif
+
+#ifdef __LP64__
+typedef int64_t atomic_long_t;
+#define atomic_long_set(p, v)		atomic64_set(p, v)
+#define atomic_long_xchg(v, n)		atomic64_xchg(v, n)
+#define atomic_long_cmpxchg(p, o, n)	atomic_cmpxchg(p, o, n)
+#define atomic_long_add(i, v)		atomic64_add(i, v)
+#define atomic_long_sub(i, v)		atomic64_sub(i, v)
+#else
+typedef int32_t atomic_long_t;
+#define atomic_long_set(p, v)		atomic_set(p, v)
+#define atomic_long_xchg(v, n)		atomic_xchg(v, n)
+#define atomic_long_cmpxchg(p, o, n)	atomic_cmpxchg(p, o, n)
+#define atomic_long_add(i, v)		atomic_add(i, v)
+#define atomic_long_sub(i, v)		atomic_sub(i, v)
+#endif
+
+static inline atomic_t
+test_and_set_bit(u_int b, volatile void *p)
+{
+	unsigned int m = 1 << (b & 0x1f);
+	unsigned int prev = __sync_fetch_and_or((volatile u_int *)p + (b >> 5), m);
+	return (prev & m) != 0;
+}
+
+static inline void
+clear_bit(u_int b, volatile void *p)
+{
+	atomic_clearbits_int(((volatile u_int *)p) + (b >> 5), 1 << (b & 0x1f));
+}
+
+static inline void
+clear_bit_unlock(u_int b, volatile void *p)
+{
+	membar_enter();
+	clear_bit(b, p);
+}
+
+static inline void
+set_bit(u_int b, volatile void *p)
+{
+	atomic_setbits_int(((volatile u_int *)p) + (b >> 5), 1 << (b & 0x1f));
+}
+
+static inline void
+__clear_bit(u_int b, volatile void *p)
+{
+	volatile u_int *ptr = (volatile u_int *)p;
+	ptr[b >> 5] &= ~(1 << (b & 0x1f));
+}
+
+static inline void
+__set_bit(u_int b, volatile void *p)
+{
+	volatile u_int *ptr = (volatile u_int *)p;
+	ptr[b >> 5] |= (1 << (b & 0x1f));
+}
+
+static inline int
+test_bit(u_int b, const volatile void *p)
+{
+	return !!(((volatile u_int *)p)[b >> 5] & (1 << (b & 0x1f)));
+}
+
+static inline int
+__test_and_set_bit(u_int b, volatile void *p)
+{
+	unsigned int m = 1 << (b & 0x1f);
+	volatile u_int *ptr = (volatile u_int *)p;
+	unsigned int prev = ptr[b >> 5];
+	ptr[b >> 5] |= m;
+	
+	return (prev & m) != 0;
+}
+
+static inline int
+test_and_clear_bit(u_int b, volatile void *p)
+{
+	unsigned int m = 1 << (b & 0x1f);
+	unsigned int prev = __sync_fetch_and_and((volatile u_int *)p + (b >> 5), ~m);
+	return (prev & m) != 0;
+}
+
+static inline int
+__test_and_clear_bit(u_int b, volatile void *p)
+{
+	volatile u_int *ptr = (volatile u_int *)p;
+	int rv = !!(ptr[b >> 5] & (1 << (b & 0x1f)));
+	ptr[b >> 5] &= ~(1 << (b & 0x1f));
+	return rv;
+}
+
+static inline int
+find_first_zero_bit(volatile void *p, int max)
+{
+	int b;
+	volatile u_int *ptr = (volatile u_int *)p;
+
+	for (b = 0; b < max; b += 32) {
+		if (ptr[b >> 5] != ~0) {
+			for (;;) {
+				if ((ptr[b >> 5] & (1 << (b & 0x1f))) == 0)
+					return b;
+				b++;
+			}
+		}
+	}
+	return max;
+}
+
+static inline int
+find_next_zero_bit(volatile void *p, int max, int b)
+{
+	volatile u_int *ptr = (volatile u_int *)p;
+
+	for (; b < max; b += 32) {
+		if (ptr[b >> 5] != ~0) {
+			for (;;) {
+				if ((ptr[b >> 5] & (1 << (b & 0x1f))) == 0)
+					return b;
+				b++;
+			}
+		}
+	}
+	return max;
+}
+
+static inline int
+find_first_bit(volatile void *p, int max)
+{
+	int b;
+	volatile u_int *ptr = (volatile u_int *)p;
+
+	for (b = 0; b < max; b += 32) {
+		if (ptr[b >> 5] != 0) {
+			for (;;) {
+				if (ptr[b >> 5] & (1 << (b & 0x1f)))
+					return b;
+				b++;
+			}
+		}
+	}
+	return max;
+}
+
+static inline int
+find_next_bit(const volatile void *p, int max, int b)
+{
+	volatile u_int *ptr = (volatile u_int *)p;
+
+	for (; b < max; b+= 32) {
+		if (ptr[b >> 5] != 0) {
+			for (;;) {
+				if (ptr[b >> 5] & (1 << (b & 0x1f)))
+					return b;
+				b++;
+			}
+		}
+	}
+	return max;
+}
+
+static inline int
+find_next_or_bit(const volatile void *p1, const volatile void *p2,
+    int max, int b)
+{
+	int b1, b2;
+
+	b1 = find_next_bit(p1, max, b);
+	b2 = find_next_bit(p2, max, b);
+
+	if (b1 < b2)
+		return b1;
+	return b2;
+}
+
+#define for_each_set_bit(b, p, max) \
+	for ((b) = find_first_bit((p), (max));			\
+	     (b) < (max);					\
+	     (b) = find_next_bit((p), (max), (b) + 1))
+
+#define for_each_clear_bit(b, p, max) \
+	for ((b) = find_first_zero_bit((p), (max));		\
+	     (b) < (max);					\
+	     (b) = find_next_zero_bit((p), (max), (b) + 1))
+
+#define for_each_or_bit(b, p1, p2, max) \
+	for ((b) = find_next_or_bit((p1), (p2), (max), 0);	\
+	     (b) < (max);					\
+	     (b) = find_next_or_bit((p1), (p2), (max), (b) + 1))
+
+#if defined(__i386__)
+#define rmb()	__asm volatile("lock; addl $0,-4(%%esp)" : : : "memory", "cc")
+#define wmb()	__asm volatile("lock; addl $0,-4(%%esp)" : : : "memory", "cc")
+#define mb()	__asm volatile("lock; addl $0,-4(%%esp)" : : : "memory", "cc")
+#define smp_mb()	__asm volatile("lock; addl $0,-4(%%esp)" : : : "memory", "cc")
+#define smp_rmb()	__membar("")
+#define smp_wmb()	__membar("")
+#define smp_store_mb(var, value)	do { (void)xchg(&var, value); } while (0)
+#define smp_mb__after_atomic()	do { } while (0)
+#define smp_mb__before_atomic()	do { } while (0)
+#elif defined(__amd64__)
+#define rmb()	__membar("lfence")
+#define wmb()	__membar("sfence")
+#define mb()	__membar("mfence")
+#define smp_mb()	__asm volatile("lock; addl $0,-4(%%rsp)" : : : "memory", "cc")
+#define smp_rmb()	__membar("")
+#define smp_wmb()	__membar("")
+#define smp_store_mb(var, value)	do { (void)xchg(&var, value); } while (0)
+#define smp_mb__after_atomic()	do { } while (0)
+#define smp_mb__before_atomic()	do { } while (0)
+#elif defined(__aarch64__)
+#define rmb()	__membar("dsb ld")
+#define wmb()	__membar("dsb st")
+#define mb()	__membar("dsb sy")
+#define dma_rmb() __membar("dmb oshld")
+#define dma_wmb() __membar("dmb oshst")
+#define dma_mb() __membar("dmb osh")
+#define smp_rmb() __membar("dmb ishld")
+#define smp_wmb() __membar("dmb ishst")
+#define smp_mb() __membar("dmb ish")
+#elif defined(__arm__)
+#define rmb()	__membar("dsb sy")
+#define wmb()	__membar("dsb sy")
+#define mb()	__membar("dsb sy")
+#elif defined(__mips64__)
+#define rmb()	mips_sync() 
+#define wmb()	mips_sync()
+#define mb()	mips_sync()
+#elif defined(__powerpc64__)
+#define rmb()	__membar("sync")
+#define wmb()	__membar("sync")
+#define mb()	__membar("sync")
+#define smp_rmb()	__membar("lwsync")
+#define smp_wmb()	__membar("lwsync")
+#define smp_mb()	__membar("sync")
+#elif defined(__powerpc__)
+#define rmb()	__membar("sync")
+#define wmb()	__membar("sync")
+#define mb()	__membar("sync")
+#define smp_wmb()	__membar("eieio")
+#elif defined(__riscv)
+#define rmb()	__membar("fence ir,ir")
+#define wmb()	__membar("fence ow,ow")
+#define mb()	__membar("fence iorw,iorw")
+#define smp_rmb()	__membar("fence r,r")
+#define smp_wmb()	__membar("fence w,w")
+#define smp_mb()	__membar("fence rw,rw")
+#elif defined(__sparc64__)
+#define rmb()	membar_sync()
+#define wmb()	membar_sync()
+#define mb()	membar_sync()
+#endif
+
+#ifndef smp_rmb
+#define smp_rmb()	rmb()
+#endif
+
+#ifndef smp_wmb
+#define smp_wmb()	wmb()
+#endif
+
+#ifndef smp_mb
+#define smp_mb()	mb()
+#endif
+
+#ifndef mmiowb
+#define mmiowb()	wmb()
+#endif
+
+#ifndef smp_mb__before_atomic
+#define smp_mb__before_atomic()	smp_mb()
+#endif
+
+#ifndef smp_mb__after_atomic
+#define smp_mb__after_atomic()	smp_mb()
+#endif
+
+#ifndef smp_store_mb
+#define smp_store_mb(x, v)	do { WRITE_ONCE(x, v); smp_mb(); } while (0)
+#endif
+
+#ifndef smp_store_release
+#define smp_store_release(x, v)	do { smp_mb(); WRITE_ONCE(*x, v); } while(0)
+#endif
+
+#ifndef smp_load_acquire
+#define smp_load_acquire(x)			\
+({						\
+	__typeof(*x) _v = READ_ONCE(*x);	\
+	smp_mb();				\
+	_v;					\
+})
+#endif
+
+#define atomic_set_release(p, v) do {		\
+	smp_mb__before_atomic();		\
+	atomic_set((p), (v));			\
+} while(0)
+
+#define atomic_read_acquire(x)			\
+({						\
+	__typeof(*x) _v = atomic_read(x);	\
+	smp_mb__after_atomic();			\
+	_v;					\
+})
+
+#endif

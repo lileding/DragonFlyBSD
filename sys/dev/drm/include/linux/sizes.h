@@ -1,46 +1,33 @@
-/*
- * Copyright (c) 2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_SIZES_H_
-#define _LINUX_SIZES_H_
+#ifndef _LINUX_SIZES_H
+#define _LINUX_SIZES_H
 
-#define SZ_1K   (1024 * 1)
-#define SZ_2K   (1024 * 2)
-#define SZ_4K   (1024 * 4)
-#define SZ_8K   (1024 * 8)
-#define SZ_16K  (1024 * 16)
-#define SZ_32K  (1024 * 32)
-#define SZ_64K  (1024 * 64)
-#define SZ_128K (1024 * 128)
-#define SZ_256K (1024 * 256)
-#define SZ_512K (1024 * 512)
-#define SZ_1M   (1024 * 1024 * 1)
-#define SZ_2M   (1024 * 1024 * 2)
-#define SZ_8M   (1024 * 1024 * 8)
-#define SZ_16M  (1024 * 1024 * 16)
-#define SZ_1G   (1024 * 1024 * 1024 * 1)
+#define SZ_4	4
+#define SZ_16	16
+#define SZ_64	64
+#define SZ_512	512
 
-#endif	/* _LINUX_SIZES_H_ */
+#define SZ_1K	(1 << 10)
+#define SZ_2K	(2 << 10)
+#define SZ_4K	(4 << 10)
+#define SZ_8K	(8 << 10)
+#define SZ_16K	(16 << 10)
+#define SZ_32K	(32 << 10)
+#define SZ_64K	(64 << 10)
+#define SZ_128K	(128 << 10)
+#define SZ_256K	(256 << 10)
+#define SZ_512K	(512 << 10)
+#define SZ_1M	(1 << 20)
+#define SZ_2M	(2 << 20)
+#define SZ_4M	(4 << 20)
+#define SZ_8M	(8 << 20)
+#define SZ_16M	(16 << 20)
+#define SZ_64M	(64 << 20)
+#define SZ_128M	(128 << 20)
+#define SZ_256M	(256 << 20)
+#define SZ_1G	(1 << 30)
+#define SZ_2G	(2 << 30)
+#define SZ_4G	(4ULL << 30)
+
+#endif

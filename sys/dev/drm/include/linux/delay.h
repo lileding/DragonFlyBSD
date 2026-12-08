@@ -1,44 +1,37 @@
-/*
- * Copyright (c) 2014 François Tigeot
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_DELAY_H_
-#define _LINUX_DELAY_H_
+#ifndef _LINUX_DELAY_H
+#define _LINUX_DELAY_H
 
-#include <linux/jiffies.h>
+#include <sys/param.h>
 #include <sys/systm.h>
 
-static inline void msleep(unsigned int msecs)
+static inline void
+udelay(unsigned long usecs)
 {
-	static int dummy;
-	int delay = MAX(msecs*hz/1000, 1);
-
-	tsleep(&dummy, 0, "linux_msleep", delay);
+	DELAY(usecs);
 }
 
-static __inline void
+static inline void
+ndelay(unsigned long nsecs)
+{
+	DELAY(MAX(nsecs / 1000, 1));
+}
+
+static inline void
+usleep_range(unsigned long min, unsigned long max)
+{
+	DELAY((min + max) / 2);
+}
+
+/* XXX assumes state is TASK_UNINTERRUPTIBLE */
+static inline void
+usleep_range_state(unsigned long min, unsigned long max, unsigned int state)
+{
+	usleep_range(min, max);
+}
+
+static inline void
 mdelay(unsigned long msecs)
 {
 	int loops = msecs;
@@ -46,15 +39,25 @@ mdelay(unsigned long msecs)
 		DELAY(1000);
 }
 
-static inline void ndelay(unsigned long x)
+#define drm_msleep(x)		mdelay(x)
+
+static inline void
+fsleep(unsigned long usecs)
 {
-	DELAY(howmany(x, 1000));
+	DELAY(usecs);
 }
 
-static __inline void
-usleep_range(unsigned long min, unsigned long max)
+static inline unsigned int
+msleep_interruptible(unsigned int msecs)
 {
-	DELAY(min);
+	int r = tsleep_nsec(&nowake, PWAIT|PCATCH, "msleepi",
+	    MSEC_TO_NSEC(msecs));
+	if (r == EINTR)
+		return 1;
+	return 0;
 }
 
-#endif	/* _LINUX_DELAY_H_ */
+/* INT_MAX / 1000, delay() has an int microseconds arg */
+#define MAX_UDELAY_MS 2147483
+
+#endif

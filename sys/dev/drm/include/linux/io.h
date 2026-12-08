@@ -1,48 +1,192 @@
-/*
- * Copyright (c) 2014-2016 François Tigeot
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_IO_H_
-#define _LINUX_IO_H_
+#ifndef _LINUX_IO_H
+#define _LINUX_IO_H
 
-#include <linux/kernel.h>
-#include <linux/bug.h>
-#include <asm/io.h>
-#include <asm/page.h>
+#include <sys/types.h>
+#include <sys/systm.h>
+#include <sys/memrange.h> /* for MDF_WRITECOMBINE */
 
-static inline int
-arch_phys_wc_add(unsigned long base, unsigned long size)
+#include <linux/types.h>
+#include <linux/atomic.h>
+#include <linux/compiler.h>
+#include <linux/vmalloc.h> /* via asm/io.h */
+#include <linux/sizes.h>
+
+#define memcpy_toio(d, s, n)	memcpy(d, s, n)
+#define memcpy_fromio(d, s, n)	memcpy(d, s, n)
+#define memset_io(d, b, n)	memset(d, b, n)
+
+#ifdef __powerpc__
+#define iobarrier()		mb()
+#else
+#define iobarrier()		barrier()
+#endif
+
+static inline u8
+ioread8(const volatile void __iomem *addr)
 {
-	/* The DragonFly kernel is PAT-enabled, do nothing */
-	return 0;
+	uint8_t val;
+
+	iobarrier();
+	val = *(volatile uint8_t *)addr;
+	rmb();
+	return val;
 }
 
 static inline void
-arch_phys_wc_del(int handle)
+iowrite8(u8 val, volatile void __iomem *addr)
 {
-	BUG_ON(handle != 0);
+	wmb();
+	*(volatile uint8_t *)addr = val;
 }
 
-#endif	/* _LINUX_IO_H_ */
+#ifdef __sparc64__
+
+/*
+ * On sparc64, bus_space_vaddr(9) returns a virtual address that has
+ * been mapped little-endian, so we should just use the CPU byte
+ * order.
+ */
+
+static inline u16
+ioread16(const volatile void __iomem *addr)
+{
+	uint16_t val;
+
+	iobarrier();
+	val = *(volatile uint16_t *)addr;
+	rmb();
+	return val;
+}
+
+static inline u32
+ioread32(const volatile void __iomem *addr)
+{
+	uint32_t val;
+
+	iobarrier();
+	val = *(volatile uint32_t *)addr;
+	rmb();
+	return val;
+}
+
+static inline u64
+ioread64(const volatile void __iomem *addr)
+{
+	uint64_t val;
+
+	iobarrier();
+	val = *(volatile uint64_t *)addr;
+	rmb();
+	return val;
+}
+
+static inline void
+iowrite16(u16 val, volatile void __iomem *addr)
+{
+	wmb();
+	*(volatile uint16_t *)addr = val;
+}
+
+static inline void
+iowrite32(u32 val, volatile void __iomem *addr)
+{
+	wmb();
+	*(volatile uint32_t *)addr = val;
+}
+
+static inline void
+iowrite64(u64 val, volatile void __iomem *addr)
+{
+	wmb();
+	*(volatile uint64_t *)addr = val;
+}
+
+#else
+
+static inline u16
+ioread16(const volatile void __iomem *addr)
+{
+	uint16_t val;
+
+	iobarrier();
+	val = lemtoh16(addr);
+	rmb();
+	return val;
+}
+
+static inline u32
+ioread32(const volatile void __iomem *addr)
+{
+	uint32_t val;
+	
+	iobarrier();
+	val = lemtoh32(addr);
+	rmb();
+	return val;
+}
+
+static inline u64
+ioread64(const volatile void __iomem *addr)
+{
+	uint64_t val;
+
+	iobarrier();
+	val = lemtoh64(addr);
+	rmb();
+	return val;
+}
+
+static inline void
+iowrite16(u16 val, volatile void __iomem *addr)
+{
+	wmb();
+	htolem16(addr, val);
+}
+
+static inline void
+iowrite32(u32 val, volatile void __iomem *addr)
+{
+	wmb();
+	htolem32(addr, val);
+}
+
+static inline void
+iowrite64(u64 val, volatile void __iomem *addr)
+{
+	wmb();
+	htolem64(addr, val);
+}
+
+#endif
+
+#define readb(p) ioread8(p)
+#define writeb(v, p) iowrite8(v, p)
+#define readw(p) ioread16(p)
+#define writew(v, p) iowrite16(v, p)
+#define readl(p) ioread32(p)
+#define writel(v, p) iowrite32(v, p)
+#define readq(p) ioread64(p)
+#define writeq(v, p) iowrite64(v, p)
+
+#define readl_relaxed(p) readl(p)
+#define writel_relaxed(v, p) writel(v, p)
+
+int	drm_mtrr_add(unsigned long, size_t, int);
+int	drm_mtrr_del(int, unsigned long, size_t, int);
+
+#define DRM_MTRR_WC	MDF_WRITECOMBINE
+
+static inline void *
+IOMEM_ERR_PTR(long error)
+{
+	return (void *) error;
+}
+
+#define MEMREMAP_WB	(1 << 0)
+
+void	*memremap(phys_addr_t, size_t, int);
+void	memunmap(void *);
+
+#endif

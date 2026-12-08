@@ -29,12 +29,7 @@
 #ifndef	_LINUX_RBTREE_H_
 #define	_LINUX_RBTREE_H_
 
-#include <linux/kernel.h>
-#include <linux/stddef.h>
-#include <linux/rcupdate.h>
-
 #include <sys/tree.h>
-#include <sys/spinlock.h>
 
 struct rb_node {
 	RB_ENTRY(rb_node)	__entry;
@@ -43,27 +38,15 @@ struct rb_node {
 #define	rb_right	__entry.rbe_right
 
 /*
- * This must match enough of sys/tree.h so the macros still work.
+ * We provide a false structure that has the same bit pattern as tree.h
+ * presents so it matches the member names expected by linux.
  */
 struct rb_root {
-	struct	rb_node	*rb_node;	/* only member under linux */
-	void	*rbh_inprog;		/* so we can use sys/tree macros */
-	struct spinlock rbh_spin;	/* so we can use sys/tree macros */
+	struct	rb_node	*rb_node;
 };
 
-/*
- * Leftmost-cached rbtrees.
- *
- * We do not cache the rightmost node based on footprint
- * size vs number of potential users that could benefit
- * from O(1) rb_last(). Just not worth it, users that want
- * this feature can always implement the logic explicitly.
- * Furthermore, users that want to cache both pointers may
- * find it a bit asymmetric, but that's ok.
- */
 struct rb_root_cached {
 	struct rb_root rb_root;
-	struct rb_node *rb_leftmost;
 };
 
 /*
@@ -84,7 +67,7 @@ RB_PROTOTYPE(linux_root, rb_node, __entry, panic_cmp);
 #define	rb_entry_safe(ptr, type, member) \
 	(ptr ? rb_entry(ptr, type, member) : NULL)
 
-#define RB_EMPTY_ROOT(root)     RB_EMPTY((struct linux_root *)root)
+#define RB_EMPTY_ROOT(root)	((root)->rb_node == NULL)
 #define RB_EMPTY_NODE(node)     (rb_parent(node) == node)
 #define RB_CLEAR_NODE(node)     (rb_set_parent(node, node))
 
@@ -116,7 +99,7 @@ __rb_deepest_left(struct rb_node *node)
 		else
 			node = RB_RIGHT(node, __entry);
 	}
-	return parent;
+	return parent;	
 }
 
 static inline struct rb_node *
@@ -170,8 +153,52 @@ rb_replace_node(struct rb_node *victim, struct rb_node *new,
 	*new = *victim;
 }
 
-#define LINUX_RB_ROOT		(struct rb_root) { NULL }
+static inline void
+rb_add(struct rb_node *node, struct rb_root *root,
+    bool (*less)(struct rb_node *, const struct rb_node *))
+{
+	struct rb_node **iter = &root->rb_node;
+	struct rb_node *parent = NULL;
 
-#define LINUX_RB_ROOT_CACHED (struct rb_root_cached) { {NULL, }, NULL }
+	while (*iter) {
+		parent = *iter;
+
+		if (less(node, parent))
+			iter = &(*iter)->rb_left;
+		else
+			iter = &(*iter)->rb_right;
+	}
+
+	rb_link_node(node, parent, iter);
+	rb_insert_color(node, root);
+}
+
+static inline void
+rb_add_cached(struct rb_node *node, struct rb_root_cached *root,
+    bool (*less)(struct rb_node *, const struct rb_node *))
+{
+	struct rb_node **iter = &root->rb_root.rb_node;
+	struct rb_node *parent = NULL;
+
+	while (*iter) {
+		parent = *iter;
+
+		if (less(node, parent))
+			iter = &(*iter)->rb_left;
+		else
+			iter = &(*iter)->rb_right;
+	}
+
+	rb_link_node(node, parent, iter);
+	rb_insert_color_cached(node, root, false);
+}
+
+#undef RB_ROOT
+#define RB_ROOT		(struct rb_root) { NULL }
+#ifdef __clang__
+#define RB_ROOT_CACHED	(struct rb_root_cached) { NULL }
+#else
+#define RB_ROOT_CACHED	(struct rb_root_cached) { { NULL } }
+#endif
 
 #endif	/* _LINUX_RBTREE_H_ */

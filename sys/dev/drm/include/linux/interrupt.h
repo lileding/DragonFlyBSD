@@ -1,89 +1,152 @@
-/*
- * Copyright (c) 2017-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_INTERRUPT_H_
-#define _LINUX_INTERRUPT_H_
+#ifndef _LINUX_INTERRUPT_H
+#define _LINUX_INTERRUPT_H
 
-#include <linux/kernel.h>
-#include <linux/bitops.h>
-#include <linux/preempt.h>
-#include <linux/cpumask.h>
-#include <linux/irqreturn.h>
+#include <sys/task.h>
+
+#include <machine/intr.h>
 #include <linux/hardirq.h>
 #include <linux/irqflags.h>
-#include <linux/hrtimer.h>
-#include <linux/kref.h>
-
 #include <linux/atomic.h>
+#include <linux/irqreturn.h>
 
-#define IRQF_SHARED	0x00000080
+struct seq_file;
 
-struct tasklet_struct {
-	unsigned long state;
-	void (*func)(unsigned long);
-	unsigned long data;
-	atomic_t count;
-};
+#define IRQF_SHARED	0x0001
+#define IRQF_ONESHOT	0x0002
+#define IRQF_NO_AUTOEN	0x0004
 
-enum {
-	TASKLET_STATE_SCHED,
-	TASKLET_STATE_RUN,
-	TASKLET_IS_DYING
-};
+#define IRQF_TRIGGER_RISING	0x1000
+#define IRQF_TRIGGER_FALLING	0x2000
+
+#define request_irq(irq, hdlr, flags, name, dev)	(0)
+
+static inline void
+free_irq(unsigned int irq, void *dev)
+{
+}
+
+static inline void
+disable_irq(u_int irq)
+{
+}
+
+static inline void
+enable_irq(u_int irq)
+{
+}
 
 typedef irqreturn_t (*irq_handler_t)(int, void *);
 
-int request_irq(unsigned int irq, irq_handler_t handler,
-		unsigned long flags, const char *name, void *dev);
+static inline int
+devm_request_threaded_irq(struct device *dev, u_int irq, irq_handler_t handler,
+    irq_handler_t thread_fn, u_int irqflags, const char *devname, void *arg)
+{
+	return 0;
+}
 
-void free_irq(unsigned int irq, void *dev_id);
+struct tasklet_struct {
+	union {
+		void (*func)(unsigned long);
+		void (*callback)(struct tasklet_struct *);
+	};
+	bool use_callback;
+	unsigned long data;
+	unsigned long state;
+	atomic_t count;
+	struct task task;
+};
 
-void disable_irq(unsigned int irq);
-void enable_irq(unsigned int irq);
+#define TASKLET_STATE_SCHED	1
+#define TASKLET_STATE_RUN	0
 
-void tasklet_init(struct tasklet_struct *t,
-		  void (*func)(unsigned long), unsigned long data);
-void tasklet_schedule(struct tasklet_struct *t);
-void tasklet_hi_schedule(struct tasklet_struct *t);
-void tasklet_kill(struct tasklet_struct *t);
+#define from_tasklet(x, t, f) \
+	container_of(t, typeof(*x), f)
 
-int tasklet_trylock(struct tasklet_struct *t);
-void tasklet_unlock(struct tasklet_struct *t);
-void tasklet_unlock_wait(struct tasklet_struct *t);
+extern struct taskq *taskletq;
+void tasklet_run(void *);
+void tasklet_unlock_wait(struct tasklet_struct *);
+void tasklet_unlock_spin_wait(struct tasklet_struct *);
 
 static inline void
-tasklet_enable(struct tasklet_struct *t)
+tasklet_init(struct tasklet_struct *ts, void (*func)(unsigned long),
+    unsigned long data)
 {
-	atomic_dec(&t->count);
+	ts->func = func;
+	ts->data = data;
+	ts->state = 0;
+	atomic_set(&ts->count, 0);
+	ts->use_callback = false;
+	task_set(&ts->task, tasklet_run, ts);
 }
 
 static inline void
-tasklet_disable(struct tasklet_struct *t)
+tasklet_setup(struct tasklet_struct *ts,
+    void (*callback)(struct tasklet_struct *))
 {
-	atomic_inc(&t->count);
+	ts->callback = callback;
+	ts->data = 0;
+	ts->state = 0;
+	atomic_set(&ts->count, 0);
+	ts->use_callback = true;
+	task_set(&ts->task, tasklet_run, ts);
 }
 
-#endif	/* _LINUX_INTERRUPT_H_ */
+static inline int
+tasklet_trylock(struct tasklet_struct *ts)
+{
+	return !test_and_set_bit(TASKLET_STATE_RUN, &ts->state);
+}
+
+static inline void
+tasklet_unlock(struct tasklet_struct *ts)
+{
+	smp_mb__before_atomic();
+	clear_bit(TASKLET_STATE_RUN, &ts->state);
+}
+
+static inline void
+tasklet_kill(struct tasklet_struct *ts)
+{
+	clear_bit(TASKLET_STATE_SCHED, &ts->state);
+	task_del(taskletq, &ts->task);
+	tasklet_unlock_wait(ts);
+}
+
+static inline void
+tasklet_schedule(struct tasklet_struct *ts)
+{
+	set_bit(TASKLET_STATE_SCHED, &ts->state);
+	task_add(taskletq, &ts->task);
+}
+
+static inline void
+tasklet_hi_schedule(struct tasklet_struct *ts)
+{
+	set_bit(TASKLET_STATE_SCHED, &ts->state);
+	task_add(taskletq, &ts->task);
+}
+
+static inline void 
+tasklet_disable_nosync(struct tasklet_struct *ts)
+{
+	atomic_inc(&ts->count);
+	smp_mb__after_atomic();
+}
+
+static inline void 
+tasklet_disable(struct tasklet_struct *ts)
+{
+	tasklet_disable_nosync(ts);
+	tasklet_unlock_wait(ts);
+}
+
+static inline void
+tasklet_enable(struct tasklet_struct *ts)
+{
+	smp_mb__before_atomic();
+	atomic_dec(&ts->count);
+}
+
+#endif

@@ -1,113 +1,203 @@
-/*
- * Copyright (c) 2014-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef	_LINUX_DEVICE_H_
-#define	_LINUX_DEVICE_H_
+#ifndef _LINUX_DEVICE_H
+#define _LINUX_DEVICE_H
 
+#include <sys/types.h>
+#include <sys/systm.h>
+#include <sys/device.h>
+#include <sys/param.h>
+#include <sys/proc.h>
 #include <linux/ioport.h>
-#include <linux/kobject.h>
-#include <linux/list.h>
 #include <linux/lockdep.h>
-#include <linux/compiler.h>
-#include <linux/types.h>
-#include <linux/mutex.h>
 #include <linux/pm.h>
-#include <linux/atomic.h>
-#include <linux/ratelimit.h>
-#include <linux/gfp.h>
-
-#include <sys/bus.h>
-
-struct device {
-	struct device	*parent;
-
-	struct kobject kobj;
-
-	device_t	bsddev;
-
-	void		*driver_data;	/* for dev_set and get_drvdata */
-
-	struct dev_pm_info power;
-};
-
-struct device_driver {
-	const struct dev_pm_ops *pm;
-};
+#include <linux/kobject.h>
+#include <linux/ratelimit.h> /* dev_printk.h -> ratelimit.h */
+#include <linux/module.h> /* via device/driver.h */
+#include <linux/device/bus.h>
 
 struct device_node;
 
-struct device_attribute {
+struct device_driver {
+	struct device *dev;
 };
 
-#define	dev_dbg(dev, fmt, ...)						\
-	device_printf((dev)->bsddev, "debug: " fmt, ## __VA_ARGS__)
-#define	dev_err(dev, fmt, ...)						\
-	device_printf((dev)->bsddev, "error: " fmt, ## __VA_ARGS__)
-#define	dev_warn(dev, fmt, ...)						\
-	device_printf((dev)->bsddev, "warning: " fmt, ## __VA_ARGS__)
-#define	dev_info(dev, fmt, ...)						\
-	device_printf(((struct device *)(dev))->bsddev, "info: " fmt, ## __VA_ARGS__)
-#define dev_notice(dev, fmt, ...)					\
-	device_printf((dev)->bsddev, fmt, ##__VA_ARGS__)
+struct device_attribute {
+	struct attribute attr;
+	ssize_t (*show)(struct device *, struct device_attribute *, char *);
+};
 
-static inline void
-dev_printk(const char *level, const struct device *dev, const char *fmt, ...)
-{
-	__va_list ap;
+#define DEVICE_ATTR(_name, _mode, _show, _store) \
+	struct device_attribute dev_attr_##_name
+#define DEVICE_ATTR_RO(_name) \
+	struct device_attribute dev_attr_##_name
+#define DEVICE_ATTR_RW(_name) \
+	struct device_attribute dev_attr_##_name
 
-	device_printf((dev)->bsddev, "%s: ", level);
-	__va_start(ap, fmt);
-	kprintf(fmt, ap);
-	__va_end(ap);
-}
+#define device_create_file(a, b)	0
+#define device_remove_file(a, b)
 
-static inline const char *
-dev_name(const struct device *dev)
-{
-	return("dev_name");
-}
+void	*dev_get_drvdata(struct device *);
+void	dev_set_drvdata(struct device *, void *);
 
-static inline void
-dev_set_drvdata(struct device *dev, void *data)
-{
-	dev->driver_data = data;
-}
+#define dev_pm_set_driver_flags(x, y)
 
-static inline void *
-dev_get_drvdata(const struct device *dev)
-{
-	return dev->driver_data;
-}
+#define devm_kzalloc(dev, size, flags)		kzalloc(size, flags)
+#define devm_kcalloc(dev, n, size, flags)	kcalloc(n, size, flags)
+#define devm_kfree(dev, p)			kfree(p)
+
+/* XXX run callback on detach/shutdown */
+#define devm_add_action(x, y, z)		0
+#define devm_add_action_or_reset(x, y, z)	0
+#define devm_remove_action(x, y, z)
 
 static inline int
-dev_set_name(struct device *dev, const char *name, ...)
+devm_device_add_group(struct device *dev, const struct attribute_group *g)
 {
 	return 0;
 }
 
-#define dev_pm_set_driver_flags(dev, flags)
+#define dev_warn(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *WARNING* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_WARN(dev, fmt, arg...)					\
+	WARN(1, "drm:pid%d:%s *WARNING* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_notice(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *NOTICE* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_crit(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *ERROR* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_err(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *ERROR* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_emerg(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *EMERGENCY* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_printk(level, dev, fmt, arg...)				\
+	printf(fmt, ## arg)
 
-#endif	/* _LINUX_DEVICE_H_ */
+#define dev_warn_ratelimited(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *WARNING* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_notice_ratelimited(dev, fmt, arg...)			\
+	printf("drm:pid%d:%s *NOTICE* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_err_ratelimited(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *ERROR* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+
+#define dev_warn_once(dev, fmt, arg...)					\
+({									\
+	static int _warned;						\
+	if (!_warned) {							\
+		printf("drm:pid%d:%s *WARNING* " fmt, curproc->p_p->ps_pid,	\
+		    __func__ , ## arg);					\
+		_warned = 1;						\
+	}								\
+})
+
+#define dev_WARN_ONCE(dev, cond, fmt, arg...)					\
+	WARN_ONCE(cond, "drm:pid%d:%s *WARNING* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+
+#define dev_err_once(dev, fmt, arg...)					\
+({									\
+	static int _warned;						\
+	if (!_warned) {							\
+		printf("drm:pid%d:%s *ERROR* " fmt, curproc->p_p->ps_pid,	\
+		    __func__ , ## arg);					\
+		_warned = 1;						\
+	}								\
+})
+	
+#define dev_err_probe(dev, err, fmt, arg...)				\
+	printf("drm:pid%d:%s *ERROR* " fmt, curproc->p_p->ps_pid,	\
+	       __func__ , ## arg), err
+
+#ifdef DRMDEBUG
+#define dev_info(dev, fmt, arg...)				\
+	printf("drm: " fmt, ## arg)
+
+#define dev_info_once(dev, fmt, arg...)				\
+({								\
+	static int _warned;					\
+	if (!_warned) {						\
+		printf("drm: " fmt, ## arg);			\
+		_warned = 1;					\
+	}							\
+})
+
+#define dev_dbg(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *DEBUG* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_dbg_once(dev, fmt, arg...)				\
+	printf("drm:pid%d:%s *DEBUG* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#define dev_dbg_ratelimited(dev, fmt, arg...)			\
+	printf("drm:pid%d:%s *DEBUG* " fmt, curproc->p_p->ps_pid,	\
+	    __func__ , ## arg)
+#else
+
+static inline void
+dev_info(struct device *dev, const char *fmt, ...)
+{
+}
+
+static inline void
+dev_info_once(struct device *dev, const char *fmt, ...)
+{
+}
+
+static inline void
+dev_dbg(struct device *dev, const char *fmt, ...)
+{
+}
+
+static inline void
+dev_dbg_once(struct device *dev, const char *fmt, ...)
+{
+}
+
+static inline void
+dev_dbg_ratelimited(struct device *dev, const char *fmt, ...)
+{
+}
+
+#endif
+
+static inline const char *
+dev_driver_string(struct device *dev)
+{
+	return dev->dv_cfdata->cf_driver->cd_name;
+}
+
+/* XXX return true for thunderbolt/USB4 */
+#define dev_is_removable(x)	false
+
+/* should be bus id as string, ie 0000:00:02.0 */
+#define dev_name(dev)		""
+
+static inline void
+device_set_wakeup_path(struct device *dev)
+{
+}
+
+static inline void *
+devres_open_group(struct device *dev, void *ident, gfp_t gfp)
+{
+	return (void *)1;
+}
+
+static inline void
+devres_close_group(struct device *dev, void *ident)
+{
+}
+
+static inline void
+devres_release_group(struct device *dev, void *ident)
+{
+}
+
+#endif

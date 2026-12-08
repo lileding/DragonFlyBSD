@@ -1,58 +1,176 @@
-/*
- * Copyright (c) 2010 Isilon Systems, Inc.
- * Copyright (c) 2010 iX Systems, Inc.
- * Copyright (c) 2010 Panasas, Inc.
- * Copyright (c) 2013, 2014 Mellanox Technologies, Ltd.
- * Copyright (c) 2018 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef	_LINUX_STRING_H_
-#define	_LINUX_STRING_H_
+#ifndef _LINUX_STRING_H
+#define _LINUX_STRING_H
+
+#include <sys/types.h>
+#include <sys/systm.h>
+#include <sys/malloc.h>
+#include <sys/stdint.h>
+#include <sys/errno.h>
 
 #include <linux/compiler.h>
-#include <linux/types.h>
-#include <linux/stddef.h>
-#include <sys/stdarg.h>
+#include <linux/err.h>
+#include <linux/overflow.h>
 
-#define __UNCONST(a)	((void *)(unsigned long)(const void *)(a))
+void *memchr_inv(const void *, int, size_t);
 
-static inline void *
-memchr_inv(const void *buffer, int c, size_t len)
+static inline bool
+mem_is_zero(const void *b, size_t len)
 {
-	const uint8_t byte = c;	/* XXX lose */
-	const char *p;
-
-	for (p = buffer; len-- > 0; p++)
-		if (*p != byte)
-			return __UNCONST(p);
-
-	return NULL;
+	return (memchr_inv(b, 0, len) == NULL);
 }
 
-void *kmemdup(const void *src, size_t len, gfp_t gfp);
+static inline void *
+memset32(uint32_t *b, uint32_t c, size_t len)
+{
+	uint32_t *dst = b;
+	while (len--)
+		*dst++ = c;
+	return b;
+}
 
-#include <asm/string_64.h>	/* for memset64() */
+static inline void *
+memset64(uint64_t *b, uint64_t c, size_t len)
+{
+	uint64_t *dst = b;
+	while (len--)
+		*dst++ = c;
+	return b;
+}
 
-#endif	/* _LINUX_STRING_H_ */
+static inline void *
+memset_p(void **p, void *v, size_t n)
+{
+#ifdef __LP64__
+	return memset64((uint64_t *)p, (uintptr_t)v, n);
+#else
+	return memset32((uint32_t *)p, (uintptr_t)v, n);
+#endif
+}
+
+#define memset_after(type, c, member) ({ \
+	memset(((uint8_t *)(type)) + offsetofend(typeof(*(type)), member), c, \
+	    sizeof(*(type)) - offsetofend(typeof(*(type)), member)); \
+})
+
+static inline void *
+kmemdup(const void *src, size_t len, int flags)
+{
+	void *p = malloc(len, M_DRM, flags);
+	if (p)
+		memcpy(p, src, len);
+	return (p);
+}
+
+static inline void *
+kmemdup_array(const void *src, size_t nemb, size_t size, int flags)
+{
+	void *p = mallocarray(nemb, size, M_DRM, flags);
+	if (p)
+		memcpy(p, src, nemb * size);
+	return (p);
+}
+
+static inline void *
+memdup_array_user(const void *src, size_t nemb, size_t size)
+{
+	void *p = mallocarray(nemb, size, M_DRM, M_WAITOK | M_CANFAIL);
+	if (p == NULL)
+		return ERR_PTR(-ENOMEM);
+
+	if (copyin(src, p, nemb * size) != 0) {
+		free(p, M_DRM, nemb * size);
+		return ERR_PTR(-EFAULT);
+	}
+	return (p);
+}
+
+static inline void *
+memdup_user(void *src, size_t size)
+{
+	char *p = malloc(size, M_DRM, M_WAITOK | M_CANFAIL);
+	if (p == NULL)
+		return ERR_PTR(-ENOMEM);
+
+	if (copyin(src, p, size) != 0) {
+		free(p, M_DRM, size);
+		return ERR_PTR(-EFAULT);
+	}
+	return (p);
+}
+
+static inline void *
+memdup_user_nul(const void *src, size_t size)
+{
+	char *p = malloc(size + 1, M_DRM, M_WAITOK | M_CANFAIL);
+	if (p == NULL)
+		return ERR_PTR(-ENOMEM);
+
+	if (copyin(src, p, size) != 0) {
+		free(p, M_DRM, size + 1);
+		return ERR_PTR(-EFAULT);
+	}
+	p[size] = '\0';
+	return (p);
+}
+
+static inline void *
+kstrdup(const char *str, int flags)
+{
+	size_t len;
+	char *p;
+
+	if (str == NULL)
+		return NULL;
+
+	len = strlen(str) + 1;
+	p = malloc(len, M_DRM, flags);
+	if (p)
+		memcpy(p, str, len);
+	return (p);
+}
+
+static inline const char *
+kstrdup_const(const char *str, int flags)
+{
+	return kstrdup(str, flags);
+}
+
+void kfree_const(const void *);
+
+static inline int
+match_string(const char * const *array,  size_t n, const char *str)
+{
+	int i;
+
+	for (i = 0; i < n; i++) {
+		if (array[i] == NULL)
+			break;
+		if (!strcmp(array[i], str))	
+			return i;
+	}
+
+	return -EINVAL;
+}
+
+static inline ssize_t
+strscpy(char *dst, const char *src, size_t dstsize)
+{
+	ssize_t r;
+	r = strlcpy(dst, src, dstsize);
+	if (dstsize == 0 || r >= dstsize)
+		return -E2BIG;
+	return r;
+}
+
+static inline ssize_t
+strscpy_pad(char *dst, const char *src, size_t dstsize)
+{
+	memset(dst, 0, dstsize);
+	return strscpy(dst, src, dstsize);
+}
+
+void *vmemdup_array_user(const void *, size_t, size_t);
+
+#endif

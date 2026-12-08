@@ -1,169 +1,218 @@
+/*	$OpenBSD: workqueue.h,v 1.13 2026/08/06 05:31:03 jsg Exp $	*/
 /*
- * Copyright (c) 2010 Isilon Systems, Inc.
- * Copyright (c) 2010 iX Systems, Inc.
- * Copyright (c) 2010 Panasas, Inc.
- * Copyright (c) 2013, 2014 Mellanox Technologies, Ltd.
- * Copyright (c) 2014-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
+ * Copyright (c) 2015 Mark Kettenis
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
-#ifndef	_LINUX_WORKQUEUE_H_
-#define	_LINUX_WORKQUEUE_H_
 
-#include <linux/timer.h>
+#ifndef _LINUX_WORKQUEUE_H
+#define _LINUX_WORKQUEUE_H
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/task.h>
+#include <sys/timeout.h>
 #include <linux/bitops.h>
-#include <linux/lockdep.h>
 #include <linux/atomic.h>
-#include <linux/cpumask.h>
+#include <linux/rcupdate.h>
+#include <linux/lockdep.h>
+#include <linux/timer.h>
+#include <linux/workqueue_types.h>
 
-#define WQ_HIGHPRI	1
-#define WQ_FREEZABLE	2
-#define WQ_UNBOUND	4
+struct workqueue_struct;
 
-struct workqueue_worker;
+extern struct workqueue_struct *system_wq;
+extern struct workqueue_struct *system_highpri_wq;
+extern struct workqueue_struct *system_unbound_wq;
+extern struct workqueue_struct *system_long_wq;
 
-struct work_struct {
-	STAILQ_ENTRY(work_struct) ws_entries;
-	void	(*func)(struct work_struct *);
-	struct workqueue_worker *worker; /* last owner, a hint */
-	bool	on_queue;
-	unsigned int canceling;	/* cancels in progress */
-};
+#define WQ_HIGHPRI	(1 << 1)
+#define WQ_FREEZABLE	(1 << 2)
+#define WQ_UNBOUND	(1 << 3)
+#define WQ_MEM_RECLAIM	(1 << 4)
 
-struct workqueue_worker {
-	STAILQ_HEAD(ws_list, work_struct) ws_list_head;
-	struct thread *worker_thread;
-	struct lock worker_lock;
-	struct work_struct *ws_current;
-	struct workqueue_struct *wq;
-};
+#define WQ_UNBOUND_MAX_ACTIVE	4	/* matches nthreads in drm_linux.c */
 
-struct workqueue_struct {
-	unsigned int nr_drainers;
-	int	num_workers;
-	struct	workqueue_worker (*workers)[];
-};
+static inline struct workqueue_struct *
+alloc_workqueue(const char *name, int flags, int max_active)
+{
+	struct taskq *tq = taskq_create(name, 1, IPL_TTY, 0);
+	return (struct workqueue_struct *)tq;
+}
+
+static inline struct workqueue_struct *
+alloc_ordered_workqueue(const char *name, int flags, ...)
+{
+	struct taskq *tq = taskq_create(name, 1, IPL_TTY, 0);
+	return (struct workqueue_struct *)tq;
+}
+
+static inline struct workqueue_struct *
+create_singlethread_workqueue(const char *name)
+{
+	struct taskq *tq = taskq_create(name, 1, IPL_TTY, 0);
+	return (struct workqueue_struct *)tq;
+}
+
+static inline void
+destroy_workqueue(struct workqueue_struct *wq)
+{
+	taskq_destroy((struct taskq *)wq);
+}
+
+static inline void
+INIT_WORK(struct work_struct *work, work_func_t func)
+{
+	work->tq = NULL;
+	task_set(&work->task, (void (*)(void *))func, work);
+}
+
+#define INIT_WORK_ONSTACK(x, y)	INIT_WORK((x), (y))
+
+static inline bool
+queue_work(struct workqueue_struct *wq, struct work_struct *work)
+{
+	work->tq = (struct taskq *)wq;
+	return task_add(work->tq, &work->task);
+}
+
+static inline bool
+queue_work_node(int node, struct workqueue_struct *wq, struct work_struct *work)
+{
+	return queue_work(wq, work);
+}
+
+static inline void
+cancel_work(struct work_struct *work)
+{
+	if (work->tq != NULL)
+		task_del(work->tq, &work->task);
+}
+
+static inline bool
+cancel_work_sync(struct work_struct *work)
+{
+	if (work->tq != NULL)
+		return task_del(work->tq, &work->task);
+	return false;
+}
+
+#define work_pending(work)	task_pending(&(work)->task)
 
 struct delayed_work {
-	struct work_struct	work;
-	struct callout		timer;		/* lock-aided on dw_lock */
-	struct lock		dw_lock;
-	struct workqueue_struct	*wq;
-	bool			pending;	/* an arm is logically outstanding */
-	bool			suppressed;	/* its queue was refused */
-	int			expires;	/* absolute deadline of that arm */
+	struct work_struct work;
+	struct timeout to;
+	struct taskq *tq;
 };
+
+#define system_power_efficient_wq ((struct workqueue_struct *)systq)
 
 static inline struct delayed_work *
 to_delayed_work(struct work_struct *work)
 {
-
 	return container_of(work, struct delayed_work, work);
 }
 
-#define INIT_WORK(work, _func) 		 	\
-do {						\
-	(work)->ws_entries.stqe_next = NULL;	\
-	(work)->func = (_func);			\
-	(work)->worker = NULL;			\
-	(work)->on_queue = false;		\
-	(work)->canceling = 0;			\
-} while (0)
+static void
+__delayed_work_tick(void *arg)
+{
+	struct delayed_work *dwork = arg;
 
-#define INIT_WORK_ONSTACK(work, _func)	INIT_WORK(work, _func)
+	task_add(dwork->tq, &dwork->work.task);
+}
 
-#define INIT_DELAYED_WORK(_work, _func)					\
-do {									\
-	INIT_WORK(&(_work)->work, _func);				\
-	lockinit(&(_work)->dw_lock, "ldwq", 0, 0);			\
-	callout_init_lk(&(_work)->timer, &(_work)->dw_lock);		\
-	(_work)->wq = NULL;						\
-	(_work)->pending = false;					\
-	(_work)->suppressed = false;					\
-	(_work)->expires = 0;						\
-} while (0)
+static inline void
+INIT_DELAYED_WORK(struct delayed_work *dwork, work_func_t func)
+{
+	INIT_WORK(&dwork->work, func);
+	timeout_set(&dwork->to, __delayed_work_tick, &dwork->work);
+}
 
-#define INIT_DELAYED_WORK_ONSTACK(work, _func)	INIT_DELAYED_WORK(work, _func)
+static inline void
+INIT_DELAYED_WORK_ONSTACK(struct delayed_work *dwork, work_func_t func)
+{
+	INIT_WORK(&dwork->work, func);
+	timeout_set(&dwork->to, __delayed_work_tick, &dwork->work);
+}
 
-/* System-wide workqueues */
-extern struct workqueue_struct *system_wq;
-extern struct workqueue_struct *system_highpri_wq;
-extern struct workqueue_struct *system_long_wq;
-extern struct workqueue_struct *system_unbound_wq;
-extern struct workqueue_struct *system_power_efficient_wq;
-
-#define alloc_ordered_workqueue(name, flags) \
-	_create_workqueue_common(name, (flags) | WQ_UNBOUND)
-
-#define alloc_workqueue(name, flags, max_active) \
-	_create_workqueue_common(name, flags)
-
-#define create_singlethread_workqueue(name) \
-	_create_workqueue_common(name, WQ_UNBOUND)
-
-struct workqueue_struct *_create_workqueue_common(const char *name, int flags);
-
-bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
-bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *work,
-    unsigned long delay);
+#define __DELAYED_WORK_INITIALIZER(dw, fn, flags) {			\
+	.to = TIMEOUT_INITIALIZER(__delayed_work_tick, &(dw)),		\
+	.tq = NULL,							\
+	.work.tq = NULL,						\
+	.work.task = TASK_INITIALIZER((void (*)(void *))(fn), &(dw).work)	\
+}
 
 static inline bool
 schedule_work(struct work_struct *work)
 {
-	return queue_work(system_wq, work);
+	work->tq = (struct taskq *)system_wq;
+	return task_add(work->tq, &work->task);
 }
 
-static inline bool schedule_delayed_work(struct delayed_work *dwork,
-                                         unsigned long delay)
+static inline bool
+schedule_delayed_work(struct delayed_work *dwork, int jiffies)
 {
-        return queue_delayed_work(system_wq, dwork, delay);
+	dwork->tq = (struct taskq *)system_wq;
+	return timeout_add(&dwork->to, jiffies);
 }
 
-bool cancel_work_sync(struct work_struct *work);
-bool cancel_delayed_work(struct delayed_work *dwork);
-bool cancel_delayed_work_sync(struct delayed_work *dwork);
+static inline bool
+queue_delayed_work(struct workqueue_struct *wq,
+    struct delayed_work *dwork, int jiffies)
+{
+	dwork->tq = (struct taskq *)wq;
+	return timeout_add(&dwork->to, jiffies);
+}
 
-/*
- * Returns true if the work was pending (armed or queued) before this call.
- * The new delay is applied unless a concurrent cancel or arm wins; a caller
- * must not rely on it being applied atomically.
- */
 static inline bool
 mod_delayed_work(struct workqueue_struct *wq,
-		 struct delayed_work *dwork, unsigned long delay)
+    struct delayed_work *dwork, int jiffies)
 {
-	bool pending;
-
-	pending = cancel_delayed_work(dwork);
-	queue_delayed_work(wq, dwork, delay);
-	return (pending);
+	dwork->tq = (struct taskq *)wq;
+	return (timeout_add(&dwork->to, jiffies) == 0);
 }
 
-void drain_workqueue(struct workqueue_struct *wq);
-void flush_workqueue(struct workqueue_struct *wq);
+static inline bool
+cancel_delayed_work(struct delayed_work *dwork)
+{
+	if (dwork->tq == NULL)
+		return false;
+	if (timeout_del(&dwork->to))
+		return true;
+	return task_del(dwork->tq, &dwork->work.task);
+}
 
-bool flush_work(struct work_struct *work);
-bool flush_delayed_work(struct delayed_work *dwork);
+static inline bool
+cancel_delayed_work_sync(struct delayed_work *dwork)
+{
+	if (dwork->tq == NULL)
+		return false;
+	if (timeout_del(&dwork->to))
+		return true;
+	return task_del(dwork->tq, &dwork->work.task);
+}
+
+static inline bool
+delayed_work_pending(struct delayed_work *dwork)
+{
+	if (timeout_pending(&dwork->to))
+		return true;
+	return task_pending(&dwork->work.task);
+}
+
+void flush_workqueue(struct workqueue_struct *);
+bool flush_work(struct work_struct *);
+bool flush_delayed_work(struct delayed_work *);
 
 static inline void
 flush_scheduled_work(void)
@@ -171,15 +220,39 @@ flush_scheduled_work(void)
 	flush_workqueue(system_wq);
 }
 
-unsigned int work_busy(struct work_struct *work);
-bool work_pending(struct work_struct *work);
+static inline void
+drain_workqueue(struct workqueue_struct *wq)
+{
+	flush_workqueue(wq);
+}
 
-bool delayed_work_pending(struct delayed_work *dw);
+static inline void
+destroy_work_on_stack(struct work_struct *work)
+{
+	if (work->tq)
+		task_del(work->tq, &work->task);
+}
 
-void destroy_workqueue(struct workqueue_struct *wq);
+static inline void
+destroy_delayed_work_on_stack(struct delayed_work *dwork)
+{
+}
 
-void destroy_work_on_stack(struct work_struct *work);
+struct rcu_work {
+	struct work_struct work;
+	struct rcu_head rcu;
+};
 
-void destroy_delayed_work_on_stack(struct delayed_work *work);
+static inline void
+INIT_RCU_WORK(struct rcu_work *work, work_func_t func)
+{
+	INIT_WORK(&work->work, func);
+}
 
-#endif	/* _LINUX_WORKQUEUE_H_ */
+static inline bool
+queue_rcu_work(struct workqueue_struct *wq, struct rcu_work *work)
+{
+	return queue_work(wq, &work->work);
+}
+
+#endif

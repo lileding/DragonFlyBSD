@@ -1,39 +1,32 @@
-/*
- * Copyright (c) 2017 François Tigeot
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_COMPONENT_H_
-#define _LINUX_COMPONENT_H_
+#ifndef _LINUX_COMPONENT_H
+#define _LINUX_COMPONENT_H
 
+#include <sys/_null.h>
+
+struct component_match;
 struct device;
 
 struct component_ops {
-	int (*bind)(struct device *comp, struct device *master,
-		    void *master_data);
-	void (*unbind)(struct device *comp, struct device *master,
-		       void *master_data);
+	int (*bind)(struct device *, struct device *, void *);
+	void (*unbind)(struct device *, struct device *, void *);
 };
 
-#endif	/* _LINUX_COMPONENT_H_ */
+struct component_master_ops {
+	int (*bind)(struct device *);
+	void (*unbind)(struct device *);
+};
+
+int	component_add(struct device *, const struct component_ops *);
+int	component_add_typed(struct device *, const struct component_ops *, int);
+#define component_del(a, b)
+
+int	component_bind_all(struct device *, void *);
+#define component_unbind_all(a, b)
+
+int	component_compare_of(struct device *, void *);
+int	component_master_add_with_match(struct device *,
+	    const struct component_master_ops *, struct component_match *);
+
+#endif

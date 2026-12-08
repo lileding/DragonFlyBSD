@@ -29,30 +29,26 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-#include <sys/cdefs.h>
-//__KERNEL_RCSID(0, "$NetBSD: linux_list_sort.c,v 1.2 2014/03/18 18:20:43 riastradh Exp $");
-
+#include <sys/param.h>
 #include <sys/systm.h>
 
 #include <machine/limits.h>
 
-#include <linux/kernel.h>
 #include <linux/list.h>
-#include <linux/list_sort.h>
 
 static struct list_head *
 list_sort_merge(struct list_head *, struct list_head *,
-		int (*)(void *, struct list_head *,
-		struct list_head *), void *);
+		int (*)(void *, const struct list_head *,
+		const struct list_head *), void *);
 static void
 list_sort_merge_into(struct list_head *,
 		     struct list_head *, struct list_head *,
-		     int (*)(void *, struct list_head *,
-		     struct list_head *), void *);
+		     int (*)(void *, const struct list_head *,
+		     const struct list_head *), void *);
 
 void
 list_sort(void *arg, struct list_head *list,
-	  int (*compare)(void *, struct list_head *, struct list_head *))
+	  int (*compare)(void *, const struct list_head *, const struct list_head *))
 {
 	/*
 	 * Array of sorted sublists, counting in binary: accum[i]
@@ -72,7 +68,7 @@ list_sort(void *arg, struct list_head *list,
 	/* Make sure we can't possibly have more than 2^64-element lists.  */
 	CTASSERT((CHAR_BIT * sizeof(struct list_head *)) <= 64);
 
-	for (logn = 0; logn < ARRAY_SIZE(accum); logn++)
+	for (logn = 0; logn < nitems(accum); logn++)
 		accum[logn] = NULL;
 
 	list_for_each_safe(sorted, next, list) {
@@ -87,7 +83,7 @@ list_sort(void *arg, struct list_head *list,
 			 */
 			sorted = list_sort_merge(accum[logn], sorted, compare, arg);
 			accum[logn] = NULL;
-			KKASSERT((logn + 1) < ARRAY_SIZE(accum));
+			KASSERT((logn + 1) < nitems(accum));
 		}
 
 		/* Remember the highest index seen so far.  */
@@ -122,8 +118,8 @@ list_sort(void *arg, struct list_head *list,
  */
 static struct list_head *
 list_sort_merge(struct list_head *a, struct list_head *b,
-		int (*compare)(void *, struct list_head *,
-		struct list_head *), void *arg)
+		int (*compare)(void *, const struct list_head *,
+		const struct list_head *), void *arg)
 {
 	struct list_head head, *tail = &head;
 
@@ -153,8 +149,8 @@ list_sort_merge(struct list_head *a, struct list_head *b,
 static void
 list_sort_merge_into(struct list_head *list,
 		     struct list_head *a, struct list_head *b,
-		     int (*compare)(void *, struct list_head *,
-		     struct list_head *), void *arg)
+		     int (*compare)(void *, const struct list_head *,
+		     const struct list_head *), void *arg)
 {
 	struct list_head *prev = list;
 

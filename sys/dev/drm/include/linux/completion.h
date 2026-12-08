@@ -1,160 +1,174 @@
+/*	$OpenBSD: completion.h,v 1.11 2026/08/19 01:34:10 jsg Exp $	*/
 /*
- * Copyright (c) 2014-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
+ * Copyright (c) 2015, 2018 Mark Kettenis
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
-#ifndef	_LINUX_COMPLETION_H_
-#define	_LINUX_COMPLETION_H_
 
+#ifndef _LINUX_COMPLETION_H
+#define _LINUX_COMPLETION_H
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/mutex.h>
 #include <linux/wait.h>
-#include <linux/errno.h>
-
-#include <sys/kernel.h>
 
 struct completion {
-	unsigned int done;
-	wait_queue_head_t wait;
+	u_int done;
+	struct mutex lock;
 };
 
+#define DECLARE_COMPLETION_ONSTACK(name) \
+	struct completion name = { 0, MUTEX_INITIALIZER(IPL_TTY) }
+
 static inline void
-init_completion(struct completion *c)
+init_completion(struct completion *x)
 {
-	c->done = 0;
-	init_waitqueue_head(&c->wait);
+	x->done = 0;
+	mtx_init(&x->lock, IPL_TTY);
 }
 
 static inline void
-reinit_completion(struct completion *c)
+reinit_completion(struct completion *x)
 {
-	c->done = 0;
+	x->done = 0;
 }
 
-#define	INIT_COMPLETION(c)	(c.done = 0)
-
-/*
- * Completion interlock and wakeup.  Be careful not to execute the wakeup
- * from inside the spinlock as this can deadlock if the IPIQ fifo is full.
- * (also note that wakeup() is asynchronous anyway, so no point doing that).
- */
-static inline void
-complete(struct completion *c)
+static inline u_long
+wait_for_completion_timeout(struct completion *x, u_long timo)
 {
-	lockmgr(&c->wait.lock, LK_EXCLUSIVE);
-	if (c->done != UINT_MAX)
-		c->done++;
-	lockmgr(&c->wait.lock, LK_RELEASE);
-	wakeup_one(&c->wait);
-}
+	int ret;
 
-static inline void
-complete_all(struct completion *c)
-{
-	lockmgr(&c->wait.lock, LK_EXCLUSIVE);
-	c->done = UINT_MAX;
-	lockmgr(&c->wait.lock, LK_RELEASE);
-	wakeup(&c->wait);
-}
+	KASSERT(!cold);
 
-static inline long
-__wait_for_completion_generic(struct completion *c,
-			      unsigned long timeout, int flags)
-{
-	int start_jiffies, elapsed_jiffies, remaining_jiffies;
-	bool timeout_expired = false, awakened = false;
-	long ret = 1;
-
-	start_jiffies = ticks;
-
-	lockmgr(&c->wait.lock, LK_EXCLUSIVE);
-	while (c->done == 0 && !timeout_expired) {
-		ret = lksleep(&c->wait, &c->wait.lock, flags, "lwfcg", timeout);
-		switch(ret) {
-		case EWOULDBLOCK:
-			timeout_expired = true;
-			ret = 0;
-			break;
-		case ERESTART:
-			ret = -ERESTARTSYS;
-			break;
-		case 0:
-			awakened = true;
-			break;
+	mtx_enter(&x->lock);
+	while (x->done == 0) {
+		ret = msleep(x, &x->lock, 0, "wfct", timo);
+		if (ret) {
+			mtx_leave(&x->lock);
+			/* timeout */
+			return 0;
 		}
 	}
-	if (c->done && c->done != UINT_MAX)
-		--c->done;
-	lockmgr(&c->wait.lock, LK_RELEASE);
+	if (x->done != UINT_MAX)
+		x->done--;
+	mtx_leave(&x->lock);
 
-	if (awakened) {
-		elapsed_jiffies = ticks - start_jiffies;
-		remaining_jiffies = timeout - elapsed_jiffies;
-		if (remaining_jiffies > 0)
-			ret = remaining_jiffies;
+	return 1;
+}
+
+static inline void
+wait_for_completion(struct completion *x)
+{
+	KASSERT(!cold);
+
+	mtx_enter(&x->lock);
+	while (x->done == 0) {
+		msleep_nsec(x, &x->lock, 0, "wfcom", INFSLP);
 	}
-
-	return ret;
+	if (x->done != UINT_MAX)
+		x->done--;
+	mtx_leave(&x->lock);
 }
 
-int wait_for_completion_interruptible(struct completion *c);
-
-static inline long
-wait_for_completion_interruptible_timeout(struct completion *c,
-		unsigned long timeout)
+static inline u_long
+wait_for_completion_interruptible(struct completion *x)
 {
-	return __wait_for_completion_generic(c, timeout, PCATCH);
+	int ret;
+
+	KASSERT(!cold);
+
+	mtx_enter(&x->lock);
+	while (x->done == 0) {
+		ret = msleep_nsec(x, &x->lock, PCATCH, "wfci", INFSLP);
+		if (ret) {
+			mtx_leave(&x->lock);
+			if (ret == EWOULDBLOCK)
+				return 0;
+			return -ERESTARTSYS;
+		}
+	}
+	if (x->done != UINT_MAX)
+		x->done--;
+	mtx_leave(&x->lock);
+
+	return 0;
 }
 
-static inline unsigned long
-wait_for_completion_timeout(struct completion *c, unsigned long timeout)
+static inline u_long
+wait_for_completion_interruptible_timeout(struct completion *x, u_long timo)
 {
-	return __wait_for_completion_generic(c, timeout, 0);
+	int ret;
+
+	KASSERT(!cold);
+
+	mtx_enter(&x->lock);
+	while (x->done == 0) {
+		ret = msleep(x, &x->lock, PCATCH, "wfcit", timo);
+		if (ret) {
+			mtx_leave(&x->lock);
+			if (ret == EWOULDBLOCK)
+				return 0;
+			return -ERESTARTSYS;
+		}
+	}
+	if (x->done != UINT_MAX)
+		x->done--;
+	mtx_leave(&x->lock);
+
+	return 1;
 }
 
-void wait_for_completion(struct completion *c);
+static inline void
+complete(struct completion *x)
+{
+	mtx_enter(&x->lock);
+	if (x->done != UINT_MAX)
+		x->done++;
+	mtx_leave(&x->lock);
+	wakeup_one(x);
+}
 
-/*
- * try_wait_for_completion: try to decrement a completion without blocking
- * 			    its thread
- * return: false if the completion thread would need to be blocked/queued
- * 	   true if a non-blocking decrement was successful
- */
+static inline void
+complete_all(struct completion *x)
+{
+	mtx_enter(&x->lock);
+	x->done = UINT_MAX;
+	mtx_leave(&x->lock);
+	wakeup(x);
+}
+
 static inline bool
-try_wait_for_completion(struct completion *c)
+try_wait_for_completion(struct completion *x)
 {
-	bool ret = false;
-
-	/* we can't decrement c->done below 0 */
-	if (READ_ONCE(c->done) == 0)
+	mtx_enter(&x->lock);
+	if (x->done == 0) {
+		mtx_leave(&x->lock);
 		return false;
-
-	lockmgr(&c->wait.lock, LK_EXCLUSIVE);
-	if (c->done > 0) {
-		c->done--;
-		ret = true;
 	}
-	lockmgr(&c->wait.lock, LK_RELEASE);
-
-	return ret;
+	if (x->done != UINT_MAX)
+		x->done--;
+	mtx_leave(&x->lock);
+	return true;
 }
 
-#endif	/* _LINUX_COMPLETION_H_ */
+static inline bool
+completion_done(struct completion *x)
+{
+	bool r;
+	mtx_enter(&x->lock);
+	r = x->done != 0;
+	mtx_leave(&x->lock);
+	return r;
+}
+#endif

@@ -24,16 +24,27 @@
  * Authors: Dave Airlie
  *          Alex Deucher
  *          Jerome Glisse
- *
- * $FreeBSD: head/sys/dev/drm2/radeon/radeon_bios.c 255572 2013-09-14 17:22:34Z dumbbell $
  */
 
-#include <drm/drmP.h>
-#include "radeon_reg.h"
-#include "radeon.h"
-#include "atom.h"
-
+#include <linux/acpi.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
+
+#include <drm/drm_device.h>
+
+#include "atom.h"
+#include "radeon.h"
+#include "radeon_reg.h"
+
+#if defined(__amd64__) || defined(__i386__)
+#include <dev/isa/isareg.h>
+#include <dev/isa/isavar.h>
+#endif
+
+#if defined (__loongson__)
+#include <machine/autoconf.h>
+#endif
+
 /*
  * BIOS.
  */
@@ -44,9 +55,11 @@
  * copy of the igp rom at the start of vram if a discrete card is
  * present.
  */
+#ifdef __linux__
 static bool igp_read_bios_from_vram(struct radeon_device *rdev)
 {
 	uint8_t __iomem *bios;
+	uint8_t val1, val2;
 	resource_size_t vram_base;
 	resource_size_t size = 256 * 1024; /* ??? */
 
@@ -61,11 +74,14 @@ static bool igp_read_bios_from_vram(struct radeon_device *rdev)
 		return false;
 	}
 
-	if (size == 0 || bios[0] != 0x55 || bios[1] != 0xaa) {
+	val1 = readb(&bios[0]);
+	val2 = readb(&bios[1]);
+
+	if (size == 0 || val1 != 0x55 || val2 != 0xaa) {
 		iounmap(bios);
 		return false;
 	}
-	rdev->bios = kmalloc(size, M_DRM, M_WAITOK);
+	rdev->bios = kmalloc(size, GFP_KERNEL);
 	if (rdev->bios == NULL) {
 		iounmap(bios);
 		return false;
@@ -74,16 +90,45 @@ static bool igp_read_bios_from_vram(struct radeon_device *rdev)
 	iounmap(bios);
 	return true;
 }
+#else
+static bool igp_read_bios_from_vram(struct radeon_device *rdev)
+{
+	bus_size_t size = 256 * 1024; /* ??? */
+	bus_space_handle_t bsh;
+	bus_space_tag_t bst = rdev->memt;
+	
+	if (!(rdev->flags & RADEON_IS_IGP))
+		if (!radeon_card_posted(rdev))
+			return false;
 
+	rdev->bios = NULL;
+
+	if (bus_space_map(bst, rdev->fb_aper_offset, size, 0, &bsh) != 0)
+		return false;
+
+	rdev->bios = kmalloc(size, GFP_KERNEL);
+	bus_space_read_region_1(rdev->memt, bsh, 0, rdev->bios, size);
+	bus_space_unmap(bst, bsh, size);
+
+	if (size == 0 || rdev->bios[0] != 0x55 || rdev->bios[1] != 0xaa) {
+		kfree(rdev->bios);
+		rdev->bios = NULL;
+		return false;
+	}
+
+	return true;
+}
+#endif
+
+#ifdef __linux__
 static bool radeon_read_bios(struct radeon_device *rdev)
 {
 	uint8_t __iomem *bios, val1, val2;
 	size_t size;
-	device_t vga_dev = device_get_parent(rdev->dev->bsddev);
 
 	rdev->bios = NULL;
 	/* XXX: some cards may return 0 for rom size? ddx has a workaround */
-	bios = vga_pci_map_bios(vga_dev, &size);
+	bios = pci_map_rom(rdev->pdev, &size);
 	if (!bios) {
 		return false;
 	}
@@ -92,75 +137,135 @@ static bool radeon_read_bios(struct radeon_device *rdev)
 	val2 = readb(&bios[1]);
 
 	if (size == 0 || val1 != 0x55 || val2 != 0xaa) {
-		vga_pci_unmap_bios(vga_dev, bios);
+		pci_unmap_rom(rdev->pdev, bios);
 		return false;
 	}
 	rdev->bios = kzalloc(size, GFP_KERNEL);
 	if (rdev->bios == NULL) {
-		vga_pci_unmap_bios(vga_dev, bios);
+		pci_unmap_rom(rdev->pdev, bios);
 		return false;
 	}
 	memcpy_fromio(rdev->bios, bios, size);
-	vga_pci_unmap_bios(vga_dev, bios);
+	pci_unmap_rom(rdev->pdev, bios);
+	return true;
+}
+#else
+static bool radeon_read_bios(struct radeon_device *rdev)
+{
+	bus_size_t size;
+	pcireg_t address, mask;
+	bus_space_handle_t romh;
+	int rc;
+
+	rdev->bios = NULL;
+	/* XXX: some cards may return 0 for rom size? ddx has a workaround */
+
+	address = pci_conf_read(rdev->pc, rdev->pa_tag, PCI_ROM_REG);
+	pci_conf_write(rdev->pc, rdev->pa_tag, PCI_ROM_REG, ~PCI_ROM_ENABLE);
+	mask = pci_conf_read(rdev->pc, rdev->pa_tag, PCI_ROM_REG);
+	address |= PCI_ROM_ENABLE;
+	pci_conf_write(rdev->pc, rdev->pa_tag, PCI_ROM_REG, address);
+
+	size = PCI_ROM_SIZE(mask);
+	if (size == 0)
+		return false;
+	rc = bus_space_map(rdev->memt, PCI_ROM_ADDR(address), size, 0, &romh);
+	if (rc != 0) {
+		printf(": can't map PCI ROM (%d)\n", rc);
+		return false;
+	}
+	
+	rdev->bios = kmalloc(size, GFP_KERNEL);
+	bus_space_read_region_1(rdev->memt, romh, 0, rdev->bios, size);
+	bus_space_unmap(rdev->memt, romh, size);
+
+	if (size == 0 || rdev->bios[0] != 0x55 || rdev->bios[1] != 0xaa) {
+		kfree(rdev->bios);
+		rdev->bios = NULL;
+		return false;
+	}
 	return true;
 }
 
-/*
- * Read VBIOS directly from the PCI ROM BAR, bypassing vga_pci resource
- * allocation.  This is needed on Apple systems where vga_pci already holds
- * the ROM resource and vga_pci_alloc_resource() fails for the DRM subdevice.
- * The ROM BAR is temporarily enabled, mapped via pmap_mapdev(), copied, then
- * restored to its original state.
- */
+#endif
+
+#ifdef __linux__
 static bool radeon_read_platform_bios(struct radeon_device *rdev)
 {
-	device_t bsddev = rdev->pdev->dev.bsddev;
-	vm_paddr_t rom_addr;
-	uint32_t saved_rom_bar;
-	uint8_t *bios;
-	size_t size;
+	phys_addr_t rom = rdev->pdev->rom;
+	size_t romlen = rdev->pdev->romlen;
+	void __iomem *bios;
 
 	rdev->bios = NULL;
 
-	saved_rom_bar = pci_read_config(bsddev, PCIR_BIOS, 4);
-	rom_addr = saved_rom_bar & ~1U; /* strip enable bit */
-	if (rom_addr == 0 || rom_addr == 0xFFFFFFFEU)
+	if (!rom || romlen == 0)
 		return false;
 
-	/* Enable ROM decode */
-	pci_write_config(bsddev, PCIR_BIOS, saved_rom_bar | 1, 4);
+	rdev->bios = kzalloc(romlen, GFP_KERNEL);
+	if (!rdev->bios)
+		return false;
 
-	/* Map conservatively; VBIOS is always < 256 KB */
-	bios = pmap_mapdev(rom_addr, 256 * 1024);
-	if (bios == NULL) {
-		pci_write_config(bsddev, PCIR_BIOS, saved_rom_bar, 4);
+	bios = ioremap(rom, romlen);
+	if (!bios)
+		goto free_bios;
+
+	memcpy_fromio(rdev->bios, bios, romlen);
+	iounmap(bios);
+
+	if (rdev->bios[0] != 0x55 || rdev->bios[1] != 0xaa)
+		goto free_bios;
+
+	return true;
+free_bios:
+	kfree(rdev->bios);
+	return false;
+}
+#else
+static bool radeon_read_platform_bios(struct radeon_device *rdev)
+{
+#if defined(__amd64__) || defined(__i386__) || defined(__loongson__)
+	uint8_t __iomem *bios;
+	bus_size_t size = 256 * 1024; /* ??? */
+	uint8_t *found = NULL;
+	int i;
+	
+	if (!(rdev->flags & RADEON_IS_IGP))
+		if (!radeon_card_posted(rdev))
+			return false;
+
+	rdev->bios = NULL;
+
+#if defined(__loongson__)
+	if (loongson_videobios == NULL)
+		return false;
+	bios = loongson_videobios;
+#else
+	bios = (u8 *)ISA_HOLE_VADDR(0xc0000);
+#endif
+
+	for (i = 0; i + 2 < size; i++) {
+		if (bios[i] == 0x55 && bios[i + 1] == 0xaa) {
+			found = bios + i;
+			break;
+		}
+			
+	}
+	if (found == NULL) {
+		DRM_ERROR("bios size zero or checksum mismatch\n");
 		return false;
 	}
 
-	if (bios[0] != 0x55 || bios[1] != 0xaa) {
-		pmap_unmapdev((vm_offset_t)bios, 256 * 1024);
-		pci_write_config(bsddev, PCIR_BIOS, saved_rom_bar, 4);
-		return false;
-	}
-
-	size = (size_t)bios[2] * 512;
-	if (size == 0 || size > 256 * 1024) {
-		pmap_unmapdev((vm_offset_t)bios, 256 * 1024);
-		pci_write_config(bsddev, PCIR_BIOS, saved_rom_bar, 4);
-		return false;
-	}
-
-	rdev->bios = kmemdup(bios, size, GFP_KERNEL);
-	pmap_unmapdev((vm_offset_t)bios, 256 * 1024);
-	pci_write_config(bsddev, PCIR_BIOS, saved_rom_bar, 4);
-
+	rdev->bios = kmalloc(size, GFP_KERNEL);
 	if (rdev->bios == NULL)
 		return false;
 
-	DRM_INFO("radeon: VBIOS read from PCI ROM BAR at 0x%08lx (%zu bytes)\n",
-	    (unsigned long)rom_addr, size);
+	memcpy(rdev->bios, found, size);
+
 	return true;
+#endif
+	return false;
 }
+#endif
 
 #ifdef CONFIG_ACPI
 /* ATRM is used to get the BIOS on the discrete cards in
@@ -180,33 +285,33 @@ static bool radeon_read_platform_bios(struct radeon_device *rdev)
  * vbios image on PX systems (all asics).
  * Returns the length of the buffer fetched.
  */
-static int radeon_atrm_call(ACPI_HANDLE atrm_handle, uint8_t *bios,
+static int radeon_atrm_call(acpi_handle atrm_handle, uint8_t *bios,
 			    int offset, int len)
 {
-	ACPI_STATUS status;
-	ACPI_OBJECT atrm_arg_elements[2], *obj;
-	ACPI_OBJECT_LIST atrm_arg;
-	ACPI_BUFFER buffer = { ACPI_ALLOCATE_BUFFER, NULL};
+	acpi_status status;
+	union acpi_object atrm_arg_elements[2], *obj;
+	struct acpi_object_list atrm_arg;
+	struct acpi_buffer buffer = { ACPI_ALLOCATE_BUFFER, NULL};
 
-	atrm_arg.Count = 2;
-	atrm_arg.Pointer = &atrm_arg_elements[0];
+	atrm_arg.count = 2;
+	atrm_arg.pointer = &atrm_arg_elements[0];
 
-	atrm_arg_elements[0].Type = ACPI_TYPE_INTEGER;
-	atrm_arg_elements[0].Integer.Value = offset;
+	atrm_arg_elements[0].type = ACPI_TYPE_INTEGER;
+	atrm_arg_elements[0].integer.value = offset;
 
-	atrm_arg_elements[1].Type = ACPI_TYPE_INTEGER;
-	atrm_arg_elements[1].Integer.Value = len;
+	atrm_arg_elements[1].type = ACPI_TYPE_INTEGER;
+	atrm_arg_elements[1].integer.value = len;
 
-	status = AcpiEvaluateObject(atrm_handle, NULL, &atrm_arg, &buffer);
+	status = acpi_evaluate_object(atrm_handle, NULL, &atrm_arg, &buffer);
 	if (ACPI_FAILURE(status)) {
-		printk("failed to evaluate ATRM got %s\n", AcpiFormatException(status));
+		printk("failed to evaluate ATRM got %s\n", acpi_format_exception(status));
 		return -ENODEV;
 	}
 
-	obj = (ACPI_OBJECT *)buffer.Pointer;
-	memcpy(bios+offset, obj->Buffer.Pointer, obj->Buffer.Length);
-	len = obj->Buffer.Length;
-	AcpiOsFree(buffer.Pointer);
+	obj = (union acpi_object *)buffer.pointer;
+	memcpy(bios+offset, obj->buffer.pointer, obj->buffer.length);
+	len = obj->buffer.length;
+	kfree(buffer.pointer);
 	return len;
 }
 
@@ -215,65 +320,56 @@ static bool radeon_atrm_get_bios(struct radeon_device *rdev)
 	int ret;
 	int size = 256 * 1024;
 	int i;
-	device_t dev;
-	ACPI_HANDLE dhandle, atrm_handle;
-	ACPI_STATUS status;
+	struct pci_dev *pdev = NULL;
+	acpi_handle dhandle, atrm_handle;
+	acpi_status status;
 	bool found = false;
 
-	DRM_INFO("%s: ===> Try ATRM...\n", __func__);
-
 	/* ATRM is for the discrete card only */
-	if (rdev->flags & RADEON_IS_IGP) {
-		DRM_INFO("%s: IGP card detected, skipping this method...\n",
-		    __func__);
+	if (rdev->flags & RADEON_IS_IGP)
 		return false;
-	}
 
-#ifdef DUMBBELL_WIP
-	while ((pdev = pci_get_class(PCI_CLASS_DISPLAY_VGA << 8, pdev)) != NULL) {
-#endif /* DUMBBELL_WIP */
-	if ((dev = pci_find_class(PCIC_DISPLAY, PCIS_DISPLAY_VGA)) != NULL) {
-		DRM_INFO("%s: pci_find_class() found: %d:%d:%d:%d, vendor=%04x, device=%04x\n",
-		    __func__,
-		    pci_get_domain(dev),
-		    pci_get_bus(dev),
-		    pci_get_slot(dev),
-		    pci_get_function(dev),
-		    pci_get_vendor(dev),
-		    pci_get_device(dev));
-		DRM_INFO("%s: Get ACPI device handle\n", __func__);
-		dhandle = acpi_get_handle(dev);
-#ifdef DUMBBELL_WIP
+#ifdef notyet
+	while ((pdev = pci_get_base_class(PCI_BASE_CLASS_DISPLAY, pdev))) {
+		if ((pdev->class != PCI_CLASS_DISPLAY_VGA << 8) &&
+		    (pdev->class != PCI_CLASS_DISPLAY_OTHER << 8))
+			continue;
+
+		dhandle = ACPI_HANDLE(&pdev->dev);
 		if (!dhandle)
 			continue;
-#endif /* DUMBBELL_WIP */
-		if (!dhandle)
-			return false;
 
-		DRM_INFO("%s: Get ACPI handle for \"ATRM\"\n", __func__);
-		status = AcpiGetHandle(dhandle, "ATRM", &atrm_handle);
-		if (!ACPI_FAILURE(status)) {
+		status = acpi_get_handle(dhandle, "ATRM", &atrm_handle);
+		if (ACPI_SUCCESS(status)) {
 			found = true;
-#ifdef DUMBBELL_WIP
 			break;
-#endif /* DUMBBELL_WIP */
-		} else {
-			DRM_INFO("%s: Failed to get \"ATRM\" handle: %s\n",
-			    __func__, AcpiFormatException(status));
 		}
 	}
+#else
+	{
+		pdev = rdev->pdev;
+		dhandle = ACPI_HANDLE(&pdev->dev);
+
+		if (dhandle) {
+			status = acpi_get_handle(dhandle, "ATRM", &atrm_handle);
+			if (ACPI_SUCCESS(status)) {
+				found = true;
+			}
+		}
+	}
+#endif
 
 	if (!found)
 		return false;
+	pci_dev_put(pdev);
 
-	rdev->bios = kmalloc(size, M_DRM, M_WAITOK);
+	rdev->bios = kmalloc(size, GFP_KERNEL);
 	if (!rdev->bios) {
 		DRM_ERROR("Unable to allocate bios\n");
 		return false;
 	}
 
 	for (i = 0; i < size / ATRM_BIOS_PAGE; i++) {
-		DRM_INFO("%s: Call radeon_atrm_call()\n", __func__);
 		ret = radeon_atrm_call(atrm_handle,
 				       rdev->bios,
 				       (i * ATRM_BIOS_PAGE),
@@ -283,12 +379,6 @@ static bool radeon_atrm_get_bios(struct radeon_device *rdev)
 	}
 
 	if (i == 0 || rdev->bios[0] != 0x55 || rdev->bios[1] != 0xaa) {
-		if (i == 0) {
-			DRM_INFO("%s: Incorrect BIOS size\n", __func__);
-		} else {
-			DRM_INFO("%s: Incorrect BIOS signature: 0x%02X%02X\n",
-			    __func__, rdev->bios[0], rdev->bios[1]);
-		}
 		kfree(rdev->bios);
 		return false;
 	}
@@ -309,8 +399,6 @@ static bool ni_read_disabled_bios(struct radeon_device *rdev)
 	u32 vga_render_control;
 	u32 rom_cntl;
 	bool r;
-
-	DRM_INFO("%s: ===> Try disabled BIOS (ni)...\n", __func__);
 
 	bus_cntl = RREG32(R600_BUS_CNTL);
 	d1vga_control = RREG32(AVIVO_D1VGA_CONTROL);
@@ -357,8 +445,6 @@ static bool r700_read_disabled_bios(struct radeon_device *rdev)
 	uint32_t cg_spll_func_cntl = 0;
 	uint32_t cg_spll_status;
 	bool r;
-
-	DRM_INFO("%s: ===> Try disabled BIOS (r700)...\n", __func__);
 
 	viph_control = RREG32(RADEON_VIPH_CONTROL);
 	bus_cntl = RREG32(R600_BUS_CNTL);
@@ -432,8 +518,16 @@ static bool r600_read_disabled_bios(struct radeon_device *rdev)
 	uint32_t ctxsw_vid_lower_gpio_cntl;
 	uint32_t lower_gpio_enable;
 	bool r;
-
-	DRM_INFO("%s: ===> Try disabled BIOS (r600)...\n", __func__);
+	
+	/*
+	 * Some machines with RV610 running amd64 pass initial checks but later
+	 * fail atombios specific checks.  Return early here so the bios will be
+	 * read from 0xc0000 in radeon_read_platform_bios() instead.
+	 * RV610 0x1002:0x94C3 0x1028:0x0402 0x00
+	 * RV610 0x1002:0x94C1 0x1028:0x0D02 0x00
+	 */
+	if (rdev->family == CHIP_RV610)
+		return false;
 
 	viph_control = RREG32(RADEON_VIPH_CONTROL);
 	bus_cntl = RREG32(R600_BUS_CNTL);
@@ -509,8 +603,6 @@ static bool avivo_read_disabled_bios(struct radeon_device *rdev)
 	uint32_t gpiopad_mask;
 	bool r;
 
-	DRM_INFO("%s: ===> Try disabled BIOS (avivo)...\n", __func__);
-
 	seprom_cntl1 = RREG32(RADEON_SEPROM_CNTL1);
 	viph_control = RREG32(RADEON_VIPH_CONTROL);
 	bus_cntl = RREG32(RV370_BUS_CNTL);
@@ -570,8 +662,6 @@ static bool legacy_read_disabled_bios(struct radeon_device *rdev)
 	uint32_t fp2_gen_cntl;
 	bool r;
 
-	DRM_INFO("%s: ===> Try disabled BIOS (legacy)...\n", __func__);
-
 	seprom_cntl1 = RREG32(RADEON_SEPROM_CNTL1);
 	viph_control = RREG32(RADEON_VIPH_CONTROL);
 	if (rdev->flags & RADEON_IS_PCIE)
@@ -583,9 +673,7 @@ static bool legacy_read_disabled_bios(struct radeon_device *rdev)
 	crtc_ext_cntl = RREG32(RADEON_CRTC_EXT_CNTL);
 	fp2_gen_cntl = 0;
 
-#define	PCI_DEVICE_ID_ATI_RADEON_QY	0x5159
-
-	if (rdev->ddev->pdev->device == PCI_DEVICE_ID_ATI_RADEON_QY) {
+	if (rdev->pdev->device == PCI_DEVICE_ID_ATI_RADEON_QY) {
 		fp2_gen_cntl = RREG32(RADEON_FP2_GEN_CNTL);
 	}
 
@@ -622,7 +710,7 @@ static bool legacy_read_disabled_bios(struct radeon_device *rdev)
 		(RADEON_CRTC_SYNC_TRISTAT |
 		 RADEON_CRTC_DISPLAY_DIS)));
 
-	if (rdev->ddev->pdev->device == PCI_DEVICE_ID_ATI_RADEON_QY) {
+	if (rdev->pdev->device == PCI_DEVICE_ID_ATI_RADEON_QY) {
 		WREG32(RADEON_FP2_GEN_CNTL, (fp2_gen_cntl & ~RADEON_FP2_ON));
 	}
 
@@ -640,7 +728,7 @@ static bool legacy_read_disabled_bios(struct radeon_device *rdev)
 		WREG32(RADEON_CRTC2_GEN_CNTL, crtc2_gen_cntl);
 	}
 	WREG32(RADEON_CRTC_EXT_CNTL, crtc_ext_cntl);
-	if (rdev->ddev->pdev->device == PCI_DEVICE_ID_ATI_RADEON_QY) {
+	if (rdev->pdev->device == PCI_DEVICE_ID_ATI_RADEON_QY) {
 		WREG32(RADEON_FP2_GEN_CNTL, fp2_gen_cntl);
 	}
 	return r;
@@ -665,61 +753,60 @@ static bool radeon_read_disabled_bios(struct radeon_device *rdev)
 #ifdef CONFIG_ACPI
 static bool radeon_acpi_vfct_bios(struct radeon_device *rdev)
 {
-	bool ret = false;
-	ACPI_TABLE_HEADER *hdr;
-	ACPI_SIZE tbl_size;
+	struct acpi_table_header *hdr;
+	acpi_size tbl_size;
 	UEFI_ACPI_VFCT *vfct;
-	GOP_VBIOS_CONTENT *vbios;
-	VFCT_IMAGE_HEADER *vhdr;
-	ACPI_STATUS status;
+	unsigned offset;
+	bool r = false;
 
-	DRM_INFO("%s: ===> Try VFCT...\n", __func__);
-
-	DRM_INFO("%s: Get \"VFCT\" ACPI table\n", __func__);
-	status = AcpiGetTable("VFCT", 1, &hdr);
-	if (!ACPI_SUCCESS(status)) {
-		DRM_INFO("%s: Failed to get \"VFCT\" table: %s\n",
-		    __func__, AcpiFormatException(status));
+	if (!ACPI_SUCCESS(acpi_get_table("VFCT", 1, &hdr)))
 		return false;
-	}
-	tbl_size = hdr->Length;
+	tbl_size = hdr->length;
 	if (tbl_size < sizeof(UEFI_ACPI_VFCT)) {
 		DRM_ERROR("ACPI VFCT table present but broken (too short #1)\n");
-		goto out_unmap;
+		goto out;
 	}
 
 	vfct = (UEFI_ACPI_VFCT *)hdr;
-	if (vfct->VBIOSImageOffset + sizeof(VFCT_IMAGE_HEADER) > tbl_size) {
-		DRM_ERROR("ACPI VFCT table present but broken (too short #2)\n");
-		goto out_unmap;
+	offset = vfct->VBIOSImageOffset;
+
+	while (offset < tbl_size) {
+		GOP_VBIOS_CONTENT *vbios = (GOP_VBIOS_CONTENT *)((char *)hdr + offset);
+		VFCT_IMAGE_HEADER *vhdr = &vbios->VbiosHeader;
+
+		offset += sizeof(VFCT_IMAGE_HEADER);
+		if (offset > tbl_size) {
+			DRM_ERROR("ACPI VFCT image header truncated\n");
+			goto out;
+		}
+
+		offset += vhdr->ImageLength;
+		if (offset > tbl_size) {
+			DRM_ERROR("ACPI VFCT image truncated\n");
+			goto out;
+		}
+
+		if (vhdr->ImageLength &&
+		    vhdr->PCIBus == rdev->pdev->bus->number &&
+		    vhdr->PCIDevice == PCI_SLOT(rdev->pdev->devfn) &&
+		    vhdr->PCIFunction == PCI_FUNC(rdev->pdev->devfn) &&
+		    vhdr->VendorID == rdev->pdev->vendor &&
+		    vhdr->DeviceID == rdev->pdev->device) {
+			rdev->bios = kmemdup(&vbios->VbiosContent,
+					     vhdr->ImageLength,
+					     GFP_KERNEL);
+			if (rdev->bios)
+				r = true;
+
+			goto out;
+		}
 	}
 
-	vbios = (GOP_VBIOS_CONTENT *)((char *)hdr + vfct->VBIOSImageOffset);
-	vhdr = &vbios->VbiosHeader;
-	DRM_INFO("ACPI VFCT contains a BIOS for %02x:%02x.%d %04x:%04x, size %d\n",
-			vhdr->PCIBus, vhdr->PCIDevice, vhdr->PCIFunction,
-			vhdr->VendorID, vhdr->DeviceID, vhdr->ImageLength);
+	DRM_ERROR("ACPI VFCT table present but broken (too short #2)\n");
 
-	if (vhdr->PCIBus != rdev->pdev->bus->number ||
-	    vhdr->PCIDevice != rdev->ddev->pci_slot ||
-	    vhdr->PCIFunction != rdev->ddev->pci_func ||
-	    vhdr->VendorID != rdev->pdev->vendor ||
-	    vhdr->DeviceID != rdev->pdev->device) {
-		DRM_INFO("ACPI VFCT table is not for this card\n");
-		goto out_unmap;
-	}
-
-	if (vfct->VBIOSImageOffset + sizeof(VFCT_IMAGE_HEADER) + vhdr->ImageLength > tbl_size) {
-		DRM_ERROR("ACPI VFCT image truncated\n");
-		goto out_unmap;
-	}
-
-	rdev->bios = kmalloc(vhdr->ImageLength, M_DRM, M_WAITOK);
-	memcpy(rdev->bios, &vbios->VbiosContent, vhdr->ImageLength);
-	ret = !!rdev->bios;
-
-out_unmap:
-	return ret;
+out:
+	acpi_put_table(hdr);
+	return r;
 }
 #else
 static inline bool radeon_acpi_vfct_bios(struct radeon_device *rdev)
@@ -734,17 +821,17 @@ bool radeon_get_bios(struct radeon_device *rdev)
 	uint16_t tmp;
 
 	r = radeon_atrm_get_bios(rdev);
-	if (r == false)
+	if (!r)
 		r = radeon_acpi_vfct_bios(rdev);
-	if (r == false)
+	if (!r)
 		r = igp_read_bios_from_vram(rdev);
-	if (r == false)
+	if (!r)
 		r = radeon_read_bios(rdev);
-	if (r == false)
+	if (!r)
 		r = radeon_read_disabled_bios(rdev);
-	if (r == false)
+	if (!r)
 		r = radeon_read_platform_bios(rdev);
-	if (r == false || rdev->bios == NULL) {
+	if (!r || rdev->bios == NULL) {
 		DRM_ERROR("Unable to locate a BIOS ROM\n");
 		rdev->bios = NULL;
 		return false;

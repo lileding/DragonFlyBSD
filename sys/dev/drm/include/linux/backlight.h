@@ -1,58 +1,105 @@
-/*
- * Copyright (c) 2015 François Tigeot
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
+/* Public domain. */
 
-#ifndef _LINUX_BACKLIGHT_H_
-#define _LINUX_BACKLIGHT_H_
+#ifndef _LINUX_BACKLIGHT_H
+#define _LINUX_BACKLIGHT_H
 
-#include <linux/device.h>
+#include <sys/task.h>
 #include <linux/fb.h>
-#include <linux/mutex.h>
-#include <linux/notifier.h>
 
-enum backlight_type {
-	BACKLIGHT_RAW = 1,
-	BACKLIGHT_PLATFORM,
-	BACKLIGHT_FIRMWARE,
-	BACKLIGHT_TYPE_MAX,
-};
+struct backlight_device;
+struct device;
 
 struct backlight_properties {
-	int brightness;
+	int type;
+#define BACKLIGHT_RAW		0
+#define BACKLIGHT_FIRMWARE	1
+#define BACKLIGHT_PLATFORM	2
 	int max_brightness;
+	int brightness;
 	int power;
-	enum backlight_type type;
-};
-
-struct backlight_device {
-	struct backlight_properties props;
+#define BACKLIGHT_POWER_ON	0
+#define BACKLIGHT_POWER_OFF	1
+	int scale;
+#define BACKLIGHT_SCALE_LINEAR		0
+#define BACKLIGHT_SCALE_NON_LINEAR	1
+	int state;
+#define BL_CORE_SUSPENDED	0x00000001
 };
 
 struct backlight_ops {
+	int options;
+#define BL_CORE_SUSPENDRESUME	0x00000001
 	int (*update_status)(struct backlight_device *);
 	int (*get_brightness)(struct backlight_device *);
 };
 
-#endif	/* _LINUX_BACKLIGHT_H_ */
+struct backlight_device {
+	const struct backlight_ops *ops;
+	struct backlight_properties props;
+	struct task task;
+	void *data;
+	SLIST_ENTRY(backlight_device) next;
+	const char *name;
+};
+
+static inline void *
+bl_get_data(struct backlight_device *bd)
+{
+	return bd->data;
+}
+
+static inline int
+backlight_get_brightness(struct backlight_device *bd)
+{
+	return bd->props.brightness;
+}
+
+#define BACKLIGHT_UPDATE_HOTKEY	0
+
+struct backlight_device *backlight_device_register(const char *, void *,
+    void *, const struct backlight_ops *, const struct backlight_properties *);
+void backlight_device_unregister(struct backlight_device *);
+
+static inline struct backlight_device *
+devm_backlight_device_register(void *dev, const char *name, void *parent,
+    void *data, const struct backlight_ops *bo,
+    const struct backlight_properties *bp)
+{
+	return backlight_device_register(name, dev, data, bo, bp);
+}
+
+static inline void
+backlight_update_status(struct backlight_device *bd)
+{
+	bd->ops->update_status(bd);
+}
+
+static inline void
+backlight_force_update(struct backlight_device *bd, int reason)
+{
+	bd->props.brightness = bd->ops->get_brightness(bd);
+}
+
+static inline void
+backlight_device_set_brightness(struct backlight_device *bd, int level)
+{
+	if (level > bd->props.max_brightness)
+		return;
+	bd->props.brightness = level;
+	bd->ops->update_status(bd);
+}
+
+void backlight_schedule_update_status(struct backlight_device *);
+
+int backlight_enable(struct backlight_device *);
+int backlight_disable(struct backlight_device *);
+
+static inline struct backlight_device *
+devm_of_find_backlight(struct device *dev)
+{
+	return NULL;
+}
+
+struct backlight_device *backlight_device_get_by_name(const char *);
+
+#endif

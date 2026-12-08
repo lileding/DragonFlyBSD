@@ -1,215 +1,104 @@
-/*-
- * Copyright (c) 2010 Isilon Systems, Inc.
- * Copyright (c) 2010 iX Systems, Inc.
- * Copyright (c) 2010 Panasas, Inc.
- * Copyright (c) 2013, 2014 Mellanox Technologies, Ltd.
- * Copyright (c) 2015 Matthew Dillon <dillon@backplane.com>
- * Copyright (c) 2015-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
- *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
- *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
- */
-#ifndef	_LINUX_MM_H_
-#define	_LINUX_MM_H_
+/* Public domain. */
 
-#include <linux/errno.h>
+#ifndef _LINUX_MM_H
+#define _LINUX_MM_H
 
-#include <linux/mmdebug.h>
-#include <linux/gfp.h>
-#include <linux/bug.h>
-#include <linux/list.h>
-#include <linux/mmzone.h>
-#include <linux/rbtree.h>
-#include <linux/atomic.h>
-#include <linux/mm_types.h>
-#include <linux/err.h>
+#include <sys/types.h>
+#include <sys/param.h>
+#include <sys/malloc.h>
+#include <sys/stdint.h>
+#include <sys/atomic.h>
+#include <machine/cpu.h>
+#include <uvm/uvm_extern.h>
+#include <uvm/uvm_glue.h>
+#include <lib/libkern/libkern.h> /* for flsl */
 #include <linux/shrinker.h>
+#include <linux/overflow.h>
+#include <linux/pgtable.h>
+#include <linux/gfp.h>
 
-#include <machine/vmparam.h>
+#define PageHighMem(x)	0
 
-#include <asm/page.h>
-#include <asm/pgtable.h>
-#include <asm/processor.h>
+#define page_to_phys(page)	(VM_PAGE_TO_PHYS(page))
+#define page_to_pfn(pp)		(VM_PAGE_TO_PHYS(pp) / PAGE_SIZE)
+#define pfn_to_page(pfn)	(PHYS_TO_VM_PAGE(ptoa(pfn)))
+#define offset_in_page(off)	((vaddr_t)(off) & PAGE_MASK)
+#define set_page_dirty(page)	atomic_clearbits_int(&page->pg_flags, PG_CLEAN)
 
+#define PAGE_ALIGN(addr)	(((addr) + PAGE_MASK) & ~PAGE_MASK)
+
+#define PFN_UP(x)		(((x) + PAGE_SIZE-1) >> PAGE_SHIFT)
+#define PFN_DOWN(x)		((x) >> PAGE_SHIFT)
 #define PFN_PHYS(x)		((x) << PAGE_SHIFT)
 
-static inline struct page *
-nth_page(struct page *page, int n)
+bool is_vmalloc_addr(const void *);
+
+static inline void *
+kvmalloc(size_t size, gfp_t flags)
 {
-	return page + n;
-}
-
-#define PAGE_ALIGN(addr) round_page(addr)
-
-#define VM_FAULT_RETRY		0x0400
-
-#define FAULT_FLAG_ALLOW_RETRY		0x04
-#define FAULT_FLAG_RETRY_NOWAIT		0x08
-
-struct vm_fault {
-	struct vm_area_struct *vma;
-	unsigned int flags;
-	void __user *virtual_address;
-};
-
-#define VM_FAULT_NOPAGE		0x0001
-#define VM_FAULT_SIGBUS		0x0002
-#define VM_FAULT_OOM		0x0004
-
-#define VM_DONTDUMP	0x0001
-#define VM_DONTEXPAND	0x0002
-#define VM_IO		0x0004
-#define VM_MIXEDMAP	0x0008
-
-struct vm_operations_struct {
-	int (*fault)(struct vm_area_struct *vma, struct vm_fault *vmf);
-	void (*open)(struct vm_area_struct *vma);
-	void (*close)(struct vm_area_struct *vma);
-	int (*access)(struct vm_area_struct *vma, unsigned long addr,
-		      void *buf, int len, int write);
-};
-
-/*
- * Compute log2 of the power of two rounded up count of pages
- * needed for size bytes.
- */
-static inline int
-get_order(unsigned long size)
-{
-	int order;
-
-	size = (size - 1) >> PAGE_SHIFT;
-	order = 0;
-	while (size) {
-		order++;
-		size >>= 1;
-	}
-	return (order);
-}
-
-/*
- * This only works via mmap ops.
- */
-static inline int
-io_remap_pfn_range(struct vm_area_struct *vma,
-    unsigned long addr, unsigned long pfn, unsigned long size,
-    vm_memattr_t prot)
-{
-	vma->vm_page_prot = prot;
-	vma->vm_pfn = pfn;
-
-	return (0);
-}
-
-static inline unsigned long
-vma_pages(struct vm_area_struct *vma)
-{
-	unsigned long size;
-
-	size = vma->vm_end - vma->vm_start;
-
-	return size >> PAGE_SHIFT;
-}
-
-#define offset_in_page(off)	((unsigned long)(off) & PAGE_MASK)
-
-static inline void
-set_page_dirty(struct page *page)
-{
-	vm_page_dirty((struct vm_page *)page);
-}
-
-static inline void
-get_page(struct vm_page *page)
-{
-	vm_page_hold(page);
-}
-
-extern vm_paddr_t Realmem;
-
-static inline unsigned long get_num_physpages(void)
-{
-	return Realmem / PAGE_SIZE;
-}
-
-int is_vmalloc_addr(const void *x);
-
-static inline void
-unmap_mapping_range(struct address_space *mapping,
-	loff_t const holebegin, loff_t const holelen, int even_cows)
-{
-}
-
-#define VM_SHARED	0x00000008
-
-#define VM_PFNMAP	0x00000400
-
-static inline struct page *
-vmalloc_to_page(const void *addr)
-{
-	vm_paddr_t paddr;
-
-	paddr = pmap_kextract((vm_offset_t)addr);
-	return (struct page *)(PHYS_TO_VM_PAGE(paddr));
-}
-
-static inline void
-put_page(struct page *page)
-{
-	vm_page_busy_wait((struct vm_page *)page, FALSE, "i915gem");
-	vm_page_unwire((struct vm_page *)page, 1);
-	vm_page_wakeup((struct vm_page *)page);
+	return malloc(size, M_DRM, flags);
 }
 
 static inline void *
-page_address(const struct page *page)
+kvmalloc_array(size_t n, size_t size, int flags)
 {
-	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS((const struct vm_page *)page));
+	if (n != 0 && SIZE_MAX / n < size)
+		return NULL;
+	return malloc(n * size, M_DRM, flags);
 }
 
-void * kvmalloc_array(size_t n, size_t size, gfp_t flags);
+static inline struct vm_page *
+vmalloc_to_page(const void *va)
+{
+	return uvm_atopg((vaddr_t)va);
+}
 
-#define kvfree(addr)	kfree(addr)
+static inline struct vm_page *
+virt_to_page(const void *va)
+{
+	return uvm_atopg((vaddr_t)va);
+}
 
-#define FOLL_WRITE	0x01
+static inline void *
+kvcalloc(size_t n, size_t size, int flags)
+{
+	return kvmalloc_array(n, size, flags | M_ZERO);
+}
 
-struct sysinfo {
-	uint64_t totalram;
-	uint64_t totalhigh;
-	uint32_t mem_unit;
-};
+static inline void *
+kvzalloc(size_t size, int flags)
+{
+	return malloc(size, M_DRM, flags | M_ZERO);
+}
 
-void si_meminfo(struct sysinfo *si);
+static inline void
+kvfree(const void *objp)
+{
+	free((void *)objp, M_DRM, 0);
+}
 
-long get_user_pages(unsigned long start, unsigned long nr_pages,
-		    unsigned int gup_flags, struct page **pages,
-		    struct vm_area_struct **vmas);
+static inline long
+si_mem_available(void)
+{
+	return uvmexp.free;
+}
 
-void release_pages(struct page **pages, unsigned long nr_pages);
+static inline unsigned int
+get_order(size_t size)
+{
+	return flsl((size - 1) >> PAGE_SHIFT);
+}
 
-static inline unsigned long
+static inline long
 totalram_pages(void)
 {
-	return ((unsigned long)physmem);
+	return uvmexp.npages;
 }
 
-#endif	/* _LINUX_MM_H_ */
+static inline bool
+want_init_on_free(void)
+{
+	return false;
+}
+
+#endif

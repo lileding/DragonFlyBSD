@@ -1,266 +1,333 @@
+/*	$OpenBSD: wait.h,v 1.15 2025/12/01 09:25:03 jsg Exp $	*/
 /*
- * Copyright (c) 2014 Imre Vadász
- * Copyright (c) 2014-2020 François Tigeot <ftigeot@wolfpond.org>
- * All rights reserved.
+ * Copyright (c) 2013, 2014, 2015 Mark Kettenis
+ * Copyright (c) 2017 Martin Pieuchot
  *
- * Redistribution and use in source and binary forms, with or without
- * modification, are permitted provided that the following conditions
- * are met:
- * 1. Redistributions of source code must retain the above copyright
- *    notice unmodified, this list of conditions, and the following
- *    disclaimer.
- * 2. Redistributions in binary form must reproduce the above copyright
- *    notice, this list of conditions and the following disclaimer in the
- *    documentation and/or other materials provided with the distribution.
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR
- * IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
- * OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
- * IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT,
- * INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
- * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
- * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
- * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
- * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
- * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-#ifndef _LINUX_WAIT_H_
-#define _LINUX_WAIT_H_
+#ifndef _LINUX_WAIT_H
+#define _LINUX_WAIT_H
+
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/mutex.h>
+#include <sys/proc.h>
 
 #include <linux/list.h>
-#include <linux/stddef.h>
+#include <linux/errno.h>
 #include <linux/spinlock.h>
-#include <asm/current.h>
-
-typedef struct wait_queue_entry wait_queue_entry_t;
-
-typedef int (*wait_queue_func_t)(wait_queue_entry_t *wait, unsigned mode, int flags, void *key);
-
-int default_wake_function(wait_queue_entry_t *wait, unsigned mode, int flags, void *key);
-int autoremove_wake_function(wait_queue_entry_t *wait, unsigned mode, int sync, void *key);
 
 struct wait_queue_entry {
 	unsigned int flags;
 	void *private;
-	wait_queue_func_t func;
+	int (*func)(struct wait_queue_entry *, unsigned, int, void *);
 	struct list_head entry;
 };
 
-void init_wait_entry(struct wait_queue_entry *wq_entry, int flags);
+#define WQ_FLAG_WOKEN	(1 << 1)
 
-typedef struct {
-	struct lock		lock;
-	struct list_head	head;
-} wait_queue_head_t;
+typedef struct wait_queue_entry wait_queue_entry_t;
 
-void __init_waitqueue_head(wait_queue_head_t *q, const char *name, struct lock_class_key *);
+struct wait_queue_head {
+	struct mutex lock;
+	struct list_head head;
+};
+typedef struct wait_queue_head wait_queue_head_t;
 
-static inline void
-init_waitqueue_head(wait_queue_head_t *q)
-{
-	__init_waitqueue_head(q, "", NULL);
-}
-
-void __wake_up_core(wait_queue_head_t *q, int num_to_wake_up);
+void	prepare_to_wait(wait_queue_head_t *, wait_queue_entry_t *, int);
+void	finish_wait(wait_queue_head_t *, wait_queue_entry_t *);
 
 static inline void
-wake_up(wait_queue_head_t *q)
+init_waitqueue_head(wait_queue_head_t *wqh)
 {
-	lockmgr(&q->lock, LK_EXCLUSIVE);
-	__wake_up_core(q, 1);
-	lockmgr(&q->lock, LK_RELEASE);
-	wakeup_one(q);
+	mtx_init(&wqh->lock, IPL_TTY);
+	INIT_LIST_HEAD(&wqh->head);
+}
+
+#define __init_waitqueue_head(wqh, name, key)	init_waitqueue_head(wqh)
+
+int autoremove_wake_function(struct wait_queue_entry *, unsigned int, int, void *);
+int woken_wake_function(struct wait_queue_entry *, unsigned int, int, void *);
+
+static inline void
+init_wait_entry(wait_queue_entry_t *wqe, int flags)
+{
+	wqe->flags = flags;
+	wqe->private = curproc;
+	wqe->func = autoremove_wake_function;
+	INIT_LIST_HEAD(&wqe->entry);
 }
 
 static inline void
-wake_up_all(wait_queue_head_t *q)
+__add_wait_queue(wait_queue_head_t *wqh, wait_queue_entry_t *wqe)
 {
-	lockmgr(&q->lock, LK_EXCLUSIVE);
-	__wake_up_core(q, 0);
-	lockmgr(&q->lock, LK_RELEASE);
-	wakeup(q);
+	list_add(&wqe->entry, &wqh->head);
 }
 
-void wake_up_bit(void *, int);
+static inline void
+__add_wait_queue_entry_tail(wait_queue_head_t *wqh, wait_queue_entry_t *wqe)
+{
+	list_add_tail(&wqe->entry, &wqh->head);
+}
 
-#define wake_up_all_locked(eq)		__wake_up_core(eq, 0)
+static inline void
+add_wait_queue(wait_queue_head_t *head, wait_queue_entry_t *new)
+{
+	mtx_enter(&head->lock);
+	__add_wait_queue(head, new);
+	mtx_leave(&head->lock);
+}
 
-#define wake_up_interruptible(eq)	wake_up(eq)
-#define wake_up_interruptible_all(eq)	wake_up_all(eq)
+static inline void
+__remove_wait_queue(wait_queue_head_t *wqh, wait_queue_entry_t *wqe)
+{
+	list_del(&wqe->entry);
+}
 
-void __wait_event_prefix(wait_queue_head_t *wq, int flags);
-void prepare_to_wait(wait_queue_head_t *q, wait_queue_entry_t *wait, int state);
-void finish_wait(wait_queue_head_t *q, wait_queue_entry_t *wait);
+static inline void
+remove_wait_queue(wait_queue_head_t *head, wait_queue_entry_t *old)
+{
+	mtx_enter(&head->lock);
+	__remove_wait_queue(head, old);
+	mtx_leave(&head->lock);
+}
+
+#define __wait_event_intr(wqh, condition, prio)				\
+({									\
+	long __ret = 0;							\
+	struct wait_queue_entry __wq_entry;				\
+									\
+	init_wait_entry(&__wq_entry, 0);				\
+	do {								\
+		int __error, __wait;					\
+									\
+		KASSERT(!cold);						\
+									\
+		prepare_to_wait(&wqh, &__wq_entry, prio);		\
+									\
+		__wait = !(condition);					\
+									\
+		__error = sleep_finish(INFSLP, __wait);			\
+									\
+		if (__error == ERESTART || __error == EINTR) {		\
+			__ret = -ERESTARTSYS;				\
+			break;						\
+		}							\
+	} while (!(condition));						\
+	finish_wait(&wqh, &__wq_entry);					\
+	__ret;								\
+})
+
+#define __wait_event_intr_timeout(wqh, condition, timo, prio)		\
+({									\
+	long __ret = timo;						\
+	struct wait_queue_entry __wq_entry;				\
+									\
+	init_wait_entry(&__wq_entry, 0);				\
+	do {								\
+		int __error, __wait;					\
+		unsigned long deadline;					\
+		uint64_t nsecs = jiffies_to_nsecs(__ret);		\
+									\
+		KASSERT(!cold);						\
+									\
+		prepare_to_wait(&wqh, &__wq_entry, prio);		\
+		deadline = jiffies + __ret;				\
+									\
+		__wait = !(condition);					\
+									\
+		__error = sleep_finish(nsecs, __wait);			\
+		if ((timo) > 0)						\
+			__ret = deadline - jiffies;			\
+									\
+		if (__error == ERESTART || __error == EINTR) {		\
+			__ret = -ERESTARTSYS;				\
+			break;						\
+		}							\
+		if ((timo) > 0 && (__ret <= 0 || __error == EWOULDBLOCK)) { \
+			__ret = ((condition)) ? 1 : 0;			\
+			break;						\
+ 		}							\
+	} while (__ret > 0 && !(condition));				\
+	finish_wait(&wqh, &__wq_entry);					\
+	__ret;								\
+})
 
 /*
- * wait_event_interruptible_timeout:
- * - The process is put to sleep until the condition evaluates to true.
- * - The condition is checked each time the waitqueue wq is woken up.
- * - wake_up has to be called after changing any variable that could change
- * the result of the wait condition.
+ * Sleep until `condition' gets true.
+ */
+#define wait_event(wqh, condition) 		\
+do {						\
+	if (!(condition))			\
+		__wait_event_intr(wqh, condition, 0); \
+} while (0)
+
+#define wait_event_killable(wqh, condition) 		\
+({						\
+	int __ret = 0;				\
+	if (!(condition))			\
+		__ret = __wait_event_intr(wqh, condition, PCATCH); \
+	__ret;					\
+})
+
+#define wait_event_interruptible(wqh, condition) 		\
+({						\
+	int __ret = 0;				\
+	if (!(condition))			\
+		__ret = __wait_event_intr(wqh, condition, PCATCH); \
+	__ret;					\
+})
+
+#define __wait_event_intr_locked(wqh, condition)			\
+({									\
+	struct wait_queue_entry __wq_entry;				\
+	int __error;							\
+									\
+	init_wait_entry(&__wq_entry, 0);				\
+	do {								\
+		KASSERT(!cold);						\
+									\
+		if (list_empty(&__wq_entry.entry))			\
+			__add_wait_queue_entry_tail(&wqh, &__wq_entry);	\
+		set_current_state(TASK_INTERRUPTIBLE);			\
+									\
+		mtx_leave(&(wqh).lock);					\
+		__error = sleep_finish(INFSLP, 1);			\
+		mtx_enter(&(wqh).lock);					\
+		if (__error == ERESTART || __error == EINTR) {		\
+			__error = -ERESTARTSYS;				\
+			break;						\
+		}							\
+	} while (!(condition));						\
+	__remove_wait_queue(&(wqh), &__wq_entry);			\
+	__set_current_state(TASK_RUNNING);				\
+	__error;							\
+})
+
+#define wait_event_interruptible_locked(wqh, condition) 		\
+({						\
+	int __ret = 0;				\
+	if (!(condition))			\
+		__ret = __wait_event_intr_locked(wqh, condition); 	\
+	__ret;					\
+})
+
+/*
+ * Sleep until `condition' gets true or `timo' expires.
  *
- * returns:
- *   - 0 if the timeout elapsed
- *   - the remaining jiffies if the condition evaluated to true before
- *   the timeout elapsed.
- *   - remaining jiffies are always at least 1
- *   - -ERESTARTSYS if interrupted by a signal (when PCATCH is set in flags)
-*/
-#define __wait_event_common(wq, condition, timeout_jiffies, flags,	\
-			    locked)					\
-({									\
-	int start_jiffies, elapsed_jiffies, remaining_jiffies, ret;	\
-	bool timeout_expired = false;					\
-	bool interrupted = false;					\
-	long retval;							\
-	int state;							\
-	DEFINE_WAIT(tmp_wq);						\
-									\
-	start_jiffies = ticks;						\
-	state = (flags & PCATCH) ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE; \
-	prepare_to_wait(&wq, &tmp_wq, state);				\
-									\
-	while (1) {							\
-		__wait_event_prefix(&wq, flags);			\
-									\
-		if (condition)						\
-			break;						\
-									\
-		tsleep_interlock(current, flags);			\
-									\
-		if ((timeout_jiffies) != 0) {				\
-			ret = tsleep(current, PINTERLOCKED|flags, "lwe", timeout_jiffies);	\
-		} else {						\
-			ret = tsleep(current, PINTERLOCKED|flags, "lwe", hz);\
-			if (ret == EWOULDBLOCK) {			\
-				/*kprintf("F");*/			\
-				/*print_backtrace(-1);*/		\
-				ret = 0;				\
-			}						\
-		}							\
-									\
-		if (ret == EINTR || ret == ERESTART) {			\
-			interrupted = true;				\
-			break;						\
-		}							\
-		if (ret == EWOULDBLOCK) {				\
-			timeout_expired = true;				\
-			break;						\
-		}							\
-	}								\
-									\
-	elapsed_jiffies = ticks - start_jiffies;			\
-	remaining_jiffies = timeout_jiffies - elapsed_jiffies;		\
-	if (remaining_jiffies <= 0)					\
-		remaining_jiffies = 1;					\
-									\
-	if (timeout_expired)						\
-		retval = 0;						\
-	else if (interrupted)						\
-		retval = -ERESTARTSYS;					\
-	else if (timeout_jiffies > 0)					\
-		retval = remaining_jiffies;				\
-	else								\
-		retval = 1;						\
-									\
-	finish_wait(&wq, &tmp_wq);					\
-	retval;								\
+ * Returns 0 if `condition' is still false when `timo' expires or
+ * the remaining (>=1) jiffies otherwise.
+ */
+#define wait_event_timeout(wqh, condition, timo)	\
+({						\
+	long __ret = timo;			\
+	if (!(condition))			\
+		__ret = __wait_event_intr_timeout(wqh, condition, timo, 0); \
+	__ret;					\
 })
 
-#define wait_event(wq, condition)					\
-		__wait_event_common(wq, condition, 0, 0, false)
-
-#define wait_event_timeout(wq, condition, timeout)			\
-		__wait_event_common(wq, condition, timeout, 0, false)
-
-#define wait_event_killable(wq, condition)				\
-({									\
-	long retval;							\
-									\
-	retval = __wait_event_common(wq, condition, 0, PCATCH, false);	\
-	if (retval != -ERESTARTSYS)					\
-		retval = 0;						\
-	retval;								\
+/*
+ * Sleep until `condition' gets true, `timo' expires or the process
+ * receives a signal.
+ *
+ * Returns -ERESTARTSYS if interrupted by a signal.
+ * Returns 0 if `condition' is still false when `timo' expires or
+ * the remaining (>=1) jiffies otherwise.
+ */
+#define wait_event_interruptible_timeout(wqh, condition, timo) \
+({						\
+	long __ret = timo;			\
+	if (!(condition))			\
+		__ret = __wait_event_intr_timeout(wqh, condition, timo, PCATCH);\
+	__ret;					\
 })
 
-#define wait_event_interruptible(wq, condition)				\
+#define __wait_event_lock_irq(wqh, condition, mtx)			\
 ({									\
-	long retval;							\
+	struct wait_queue_entry __wq_entry;				\
 									\
-	retval = __wait_event_common(wq, condition, 0, PCATCH, false);	\
-	if (retval != -ERESTARTSYS)					\
-		retval = 0;						\
-	retval;								\
+	init_wait_entry(&__wq_entry, 0);				\
+	do {								\
+		int __wait;						\
+									\
+		KASSERT(!cold);						\
+									\
+		prepare_to_wait(&wqh, &__wq_entry, 0);			\
+									\
+		__wait = !(condition);					\
+									\
+		mtx_leave(&(mtx));					\
+		sleep_finish(INFSLP, __wait);				\
+		mtx_enter(&(mtx));					\
+	} while (!(condition));						\
+	finish_wait(&wqh, &__wq_entry);					\
 })
 
-#define wait_event_interruptible_locked(wq, condition)			\
-({									\
-	long retval;							\
-									\
-	retval = __wait_event_common(wq, condition, 0, PCATCH, true);	\
-	if (retval != -ERESTARTSYS)					\
-		retval = 0;						\
-	retval;								\
-})
+/*
+ * Sleep until `condition' gets true.
+ * called locked, condition checked under lock
+ */
+#define wait_event_lock_irq(wqh, condition, mtx) 		\
+do {								\
+	if (!(condition))					\
+		__wait_event_lock_irq(wqh, condition, mtx); 	\
+} while (0)
 
-#define wait_event_interruptible_timeout(wq, condition, timeout)	\
-		__wait_event_common(wq, condition, timeout, PCATCH, false)
-
-static inline int
-waitqueue_active(wait_queue_head_t *q)
+static inline void
+wake_up(wait_queue_head_t *wqh)
 {
-	return !list_empty(&q->head);
+	wait_queue_entry_t *wqe;
+	wait_queue_entry_t *tmp;
+	mtx_enter(&wqh->lock);
+	
+	list_for_each_entry_safe(wqe, tmp, &wqh->head, entry) {
+		KASSERT(wqe->func != NULL);
+		if (wqe->func != NULL)
+			wqe->func(wqe, 0, wqe->flags, NULL);
+	}
+	mtx_leave(&wqh->lock);
 }
 
-#define DEFINE_WAIT_FUNC(name, _function)			\
-	wait_queue_entry_t name = {				\
-		.private = current,				\
+#define wake_up_all(wqh)			wake_up(wqh)
+
+static inline void
+wake_up_all_locked(wait_queue_head_t *wqh)
+{
+	wait_queue_entry_t *wqe;
+	wait_queue_entry_t *tmp;
+
+	list_for_each_entry_safe(wqe, tmp, &wqh->head, entry) {
+		KASSERT(wqe->func != NULL);
+		if (wqe->func != NULL)
+			wqe->func(wqe, 0, wqe->flags, NULL);
+	}
+}
+
+#define wake_up_interruptible(wqh)		wake_up(wqh)
+#define wake_up_interruptible_poll(wqh, flags)	wake_up(wqh)
+
+#define	DEFINE_WAIT(name)				\
+	struct wait_queue_entry name = {		\
+		.private = curproc,			\
+		.func = autoremove_wake_function,	\
 		.entry = LIST_HEAD_INIT((name).entry),	\
-		.func = _function,				\
 	}
 
-#define DEFINE_WAIT(name)	\
-	DEFINE_WAIT_FUNC((name), autoremove_wake_function)
-
-static inline void
-__add_wait_queue(wait_queue_head_t *head, wait_queue_entry_t *new)
-{
-	list_add(&new->entry, &head->head);
-}
-
-static inline void
-add_wait_queue(wait_queue_head_t *head, wait_queue_entry_t *wait)
-{
-	lockmgr(&head->lock, LK_EXCLUSIVE);
-	__add_wait_queue(head, wait);
-	lockmgr(&head->lock, LK_RELEASE);
-}
-
-#define DECLARE_WAIT_QUEUE_HEAD(name)					\
-	wait_queue_head_t name = {					\
-		.lock = LOCK_INITIALIZER("name", 0, LK_CANRECURSE),	\
-		.head = { &(name).head, &(name).head }	\
+#define	DEFINE_WAIT_FUNC(name, fn)			\
+	struct wait_queue_entry name = {		\
+		.private = curproc,			\
+		.func = fn,				\
+		.entry = LIST_HEAD_INIT((name).entry),	\
 	}
-
-static inline void
-__remove_wait_queue(wait_queue_head_t *head, wait_queue_entry_t *old)
-{
-	list_del(&old->entry);
-}
-
-static inline void
-remove_wait_queue(wait_queue_head_t *head, wait_queue_entry_t *wq)
-{
-	lockmgr(&head->lock, LK_EXCLUSIVE);
-	__remove_wait_queue(head, wq);
-	lockmgr(&head->lock, LK_RELEASE);
-}
-
-static inline void
-__add_wait_queue_entry_tail(wait_queue_head_t *wqh, wait_queue_entry_t *wq)
-{
-	list_add_tail(&wq->entry, &wqh->head);
-}
-
-#endif	/* _LINUX_WAIT_H_ */
+#endif
