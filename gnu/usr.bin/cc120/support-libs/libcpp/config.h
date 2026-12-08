@@ -385,3 +385,7 @@
 /* Define to the type of an unsigned integer type wide enough to hold a
    pointer, if such a type exists, and if the system does not define it. */
 /* #undef uintptr_t */
+
+#ifdef __APPLE__
+#include "../../darwin-stdio.h"
+#endif

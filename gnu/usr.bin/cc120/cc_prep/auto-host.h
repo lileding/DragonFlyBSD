@@ -2803,3 +2803,7 @@
 /* #undef vfork */
 #endif
 
+
+#if defined(__APPLE__) && !defined(USED_FOR_TARGET)
+#include "../darwin-stdio.h"
+#endif
