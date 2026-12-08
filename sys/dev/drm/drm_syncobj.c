@@ -654,19 +654,28 @@ static int drm_syncobj_destroy(struct drm_file *file_private,
 	return 0;
 }
 
-#ifdef notyet
-static int drm_syncobj_file_release(struct inode *inode, struct file *file)
+/* An opaque syncobj fd shares the object, not a snapshot of its fence. */
+static int
+drm_syncobj_file_close(struct file *fp)
 {
-	struct drm_syncobj *syncobj = file->private_data;
+	struct drm_syncobj *syncobj = fp->private_data;
 
+	fp->private_data = NULL;
+	fp->f_ops = &badfileops;
 	drm_syncobj_put(syncobj);
 	return 0;
 }
 
-static const struct file_operations drm_syncobj_file_fops = {
-	.release = drm_syncobj_file_release,
+static struct fileops drm_syncobj_file_fops = {
+	.fo_read = badfo_readwrite,
+	.fo_write = badfo_readwrite,
+	.fo_ioctl = badfo_ioctl,
+	.fo_kqfilter = badfo_kqfilter,
+	.fo_stat = badfo_stat,
+	.fo_close = drm_syncobj_file_close,
+	.fo_shutdown = badfo_shutdown,
+	.fo_seek = badfo_seek,
 };
-#endif
 
 /**
  * drm_syncobj_get_fd - get a file descriptor from a syncobj
@@ -679,30 +688,25 @@ static const struct file_operations drm_syncobj_file_fops = {
  */
 int drm_syncobj_get_fd(struct drm_syncobj *syncobj, int *p_fd)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct file *file;
-	int fd;
+	struct file *fp;
+	int error, fd;
 
 	fd = get_unused_fd_flags(O_CLOEXEC);
 	if (fd < 0)
 		return fd;
 
-	file = anon_inode_getfile("syncobj_file",
-				  &drm_syncobj_file_fops,
-				  syncobj, 0);
-	if (IS_ERR(file)) {
+	error = falloc(curthread->td_lwp, &fp, NULL);
+	if (error) {
 		put_unused_fd(fd);
-		return PTR_ERR(file);
+		return -error;
 	}
 
 	drm_syncobj_get(syncobj);
-	fd_install(fd, file);
-
+	fp->private_data = syncobj;
+	fp->f_ops = &drm_syncobj_file_fops;
+	fd_install(fd, fp);
 	*p_fd = fd;
 	return 0;
-#endif
 }
 EXPORT_SYMBOL(drm_syncobj_get_fd);
 
@@ -723,37 +727,19 @@ static int drm_syncobj_handle_to_fd(struct drm_file *file_private,
 static int drm_syncobj_fd_to_handle(struct drm_file *file_private,
 				    int fd, u32 *handle)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
-	struct drm_syncobj *syncobj;
-	CLASS(fd, f)(fd);
-	int ret;
+	struct file *fp;
+	int ret = -EINVAL;
 
-	if (fd_empty(f))
+	fp = holdfp(curthread, fd, -1);
+	if (fp == NULL)
 		return -EINVAL;
 
-	if (fd_file(f)->f_op != &drm_syncobj_file_fops)
-		return -EINVAL;
-
-	/* take a reference to put in the idr */
-	syncobj = fd_file(f)->private_data;
-	drm_syncobj_get(syncobj);
-
-	idr_preload(GFP_KERNEL);
-	lockmgr(&file_private->syncobj_table_lock, LK_EXCLUSIVE);
-	ret = idr_alloc(&file_private->syncobj_idr, syncobj, 1, 0, GFP_NOWAIT);
-	lockmgr(&file_private->syncobj_table_lock, LK_RELEASE);
-	idr_preload_end();
-
-	if (ret > 0) {
-		*handle = ret;
-		ret = 0;
-	} else
-		drm_syncobj_put(syncobj);
-
+	/* Hold the file until the new handle has its own reference. */
+	if (fp->f_ops == &drm_syncobj_file_fops)
+		ret = drm_syncobj_get_handle(file_private, fp->private_data,
+					     handle);
+	dropfp(curthread, fd, fp);
 	return ret;
-#endif
 }
 
 static int drm_syncobj_import_sync_file_fence(struct drm_file *file_private,
