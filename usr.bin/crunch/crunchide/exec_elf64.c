@@ -57,6 +57,12 @@
 #define	wewtoh(x)	((data == ELFDATA2MSB) ? be32toh(x) : le32toh(x))
 #define	htowew(x)	((data == ELFDATA2MSB) ? htobe32(x) : htole32(x))
 #endif
+#ifdef __APPLE__
+/* DragonFly ELF names require argument expansion before token pasting. */
+#undef __CONCAT
+#define __CONCAT1(x,y)	x ## y
+#define __CONCAT(x,y)	__CONCAT1(x,y)
+#endif
 #include <sys/elf_generic.h>
 
 #define CONCAT(x,y)     __CONCAT(x,y)

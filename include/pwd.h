@@ -39,6 +39,9 @@
 #define	_PWD_H_
 
 #include <sys/cdefs.h>
+#ifdef __APPLE__
+#include <sys/types.h>
+#else
 #include <machine/stdint.h>
 
 #ifndef _GID_T_DECLARED
@@ -60,6 +63,8 @@ typedef	__time_t	time_t;
 typedef	__uint32_t	uid_t;
 #define	_UID_T_DECLARED
 #endif
+
+#endif /* __APPLE__ */
 
 #define	_PATH_PWD		"/etc"
 #define	_PATH_PASSWD		"/etc/passwd"

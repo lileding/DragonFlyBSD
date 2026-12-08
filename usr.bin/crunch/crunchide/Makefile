@@ -3,7 +3,10 @@
 PROG=	crunchide
 SRCS=	crunchide.c
 
-.if ${MACHINE_ARCH} == "x86_64"
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+CFLAGS+= -I${DESTDIR}/usr/include -DELFSIZE=64 -DNLIST_ELF64
+SRCS+=	exec_elf64.c
+.elif ${MACHINE_ARCH} == "x86_64"
 CFLAGS+=-DNLIST_ELF64
 SRCS+=	exec_elf64.c
 .endif

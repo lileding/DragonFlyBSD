@@ -24,10 +24,9 @@ if [ "$(grep -c 'NOSHARED=no' commands)" -ne 2 ]; then
 fi
 # GCC 12 exposes the flex varargs bug at -O but can hide it at -O2.
 export CFLAGS=-O
-stage BSTRAPDIRS1="bin/chmod bin/cp bin/cpdup bin/test bin/kill \
-    usr.bin/yacc bin/expr usr.bin/m4" \
-    BSTRAPDIRS2="usr.bin/gzip usr.bin/flex usr.bin/uuencode usr.bin/uudecode \
-    usr.bin/localedef usr.bin/xinstall" _bootstrap-tools
+stage _bootstrap-tools
+test -f "$tools/.bootstrap_done"
+sh "$root/tools/bootstrap/test-stage.sh" "$tools"
 stage -v NXLDFLAGS >flags
 if grep -q -- '-static' flags; then
 	echo "Host generators must not require static linking" >&2

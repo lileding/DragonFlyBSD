@@ -36,7 +36,9 @@
 #include <sys/param.h>
 #include <err.h>
 #include <fts.h>
-#if defined(BOOTSTRAPPING) && __DragonFly_version < 500901
+#if defined(BOOTSTRAPPING) && defined(__APPLE__)
+#include <util.h>
+#elif defined(BOOTSTRAPPING) && __DragonFly_version < 500901
 #include <libutil.h>
 #endif
 #include <stdbool.h>

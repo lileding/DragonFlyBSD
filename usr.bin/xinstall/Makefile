@@ -11,16 +11,12 @@ CFLAGS+=        -DHAVE_NETDB_H -I${.CURDIR}/../../usr.sbin/mtree
 
 # pwcache(3) and vis(3) upgrades came in about here
 #
-.if defined(BOOTSTRAPPING) && (${.MAKE.OS} == "Darwin" || ${WORLD_VERSION} < 500302)
-.if ${.MAKE.OS} == "Darwin"
-PWCACHE_HEADER=	${.CURDIR}/../../tools/bootstrap/compat/pwcache.h
-CFLAGS+=	-include ${PWCACHE_HEADER}
-MKDEP+=		-include ${PWCACHE_HEADER}
-.else
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+.include "../../tools/bootstrap/compat/pwcache.mk"
+.elif defined(BOOTSTRAPPING) && ${WORLD_VERSION} < 500302
 CFLAGS+=-I${.CURDIR}/../../lib/libc/include
 CFLAGS+=-include ${.CURDIR}/../../include/grp.h
 CFLAGS+=-include ${.CURDIR}/../../include/pwd.h
-.endif
 
 .PATH: ${.CURDIR}/../../lib/libc/gen
 SRCS+=  pwcache.c

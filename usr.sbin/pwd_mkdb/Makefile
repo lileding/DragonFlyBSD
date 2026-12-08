@@ -10,4 +10,11 @@ SRCS=	pw_scan.c pwd_mkdb.c
 
 CFLAGS+= -I${.CURDIR}/../../lib/libc/gen		# for pw_scan.h
 
+# Serialize DragonFly passwd fields even when the host has a different ABI.
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+PWD_HEADER=	${.CURDIR}/../../include/pwd.h
+CFLAGS+=	-include ${PWD_HEADER}
+MKDEP+=		-include ${PWD_HEADER}
+.endif
+
 .include <bsd.prog.mk>

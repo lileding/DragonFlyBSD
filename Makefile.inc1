@@ -1032,6 +1032,14 @@ BSTRAPDIRS2= \
 	gnu/usr.bin/grep usr.bin/sort usr.bin/gzip \
 	usr.bin/mkcsmapper usr.bin/mkesdb usr.bin/crunch
 
+.if ${.MAKE.OS} == "Darwin"
+_DARWIN_USRBIN=	uname chflags xargs tail grep sort
+BSTRAPDIRS2:=	${BSTRAPDIRS2:Ngnu/usr.bin/grep}
+.for _tool in ${_DARWIN_USRBIN}
+BSTRAPDIRS2:=	${BSTRAPDIRS2:Nusr.bin/${_tool}}
+.endfor
+.endif
+
 bootstrap-tools: bootstrap-tools-before bootstrap-tools-targets1 bootstrap-tools-targets2
 	touch ${BTOOLSDEST}/.bootstrap_done
 
@@ -1039,9 +1047,12 @@ bootstrap-tools-before:
 .if ${.MAKE.OS} == "Darwin"
 	${LN} -fs /bin/dd ${BTOOLSDEST}/bin/dd
 	${LN} -fs /bin/hostname ${BTOOLSDEST}/bin/hostname
-	# Expose only the two DragonFly headers needed by localedef.
+.for _tool in ${_DARWIN_USRBIN} egrep fgrep
+	${LN} -fs /usr/bin/${_tool} ${BTOOLSDEST}/usr/bin/${_tool}
+.endfor
+	# Stage only the headers needed by localedef and crunchide.
 	mkdir -p ${BTOOLSDEST}/usr/include/sys
-.for _header in tree.h spinlock.h
+.for _header in tree.h spinlock.h elf64.h elf_common.h elf_generic.h
 	${LN} -fs ${.CURDIR}/sys/sys/${_header} ${BTOOLSDEST}/usr/include/sys/
 .endfor
 .endif

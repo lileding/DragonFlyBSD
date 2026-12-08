@@ -26,7 +26,10 @@ LDFLAGS+=	${PRIVATELIB_LDFLAGS}
 .else
 CFLAGS+=-DNO_MD5 -DNO_SHA -DNO_RMD160
 CFLAGS+=-DBOOTSTRAPPING
-.if ${WORLD_VERSION} < 500302 # pwcache(3)/vis(3) upgrades came in about here
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+.include "../../tools/bootstrap/compat/pwcache.mk"
+LDADD+=	-lutil
+.elif ${WORLD_VERSION} < 500302 # pwcache(3)/vis(3) upgrades came in about here
 .PATH: ${.CURDIR}/../../lib/libc/gen
 SRCS+=	vis.c pwcache.c
 CFLAGS+=-include ${.CURDIR}/../../include/vis.h
