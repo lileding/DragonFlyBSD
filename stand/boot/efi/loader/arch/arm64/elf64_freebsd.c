@@ -137,8 +137,6 @@ elf64_exec(struct preloaded_file *fp)
 		printf("bi_load failed: %d\n", err);
 		return (err);
 	}
-	printf("modulep=0x%lx kernend=0x%lx\n",
-	    (unsigned long)modulep, (unsigned long)kernend);
 
 	/*
 	 * At this point:
