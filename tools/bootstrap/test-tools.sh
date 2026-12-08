@@ -22,7 +22,11 @@ if [ "$(grep -c 'NOSHARED=no' commands)" -ne 2 ]; then
 	echo "Host tools must not require static linking" >&2
 	exit 1
 fi
-stage BSTRAPDIRS1=bin/chmod BSTRAPDIRS2=bin/cp _bootstrap-tools
+# A caller-provided optimization level must not hide the compatibility header.
+export CFLAGS=-O2
+# Exercise alignment and stat fields (cpdup), __DECONST (m4) and NELEM (gzip).
+stage BSTRAPDIRS1="bin/chmod bin/cp bin/cpdup usr.bin/yacc usr.bin/m4" \
+    BSTRAPDIRS2=usr.bin/gzip _bootstrap-tools
 stage -v NXLDFLAGS >flags
 if grep -q -- '-static' flags; then
 	echo "Host generators must not require static linking" >&2
@@ -31,3 +35,12 @@ fi
 test -s "$tools$root/bin/chmod/.depend"
 test -x "$tools/bin/chmod"
 test -x "$tools/bin/cp"
+test -x "$tools/bin/cpdup"
+test -x "$tools/usr/bin/m4"
+test -x "$tools/usr/bin/gzip"
+grep -q 'compat/darwin.h' "$tools$root/bin/cpdup/.depend"
+stage -v WMAKE >world-command
+if grep -q 'compat/darwin.h' world-command; then
+	echo "Darwin compatibility header leaked into world" >&2
+	exit 1
+fi

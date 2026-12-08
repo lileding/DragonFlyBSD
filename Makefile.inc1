@@ -235,6 +235,12 @@ _HOST_TOOL_ENV=		MKDEPCMD="sh ${.CURDIR}/usr.bin/mkdep/mkdep.sh"
 _HOST_TOOL_FLAGS=	-DNOSHARED
 .endif
 
+.if ${.MAKE.OS} == "Darwin"
+_DARWIN_COMPAT=		-include ${.CURDIR}/tools/bootstrap/compat/darwin.h
+_HOST_TOOL_ENV+=	CFLAGS="${CFLAGS} ${_DARWIN_COMPAT}" \
+			MKDEP="${MKDEP} ${_DARWIN_COMPAT}"
+.endif
+
 # bootstrap-tool stage
 #
 BMAKEENV=	${_HOST_TOOL_ENV} \
