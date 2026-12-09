@@ -47,6 +47,21 @@ CFLAGS		?=	-pipe -O${WORLD_CCOPTLEVEL} ${WORLD_CFLAGS}
 .endif
 CC_LINK		?=	${CC}
 
+.if ${.MAKE.OS} == "Darwin" && defined(WORLDBUILD)
+# The world PATH contains target tools. Run native generators with host tools.
+HOST_CC		?=	${CC}
+.if ${HOST_CC:T:Mgcc*} != ""
+HOST_CXX	?=	${HOST_CC:C/gcc(-[0-9]+)?$/g++\1/}
+.else
+HOST_CXX	?=	${CXX}
+.endif
+NXENV		?=	PATH=/usr/bin:/bin:/usr/sbin:/sbin
+NXCC		?=	${NXENV} ${HOST_CC}
+NXCXX		?=	${NXENV} ${HOST_CXX}
+NXCC_LINK	?=	${NXCC}
+NXCXX_LINK	?=	${NXCXX}
+.endif
+
 # The system cc frontend is not subject to the path, e.g. when buildworld
 # is doing cross compiles it may still need the native compiler for things.
 #

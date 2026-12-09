@@ -54,15 +54,21 @@ GTAGSFLAGS?=	-o
 HTAGSFLAGS?=
 
 MKDEPCMD?=	mkdep
-MKDEPCC?=	${CC}
 DEPENDFILE?=	.depend
 
 # Support better dependencies tracking for both host cc and target cc.
 .if defined(__USE_HOST_CCVER)
 _MKDEPENV=	${NXENV:NPATH=*}
+.if ${.MAKE.OS} == "Darwin" && defined(WORLDBUILD)
+MKDEPCC?=	${HOST_CC}
+MKDEPCXX?=	${HOST_CXX}
+.endif
 .else
 _MKDEPENV=	CCVER=${CCVER}
 .endif
+
+MKDEPCC?=	${CC}
+MKDEPCXX?=	${CXX}
 
 _MKDEPSRCDIR=
 .if defined(MKDEPSRCDIR) && !empty(MKDEPSRCDIR)
@@ -185,7 +191,7 @@ _ALL_DEPENDS=${__FLAGS_FILES:N*.[csS]:N*.cc:N*.C:N*.cpp:N*.cxx:N*.m}
     ${${_FG}_FLAGS_FILES:M*.C} != "" || \
     ${${_FG}_FLAGS_FILES:M*.cpp} != "" || \
     ${${_FG}_FLAGS_FILES:M*.cxx} != ""
-	${_MKDEPENV} CC=${CXX} ${MKDEPCMD} -f ${.TARGET} -a \
+	${_MKDEPENV} CC=${MKDEPCXX} ${MKDEPCMD} -f ${.TARGET} -a \
 	    ${_MKDEPSRCDIR} ${MKDEP} \
 	    ${${_FG}_FLAGS:M-I*} \
 	    ${CXXFLAGS:M--sysroot=*} \
