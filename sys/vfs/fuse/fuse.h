@@ -186,8 +186,6 @@ void fuse_buf_free(struct fuse_buf*);
 struct fuse_ipc *fuse_ipc_get(struct fuse_mount*, size_t);
 void fuse_ipc_put(struct fuse_ipc*);
 void *fuse_ipc_fill(struct fuse_ipc*, int, uint64_t, struct ucred*);
-int fuse_dev_ipc_tx(struct fuse_mount*, struct fuse_ipc*);
-int fuse_dev_ipc_tx_noreply(struct fuse_mount*, struct fuse_ipc*);
 int fuse_ipc_tx(struct fuse_ipc*);
 int fuse_ipc_tx_noreply(struct fuse_ipc*);
 void fuse_ipc_init(void);

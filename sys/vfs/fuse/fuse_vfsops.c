@@ -192,13 +192,17 @@ fuse_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 	}
 	KKASSERT(fmp);
 
+	mtx_lock(&fmp->mnt_lock);
 	fmp->devvp = devvp;
+	mtx_unlock(&fmp->mnt_lock);
 	KKASSERT(fmp->refcnt > 0);
 	refcount_acquire(&fmp->refcnt);
 
 	error = fuse_mount_common_init(mp, fmp, cred);
 	if (error) {
+		mtx_lock(&fmp->mnt_lock);
 		fmp->devvp = NULL;
+		mtx_unlock(&fmp->mnt_lock);
 		vrele(devvp);
 		fuse_mount_free(fmp);
 		return error;
@@ -234,25 +238,15 @@ fuse_mount_common_init(struct mount *mp, struct fuse_mount *fmp,
 	/* XXX fifo ops */
 
 	fip = fuse_ipc_get(fmp, sizeof(*fii));
-	fii = fuse_ipc_fill(fip, FUSE_INIT, FUSE_ROOT_ID, NULL);
+	fii = fuse_ipc_fill(fip, FUSE_INIT, FUSE_ROOT_ID, cred);
 	fii->major = FUSE_KERNEL_VERSION;
 	fii->minor = FUSE_KERNEL_MINOR_VERSION;
 	fii->max_readahead = FUSE_BLKSIZE;
 	fii->flags = FUSE_ASYNC_READ | FUSE_BIG_WRITES;
 
 	error = fuse_ipc_tx(fip);
-	if (error) {
-		fuse_node_free(fmp, fmp->rfnp);
-		fmp->rfnp = NULL;
-		fmp->mp = NULL;
-		mp->mnt_data = NULL;
-		mp->mnt_flag &= ~MNT_LOCAL;
-		if (fmp->cred != NULL) {
-			crfree(fmp->cred);
-			fmp->cred = NULL;
-		}
-		return error;
-	}
+	if (error)
+		goto fail;
 
 	fio = fuse_out_data(fip);
 	fmp->abi_major = fio->major;
@@ -261,16 +255,8 @@ fuse_mount_common_init(struct mount *mp, struct fuse_mount *fmp,
 
 	if (fuse_cmp_version(fmp, 7, 0) < 0) {
 		fuse_ipc_put(fip);
-		fuse_node_free(fmp, fmp->rfnp);
-		fmp->rfnp = NULL;
-		fmp->mp = NULL;
-		mp->mnt_data = NULL;
-		mp->mnt_flag &= ~MNT_LOCAL;
-		if (fmp->cred != NULL) {
-			crfree(fmp->cred);
-			fmp->cred = NULL;
-		}
-		return EPROTONOSUPPORT;
+		error = EPROTONOSUPPORT;
+		goto fail;
 	}
 
 	fuse_print("FUSE UABI %d.%d\n", fmp->abi_major, fmp->abi_minor);
@@ -285,6 +271,18 @@ fuse_mount_common_init(struct mount *mp, struct fuse_mount *fmp,
 		    NULL, 0, -1, "fuse_helper");
 
 	return 0;
+
+fail:
+	fuse_node_free(fmp, fmp->rfnp);
+	fmp->rfnp = NULL;
+	fmp->mp = NULL;
+	mp->mnt_data = NULL;
+	mp->mnt_flag &= ~MNT_LOCAL;
+	if (fmp->cred != NULL) {
+		crfree(fmp->cred);
+		fmp->cred = NULL;
+	}
+	return error;
 }
 
 int

@@ -32,7 +32,7 @@
 #include <sys/devfs.h>
 #include <sys/uio.h>
 
-static int fuse_cdevpriv_close(struct fuse_mount*);
+static void fuse_cdevpriv_close(struct fuse_mount*);
 static struct cdev *fuse_dev;
 
 static void
@@ -40,8 +40,8 @@ fuse_cdevpriv_dtor(void *data)
 {
 	struct fuse_mount *fmp = data;
 
-	if (!fuse_cdevpriv_close(fmp))
-		fuse_mount_free(fmp);
+	fuse_cdevpriv_close(fmp);
+	fuse_mount_free(fmp);
 }
 
 static int
@@ -76,22 +76,161 @@ fuse_device_close(struct dev_close_args *ap)
 	return 0;
 }
 
-static int
+static void
 fuse_cdevpriv_close(struct fuse_mount *fmp)
 {
-	if (!fmp->devvp) {
-		fuse_print("/dev/%s not associated with FUSE mount\n",
-		    fuse_dev->si_name);
-		return ENODEV;
+	mtx_lock(&fmp->mnt_lock);
+	if (fmp->devvp != NULL) {
+		if (fuse_mount_kill(fmp) == -1)
+			KNOTE(&fmp->kq.ki_note, 0);
+	}
+	mtx_unlock(&fmp->mnt_lock);
+}
+
+static void
+fuse_dev_ipc_remove(struct fuse_ipc *fip)
+{
+	struct fuse_mount *fmp = fip->fmp;
+	struct fuse_ipc *p;
+
+	mtx_lock(&fmp->ipc_lock);
+	TAILQ_FOREACH(p, &fmp->request_head, request_entry) {
+		if (fip == p) {
+			TAILQ_REMOVE(&fmp->request_head, p, request_entry);
+			if (atomic_swap_int(&fip->sent, 1) == -1)
+				wakeup(fip);
+			break;
+		}
+	}
+	TAILQ_FOREACH(p, &fmp->reply_head, reply_entry) {
+		if (fip == p) {
+			TAILQ_REMOVE(&fmp->reply_head, p, reply_entry);
+			break;
+		}
+	}
+	mtx_unlock(&fmp->ipc_lock);
+}
+
+static int
+fuse_dev_ipc_wait(struct fuse_ipc *fip)
+{
+	int error, retry = 0;
+
+	if (fuse_test_dead(fip->fmp)) {
+		KKASSERT(!fuse_ipc_test_replied(fip));
+		fuse_ipc_set_replied(fip);
+		return ENOTCONN;
 	}
 
-	mtx_lock(&fmp->mnt_lock);
-	if (fuse_mount_kill(fmp) == -1)
-		KNOTE(&fmp->kq.ki_note, 0);
-	KKASSERT(fmp->devvp);
-	mtx_unlock(&fmp->mnt_lock);
+	if (fuse_ipc_test_replied(fip))
+		return 0;
+again:
+	tsleep_interlock(fip, 0);
+	if (fuse_ipc_test_replied(fip))
+		return 0;
+	error = tsleep(fip, PINTERLOCKED, "ftxp", 5 * hz);
+	if (!error)
+		KKASSERT(fuse_ipc_test_replied(fip));
+
+	if (error == EWOULDBLOCK) {
+		if (!fuse_ipc_test_replied(fip)) {
+			if (!retry)
+				fuse_print("timeout/retry\n");
+			if (retry++ < 6)
+				goto again;
+			fuse_print("timeout\n");
+			fuse_dev_ipc_remove(fip);
+			fuse_ipc_set_replied(fip);
+			return ETIMEDOUT;
+		} else
+			fuse_dbg("EWOULDBLOCK lost race\n");
+	} else if (error) {
+		fuse_print("error=%d\n", error);
+		fuse_dev_ipc_remove(fip);
+		fuse_ipc_set_replied(fip);
+		return error;
+	}
+
+	if (fuse_test_dead(fip->fmp)) {
+		KKASSERT(fuse_ipc_test_replied(fip));
+		return ENOTCONN;
+	}
 
 	return 0;
+}
+
+static int
+fuse_dev_ipc_wait_sent(struct fuse_ipc *fip)
+{
+	int error, retry = 0;
+
+	if (fuse_test_dead(fip->fmp)) {
+		KKASSERT(!fuse_ipc_test_replied(fip));
+		fuse_dev_ipc_remove(fip);
+		fuse_ipc_set_replied(fip);
+		return ENOTCONN;
+	}
+
+	error = 0;
+
+	for (;;) {
+		tsleep_interlock(fip, 0);
+		if (atomic_swap_int(&fip->sent, -1) == 1) {
+			error = 0;
+			break;
+		}
+		error = tsleep(fip, PINTERLOCKED, "ftxp", 5 * hz);
+		if (error == EWOULDBLOCK) {
+			++retry;
+			if (retry == 6) {
+				fuse_print("timeout\n");
+				error = ETIMEDOUT;
+				break;
+			}
+			fuse_print("timeout/retry\n");
+		}
+	}
+	if (fuse_test_dead(fip->fmp))
+		error = ENOTCONN;
+	if (error) {
+		fuse_dev_ipc_remove(fip);
+		fuse_ipc_set_replied(fip);
+	}
+	return error;
+}
+
+static int
+fuse_dev_ipc_tx(struct fuse_mount *fmp, struct fuse_ipc *fip)
+{
+	int error;
+
+	mtx_lock(&fmp->ipc_lock);
+	TAILQ_INSERT_TAIL(&fmp->reply_head, fip, reply_entry);
+	TAILQ_INSERT_TAIL(&fmp->request_head, fip, request_entry);
+	mtx_unlock(&fmp->ipc_lock);
+
+	wakeup(fmp);
+	KNOTE(&fmp->kq.ki_note, 0);
+
+	error = fuse_dev_ipc_wait(fip);
+	KKASSERT(fuse_ipc_test_replied(fip));
+	if (error)
+		fuse_dbgipc(fip, error, "ipc_wait");
+
+	return error;
+}
+
+static int
+fuse_dev_ipc_tx_noreply(struct fuse_mount *fmp, struct fuse_ipc *fip)
+{
+	mtx_lock(&fmp->ipc_lock);
+	TAILQ_INSERT_TAIL(&fmp->request_head, fip, request_entry);
+	mtx_unlock(&fmp->ipc_lock);
+
+	wakeup(fmp);
+	KNOTE(&fmp->kq.ki_note, 0);
+
+	return fuse_dev_ipc_wait_sent(fip);
 }
 
 static void
@@ -230,14 +369,11 @@ fuse_device_write(struct dev_write_args *ap)
 	ihd = fuse_in(fip);
 
 	/* Non zero ohd->error is not /dev/fuse write error. */
-	if (ohd->error == -ENOSYS) {
-		fuse_set_nosys(fmp, ihd->opcode);
-		fuse_dbgipc(fip, ohd->error, "ENOSYS");
-	} else if (!ohd->error && fuse_audit_length(ihd, ohd)) {
+	if (!ohd->error && fuse_audit_length(ihd, ohd)) {
 		error = EPROTO;
 		fuse_dbgipc(fip, error, "audit");
 	} else
-		fuse_dbgipc(fip, 0, "");
+		fuse_dbgipc(fip, ohd->error, "");
 
 	/* Complete the IPC regardless of above result. */
 	if (fuse_ipc_test_and_set_replied(fip))

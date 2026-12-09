@@ -116,30 +116,6 @@ fuse_ipc_put(struct fuse_ipc *fip)
 	}
 }
 
-static void
-fuse_ipc_remove(struct fuse_ipc *fip)
-{
-	struct fuse_mount *fmp = fip->fmp;
-	struct fuse_ipc *p;
-
-	mtx_lock(&fmp->ipc_lock);
-	TAILQ_FOREACH(p, &fmp->request_head, request_entry) {
-		if (fip == p) {
-			TAILQ_REMOVE(&fmp->request_head, p, request_entry);
-			if (atomic_swap_int(&fip->sent, 1) == -1)
-				wakeup(fip);
-			break;
-		}
-	}
-	TAILQ_FOREACH(p, &fmp->reply_head, reply_entry) {
-		if (fip == p) {
-			TAILQ_REMOVE(&fmp->reply_head, p, reply_entry);
-			break;
-		}
-	}
-	mtx_unlock(&fmp->ipc_lock);
-}
-
 void*
 fuse_ipc_fill(struct fuse_ipc *fip, int op, uint64_t ino, struct ucred *cred)
 {
@@ -153,133 +129,6 @@ fuse_ipc_fill(struct fuse_ipc *fip, int op, uint64_t ino, struct ucred *cred)
 	fuse_dbgipc(fip, 0, "");
 
 	return fuse_in_data(fip);
-}
-
-static int
-fuse_ipc_wait(struct fuse_ipc *fip)
-{
-	int error, retry = 0;
-
-	if (fuse_test_dead(fip->fmp)) {
-		KKASSERT(!fuse_ipc_test_replied(fip));
-		fuse_ipc_set_replied(fip);
-		return ENOTCONN;
-	}
-
-	if (fuse_ipc_test_replied(fip))
-		return 0;
-again:
-	tsleep_interlock(fip, 0);
-	if (fuse_ipc_test_replied(fip))
-		return 0;
-	error = tsleep(fip, PINTERLOCKED, "ftxp", 5 * hz);
-	if (!error)
-		KKASSERT(fuse_ipc_test_replied(fip));
-
-	if (error == EWOULDBLOCK) {
-		if (!fuse_ipc_test_replied(fip)) {
-			if (!retry)
-				fuse_print("timeout/retry\n");
-			if (retry++ < 6)
-				goto again;
-			fuse_print("timeout\n");
-			fuse_ipc_remove(fip);
-			fuse_ipc_set_replied(fip);
-			return ETIMEDOUT;
-		} else
-			fuse_dbg("EWOULDBLOCK lost race\n");
-	} else if (error) {
-		fuse_print("error=%d\n", error);
-		fuse_ipc_remove(fip);
-		fuse_ipc_set_replied(fip);
-		return error;
-	}
-
-	if (fuse_test_dead(fip->fmp)) {
-		KKASSERT(fuse_ipc_test_replied(fip));
-		return ENOTCONN;
-	}
-
-	return 0;
-}
-
-static int
-fuse_ipc_wait_sent(struct fuse_ipc *fip)
-{
-	int error, retry = 0;
-
-	if (fuse_test_dead(fip->fmp)) {
-		KKASSERT(!fuse_ipc_test_replied(fip));
-		fuse_ipc_remove(fip);
-		fuse_ipc_set_replied(fip);
-		return ENOTCONN;
-	}
-
-	error = 0;
-
-	for (;;) {
-		tsleep_interlock(fip, 0);
-		if (atomic_swap_int(&fip->sent, -1) == 1) {
-			error = 0;
-			break;
-		}
-		error = tsleep(fip, PINTERLOCKED, "ftxp", 5 * hz);
-		if (error == EWOULDBLOCK) {
-			++retry;
-			if (retry == 6) {
-				fuse_print("timeout\n");
-				error = ETIMEDOUT;
-				break;
-			}
-			fuse_print("timeout/retry\n");
-		}
-	}
-	if (fuse_test_dead(fip->fmp))
-		error = ENOTCONN;
-	if (error) {
-		fuse_ipc_remove(fip);
-		fuse_ipc_set_replied(fip);
-	}
-	return error;
-}
-
-int
-fuse_dev_ipc_tx(struct fuse_mount *fmp, struct fuse_ipc *fip)
-{
-	int error;
-
-	mtx_lock(&fmp->ipc_lock);
-	TAILQ_INSERT_TAIL(&fmp->reply_head, fip, reply_entry);
-	TAILQ_INSERT_TAIL(&fmp->request_head, fip, request_entry);
-	mtx_unlock(&fmp->ipc_lock);
-
-	wakeup(fmp);
-	KNOTE(&fmp->kq.ki_note, 0);
-
-	error = fuse_ipc_wait(fip);
-	KKASSERT(fuse_ipc_test_replied(fip));
-	if (error)
-		fuse_dbgipc(fip, error, "ipc_wait");
-
-	return error;
-}
-
-int
-fuse_dev_ipc_tx_noreply(struct fuse_mount *fmp, struct fuse_ipc *fip)
-{
-	int error;
-
-	mtx_lock(&fmp->ipc_lock);
-	TAILQ_INSERT_TAIL(&fmp->request_head, fip, request_entry);
-	mtx_unlock(&fmp->ipc_lock);
-
-	wakeup(fmp);
-	KNOTE(&fmp->kq.ki_note, 0);
-
-	error = fuse_ipc_wait_sent(fip);
-	if (error)
-		fuse_ipc_put(fip);
-	return error;
 }
 
 int
@@ -330,6 +179,7 @@ int
 fuse_ipc_tx_noreply(struct fuse_ipc *fip)
 {
 	struct fuse_mount *fmp = fip->fmp;
+	int error;
 
 	if (fuse_test_dead(fmp)) {
 		fuse_ipc_put(fip);
@@ -337,7 +187,10 @@ fuse_ipc_tx_noreply(struct fuse_ipc *fip)
 	}
 
 	KKASSERT(fmp->transport_ops && fmp->transport_ops->tx_noreply);
-	return fmp->transport_ops->tx_noreply(fmp, fip);
+	error = fmp->transport_ops->tx_noreply(fmp, fip);
+	fuse_ipc_put(fip);
+
+	return error;
 }
 
 void
