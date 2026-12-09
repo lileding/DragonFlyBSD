@@ -180,8 +180,6 @@ DRIVER_MODULE(virtio_vsock, virtio_mmio_modern, vtvsock_driver,
     vtvsock_devclass, NULL, NULL);
 MODULE_VERSION(virtio_vsock, 1);
 MODULE_DEPEND(virtio_vsock, virtio, 1, 1, 1);
-MODULE_DEPEND(virtio_vsock, virtio_pci, 1, 1, 1);
-MODULE_DEPEND(virtio_vsock, virtio_mmio, 1, 1, 1);
 MODULE_DEPEND(virtio_vsock, vsock, 1, 1, 1);
 
 static void

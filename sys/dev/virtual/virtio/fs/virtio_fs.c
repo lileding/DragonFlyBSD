@@ -119,8 +119,6 @@ DRIVER_MODULE(virtio_fs, virtio_mmio_modern, vtfs_driver,
     vtfs_devclass, NULL, NULL);
 MODULE_VERSION(virtio_fs, 1);
 MODULE_DEPEND(virtio_fs, virtio, 1, 1, 1);
-MODULE_DEPEND(virtio_fs, virtio_pci, 1, 1, 1);
-MODULE_DEPEND(virtio_fs, virtio_mmio, 1, 1, 1);
 MODULE_DEPEND(virtio_fs, fuse, 1, 1, 1);
 
 static void

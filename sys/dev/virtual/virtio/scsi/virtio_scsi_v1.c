@@ -236,8 +236,7 @@ DRIVER_MODULE(virtio_scsi_v1, virtio_pci_modern, vtscsi_v1_driver,
 DRIVER_MODULE(virtio_scsi_v1, virtio_mmio_modern, vtscsi_v1_driver,
     vtscsi_v1_devclass, vtscsi_v1_modevent, NULL);
 MODULE_VERSION(virtio_scsi_v1, 1);
-MODULE_DEPEND(virtio_scsi_v1, virtio_pci, 1, 1, 1);
-MODULE_DEPEND(virtio_scsi_v1, virtio_mmio, 1, 1, 1);
+MODULE_DEPEND(virtio_scsi_v1, virtio, 1, 1, 1);
 MODULE_DEPEND(virtio_scsi_v1, cam, 1, 1, 1);
 
 static int

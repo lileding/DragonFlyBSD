@@ -92,8 +92,6 @@ DRIVER_MODULE(virtio_random_v1, virtio_mmio_modern, vtrnd_v1_driver, vtrnd_v1_de
     vtrnd_v1_modevent, NULL);
 MODULE_VERSION(virtio_random_v1, 1);
 MODULE_DEPEND(virtio_random_v1, virtio, 1, 1, 1);
-MODULE_DEPEND(virtio_random_v1, virtio_pci, 1, 1, 1);
-MODULE_DEPEND(virtio_random_v1, virtio_mmio, 1, 1, 1);
 
 static int
 vtrnd_v1_modevent(module_t mod, int type, void *unused)
