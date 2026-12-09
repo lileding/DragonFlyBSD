@@ -1,5 +1,4 @@
 #!/bin/sh
-# Build a dynamic executable and a module for the isolated vkernel guest.
 set -eu
 tools=$1
 world=$2
@@ -13,13 +12,13 @@ cp "$obj/libexec/rtld-elf/ld-elf.so.2" "$out/"
 set -- -nostdinc -isystem "$world/usr/include" -B"$world/usr/lib/" \
     -B"$world/usr/lib/gcc120/" -L"$obj/lib/libc" -L"$world/usr/lib" -O2
 cc "$@" -fPIC -shared -fno-builtin -L"$obj/lib/libm" -o "$out/plugin.so" -x c - -lm <<'C'
+#include <fenv.h>
 #include <math.h>
 static __thread int counter = 40;
-int next(void) { return ++counter + (int)sqrt(81.0) - 9; }
+int next(void) { if (fesetround(fegetround())) return -1; return ++counter + (int)sqrt(81.0) - 9; }
 C
 cc "$@" -Wl,--dynamic-linker=/mnt/dyn/ld-elf.so.2 -o "$out/hello" -x c - <<'C'
 #include <dlfcn.h>
-#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 static __thread volatile int value = 17;
