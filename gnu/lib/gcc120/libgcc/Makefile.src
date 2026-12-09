@@ -191,7 +191,11 @@ gthr-default.h: ${GCCDIR}/libgcc/gthr-posix.h
 unwind.h: ${GCCDIR}/libgcc/unwind-generic.h
 	cp ${.ALLSRC} ${.TARGET}
 
+.if ${GCC_CPU} == "aarch64"
+md-unwind-support.h: ${GCCDIR}/libgcc/config/aarch64/aarch64-unwind.h
+.else
 md-unwind-support.h: ${GCCDIR}/libgcc/config/i386/dragonfly-unwind.h
+.endif
 	cp ${.ALLSRC} ${.TARGET}
 
 sfp-machine.h: ${GCCDIR}/libgcc/config/${GCC_CPU}/sfp-machine.h
