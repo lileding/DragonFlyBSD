@@ -15,6 +15,10 @@ CXXFLAGS+=	${NOEXCEPTION_FLAGS}
 CFLAGS+=	-DBOOTSTRAPPING
 .endif
 
+.if ${MACHINE_ARCH} == "aarch64" && ${CCVER} == "gcc120"
+FLAGS.lex.o+=	-Wno-error=narrowing
+.endif
+
 # From libcpp/Makefile.in
 libcpp_a_SOURCES = charset.cc directives.cc errors.cc \
 	expr.cc files.cc identifiers.cc init.cc lex.cc line-map.cc macro.cc \

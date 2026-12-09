@@ -37,6 +37,10 @@ SRCS+=	app.c \
 	symbols.c \
 	write.c
 
+.if ${MACHINE_ARCH} == "aarch64" && ${CCVER} == "gcc120"
+FLAGS.write.o+=	-Wno-error=dangling-pointer
+.endif
+
 # only when NEED_LITERAL_POOL
 #SRCS+=	literal.c
 
