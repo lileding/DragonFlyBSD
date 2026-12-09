@@ -67,7 +67,8 @@ int
 main(int argc, char **argv)
 {
 	struct fstab *fs;
-	char ch, *qfnp, *whoami;
+	int ch;
+	char *qfnp, *whoami;
 	long argnum, done = 0;
 	int i, offmode = 0, errs = 0;
 
