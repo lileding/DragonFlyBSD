@@ -58,6 +58,8 @@ __sigset_block_all_setup(void)
 }
 #endif
 
+/* arm64 has no getcontext implementation yet. */
+#ifndef __aarch64__
 /*
  * Save the calling context in (oucp) then switch to (ucp).
  */
@@ -76,6 +78,9 @@ _swapcontext(ucontext_t *oucp, const ucontext_t *ucp)
 	}
 	return(ret);
 }
+
+__weak_reference(_swapcontext, swapcontext);
+#endif
 
 /*
  * Switch to the target context, use sigreturn() to properly restore
@@ -105,5 +110,4 @@ _setcontext(const ucontext_t *ucp)
 	return(ret);
 }
 
-__weak_reference(_swapcontext, swapcontext);
 __weak_reference(_setcontext, setcontext);
