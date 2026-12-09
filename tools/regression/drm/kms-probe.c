@@ -345,6 +345,33 @@ op(struct dev_open_args *ap)
 static int
 io(struct dev_ioctl_args *ap)
 {
+	static struct lock lock = LOCK_INITIALIZER("kmsfence", 0, 0);
+	static const struct dma_fence_ops ops = {0};
+	static struct dma_fence *pending;
+
+	if (ap->a_cmd == _IOR('Z', 6, int)) {
+		struct sync_file *sf;
+		int fd;
+
+		CK(!pending);
+		pending = kzalloc(sizeof(*pending), GFP_KERNEL);
+		CK(pending);
+		dma_fence_init(pending, &ops, &lock, dma_fence_context_alloc(1), 1);
+		sf = sync_file_create(pending);
+		CK(sf);
+		fd = get_unused_fd_flags(O_CLOEXEC);
+		CK(fd >= 0);
+		fd_install(fd, sf->file);
+		*(int *)ap->a_data = fd;
+		return 0;
+	}
+	if (ap->a_cmd == _IO('Z', 7)) {
+		CK(pending);
+		OK(dma_fence_signal(pending));
+		dma_fence_put(pending);
+		pending = NULL;
+		return 0;
+	}
 	if (ap->a_cmd == _IOW('Z', 3, int)) {
 		struct dma_fence *f = sync_file_get_fence(*(int *)ap->a_data);
 		CK(f);

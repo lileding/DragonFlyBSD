@@ -12,7 +12,7 @@ started && /^DRM-TEST-END$/ { finished=1 }
 END {
     split("DRM-LOAD NVGPU-LOAD PCI-LOAD KMS-LOAD KMSTEST TS-LOAD PROBE-LOAD VMTEST PRIME-LOAD SYNC-LOAD", keys)
     for (i in keys) if (!success[keys[i] "=0"]) {print "Missing", keys[i]; bad=1}
-    split("FBTHREAD NVBO FIRMWARE POWER SYSCONS DISPLAYPM BAR INTX MSI DMA PCI PCIINFO KMS NODE GPIO LINK MST EDID HPD DUMB VBL SCHED MOVE TTM VM USER PRIME OPAQUE SYNC_FILE SYNCOBJ", groups)
+    split("FENCEFD FBTHREAD NVBO FIRMWARE POWER SYSCONS DISPLAYPM BAR INTX MSI DMA PCI PCIINFO KMS NODE GPIO LINK MST EDID HPD DUMB VBL SCHED MOVE TTM VM USER PRIME OPAQUE SYNC_FILE SYNCOBJ", groups)
     for (i in groups) if (!passed[groups[i]]) {print "Missing", groups[i]; bad=1}
     if (!console) {print "Missing syscons framebuffer registration"; bad=1}
     if (!finished || !pixels || passed["TTM"] != 4 || bad) exit 1

@@ -74,6 +74,23 @@ main(void)
 	int kq = kqueue();
 	setbuf(stdout, NULL);
 	CK(f >= 0 && helper >= 0 && kq >= 0);
+	for (int i = 0; i < 2; i++) {
+		CK(ioctl(helper, _IOR('Z', 6, int), &fd) == 0);
+		struct pollfd fence = {fd, POLLIN, 0};
+		CK(poll(&fence, 1, 0) == 0);
+		EV_SET(&kn, fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+		CK(kevent(kq, &kn, 1, NULL, 0, NULL) == 0);
+		if (i == 0)
+			CK(close(fd) == 0);
+		CK(ioctl(helper, _IO('Z', 7)) == 0);
+		if (i == 1) {
+			CK(kevent(kq, NULL, 0, &kn, 1, &ts) == 1 && kn.ident == fd &&
+			    kn.filter == EVFILT_READ && kn.data == 1);
+			CK(poll(&fence, 1, 0) == 1 && fence.revents == POLLIN);
+			CK(close(fd) == 0);
+		}
+	}
+	printf("FENCEFD PASS pending, close before signal, kevent and poll\n");
 	CK(ioctl(f, _IOW('d', 0x0d, struct cap), &cap) == 0);
 	uint64_t nv[2] = {0};
 	CK(ioctl(f, _IOWR('d', 0x40, uint64_t), nv) == -1 && errno == EINVAL);
@@ -302,6 +319,8 @@ main(void)
 		fd = -2;
 		CK(ioctl(f, cmd, &r) == 0 && fd >= 0);
 		CK((fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+		struct pollfd ready = {fd, POLLIN, 0};
+		CK(poll(&ready, 1, 2000) == 1 && ready.revents == POLLIN);
 		CK(ioctl(helper, _IOW('Z', 3, int), &fd) == 0);
 		CK(kevent(kq, NULL, 0, &kn, 1, &ts) == 1 && kn.data == sizeof(e));
 		CK(read(f, &e, sizeof(e)) == sizeof(e) && e.type == 2 && e.id == v[1] &&
