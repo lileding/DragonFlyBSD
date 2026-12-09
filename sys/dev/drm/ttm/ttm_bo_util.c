@@ -121,7 +121,7 @@ void ttm_move_memcpy(bool clear,
 		dst_ops->map_local(dst_iter, &dst_map, i, memt);
 		src_ops->map_local(src_iter, &src_map, i, memt);
 
-		memcpy(dst_map.vaddr, src_map.vaddr, PAGE_SIZE);
+		drm_memcpy_from_wc(&dst_map, &src_map, PAGE_SIZE);
 
 		if (src_ops->unmap_local)
 			src_ops->unmap_local(src_iter, &src_map, memt);
