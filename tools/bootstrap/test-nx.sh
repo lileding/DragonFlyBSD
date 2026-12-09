@@ -6,6 +6,12 @@ make=$1
 export WORLDBUILD=1 MACHINE_ARCH=x86_64 MACHINE=x86_64 MACHINE_PLATFORM=pc64
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+MAKEOBJDIRPREFIX="$tmp" "$make" -C lib/libncurses/libncurses -n \
+    LDFLAGS=-Wl,--version-script=Version.map make_keys make_hash >"$tmp/ncurses"
+for tool in make_keys make_hash; do
+	grep -F -- "-o $tool" "$tmp/ncurses" >"$tmp/link"
+	if grep -E -- "-static|--version-script" "$tmp/link"; then exit 1; fi
+done
 cd "$tmp"
 printf 'int main(void) { return 0; }\n' >main.c
 printf 'int helper() { return 1; }\n' >helper.cc
