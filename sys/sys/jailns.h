@@ -148,6 +148,10 @@ int		jailns_cap_remove(struct jail_ns *, struct ucred *);
 int		jailns_cap_get(struct jail_ns *, struct syscaps *);
 int		jailns_cap_set(struct jail_ns *, const struct syscaps *,
 		    uint64_t, struct ucred *);
+void		jailns_compute_caps(const struct syscaps *,
+		    const struct syscaps *, struct syscaps *);
+void		jailns_proc_eff_caps_locked(const struct proc *,
+		    struct syscaps *);
 
 /*
  * jail.visibility static path policy (optional, sealed on first use).

@@ -35,6 +35,7 @@
 #include <sys/param.h>
 #include <sys/acct.h>
 #include <sys/caps.h>
+#include <sys/jailns.h>
 #include <sys/systm.h>
 #include <sys/sysmsg.h>
 #include <sys/kernel.h>
@@ -195,16 +196,20 @@ sys_syscap_set(struct sysmsg *sysmsg, const struct syscap_set_args *uap)
 	 * Set resource bits
 	 */
 	if (error == 0) {
+		anymask = (__syscapelm_t)flags << __SYSCAP_SHIFT(SYSCAP_ANY);
+		if (flags != 0) {
+			pp->p_base_caps.caps[0] |= anymask;
+			pp->p_base_caps.caps[__SYSCAP_INDEX(cap)] |=
+			    ((__syscapelm_t)flags << __SYSCAP_SHIFT(cap));
+		}
 		if (res != (res | flags)) {
 			cred = cratom_proc(pp);
-			anymask = (__syscapelm_t)flags <<
-				  __SYSCAP_SHIFT(SYSCAP_ANY);
 			atomic_set_64(&cred->cr_caps.caps[0], anymask);
 			atomic_set_64(&cred->cr_caps.caps[ __SYSCAP_INDEX(cap)],
-				      ((__syscapelm_t)uap->flags <<
+				      ((__syscapelm_t)flags <<
 				       __SYSCAP_SHIFT(cap)));
 		}
-		sysmsg->sysmsg_result = res | uap->flags;
+		sysmsg->sysmsg_result = res | flags;
 	}
 
 	/*
@@ -225,41 +230,67 @@ sys_syscap_set(struct sysmsg *sysmsg, const struct syscap_set_args *uap)
 void
 caps_exec(struct proc *p)
 {
-	struct ucred *cred;
+	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
+	__syscaps_t ns_caps, desired;
 	__syscapelm_t elm;
 	int changed = 0;
 	int i;
 
 	/*
-	 * Dry-run caps inheritance, did anything change?
+	 * Dry-run caps inheritance on p_base_caps, did anything change?
 	 *
 	 * caps inheritance basically shifts the EXEC bits into the SELF bits,
 	 * and then replicates the EXEC bits.  We have to avoid shifting any
 	 * 1's from the SELF bits into the adjacent EXEC bits that may have
-	 * previously been 0.
+	 * previously been 0.  jailns caps always use __SYSCAP_ALL (a fixed
+	 * point of this shift), so if p_base_caps does not change, cr_caps
+	 * cannot change either.
 	 */
-	cred = p->p_ucred;
 	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
-		elm = cred->cr_caps.caps[i];
+		elm = p->p_base_caps.caps[i];
 		elm = ((elm & __SYSCAP_EXECMASK) >> 1) |
 		      (elm & __SYSCAP_EXECMASK);
-		if (elm != cred->cr_caps.caps[i])
+		if (elm != p->p_base_caps.caps[i])
 			changed = 1;
 	}
+	if (!changed)
+		return;
 
-	/*
-	 * Yes, setup a new ucred for the process
-	 */
-	if (changed) {
-		cratom_proc(p);
-		cred = p->p_ucred;
-		for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
-			elm = cred->cr_caps.caps[i];
-			elm = ((elm & __SYSCAP_EXECMASK) >> 1) |
-			      (elm & __SYSCAP_EXECMASK);
-			cred->cr_caps.caps[i] = elm;
-		}
+	newcr = crget();
+	jailns_lock_shared();
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
+		elm = p->p_base_caps.caps[i];
+		elm = ((elm & __SYSCAP_EXECMASK) >> 1) |
+		      (elm & __SYSCAP_EXECMASK);
+		p->p_base_caps.caps[i] = elm;
 	}
+	jailns_proc_eff_caps_locked(p, &ns_caps);
+	jailns_compute_caps(&p->p_base_caps, &ns_caps, &desired);
+	if (bcmp(&p->p_ucred->cr_caps, &desired, sizeof(desired)) != 0) {
+		*newcr = *p->p_ucred;
+		uihold(newcr->cr_uidinfo);
+		uihold(newcr->cr_ruidinfo);
+		if (jailed(newcr))
+			prison_hold(newcr->cr_prison);
+		newcr->cr_ref = 1;
+		newcr->cr_caps = desired;
+		spin_lock(&p->p_spin);
+		oldcr = p->p_ucred;
+		p->p_ucred = newcr;
+		if (p == curproc) {
+			old_tdcr = curthread->td_ucred;
+			curthread->td_ucred = crhold(newcr);
+		}
+		spin_unlock(&p->p_spin);
+		newcr = NULL;
+	}
+	jailns_unlock();
+	if (newcr != NULL)
+		crfree(newcr);
+	if (oldcr != NULL)
+		crfree(oldcr);
+	if (old_tdcr != NULL)
+		crfree(old_tdcr);
 }
 
 /*
@@ -293,6 +324,12 @@ caps_set_locked(struct proc *p, int cap, int flags)
 	if (cap < 0 || cap >= __SYSCAP_COUNT)
 		return;
 
+	if (flags != 0) {
+		elm = (__syscapelm_t)flags << __SYSCAP_SHIFT(SYSCAP_ANY);
+		p->p_base_caps.caps[0] |= elm;
+		elm = (__syscapelm_t)flags << __SYSCAP_SHIFT(cap);
+		p->p_base_caps.caps[__SYSCAP_INDEX(cap)] |= elm;
+	}
 	cred = cratom_proc(p);
 	elm = (__syscapelm_t)flags << __SYSCAP_SHIFT(SYSCAP_ANY);
 	atomic_set_64(&cred->cr_caps.caps[0], elm);

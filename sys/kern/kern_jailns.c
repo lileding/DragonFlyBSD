@@ -703,6 +703,7 @@ jailns_proc_init0(struct proc *p)
 	struct jail_ns *root = &jailns_root_node;
 
 	KKASSERT(p->p_ns == NULL);
+	bzero(&p->p_base_caps, sizeof(p->p_base_caps));
 	jailns_hold(root);
 	p->p_ns = root;
 	LIST_INSERT_HEAD(&root->procs, p, p_nslink);
@@ -739,6 +740,7 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 	}
 	jailns_hold(ns);
 	child->p_ns = ns;
+	child->p_base_caps = parent->p_base_caps;
 	spin_lock(&parent->p_spin);
 	if (parent->p_vis != NULL) {
 		jailns_vis_hold(parent->p_vis);
@@ -807,6 +809,31 @@ jailns_recompute_caps_locked(struct jail_ns *ns)
 	for (i = 0; i < __SYSCAP_NUMELMS; ++i)
 		ns->eff_caps.caps[i] = ns->parent->eff_caps.caps[i] |
 		    ns->local_caps.caps[i];
+}
+
+void
+jailns_compute_caps(const struct syscaps *base, const struct syscaps *ns_caps,
+    struct syscaps *out)
+{
+	__syscapelm_t ns_any = 0;
+	int i;
+
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
+		out->caps[i] = base->caps[i] | ns_caps->caps[i];
+		if (ns_caps->caps[i] != 0)
+			ns_any = (__syscapelm_t)__SYSCAP_ALL <<
+			    __SYSCAP_SHIFT(SYSCAP_ANY);
+	}
+	out->caps[0] |= ns_any;
+}
+
+void
+jailns_proc_eff_caps_locked(const struct proc *p, struct syscaps *capsp)
+{
+	if (p->p_ns != NULL)
+		*capsp = p->p_ns->eff_caps;
+	else
+		bzero(capsp, sizeof(*capsp));
 }
 
 static bool
