@@ -105,7 +105,21 @@ static const struct drm_ioctl_desc nvbo_ioctls[] = {
 	    .func_ext = nvbo_create, .flags = DRM_AUTH, .name = "NVBO_CREATE"},
 };
 
-static struct drm_driver drv = {.dumb_create = drm_gem_dma_dumb_create,
+static vm_object_t
+kms_mmap(struct file *fp, vm_prot_t prot, vm_ooffset_t off, vm_size_t size)
+{
+	static bool reported;
+	vm_object_t vm = drm_gem_mmap(fp, prot, off, size);
+
+	if (vm && !reported) {
+		reported = true;
+		kprintf("MMAP PASS driver callback and GEM lookup\n");
+	}
+	return vm;
+}
+
+static struct drm_driver drv = {.mmap = kms_mmap,
+    .dumb_create = drm_gem_dma_dumb_create,
     .ioctls = nvbo_ioctls, .num_ioctls = ARRAY_SIZE(nvbo_ioctls),
     .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
     DRM_FBDEV_TTM_DRIVER_OPS,
@@ -478,9 +492,14 @@ console_test(void)
 	struct drm_fb_helper *helper;
 	struct fb_info *info;
 
+	con.force = DRM_FORCE_OFF;
 	drm_client_setup(d, NULL);
 	helper = d->fb_helper;
-	CK(helper && helper->info && helper->fb);
+	CK(helper && helper->deferred_setup && !helper->info && !helper->fb);
+	con.force = DRM_FORCE_UNSPECIFIED;
+	OK(drm_fb_helper_hotplug_event(helper));
+	CK(!helper->deferred_setup && helper->info && helper->fb);
+	kprintf("DEFER PASS no empty console, hotplug retry succeeded\n");
 	info = helper->info;
 	CK(info->device == hw.bsddev && info->par == helper);
 	CK(info->width == 640 && info->height == 480 && info->depth == 32);

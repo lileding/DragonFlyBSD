@@ -27,22 +27,27 @@ if [ ! -s "$out/needs" ] || [ -s "$out/unresolved" ]; then
 fi
 cp "$out/drm.ko" "$iso/boot/kernel/"
 make -f "$testdir/probes.mk" OUT="$out" TESTDIR="$testdir" probes >"$out/probes.log" 2>&1
-nv=$root/sys/dev/drm/nvgpu
-mkdir -p "$out$nv"
-cd "$nv"
-make -j"$jobs" depend >"$out/nvgpu-depend.log" 2>&1
-make -j"$jobs" all >"$out/nvgpu-build.log" 2>&1
-cp "$out$nv/nvgpu.ko" "$out/"
-nm -u "$out/nvgpu.ko" | awk '{print $NF}' | sort -u >"$out/nvgpu-needs"
 nm -g "$out/drm.ko" | awk 'NF == 3 {print $NF}' | sort -u >"$out/drm-provides"
+nm -g "$boot/kernel/agp.ko" | awk 'NF == 3 {print $NF}' | sort -u >"$out/agp-provides"
+cp "$boot/kernel/agp.ko" "$iso/boot/kernel/"
 sort -u "$out/provides" "$out/drm-provides" >"$out/nvgpu-provides"
-comm -23 "$out/nvgpu-needs" "$out/nvgpu-provides" >"$out/nvgpu-unresolved"
-if [ ! -s "$out/nvgpu-needs" ] || [ -s "$out/nvgpu-unresolved" ]; then
-    echo "nvgpu symbol check failed" >&2
-    cat "$out/nvgpu-unresolved" >&2
-    exit 1
-fi
-cp "$out/nvgpu.ko" "$iso/boot/kernel/"
+sort -u "$out/nvgpu-provides" "$out/agp-provides" >"$out/i915-provides"
+for driver in nvgpu i915; do
+    mod=$root/sys/dev/drm/$driver
+    mkdir -p "$out$mod"
+    cd "$mod"
+    make -j"$jobs" depend >"$out/$driver-depend.log" 2>&1
+    make -j"$jobs" all >"$out/$driver-build.log" 2>&1
+    cp "$out$mod/$driver.ko" "$out/"
+    nm -u "$out/$driver.ko" | awk 'NF == 2 {print $NF}' | sort -u >"$out/$driver-needs"
+    comm -23 "$out/$driver-needs" "$out/$driver-provides" >"$out/$driver-unresolved"
+    if [ ! -s "$out/$driver-needs" ] || [ -s "$out/$driver-unresolved" ]; then
+        echo "$driver symbol check failed" >&2
+        cat "$out/$driver-unresolved" >&2
+        exit 1
+    fi
+    cp "$out/$driver.ko" "$iso/boot/kernel/"
+done
 cd "$testdir"
 cc -static -O2 -I/usr/local/include/libdrm -o "$iso/bin/kmstest" kms.c
 cc -static -O2 -o "$iso/bin/vmtest" vmtest.c

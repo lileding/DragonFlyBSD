@@ -9,6 +9,8 @@
 #include <drm/drm_ioctl.h>
 #include <sys/module.h>
 
+int probe_i915_mmio(struct pci_dev *);
+
 #define EDU_ID		0x00
 #define EDU_LIVE	0x04
 #define EDU_STATUS	0x24
@@ -36,6 +38,7 @@ struct edu_softc {
 	struct drm_device drm;
 	u8 __iomem *regs;
 	atomic_t status;
+	atomic_t completed;
 };
 
 static irqreturn_t
@@ -48,6 +51,10 @@ edu_intr(int irq, void *arg)
 		return IRQ_NONE;
 	writel(status, sc->regs + EDU_ACK);
 	atomic_set(&sc->status, status);
+	/* Make completion distinguishable from delivery on SMP. */
+	if (status == 1 || status == 8)
+		DELAY(1000);
+	atomic_set(&sc->completed, status);
 	return IRQ_HANDLED;
 }
 
@@ -58,6 +65,9 @@ edu_wait(struct edu_softc *sc, int expected)
 
 	for (i = 0; i < 3 * hz; i++) {
 		if (atomic_read(&sc->status) == expected) {
+			synchronize_irq(sc->drm.pdev->irq);
+			if (atomic_read(&sc->completed) != expected)
+				return false;
 			atomic_set(&sc->status, 0);
 			return readl(sc->regs + EDU_STATUS) == 0;
 		}
@@ -144,17 +154,20 @@ edu_attach(device_t dev)
 	CHECK(pci_resource_flags(pdev, 1) == 0);
 	CHECK(pci_iomap(pdev, 1, 0) == NULL);
 	CHECK(pci_iomap(pdev, DEVICE_COUNT_RESOURCE, 0) == NULL);
+	CHECK(probe_i915_mmio(pdev) == 0);
 	sc->regs = pci_iomap(pdev, 0, 8);
 	CHECK(sc->regs != NULL && (readl(sc->regs + EDU_ID) & 0xffff) == 0xed);
 	writel(0x12345678, sc->regs + EDU_LIVE);
 	CHECK(readl(sc->regs + EDU_LIVE) == ~0x12345678U);
 	pci_iounmap(pdev, sc->regs);
-	sc->regs = ioremap(pci_resource_start(pdev, 0) + EDU_LIVE, PAGE_SIZE);
+	CHECK(pci_iomap_range(pdev, 0, pci_resource_len(pdev, 0), 4) == NULL);
+	CHECK(pci_iomap_range(pdev, 0, ~0UL, 4) == NULL);
+	sc->regs = pci_iomap_range(pdev, 0, EDU_LIVE, sizeof(u32));
 	CHECK(sc->regs && readl(sc->regs) == ~0x12345678U);
 	iounmap(sc->regs);
 	sc->regs = pci_iomap(pdev, 0, 0);
 	CHECK(sc->regs != NULL && readl(sc->regs + EDU_LIVE) == ~0x12345678U);
-	kprintf("BAR PASS 1 MiB, short and full MMIO mappings\n");
+	kprintf("BAR PASS 1 MiB, short, offset and full MMIO mappings with bounds checks\n");
 
 	CHECK(pdev->_irqr && !pdev->msi_enabled);
 	CHECK(request_irq(pdev->irq, edu_intr, IRQF_SHARED, "edu", &sc->drm) == 0);
@@ -174,7 +187,7 @@ edu_attach(device_t dev)
 	writel(4, sc->regs + EDU_RAISE);
 	CHECK(edu_wait(sc, 4));
 	free_irq(pdev->irq, &sc->drm);
-	kprintf("INTX PASS nested disable and handler re-registration\n");
+	kprintf("INTX PASS synchronize, nested disable and handler re-registration\n");
 
 	CHECK(pci_enable_msi(pdev) == 0 && pdev->msi_enabled);
 	CHECK(request_irq(pdev->irq, edu_intr, 0, "edu", &sc->drm) == 0);
@@ -188,7 +201,7 @@ edu_attach(device_t dev)
 	CHECK(request_irq(pdev->irq, edu_intr, 0, "edu", &sc->drm) == 0);
 	writel(32, sc->regs + EDU_RAISE);
 	CHECK(edu_wait(sc, 32));
-	kprintf("MSI PASS delivery, resume and handler re-registration\n");
+	kprintf("MSI PASS synchronize, delivery, resume and handler re-registration\n");
 
 	buf = dma_alloc_coherent(&pdev->dev, PAGE_SIZE, &addr, GFP_KERNEL);
 	CHECK(buf && addr <= DMA_BIT_MASK(32) - (PAGE_SIZE - 1));

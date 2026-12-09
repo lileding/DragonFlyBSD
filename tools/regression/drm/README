@@ -9,22 +9,30 @@ tree set BOOTDIR. JOBS defaults to 8.
     KERNBUILDDIR=/path/to/sys/X86_64_GENERIC tools/regression/drm/run.sh
 
 The script prints the fresh output directory before building. It contains
-matching drm.ko and nvgpu.ko modules, separate build and symbol check
+matching drm.ko, nvgpu.ko and i915.ko modules, separate build and symbol check
 logs for each module, the bootable drm.iso and serial.log. To check
 an existing log, run sh tools/regression/drm/check.sh /path/to/serial.log.
+The ISO includes agp.ko for kernels without built-in AGP. Loading i915 verifies
+the module dependencies and driver registration. There is no Intel GPU
+in this guest, so attachment, panel output and rendering need hardware.
 
 The guest has no network or host disks. Load the probe modules only inside
 this disposable guest. They create synthetic devices, run tests at load
 time and rely on guest shutdown for final teardown.
 
+i915-global.c checks initial allocation, growth, lookup and reuse of the
+i915 atomic global state array under a CRTC modeset lock.
+i915-mmio.c exercises the loaded i915 driver on the EDU BAR, checking
+register access, managed cleanup and rejection of undersized windows.
 pci.c drives QEMU EDU to check BAR mapping, MMIO, legacy interrupts,
 MSI, handler re-registration and coherent DMA in both directions.
 It also checks D0 on a device without PCI power management, firmware
 file loading from the ISO, reference lifetimes and a missing image.
 kms-probe.c and kms.c exercise a timer-backed display, GPIO DDC, DP AUX,
-link status, MST topology state and slot accounting, EDID, hotplug,
+link status and DP payload rates, MST topology state and slot accounting, EDID, hotplug,
 atomic modesetting, dumb buffers, pixel checks and devfs events. The
-fbdev client registers a 640x480 syscons framebuffer before testing
+fbdev client first defers setup with the connector forced off, then
+registers a 640x480 syscons framebuffer on hotplug before testing
 blanking and two atomic display suspend/resume cycles.
 The same synthetic device uses nvgpu's TTM allocator to check GART
 page lookup, scanout pinning and a mapping first accessed after GEM
@@ -32,7 +40,123 @@ handle close. A test ioctl exercises variable-length DRM dispatch.
 There is no GPU passthrough. The guest does not test NVIDIA hardware,
 GSP firmware boot, NVIF commands, VRAM transfers or physical scanout.
 ttm-sched.c tests memory management, migration and job scheduling.
-probe.c and vmtest.c exercise GEM mappings. prime.c and sync.c cover
+pci.c checks that INTx and MSI handlers complete before synchronize_irq returns.
+i915-pm.c links the actual i915 runtime PM and wakeref implementations.
+It checks nested raw and regular references, timer extension, cancellation
+and expiry with PCI autosuspend disabled, without touching GPU registers.
+probe.c checks GuC cyclic allocation, locked lookup, inclusive ID ranges,
+topology bitmaps and early wakeup without requiring Intel hardware.
+It also checks port exchange, fence array traversal, bit wait timeouts and
+IRQ work wakeups. It also checks tasklet coalescing, callback requeue, draining, cancellation
+while disabled, and single evaluation of llist removal.
+
+probe.c and vmtest.c exercise GEM mappings. The probe also links i915_vm.c
+to check cross-page copies, range checks, chained scatterlists and PFN
+mappings without attaching to Intel hardware. It checks slab constructors on normal
+and zeroed allocations, as well as incompatible cache attributes on shared
+objects. The KMS driver exercises the mmap callback, while the other
+probes use the default GEM lookup. Intel PCI attachment and hardware cache coherency
+require separate hardware tests. prime.c and sync.c cover
 DMA-BUF sharing and synchronization. The guest deliberately submits a
 bad EDID extension and a failing scheduler job. Check the final assertions
 and exit codes, since a successful kldload alone does not imply success.
+
+Manual Intel console capture
+----------------------------
+
+On the DragonFly test laptop only, run sh i915-console.sh as root after a
+fresh boot with neither module loaded. The script defaults to quiet DRM output,
+loads both modules and saves five snapshots of dmesg and thread wait
+channels under /var/tmp/i915-console.* on the boot disk. The i915 load
+and each collector run independently. Files are created and synced before
+attach so a forced power-off is less likely to lose directory entries.
+Pass 0 1 on Tiger Lake to opt into sampling panel power,
+backlight, plane, frame counter and watermarks twice after driver probe.
+Pass 278 as the first argument for driver, KMS, atomic and DP debugging.
+To power off even if the panel goes dark, run the following from a shell.
+
+    sh i915-console.sh && shutdown -p now
+
+The automatic QEMU regression does not run this hardware test.
+
+Intel render smoke test (manual, DragonFly)
+-------------------------------------------
+Build the test with Mesa GBM and the EGL and GLES development headers:
+
+    cc -O2 -Wall -Wextra -I/usr/local/include -L/usr/local/lib \
+        i915-render.c -o triangle -lEGL -lGLESv2 -lgbm
+    cc -static -O2 -Wall -Wextra -I/usr/local/include/libdrm \
+        i915-context.c -o context
+
+LIBGL_ALWAYS_SOFTWARE=1 ./triangle --software-test checks the shader and
+readback path without testing a GPU. The hardware path takes a render node,
+requires an Intel renderer and checks a red triangle against a blue background.
+
+On the prepared X1 USB system run sh /root/i915-render.sh as root. It loads
+missing modules, saves the device nodes, GLES results, context and Vulkan tests
+and kernel logs in /var/tmp/i915-render.* and leaves the console running.
+The standalone /root/i915-test bundle contains triangle, context, vulkaninfo, the
+Mesa EGL manifest (mesa.json), the Intel Vulkan manifest (intel.json) with
+its library path pointing into the bundle, and lib/ with the Mesa drivers,
+loaders and their non-base shared libraries. Vulkan enumeration alone does
+not exercise Vulkan rendering. No display server is required.
+
+The X1 uses tmpfs for /tmp. DragonFly charges tmpfs for the entire length
+of each sparse ANV state table. The render script sets XDG_RUNTIME_DIR
+only for vulkaninfo, using its private UFS log directory under /var/tmp.
+It records both filesystems' capacities in the filesystems log.
+
+To reproduce the allocation test without a GPU, build anv-tables.c with
+cc -O2 -o anv-tables anv-tables.c. Point XDG_RUNTIME_DIR at an empty
+private directory on the test filesystem. Run this only in an isolated
+guest since the test can temporarily exhaust a small tmpfs. The probe
+holds eight unlinked 1 GiB files open and touches one page in each.
+
+The context probe uses a render engine and explicit VM, mirroring the
+ANV context creation extensions. GETPARAM forces lazy context creation.
+Check the context log for the failing ioctl and errno, independently of
+vulkaninfo. The QEMU CTXID test covers ID reservation, iteration past
+reservations, replacement, cancellation and reuse without an Intel GPU.
+
+Vulkan draw, compute and stress (manual, DragonFly)
+--------------------------------------------------
+Run sh vk/build.sh vk-test with glslc, Vulkan headers and the loader
+installed. SPIR-V is embedded in the executable. For a CPU-only check
+use the Mesa software ICD explicitly, for example
+
+    VK_DRIVER_FILES=/usr/local/share/vulkan/icd.d/lvp_icd.x86_64.json \
+        ./vk-test software 5
+
+On the X1 place vk-test beside vulkaninfo in /root/i915-test, keep the
+Intel manifest and libraries described above, and run as root
+
+    sh /root/i915-vulkan.sh
+
+This leaves the console running and writes /var/tmp/i915-vulkan.*/.
+The optional argument is the duration of the mixed workload in seconds
+(default 60, maximum 600). Use 0 for just the initial draw and dispatch.
+The hardware run requires Intel 8086:9a49 and Vulkan 1.3 dynamic rendering.
+It compares every pixel of a 256x256 offscreen triangle and background,
+and checks 65536 integer sequences, each with 64 steps, against a CPU
+reference. Stress pairs alternate triangle colors and change the compute
+seed. Each submission has a ten-second fence timeout. Progress is synced
+every five seconds and the script allows 60 extra seconds for setup and
+teardown. Counts include CPU readback and validation, so they are not
+a frame rate benchmark. Review the vulkan, status and dmesg files.
+
+Wayland desktop (manual, DragonFly)
+-----------------------------------
+Build the EGL probe and run it as the desktop user inside the active
+Wayland session with XDG_RUNTIME_DIR and WAYLAND_DISPLAY set.
+
+    cc -O2 -Wall -Wextra -I/usr/local/include -L/usr/local/lib \
+        wayland-egl.c -o wayland-egl -lwayland-client -lEGL -lGLESv2
+    wayland-info
+    ./wayland-egl
+
+Check the current output mode in wayland-info and the client renderer
+in the probe output. Check Mutter's log separately for the primary GPU,
+atomic modesetting and GBM renderer. On the Tiger Lake X1 the internal
+panel used eDP-1 at 2240x1400, 60.02 Hz, with Mesa reporting Iris Xe
+(TGL GT2). Move and resize windows, log out and check the session exit
+status and kernel log for GPU hangs or resets.

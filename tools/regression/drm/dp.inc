@@ -7,6 +7,15 @@ test_dp(void)
 	struct drm_atomic_state *state;
 	struct drm_dp_mst_topology_state *top;
 	u8 status[DP_LINK_STATUS_SIZE];
+
+	/* Link payload in kB/s, not the dividend rounded to a multiple. */
+	CK(DIV_ROUND_DOWN_ULL(17, 5) == 3);
+	CK(drm_dp_max_dprx_data_rate(162000, 1) == 162000);
+	CK(drm_dp_max_dprx_data_rate(162000, 2) == 324000);
+	CK(drm_dp_max_dprx_data_rate(270000, 4) == 1080000);
+	CK(drm_dp_max_dprx_data_rate(1000000, 4) == 4835500);
+	kprintf("DPBW PASS RBR, HBR and UHBR payload rates\n");
+
 	dpcd[DP_LANE0_1_STATUS] = 0x11;
 	dpcd[DP_ADJUST_REQUEST_LANE0_1] = 0x60;
 	OK(drm_dp_dpcd_read_link_status(&aux, status));
