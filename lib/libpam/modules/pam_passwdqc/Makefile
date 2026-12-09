@@ -10,6 +10,10 @@ SRCS+=	concat.c md4.c
 MAN=	passwdqc.conf.5 pam_passwdqc.8
 
 CFLAGS+= -I${CONTRIBDIR}
+# Static PAM can be linked alongside libcrypto, which also exports MD4.
+STATIC_CFLAGS+=	-DMD4_Init=passwdqc_MD4_Init \
+		-DMD4_Update=passwdqc_MD4_Update \
+		-DMD4_Final=passwdqc_MD4_Final
 WARNS?=	3
 
 DPADD=	${LIBCRYPT}
