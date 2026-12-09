@@ -27,8 +27,13 @@
  * $DragonFly: src/share/syscons/scrnmaps/mkscrfil.c,v 1.2 2003/06/17 04:37:03 dillon Exp $
  */
 
+#ifdef __APPLE__
+/* The on-disk map is the 256-byte payload of DragonFly scrmap_t. */
+typedef unsigned char scrmap_t[256];
+#else
 #include <sys/ioctl.h>
 #include <sys/consio.h>
+#endif
 #include <stdio.h>
 
 #include FIL
