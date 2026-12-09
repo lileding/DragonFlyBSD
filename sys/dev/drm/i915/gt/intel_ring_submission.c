@@ -61,7 +61,7 @@ static void set_hws_pga(struct intel_engine_cs *engine, phys_addr_t phys)
 	intel_uncore_write(engine->uncore, HWS_PGA, addr);
 }
 
-static struct vm_page *status_page(struct intel_engine_cs *engine)
+static struct page *status_page(struct intel_engine_cs *engine)
 {
 	struct drm_i915_gem_object *obj = engine->status_page.vma->obj;
 
@@ -672,7 +672,7 @@ static void ring_context_cancel_request(struct intel_context *ce,
 	if (engine && intel_engine_pulse(engine))
 		intel_gt_handle_error(engine->gt, engine->mask, 0,
 				      "request cancellation by %s",
-				      curproc->p_p->ps_comm);
+				      curthread->td_comm);
 }
 
 static const struct intel_context_ops ring_context_ops = {

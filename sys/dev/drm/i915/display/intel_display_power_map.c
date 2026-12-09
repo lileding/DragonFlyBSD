@@ -3,6 +3,7 @@
  * Copyright © 2022 Intel Corporation
  */
 
+#include <linux/overflow.h>
 #include <drm/drm_print.h>
 
 #include "intel_display_core.h"

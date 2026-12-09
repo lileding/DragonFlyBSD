@@ -56,7 +56,7 @@ struct i915_ttm_tt {
 #ifdef __linux__
 	struct file *filp;
 #else
-	struct uvm_object *filp;
+	struct vm_object *filp;
 #endif
 };
 
@@ -196,7 +196,7 @@ static int i915_ttm_tt_shmem_populate(struct ttm_device *bdev,
 	struct file *filp = i915_tt->filp;
 	struct sgt_iter sgt_iter;
 	struct sg_table *st;
-	struct vm_page *page;
+	struct page *page;
 	unsigned long i;
 	int err;
 
@@ -252,15 +252,15 @@ static int i915_ttm_tt_shmem_populate(struct ttm_device *bdev,
 	struct i915_ttm_tt *i915_tt = container_of(ttm, typeof(*i915_tt), ttm);
 	const unsigned int max_segment = i915_sg_segment_size(i915->drm.dev);
 	const size_t size = (size_t)ttm->num_pages << PAGE_SHIFT;
-	struct uvm_object *uao = i915_tt->filp;
+	struct vm_object *uao = i915_tt->filp;
 	struct sgt_iter sgt_iter;
 	struct sg_table *st;
-	struct vm_page *page;
+	struct page *page;
 	unsigned long i;
 	int err;
 
 	if (!uao) {
-		uao = uao_create(size, 0);
+		uao = vm_object_allocate(OBJT_DEFAULT, OFF_TO_IDX(size));
 		if (uao == NULL)
 			return -ENOMEM;
 
@@ -410,7 +410,7 @@ static void i915_ttm_tt_destroy(struct ttm_device *bdev, struct ttm_tt *ttm)
 #ifdef __linux__
 		fput(i915_tt->filp);
 #else
-		uao_detach(i915_tt->filp);
+		vm_object_deallocate(i915_tt->filp);
 #endif
 
 	ttm_tt_fini(ttm);
@@ -513,11 +513,9 @@ int i915_ttm_purge(struct drm_i915_gem_object *obj)
 					     0, (loff_t)-1);
 			fput(fetch_and_zero(&i915_tt->filp));
 #else
-			rw_enter(i915_tt->filp->vmobjlock, RW_WRITE);
-			i915_tt->filp->pgops->pgo_flush(i915_tt->filp, 0,
-			    obj->base.size, PGO_ALLPAGES | PGO_FREE);
-			rw_exit(i915_tt->filp->vmobjlock);
-			uao_detach(fetch_and_zero(&i915_tt->filp));
+			vm_object_page_remove(i915_tt->filp, 0,
+			    atop(obj->base.size), FALSE);
+			vm_object_deallocate(fetch_and_zero(&i915_tt->filp));
 #endif
 		}
 	}
@@ -608,10 +606,15 @@ static struct i915_refct_sgt *i915_ttm_tt_get_st(struct ttm_tt *ttm)
 		return i915_refct_sgt_get(&i915_tt->cached_rsgt);
 
 	st = &i915_tt->cached_rsgt.table;
-	ret = sg_alloc_table_from_pages_segment(st,
-			ttm->pages, ttm->num_pages,
-			0, (unsigned long)ttm->num_pages << PAGE_SHIFT,
-			i915_sg_segment_size(i915_tt->dev), GFP_KERNEL);
+	/* DragonFly maps one DMA segment per backing page. */
+	ret = sg_alloc_table(st, ttm->num_pages, GFP_KERNEL);
+	if (!ret) {
+		struct scatterlist *sg;
+		unsigned int i;
+
+		for_each_sg(st->sgl, sg, st->orig_nents, i)
+			sg_set_page(sg, ttm->pages[i], PAGE_SIZE, 0);
+	}
 	if (ret) {
 		st->sgl = NULL;
 		return ERR_PTR(ret);
@@ -1064,7 +1067,7 @@ void i915_ttm_adjust_lru(struct drm_i915_gem_object *obj)
 	/*
 	 * Put on the correct LRU list depending on the MADV status
 	 */
-	spin_lock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_EXCLUSIVE);
 	if (shrinkable) {
 		/* Try to keep shmem_tt from being considered for shrinking. */
 		bo->priority = TTM_MAX_BO_PRIORITY - 1;
@@ -1093,7 +1096,7 @@ void i915_ttm_adjust_lru(struct drm_i915_gem_object *obj)
 	}
 
 	ttm_bo_move_to_lru_tail(bo);
-	spin_unlock(&bo->bdev->lru_lock);
+	lockmgr(&bo->bdev->lru_lock, LK_RELEASE);
 }
 
 /*
@@ -1212,9 +1215,9 @@ static vm_fault_t vm_fault_ttm(struct vm_fault *vmf)
 	 */
 	if (ret == VM_FAULT_NOPAGE && wakeref && !obj->userfault_count) {
 		obj->userfault_count = 1;
-		spin_lock(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock);
+		lockmgr(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock, LK_EXCLUSIVE);
 		list_add(&obj->userfault_link, &to_i915(obj->base.dev)->runtime_pm.lmem_userfault_list);
-		spin_unlock(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock);
+		lockmgr(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock, LK_RELEASE);
 
 		GEM_WARN_ON(!i915_ttm_cpu_maps_iomem(bo->resource));
 	}
@@ -1272,7 +1275,7 @@ static const struct vm_operations_struct vm_ops_ttm = {
 	.close = ttm_vm_close,
 };
 
-#else /* !__linux__ */
+#elif defined(__OpenBSD__)
 
 static int
 
@@ -1280,7 +1283,7 @@ vm_fault_ttm(struct uvm_faultinfo *ufi, vaddr_t vaddr, vm_page_t *pps,
     int npages, int centeridx, vm_fault_t fault_type,
     vm_prot_t access_type, int flags)
 {
-	struct uvm_object *uobj = ufi->entry->object.uvm_obj;
+	struct vm_object *uobj = ufi->entry->object.uvm_obj;
 	struct ttm_buffer_object *bo = (struct ttm_buffer_object *)uobj;
 	struct drm_device *dev = bo->base.dev;
 	struct drm_i915_gem_object *obj = i915_ttm_to_gem(bo);
@@ -1393,9 +1396,9 @@ vm_fault_ttm(struct uvm_faultinfo *ufi, vaddr_t vaddr, vm_page_t *pps,
 	 */
 	if (ret == VM_FAULT_NOPAGE && wakeref && !obj->userfault_count) {
 		obj->userfault_count = 1;
-		spin_lock(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock);
+		lockmgr(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock, LK_EXCLUSIVE);
 		list_add(&obj->userfault_link, &to_i915(obj->base.dev)->runtime_pm.lmem_userfault_list);
-		spin_unlock(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock);
+		lockmgr(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock, LK_RELEASE);
 
 		GEM_WARN_ON(!i915_ttm_cpu_maps_iomem(bo->resource));
 	}
@@ -1430,7 +1433,7 @@ out_rpm:
 }
 
 static void
-ttm_vm_reference(struct uvm_object *uobj)
+ttm_vm_reference(struct vm_object *uobj)
 {
 	struct drm_i915_gem_object *obj =
 		i915_ttm_to_gem((struct ttm_buffer_object *)uobj);
@@ -1439,7 +1442,7 @@ ttm_vm_reference(struct uvm_object *uobj)
 }
 
 static void
-ttm_vm_detach(struct uvm_object *uobj)
+ttm_vm_detach(struct vm_object *uobj)
 {
 	struct drm_i915_gem_object *obj =
 		i915_ttm_to_gem((struct ttm_buffer_object *)uobj);
@@ -1475,9 +1478,9 @@ static void i915_ttm_unmap_virtual(struct drm_i915_gem_object *obj)
 
 		/* userfault_count is protected by obj lock and rpm wakeref. */
 		if (obj->userfault_count) {
-			spin_lock(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock);
+			lockmgr(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock, LK_EXCLUSIVE);
 			list_del(&obj->userfault_link);
-			spin_unlock(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock);
+			lockmgr(&to_i915(obj->base.dev)->runtime_pm.lmem_userfault_lock, LK_RELEASE);
 			obj->userfault_count = 0;
 		}
 	}
@@ -1506,7 +1509,11 @@ static const struct drm_i915_gem_object_ops i915_gem_ttm_obj_ops = {
 
 	.mmap_offset = i915_ttm_mmap_offset,
 	.unmap_virtual = i915_ttm_unmap_virtual,
+#ifdef __DragonFly__
+	.mmap_ops = &ttm_bo_vm_ops,
+#else
 	.mmap_ops = &vm_ops_ttm,
+#endif
 };
 
 void i915_ttm_bo_destroy(struct ttm_buffer_object *bo)
@@ -1579,7 +1586,9 @@ int __i915_gem_ttm_object_init(struct intel_memory_region *mem,
 	bo_type = (obj->flags & I915_BO_ALLOC_USER) ? ttm_bo_type_device :
 		ttm_bo_type_kernel;
 
+#ifndef __DragonFly__
 	obj->base.vma_node.driver_private = i915_gem_to_ttm(obj);
+#endif
 
 	/* Forcing the page size is kernel internal only */
 	GEM_BUG_ON(page_size && obj->mm.n_placements);

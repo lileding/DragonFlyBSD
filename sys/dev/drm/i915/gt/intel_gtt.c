@@ -160,7 +160,7 @@ static void clear_vm_list(struct list_head *list)
 			 * the object destructor to avoid the vma
 			 * disappearing under it.
 			 */
-			atomic_and(~I915_VMA_PIN_MASK, &vma->flags);
+			atomic_andnot(I915_VMA_PIN_MASK, &vma->flags);
 			WARN_ON(__i915_vma_unbind(vma));
 
 			/* Remove from the unbound list */
@@ -269,7 +269,7 @@ void i915_address_space_init(struct i915_address_space *vm, int subclass)
 	if (!kref_read(&vm->resv_ref))
 		kref_init(&vm->resv_ref);
 
-	vm->pending_unbind = RB_ROOT_CACHED;
+	vm->pending_unbind = LINUX_RB_ROOT_CACHED;
 	INIT_WORK(&vm->release_work, __i915_vm_release);
 
 	/*
@@ -282,7 +282,9 @@ void i915_address_space_init(struct i915_address_space *vm, int subclass)
 
 	if (!intel_vm_no_concurrent_access_wa(vm->i915)) {
 		i915_gem_shrinker_taints_mutex(vm->i915, &vm->mutex);
-	} else {
+	}
+#ifdef CONFIG_LOCKDEP
+	else {
 		/*
 		 * CHV + BXT VTD workaround use stop_machine(),
 		 * which is allowed to allocate memory. This means &vm->mutex
@@ -295,7 +297,10 @@ void i915_address_space_init(struct i915_address_space *vm, int subclass)
 		might_alloc(GFP_KERNEL);
 		mutex_release(&vm->mutex.dep_map, _THIS_IP_);
 	}
-	dma_resv_init(&vm->_resv);
+#endif
+	/* GGTT already uses this reservation for its scratch page. */
+	if (subclass != VM_CLASS_GGTT)
+		dma_resv_init(&vm->_resv);
 
 	GEM_BUG_ON(!vm->total);
 	drm_mm_init(&vm->mm, 0, vm->total);
@@ -328,7 +333,7 @@ dma_addr_t __px_dma(struct drm_i915_gem_object *p)
 	return sg_dma_address(p->mm.pages->sgl);
 }
 
-struct vm_page *__px_page(struct drm_i915_gem_object *p)
+struct page *__px_page(struct drm_i915_gem_object *p)
 {
 	GEM_BUG_ON(!i915_gem_object_has_pages(p));
 	return sg_page(p->mm.pages->sgl);

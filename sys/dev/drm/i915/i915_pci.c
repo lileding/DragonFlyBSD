@@ -934,13 +934,21 @@ static bool id_blocked(u16 device_id)
 	return device_id_in_list(device_id, i915_modparams.force_probe, true);
 }
 
+#endif /* __linux__ */
+
 bool i915_pci_resource_valid(struct pci_dev *pdev, int bar)
 {
 	if (!pci_resource_flags(pdev, bar))
 		return false;
 
+#ifdef __DragonFly__
+	if (!(pci_resource_flags(pdev, bar) & IORESOURCE_MEM) ||
+	    !pci_resource_start(pdev, bar))
+		return false;
+#else
 	if (pci_resource_flags(pdev, bar) & IORESOURCE_UNSET)
 		return false;
+#endif
 
 	if (!pci_resource_len(pdev, bar))
 		return false;
@@ -948,6 +956,7 @@ bool i915_pci_resource_valid(struct pci_dev *pdev, int bar)
 	return true;
 }
 
+#ifdef __linux__
 static bool intel_mmio_bar_valid(struct pci_dev *pdev, struct intel_device_info *intel_info)
 {
 	return i915_pci_resource_valid(pdev, intel_mmio_bar(intel_info->__runtime.graphics.ip.ver));

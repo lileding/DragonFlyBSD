@@ -189,12 +189,16 @@ intel_atomic_get_global_obj_state(struct intel_atomic_state *state,
 
 	num_objs = state->num_global_objs + 1;
 	size = sizeof(*state->global_objs) * num_objs;
-#ifdef __linux__
+#ifdef __DragonFly__
+	arr = krealloc(state->global_objs, size, M_DRM, GFP_KERNEL);
+	if (!arr)
+		return ERR_PTR(-ENOMEM);
+#elif defined(__linux__)
 	arr = krealloc(state->global_objs, size, GFP_KERNEL);
 	if (!arr)
 		return ERR_PTR(-ENOMEM);
 #else
-	arr = kmalloc(size, GFP_KERNEL);
+	arr = kmalloc(size, M_DRM, GFP_KERNEL);
 	if (!arr)
 		return ERR_PTR(-ENOMEM);
 	memcpy(arr, state->global_objs,

@@ -993,7 +993,7 @@ void intel_dsb_irq_handler(struct intel_display *display,
 	intel_de_write_fw(display, DSB_INTERRUPT(pipe, dsb_id), tmp);
 
 	if (tmp & DSB_PROG_INT_STATUS) {
-		spin_lock(&display->drm->event_lock);
+		lockmgr(&display->drm->event_lock, LK_EXCLUSIVE);
 
 		if (crtc->dsb_event) {
 			/*
@@ -1006,7 +1006,7 @@ void intel_dsb_irq_handler(struct intel_display *display,
 			crtc->dsb_event = NULL;
 		}
 
-		spin_unlock(&display->drm->event_lock);
+		lockmgr(&display->drm->event_lock, LK_RELEASE);
 	}
 
 	errors = tmp & dsb_error_int_status(display);

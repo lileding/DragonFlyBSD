@@ -21,7 +21,7 @@
  * they idle (when we know the active requests are inactive) and allocate the
  * nodes from a local slab cache to hopefully reduce the fragmentation.
  */
-static struct pool slab_cache;
+static struct kmem_cache *slab_cache;
 
 struct active_node {
 	struct rb_node node;
@@ -125,7 +125,7 @@ static inline void debug_active_assert(struct i915_active *ref) { }
 static void
 __active_retire(struct i915_active *ref)
 {
-	struct rb_root root = RB_ROOT;
+	struct rb_root root = LINUX_RB_ROOT;
 	struct active_node *it, *n;
 	unsigned long flags;
 
@@ -169,7 +169,7 @@ __active_retire(struct i915_active *ref)
 	/* Finally free the discarded timeline tree  */
 	rbtree_postorder_for_each_entry_safe(it, n, &root, node) {
 		GEM_BUG_ON(i915_active_fence_isset(&it->base));
-#ifdef __linux__
+#ifndef __OpenBSD__
 		kmem_cache_free(slab_cache, it);
 #else
 		pool_put(&slab_cache, it);
@@ -263,7 +263,7 @@ static struct active_node *__active_lookup(struct i915_active *ref, u64 idx)
 		 * worth competing to claim it atomically for ourselves (for
 		 * only the winner of that race will cmpxchg succeed).
 		 */
-		if (!cached && try_cmpxchg64(&it->timeline, &cached, idx))
+		if (!cached && try_cmpxchg(&it->timeline, &cached, idx))
 			return it;
 	}
 
@@ -320,7 +320,7 @@ active_instance(struct i915_active *ref, u64 idx)
 	 * XXX: We should preallocate this before i915_active_ref() is ever
 	 *  called, but we cannot call into fs_reclaim() anyway, so use GFP_ATOMIC.
 	 */
-#ifdef __linux__
+#ifndef __OpenBSD__
 	node = kmem_cache_alloc(slab_cache, GFP_ATOMIC);
 #else
 	node = pool_get(&slab_cache, PR_NOWAIT);
@@ -361,7 +361,7 @@ void __i915_active_init(struct i915_active *ref,
 	ref->retire = retire;
 
 	mtx_init(&ref->tree_lock, IPL_TTY);
-	ref->tree = RB_ROOT;
+	ref->tree = LINUX_RB_ROOT;
 	ref->cache = NULL;
 
 	init_llist_head(&ref->preallocated_barriers);
@@ -667,7 +667,7 @@ static int __await_barrier(struct i915_active *ref, struct i915_sw_fence *fence)
 {
 	struct wait_barrier *wb;
 
-	wb = kmalloc(sizeof(*wb), GFP_KERNEL);
+	wb = kmalloc(sizeof(*wb), M_DRM, GFP_KERNEL);
 	if (unlikely(!wb))
 		return -ENOMEM;
 
@@ -761,7 +761,7 @@ void i915_active_fini(struct i915_active *ref)
 	mutex_destroy(&ref->mutex);
 
 	if (ref->cache)
-#ifdef __linux__
+#ifndef __OpenBSD__
 		kmem_cache_free(slab_cache, ref->cache);
 #else
 		pool_put(&slab_cache, ref->cache);
@@ -885,7 +885,7 @@ int i915_active_acquire_preallocate_barrier(struct i915_active *ref,
 		node = reuse_idle_barrier(ref, idx);
 		rcu_read_unlock();
 		if (!node) {
-#ifdef __linux__
+#ifndef __OpenBSD__
 			node = kmem_cache_alloc(slab_cache, GFP_KERNEL);
 #else
 			node = pool_get(&slab_cache, PR_WAITOK);
@@ -937,7 +937,7 @@ unwind:
 		atomic_dec(&ref->count);
 		intel_engine_pm_put(barrier_to_engine(node));
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 		kmem_cache_free(slab_cache, node);
 #else
 		pool_put(&slab_cache, node);
@@ -1076,7 +1076,7 @@ __i915_active_fence_set(struct i915_active_fence *active,
 	 */
 	spin_lock_irqsave(fence->lock, flags);
 	if (prev)
-		spin_lock_nested(prev->lock, SINGLE_DEPTH_NESTING);
+		lockmgr(prev->lock, LK_EXCLUSIVE);
 
 	/*
 	 * A does the cmpxchg first, and so it sees C or NULL, as before, or
@@ -1090,7 +1090,7 @@ __i915_active_fence_set(struct i915_active_fence *active,
 	 */
 	while (cmpxchg(__active_fence_slot(active), prev, fence) != prev) {
 		if (prev) {
-			spin_unlock(prev->lock);
+			lockmgr(prev->lock, LK_RELEASE);
 			dma_fence_put(prev);
 		}
 		spin_unlock_irqrestore(fence->lock, flags);
@@ -1100,7 +1100,7 @@ __i915_active_fence_set(struct i915_active_fence *active,
 
 		spin_lock_irqsave(fence->lock, flags);
 		if (prev)
-			spin_lock_nested(prev->lock, SINGLE_DEPTH_NESTING);
+			lockmgr(prev->lock, LK_EXCLUSIVE);
 	}
 
 	/*
@@ -1117,7 +1117,7 @@ __i915_active_fence_set(struct i915_active_fence *active,
 	 */
 	if (prev) {
 		__list_del_entry(&active->cb.node);
-		spin_unlock(prev->lock); /* serialise with prev->cb_list */
+		lockmgr(prev->lock, LK_RELEASE); /* serialise with prev->cb_list */
 	}
 	list_add_tail(&active->cb.node, &fence->cb_list);
 	spin_unlock_irqrestore(fence->lock, flags);
@@ -1189,7 +1189,7 @@ struct i915_active *i915_active_create(void)
 {
 	struct auto_active *aa;
 
-	aa = kmalloc(sizeof(*aa), GFP_KERNEL);
+	aa = kmalloc(sizeof(*aa), M_DRM, GFP_KERNEL);
 	if (!aa)
 		return NULL;
 
@@ -1205,7 +1205,7 @@ struct i915_active *i915_active_create(void)
 
 void i915_active_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_cache);
 #else
 	pool_destroy(&slab_cache);
@@ -1214,7 +1214,7 @@ void i915_active_module_exit(void)
 
 int __init i915_active_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_cache = KMEM_CACHE(active_node, SLAB_HWCACHE_ALIGN);
 	if (!slab_cache)
 		return -ENOMEM;

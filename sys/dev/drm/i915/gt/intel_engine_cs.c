@@ -557,7 +557,9 @@ static int intel_engine_setup(struct intel_gt *gt, enum intel_engine_id id,
 
 	ewma__engine_latency_init(&engine->latency);
 
+#ifdef notyet
 	ATOMIC_INIT_NOTIFIER_HEAD(&engine->context_status_notifier);
+#endif
 
 	/* Scrub mmio state on takeover */
 	intel_engine_sanitize_mmio(engine);
@@ -570,7 +572,7 @@ static int intel_engine_setup(struct intel_gt *gt, enum intel_engine_id id,
 
 u64 intel_clamp_heartbeat_interval_ms(struct intel_engine_cs *engine, u64 value)
 {
-	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
 
 	return value;
 }
@@ -591,14 +593,14 @@ u64 intel_clamp_preempt_timeout_ms(struct intel_engine_cs *engine, u64 value)
 	if (intel_guc_submission_is_wanted(gt_to_guc(engine->gt)))
 		value = min_t(u64, value, guc_policy_max_preempt_timeout_ms());
 
-	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
 
 	return value;
 }
 
 u64 intel_clamp_stop_timeout_ms(struct intel_engine_cs *engine, u64 value)
 {
-	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
 
 	return value;
 }
@@ -612,7 +614,7 @@ u64 intel_clamp_timeslice_duration_ms(struct intel_engine_cs *engine, u64 value)
 	if (intel_guc_submission_is_wanted(gt_to_guc(engine->gt)))
 		value = min_t(u64, value, guc_policy_max_exec_quantum_ms());
 
-	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
 
 	return value;
 }
@@ -702,8 +704,10 @@ void intel_engine_free_request_pool(struct intel_engine_cs *engine)
 	if (!engine->request_pool)
 		return;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
+	destroy_delayed_work_on_stack(&engine->request_pool->watchdog.timer);
 	kmem_cache_free(i915_request_slab_cache(), engine->request_pool);
+	engine->request_pool = NULL;
 #else
 	pool_put(i915_request_slab_cache(), engine->request_pool);
 #endif
@@ -1386,7 +1390,9 @@ intel_engine_create_pinned_context(struct intel_engine_cs *engine,
 	 * should we need to inject GPU operations during their request
 	 * construction.
 	 */
+#ifdef CONFIG_LOCKDEP
 	lockdep_set_class_and_name(&ce->timeline->mutex, key, name);
+#endif
 
 	return ce;
 }
@@ -1552,7 +1558,7 @@ void intel_engine_cleanup_common(struct intel_engine_cs *engine)
 	intel_engine_cleanup_cmd_parser(engine);
 
 	if (engine->default_state)
-		uao_detach(engine->default_state);
+		vm_object_deallocate(engine->default_state);
 
 	if (engine->kernel_context)
 		intel_engine_destroy_pinned_context(engine->kernel_context);
@@ -1946,9 +1952,9 @@ bool intel_engine_irq_enable(struct intel_engine_cs *engine)
 		return false;
 
 	/* Caller disables interrupts */
-	spin_lock(engine->gt->irq_lock);
+	lockmgr(engine->gt->irq_lock, LK_EXCLUSIVE);
 	engine->irq_enable(engine);
-	spin_unlock(engine->gt->irq_lock);
+	lockmgr(engine->gt->irq_lock, LK_RELEASE);
 
 	return true;
 }
@@ -1959,9 +1965,9 @@ void intel_engine_irq_disable(struct intel_engine_cs *engine)
 		return;
 
 	/* Caller disables interrupts */
-	spin_lock(engine->gt->irq_lock);
+	lockmgr(engine->gt->irq_lock, LK_EXCLUSIVE);
 	engine->irq_disable(engine);
-	spin_unlock(engine->gt->irq_lock);
+	lockmgr(engine->gt->irq_lock, LK_RELEASE);
 }
 
 void intel_engines_reset_default_submission(struct intel_gt *gt)
@@ -2038,7 +2044,7 @@ static int print_ring(char *buf, int sz, struct i915_request *rq)
 	return len;
 }
 
-static void hexdump(struct drm_printer *m, const void *buf, size_t len)
+static void engine_hexdump(struct drm_printer *m, const void *buf, size_t len)
 {
 	STUB();
 #ifdef notyet
@@ -2070,9 +2076,9 @@ static void hexdump(struct drm_printer *m, const void *buf, size_t len)
 #endif
 }
 
-static const char *repr_timer(const struct timeout *t)
+static const char *repr_timer(const struct timer_list *t)
 {
-	if (!READ_ONCE(t->to_time))
+	if (!READ_ONCE(t->expires))
 		return "inactive";
 
 	if (timer_pending(t))
@@ -2238,7 +2244,7 @@ static void print_request_ring(struct drm_printer *m, struct i915_request *rq)
 	if (rq->tail < rq->head)
 		size += rq->ring->size;
 
-	ring = kmalloc(size, GFP_ATOMIC);
+	ring = kmalloc(size, M_DRM, GFP_ATOMIC);
 	if (ring) {
 		const void *vaddr = rq->ring->vaddr;
 		unsigned int head = rq->head;
@@ -2251,7 +2257,7 @@ static void print_request_ring(struct drm_printer *m, struct i915_request *rq)
 		}
 		memcpy(ring + len, vaddr + head, size - len);
 
-		hexdump(m, ring, size);
+		engine_hexdump(m, ring, size);
 		kfree(ring);
 	}
 }
@@ -2318,7 +2324,7 @@ static void engine_dump_request(struct i915_request *rq, struct drm_printer *m, 
 
 	if (rq->context->lrc_reg_state) {
 		drm_printf(m, "Logical Ring Context:\n");
-		hexdump(m, rq->context->lrc_reg_state, PAGE_SIZE);
+		engine_hexdump(m, rq->context->lrc_reg_state, PAGE_SIZE);
 	}
 }
 
@@ -2413,7 +2419,7 @@ void intel_engine_dump(struct intel_engine_cs *engine,
 	rcu_read_lock();
 	rq = READ_ONCE(engine->heartbeat.systole);
 	if (rq)
-		drm_printf(m, "\tHeartbeat: %d ms ago\n",
+		drm_printf(m, "\tHeartbeat: %ld ms ago\n",
 			   jiffies_to_msecs(jiffies - rq->emitted_jiffies));
 	rcu_read_unlock();
 	drm_printf(m, "\tReset count: %d (global %d)\n",
@@ -2435,7 +2441,7 @@ void intel_engine_dump(struct intel_engine_cs *engine,
 	intel_execlists_show_requests(engine, m, i915_request_show, 8);
 
 	drm_printf(m, "HWSP:\n");
-	hexdump(m, engine->status_page.addr, PAGE_SIZE);
+	engine_hexdump(m, engine->status_page.addr, PAGE_SIZE);
 
 	drm_printf(m, "Idle? %s\n", str_yes_no(intel_engine_is_idle(engine)));
 

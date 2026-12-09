@@ -127,7 +127,7 @@ static void intel_dump_plane_state(struct drm_printer *p,
 	drm_printf(p, "[PLANE:%d:%s] fb: [FB:%d] %ux%u format = %p4cc modifier = 0x%llx, visible: %s\n",
 		   plane->base.base.id, plane->base.name,
 		   fb->base.id, fb->width, fb->height, &fb->format->format,
-		   fb->modifier, str_yes_no(plane_state->uapi.visible));
+		   (u64)fb->modifier, str_yes_no(plane_state->uapi.visible));
 	drm_printf(p, "\trotation: 0x%x, scaler: %d, scaling_filter: %d\n",
 		   plane_state->hw.rotation, plane_state->scaler_id, plane_state->hw.scaling_filter);
 	if (plane_state->uapi.visible)

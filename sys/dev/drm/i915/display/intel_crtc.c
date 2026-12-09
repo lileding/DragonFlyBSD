@@ -163,7 +163,7 @@ struct intel_crtc_state *intel_crtc_state_alloc(struct intel_crtc *crtc)
 {
 	struct intel_crtc_state *crtc_state;
 
-	crtc_state = kmalloc(sizeof(*crtc_state), GFP_KERNEL);
+	crtc_state = kmalloc(sizeof(*crtc_state), M_DRM, GFP_KERNEL);
 
 	if (crtc_state)
 		intel_crtc_state_reset(crtc_state, crtc);

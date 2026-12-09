@@ -62,9 +62,6 @@ static int iopagetest(struct intel_memory_region *mem,
 		      resource_size_t offset,
 		      const void *caller)
 {
-	STUB();
-	return -ENOSYS;
-#ifdef notyet
 	const u8 val[] = { 0x0, 0xa5, 0xc3, 0xf0 };
 	void __iomem *va;
 	int err;
@@ -90,13 +87,12 @@ static int iopagetest(struct intel_memory_region *mem,
 
 	iounmap(va);
 	return err;
-#endif
 }
 
 static resource_size_t random_page(resource_size_t last)
 {
 	/* Limited to low 44b (16TiB), but should suffice for a spot check */
-	return get_random_u32_below(last >> PAGE_SHIFT) << PAGE_SHIFT;
+	return (resource_size_t)get_random_u32_below(last >> PAGE_SHIFT) << PAGE_SHIFT;
 }
 
 static int iomemtest(struct intel_memory_region *mem,
@@ -286,7 +282,7 @@ intel_memory_region_create(struct drm_i915_private *i915,
 			goto err_free;
 	}
 
-	err = intel_memory_region_memtest(mem, (void *)_RET_IP_);
+	err = intel_memory_region_memtest(mem, __builtin_return_address(0));
 	if (err)
 		goto err_release;
 

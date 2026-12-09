@@ -35,6 +35,7 @@
 #include "i915_reg.h"
 #include "i915_vgpu.h"
 #include "i915_wait_util.h"
+#include "intel_pci_config.h"
 #include "intel_uncore_trace.h"
 
 #define FORCEWAKE_ACK_TIMEOUT_MS 50
@@ -67,7 +68,7 @@ static void mmio_debug_suspend(struct intel_uncore *uncore)
 	if (!uncore->debug)
 		return;
 
-	spin_lock(&uncore->debug->lock);
+	lockmgr(&uncore->debug->lock, LK_EXCLUSIVE);
 
 	/* Save and disable mmio debugging for the user bypass */
 	if (!uncore->debug->suspend_count++) {
@@ -75,7 +76,7 @@ static void mmio_debug_suspend(struct intel_uncore *uncore)
 		uncore->debug->unclaimed_mmio_check = 0;
 	}
 
-	spin_unlock(&uncore->debug->lock);
+	lockmgr(&uncore->debug->lock, LK_RELEASE);
 }
 
 static bool check_for_unclaimed_mmio(struct intel_uncore *uncore);
@@ -85,7 +86,7 @@ static void mmio_debug_resume(struct intel_uncore *uncore)
 	if (!uncore->debug)
 		return;
 
-	spin_lock(&uncore->debug->lock);
+	lockmgr(&uncore->debug->lock, LK_EXCLUSIVE);
 
 	if (!--uncore->debug->suspend_count)
 		uncore->debug->unclaimed_mmio_check = uncore->debug->saved_mmio_check;
@@ -94,7 +95,7 @@ static void mmio_debug_resume(struct intel_uncore *uncore)
 		drm_info(&uncore->i915->drm,
 			 "Invalid mmio detected during user access\n");
 
-	spin_unlock(&uncore->debug->lock);
+	lockmgr(&uncore->debug->lock, LK_RELEASE);
 }
 
 static const char * const forcewake_domain_names[] = {
@@ -154,7 +155,7 @@ fw_domain_arm_timer(struct intel_uncore_forcewake_domain *d)
 	GEM_BUG_ON(d->uncore->fw_domains_timer & d->mask);
 	d->uncore->fw_domains_timer |= d->mask;
 	d->wake_count++;
-#ifdef __linux__
+#ifndef __OpenBSD__
 	hrtimer_start_range_ns(&d->timer,
 			       NSEC_PER_MSEC,
 			       NSEC_PER_MSEC,
@@ -432,7 +433,7 @@ static void __gen6_gt_wait_for_fifo(struct intel_uncore *uncore)
 	uncore->fifo_count = n - 1;
 }
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 
 static enum hrtimer_restart
 intel_uncore_fw_release_timer(struct hrtimer *timer)
@@ -1828,7 +1829,7 @@ unclaimed_reg_debug_header(struct intel_uncore *uncore,
 	/* interrupts are disabled and re-enabled around uncore->lock usage */
 	lockdep_assert_held(&uncore->lock);
 
-	spin_lock(&uncore->debug->lock);
+	lockmgr(&uncore->debug->lock, LK_EXCLUSIVE);
 	__unclaimed_previous_reg_debug(uncore, reg, read);
 
 	return true;
@@ -1842,7 +1843,7 @@ unclaimed_reg_debug_footer(struct intel_uncore *uncore,
 	lockdep_assert_held(&uncore->lock);
 
 	__unclaimed_reg_debug(uncore, reg, read);
-	spin_unlock(&uncore->debug->lock);
+	lockmgr(&uncore->debug->lock, LK_RELEASE);
 }
 
 #define __vgpu_read(x) \
@@ -2139,7 +2140,7 @@ static int __fw_domain_init(struct intel_uncore *uncore,
 
 	d->mask = BIT(domain_id);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	hrtimer_setup(&d->timer, intel_uncore_fw_release_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 #else
 	timeout_set(&d->timer, intel_uncore_fw_release_timer, d);
@@ -2372,7 +2373,7 @@ static int i915_pmic_bus_access_notifier(struct notifier_block *nb,
 
 static void uncore_unmap_mmio(struct drm_device *drm, void *regs)
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	iounmap((void __iomem *)regs);
 #endif
 }
@@ -2398,7 +2399,19 @@ int intel_uncore_setup_mmio(struct intel_uncore *uncore, phys_addr_t phys_addr)
 		mmio_size = 2 * 1024 * 1024;
 	else
 		mmio_size = 512 * 1024;
-#ifdef __linux__
+
+#ifdef __DragonFly__
+	struct pci_dev *pdev = i915->drm.pdev;
+	int bar = intel_mmio_bar(GRAPHICS_VER(i915));
+	resource_size_t base = pci_resource_start(pdev, bar);
+
+	/* Each GT needs its entire register window within the shared BAR. */
+	if (!base || phys_addr < base ||
+	    range_overflows_t(resource_size_t, phys_addr - base, mmio_size,
+			      pci_resource_len(pdev, bar)))
+		return -ENODEV;
+#endif
+#if defined(__linux__) || defined(__DragonFly__)
 	uncore->regs = ioremap(phys_addr, mmio_size);
 	if (uncore->regs == NULL) {
 		drm_err(&i915->drm, "failed to map registers\n");

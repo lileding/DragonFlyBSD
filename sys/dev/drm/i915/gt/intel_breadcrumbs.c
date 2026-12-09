@@ -58,10 +58,10 @@ static void intel_breadcrumbs_arm_irq(struct intel_breadcrumbs *b)
 	if (!b->irq_engine)
 		return;
 
-	spin_lock(&b->irq_lock);
+	lockmgr(&b->irq_lock, LK_EXCLUSIVE);
 	if (!b->irq_armed)
 		__intel_breadcrumbs_arm_irq(b);
-	spin_unlock(&b->irq_lock);
+	lockmgr(&b->irq_lock, LK_RELEASE);
 }
 
 static void __intel_breadcrumbs_disarm_irq(struct intel_breadcrumbs *b)
@@ -78,10 +78,10 @@ static void __intel_breadcrumbs_disarm_irq(struct intel_breadcrumbs *b)
 
 static void intel_breadcrumbs_disarm_irq(struct intel_breadcrumbs *b)
 {
-	spin_lock(&b->irq_lock);
+	lockmgr(&b->irq_lock, LK_EXCLUSIVE);
 	if (b->irq_armed)
 		__intel_breadcrumbs_disarm_irq(b);
-	spin_unlock(&b->irq_lock);
+	lockmgr(&b->irq_lock, LK_RELEASE);
 }
 
 static void add_signaling_context(struct intel_breadcrumbs *b,
@@ -89,9 +89,9 @@ static void add_signaling_context(struct intel_breadcrumbs *b,
 {
 	lockdep_assert_held(&ce->signal_lock);
 
-	spin_lock(&b->signalers_lock);
+	lockmgr(&b->signalers_lock, LK_EXCLUSIVE);
 	list_add_rcu(&ce->signal_link, &b->signalers);
-	spin_unlock(&b->signalers_lock);
+	lockmgr(&b->signalers_lock, LK_RELEASE);
 }
 
 static bool remove_signaling_context(struct intel_breadcrumbs *b,
@@ -102,9 +102,9 @@ static bool remove_signaling_context(struct intel_breadcrumbs *b,
 	if (!list_empty(&ce->signals))
 		return false;
 
-	spin_lock(&b->signalers_lock);
+	lockmgr(&b->signalers_lock, LK_EXCLUSIVE);
 	list_del_rcu(&ce->signal_link);
-	spin_unlock(&b->signalers_lock);
+	lockmgr(&b->signalers_lock, LK_RELEASE);
 
 	return true;
 }
@@ -228,10 +228,10 @@ static void signal_irq_work(struct irq_work *work)
 			 * spinlock as the callback chain may end up adding
 			 * more signalers to the same context or engine.
 			 */
-			spin_lock(&ce->signal_lock);
+			lockmgr(&ce->signal_lock, LK_EXCLUSIVE);
 			list_del_rcu(&rq->signal_link);
 			release = remove_signaling_context(b, ce);
-			spin_unlock(&ce->signal_lock);
+			lockmgr(&ce->signal_lock, LK_RELEASE);
 			if (release) {
 				if (intel_timeline_is_last(ce->timeline, rq))
 					add_retire(b, ce->timeline);
@@ -256,11 +256,11 @@ static void signal_irq_work(struct irq_work *work)
 		if (rq->engine->sched_engine->retire_inflight_request_prio)
 			rq->engine->sched_engine->retire_inflight_request_prio(rq);
 
-		spin_lock(&rq->lock);
+		lockmgr(&rq->lock, LK_EXCLUSIVE);
 		list_replace(&rq->fence.cb_list, &cb_list);
 		__dma_fence_signal__timestamp(&rq->fence, timestamp);
 		__dma_fence_signal__notify(&rq->fence, &cb_list);
-		spin_unlock(&rq->lock);
+		lockmgr(&rq->lock, LK_RELEASE);
 
 		i915_request_put(rq);
 	}
@@ -426,10 +426,10 @@ bool i915_request_enable_breadcrumb(struct i915_request *rq)
 	if (!test_bit(I915_FENCE_FLAG_ACTIVE, &rq->fence.flags))
 		return true;
 
-	spin_lock(&ce->signal_lock);
+	lockmgr(&ce->signal_lock, LK_EXCLUSIVE);
 	if (test_bit(I915_FENCE_FLAG_ACTIVE, &rq->fence.flags))
 		insert_breadcrumb(rq);
-	spin_unlock(&ce->signal_lock);
+	lockmgr(&ce->signal_lock, LK_RELEASE);
 
 	return true;
 }
@@ -440,15 +440,15 @@ void i915_request_cancel_breadcrumb(struct i915_request *rq)
 	struct intel_context *ce = rq->context;
 	bool release;
 
-	spin_lock(&ce->signal_lock);
+	lockmgr(&ce->signal_lock, LK_EXCLUSIVE);
 	if (!test_and_clear_bit(I915_FENCE_FLAG_SIGNAL, &rq->fence.flags)) {
-		spin_unlock(&ce->signal_lock);
+		lockmgr(&ce->signal_lock, LK_RELEASE);
 		return;
 	}
 
 	list_del_rcu(&rq->signal_link);
 	release = remove_signaling_context(b, ce);
-	spin_unlock(&ce->signal_lock);
+	lockmgr(&ce->signal_lock, LK_RELEASE);
 	if (release)
 		intel_context_put(ce);
 
@@ -501,7 +501,7 @@ static void print_signals(struct intel_breadcrumbs *b, struct drm_printer *p)
 	rcu_read_lock();
 	list_for_each_entry_rcu(ce, &b->signalers, signal_link) {
 		list_for_each_entry_rcu(rq, &ce->signals, signal_link)
-			drm_printf(p, "\t[%llx:%llx%s] @ %dms\n",
+			drm_printf(p, "\t[%llx:%llx%s] @ %ldms\n",
 				   rq->fence.context, rq->fence.seqno,
 				   __i915_request_is_complete(rq) ? "!" :
 				   __i915_request_has_started(rq) ? "*" :

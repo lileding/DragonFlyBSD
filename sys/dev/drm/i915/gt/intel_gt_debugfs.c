@@ -44,12 +44,12 @@ void intel_gt_debugfs_reset_store(struct intel_gt *gt, u64 val)
  * keep the interface clean where the first parameter
  * is a 'struct intel_gt *' instead of 'void *'
  */
+#ifdef notyet
 static int __intel_gt_debugfs_reset_show(void *data, u64 *val)
 {
 	return intel_gt_debugfs_reset_show(data, val);
 }
 
-#ifdef notyet
 
 static int __intel_gt_debugfs_reset_store(void *data, u64 val)
 {
@@ -109,11 +109,11 @@ void intel_gt_debugfs_register(struct intel_gt *gt)
 #endif
 }
 
+#ifdef notyet
 void intel_gt_debugfs_register_files(struct dentry *root,
 				     const struct intel_gt_debugfs_file *files,
 				     unsigned long count, void *data)
 {
-#ifdef notyet
 	while (count--) {
 		umode_t mode = files->fops->write ? 0644 : 0444;
 
@@ -124,5 +124,5 @@ void intel_gt_debugfs_register_files(struct dentry *root,
 
 		files++;
 	}
-#endif
 }
+#endif

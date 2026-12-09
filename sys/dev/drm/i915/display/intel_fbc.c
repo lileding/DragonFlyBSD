@@ -99,7 +99,7 @@ struct intel_fbc {
 	const struct intel_fbc_funcs *funcs;
 
 	/* This is always the outer lock when overlapping with stolen_lock */
-	struct rwlock lock;
+	struct lock lock;
 	unsigned int busy_bits;
 
 	struct i915_stolen_fb compressed_fb, compressed_llb;
@@ -739,10 +739,12 @@ static void intel_fbc_hw_deactivate(struct intel_fbc *fbc)
 	fbc->funcs->deactivate(fbc);
 }
 
+#ifdef notyet
 static bool intel_fbc_is_compressing(struct intel_fbc *fbc)
 {
 	return fbc->funcs->is_compressing(fbc);
 }
+#endif
 
 static void intel_fbc_nuke(struct intel_fbc *fbc)
 {

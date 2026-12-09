@@ -1892,7 +1892,7 @@ static void vlv_atomic_update_fifo(struct intel_atomic_state *state,
 	 * intel_pipe_update_start() has already disabled interrupts
 	 * for us, so a plain spin_lock() is sufficient here.
 	 */
-	spin_lock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_EXCLUSIVE);
 
 	switch (crtc->pipe) {
 	case PIPE_A:
@@ -1952,7 +1952,7 @@ static void vlv_atomic_update_fifo(struct intel_atomic_state *state,
 
 	intel_de_read_fw(display, DSPARB(display));
 
-	spin_unlock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_RELEASE);
 }
 
 #undef VLV_FIFO

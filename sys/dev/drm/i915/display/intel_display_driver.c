@@ -65,8 +65,6 @@
 
 bool intel_display_driver_probe_defer(struct pci_dev *pdev)
 {
-	struct drm_privacy_screen *privacy_screen;
-
 	/*
 	 * apple-gmux is needed on dual GPU MacBook Pro
 	 * to probe the panel if we're the inactive GPU.
@@ -76,6 +74,8 @@ bool intel_display_driver_probe_defer(struct pci_dev *pdev)
 
 	/* If the LCD panel has a privacy-screen, wait for it */
 #ifdef notyet
+	struct drm_privacy_screen *privacy_screen;
+
 	privacy_screen = drm_privacy_screen_get(&pdev->dev, NULL);
 	if (IS_ERR(privacy_screen) && PTR_ERR(privacy_screen) == -EPROBE_DEFER)
 		return true;
@@ -324,7 +324,7 @@ cleanup_bios:
 
 static void set_display_access(struct intel_display *display,
 			       bool any_task_allowed,
-			       struct proc *allowed_task)
+			       struct thread *allowed_task)
 {
 	struct drm_modeset_acquire_ctx ctx;
 	int err;
@@ -382,7 +382,7 @@ void intel_display_driver_disable_user_access(struct intel_display *display)
 #ifdef __linux__
 	set_display_access(display, false, current);
 #else
-	set_display_access(display, false, curproc);
+	set_display_access(display, false, curthread);
 #endif
 }
 
@@ -422,7 +422,7 @@ void intel_display_driver_resume_access(struct intel_display *display)
 #ifdef __linux__
 	set_display_access(display, false, current);
 #else
-	set_display_access(display, false, curproc);
+	set_display_access(display, false, curthread);
 #endif
 }
 
@@ -443,16 +443,15 @@ bool intel_display_driver_check_access(struct intel_display *display)
 	char allowed_task[TASK_COMM_LEN + 16] = "none";
 
 	if (display->access.any_task_allowed ||
-	    display->access.allowed_task == curproc)
+	    display->access.allowed_task == curthread)
 		return true;
 
 #ifdef __linux__
 	snprintf(current_task, sizeof(current_task), "%s[%d]",
 		 current->comm, task_pid_vnr(current));
 #else
-	snprintf(current_task, sizeof(current_task), "%s[%d]",
-		 curproc->p_p->ps_comm,
-		 curproc->p_p->ps_pid);
+	snprintf(current_task, sizeof(current_task), "%s",
+		 curthread->td_comm);
 #endif
 
 	if (display->access.allowed_task)
@@ -461,9 +460,8 @@ bool intel_display_driver_check_access(struct intel_display *display)
 			 display->access.allowed_task->comm,
 			 task_pid_vnr(display->access.allowed_task));
 #else
-		snprintf(allowed_task, sizeof(allowed_task), "%s[%d]",
-			 display->access.allowed_task->p_p->ps_comm,
-			 display->access.allowed_task->p_p->ps_pid);
+		snprintf(allowed_task, sizeof(allowed_task), "%s",
+		 display->access.allowed_task->td_comm);
 #endif
 
 	drm_dbg_kms(display->drm,

@@ -118,7 +118,9 @@ static void __exit i915_exit(void)
 	}
 }
 
+#ifndef __DragonFly__
 module_init(i915_init);
+#endif
 module_exit(i915_exit);
 
 MODULE_AUTHOR("Tungsten Graphics, Inc.");

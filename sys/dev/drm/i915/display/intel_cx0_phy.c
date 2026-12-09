@@ -19,6 +19,7 @@
 #include "intel_dp.h"
 #include "intel_hdmi.h"
 #include "intel_panel.h"
+#include "intel_pch.h"
 #include "intel_psr.h"
 #include "intel_snps_hdmi_pll.h"
 #include "intel_tc.h"
@@ -2195,27 +2196,17 @@ static void intel_c10pll_dump_hw_state(struct intel_display *display,
 			    i + 2, hw_state->pll[i + 2], i + 3, hw_state->pll[i + 3]);
 }
 
-static int
-intel_pch_match(struct pci_attach_args *pa)
-{
-	if (PCI_VENDOR(pa->pa_id) == PCI_VENDOR_INTEL &&
-	    PCI_CLASS(pa->pa_class) == PCI_CLASS_BRIDGE &&
-	    PCI_SUBCLASS(pa->pa_class) == PCI_SUBCLASS_BRIDGE_ISA)
-		return 1;
-	return 0;
-}
-
 /*
  * Some ARLs SoCs have the same drm PCI IDs, so need a helper to differentiate based
  * on the host bridge device ID to get the correct txx_mics value.
  */
 static bool is_arrowlake_s_by_host_bridge(void)
 {
-	struct pci_attach_args pa;
+	device_t pch = intel_pch_find();
 	u16 host_bridge_pci_dev_id = 0;
 
-	if (pci_find_device(&pa, intel_pch_match))
-		host_bridge_pci_dev_id = PCI_PRODUCT(pa.pa_id);
+	if (pch)
+		host_bridge_pci_dev_id = pci_get_device(pch);
 
 	return IS_ARROWLAKE_S_BY_HOST_BRIDGE_ID(host_bridge_pci_dev_id);
 }

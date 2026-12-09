@@ -80,11 +80,6 @@ struct intel_gsc_heci_non_priv_pkt {
 	struct i915_vma *bb_vma;
 };
 
-void
-intel_gsc_uc_heci_cmd_emit_mtl_header(struct intel_gsc_mtl_header *header,
-				      u8 heci_client_id, u32 msg_size,
-				      u64 host_session_id);
-
 int
 intel_gsc_uc_heci_cmd_submit_nonpriv(struct intel_gsc_uc *gsc,
 				     struct intel_context *ce,

@@ -390,7 +390,9 @@ struct i915_oa_config_bo {
 	struct i915_vma *vma;
 };
 
+#ifdef notyet
 static struct ctl_table_header *sysctl_header;
+#endif
 
 #ifdef notyet
 static enum hrtimer_restart oa_poll_check_timer_cb(struct hrtimer *hrtimer);
@@ -492,7 +494,7 @@ static bool oa_report_ctx_invalid(struct i915_perf_stream *stream, void *report)
 	       stream->perf->gen8_valid_ctx_bit);
 }
 
-static u64 oa_timestamp(struct i915_perf_stream *stream, void *report)
+static __maybe_unused u64 oa_timestamp(struct i915_perf_stream *stream, void *report)
 {
 	return oa_report_header_64bit(stream) ?
 		*((u64 *)report + 1) :
@@ -2733,12 +2735,12 @@ oa_configure_all_contexts(struct i915_perf_stream *stream,
 	 * context. Contexts idle at the time of reconfiguration are not
 	 * trapped behind the barrier.
 	 */
-	spin_lock(&i915->gem.contexts.lock);
+	lockmgr(&i915->gem.contexts.lock, LK_EXCLUSIVE);
 	list_for_each_entry_safe(ctx, cn, &i915->gem.contexts.list, link) {
 		if (!kref_get_unless_zero(&ctx->ref))
 			continue;
 
-		spin_unlock(&i915->gem.contexts.lock);
+		lockmgr(&i915->gem.contexts.lock, LK_RELEASE);
 
 		err = gen8_configure_context(stream, ctx, regs, num_regs);
 		if (err) {
@@ -2746,11 +2748,11 @@ oa_configure_all_contexts(struct i915_perf_stream *stream,
 			return err;
 		}
 
-		spin_lock(&i915->gem.contexts.lock);
+		lockmgr(&i915->gem.contexts.lock, LK_EXCLUSIVE);
 		list_safe_reset_next(ctx, cn, link);
 		i915_gem_context_put(ctx);
 	}
-	spin_unlock(&i915->gem.contexts.lock);
+	lockmgr(&i915->gem.contexts.lock, LK_RELEASE);
 
 	/*
 	 * After updating all other contexts, we need to modify ourselves.
@@ -3228,8 +3230,9 @@ u32 i915_perf_oa_timestamp_frequency(struct drm_i915_private *i915)
 		intel_wakeref_t wakeref;
 		u32 reg, shift;
 
-		with_intel_runtime_pm(to_gt(i915)->uncore->rpm, wakeref)
-			reg = intel_uncore_read(to_gt(i915)->uncore, RPM_CONFIG0);
+		wakeref = intel_runtime_pm_get(gt->uncore->rpm);
+		reg = intel_uncore_read(gt->uncore, RPM_CONFIG0);
+		intel_runtime_pm_put(gt->uncore->rpm, wakeref);
 
 		shift = REG_FIELD_GET(GEN10_RPM_CONFIG0_CTC_SHIFT_PARAMETER_MASK,
 				      reg);
@@ -3904,7 +3907,7 @@ i915_perf_open_ioctl_locked(struct i915_perf *perf,
 	 * without CAP_PERFMON or CAP_SYS_ADMIN privileges.
 	 */
 	if (privileged_op &&
-	    i915_perf_stream_paranoid && !perfmon_capable()) {
+	    i915_perf_stream_paranoid && !capable(CAP_SYS_ADMIN)) {
 		drm_dbg(&perf->i915->drm,
 			"Insufficient privileges to open i915 perf stream\n");
 		ret = -EACCES;
@@ -4117,7 +4120,7 @@ static int read_properties_unlocked(struct i915_perf *perf,
 			} else
 				oa_freq_hz = 0;
 
-			if (oa_freq_hz > i915_oa_max_sample_rate && !perfmon_capable()) {
+			if (oa_freq_hz > i915_oa_max_sample_rate && !capable(CAP_SYS_ADMIN)) {
 				drm_dbg(&perf->i915->drm,
 					"OA exponent would exceed the max sampling frequency (sysctl dev.i915.oa_max_sample_rate) %uHz without CAP_PERFMON or CAP_SYS_ADMIN privileges\n",
 					  i915_oa_max_sample_rate);
@@ -4661,7 +4664,7 @@ int i915_perf_add_config_ioctl(struct drm_device *dev, void *data,
 		return -EINVAL;
 	}
 
-	if (i915_perf_stream_paranoid && !perfmon_capable()) {
+	if (i915_perf_stream_paranoid && !capable(CAP_SYS_ADMIN)) {
 		drm_dbg(&perf->i915->drm,
 			"Insufficient privileges to add i915 OA config\n");
 		return -EACCES;
@@ -4819,7 +4822,7 @@ int i915_perf_remove_config_ioctl(struct drm_device *dev, void *data,
 	if (!perf->i915)
 		return -ENOTSUPP;
 
-	if (i915_perf_stream_paranoid && !perfmon_capable()) {
+	if (i915_perf_stream_paranoid && !capable(CAP_SYS_ADMIN)) {
 		drm_dbg(&perf->i915->drm,
 			"Insufficient privileges to remove i915 OA config\n");
 		return -EACCES;
@@ -4839,7 +4842,9 @@ int i915_perf_remove_config_ioctl(struct drm_device *dev, void *data,
 
 	GEM_BUG_ON(*arg != oa_config->id);
 
+#ifdef __linux__
 	sysfs_remove_group(perf->metrics_kobj, &oa_config->sysfs_metric);
+#endif
 
 	idr_remove(&perf->metrics_idr, *arg);
 
@@ -5192,8 +5197,9 @@ int i915_perf_init(struct drm_i915_private *i915)
 		oa_sample_rate_hard_limit = to_gt(i915)->clock_frequency / 2;
 
 		rw_init(&perf->metrics_lock, "metricslk");
-		idr_init_base(&perf->metrics_idr, 1);
+		idr_init(&perf->metrics_idr);
 
+#ifdef __linux__
 		/* We set up some ratelimit state to potentially throttle any
 		 * _NOTES about spurious, invalid OA reports which we don't
 		 * forward to userspace.
@@ -5216,6 +5222,7 @@ int i915_perf_init(struct drm_i915_private *i915)
 				     5 * HZ, 10);
 		ratelimit_set_flags(&perf->tail_pointer_race,
 				    RATELIMIT_MSG_ON_RELEASE);
+#endif
 
 		atomic64_set(&perf->noa_programming_delay,
 			     500 * 1000 /* 500us */);

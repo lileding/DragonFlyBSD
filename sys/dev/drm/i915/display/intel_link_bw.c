@@ -327,6 +327,7 @@ int intel_link_bw_atomic_check(struct intel_atomic_state *state,
 	return -EAGAIN;
 }
 
+#ifdef __linux__
 static int force_link_bpp_show(struct seq_file *m, void *data)
 {
 	struct intel_connector *connector = m->private;
@@ -336,7 +337,6 @@ static int force_link_bpp_show(struct seq_file *m, void *data)
 	return 0;
 }
 
-#ifdef __linux__
 
 static int str_to_fxp_q4_nonneg_int(const char *str, int *val_x16)
 {
@@ -416,8 +416,6 @@ static int user_str_to_fxp_q4_nonneg(const char __user *ubuf, size_t len, int *v
 	return err;
 }
 
-#endif /* __linux__ */
-
 static bool connector_supports_dsc(struct intel_connector *connector)
 {
 	struct intel_display *display = to_intel_display(connector);
@@ -434,8 +432,6 @@ static bool connector_supports_dsc(struct intel_connector *connector)
 		return false;
 	}
 }
-
-#ifdef __linux__
 
 static ssize_t
 force_link_bpp_write(struct file *file, const char __user *ubuf, size_t len, loff_t *offp)

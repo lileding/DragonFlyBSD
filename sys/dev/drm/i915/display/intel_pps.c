@@ -1716,7 +1716,7 @@ void intel_pps_encoder_reset(struct intel_dp *intel_dp)
 bool intel_pps_init(struct intel_dp *intel_dp)
 {
 	intel_wakeref_t wakeref;
-	bool ret;
+	bool ret = false;
 
 	intel_dp->pps.initializing = true;
 	INIT_DELAYED_WORK(&intel_dp->pps.panel_vdd_work, edp_panel_vdd_work);

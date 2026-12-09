@@ -10,8 +10,8 @@
 #include "i915_request.h"
 #include "i915_scheduler.h"
 
-static struct pool slab_dependencies;
-static struct pool slab_priorities;
+static struct kmem_cache *slab_dependencies;
+static struct kmem_cache *slab_priorities;
 
 static DEFINE_SPINLOCK(schedule_lock);
 
@@ -89,7 +89,7 @@ find_priolist:
 	if (prio == I915_PRIORITY_NORMAL) {
 		p = &sched_engine->default_priolist;
 	} else {
-#ifdef __linux__
+#ifndef __OpenBSD__
 		p = kmem_cache_alloc(slab_priorities, GFP_ATOMIC);
 #else
 		p = pool_get(&slab_priorities, PR_NOWAIT);
@@ -122,7 +122,7 @@ find_priolist:
 
 void __i915_priolist_free(struct i915_priolist *p)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_free(slab_priorities, p);
 #else
 	pool_put(&slab_priorities, p);
@@ -150,9 +150,9 @@ lock_sched_engine(struct i915_sched_node *node,
 	 * check that the rq still belongs to the newly locked engine.
 	 */
 	while (locked != (sched_engine = READ_ONCE(rq->engine)->sched_engine)) {
-		spin_unlock(&locked->lock);
+		lockmgr(&locked->lock, LK_RELEASE);
 		memset(cache, 0, sizeof(*cache));
-		spin_lock(&sched_engine->lock);
+		lockmgr(&sched_engine->lock, LK_EXCLUSIVE);
 		locked = sched_engine;
 	}
 
@@ -240,7 +240,7 @@ static void __i915_schedule(struct i915_sched_node *node,
 
 	memset(&cache, 0, sizeof(cache));
 	sched_engine = node_to_request(node)->engine->sched_engine;
-	spin_lock(&sched_engine->lock);
+	lockmgr(&sched_engine->lock, LK_EXCLUSIVE);
 
 	/* Fifo and depth-first replacement ensure our deps execute before us */
 	sched_engine = lock_sched_engine(node, sched_engine, &cache);
@@ -291,7 +291,7 @@ static void __i915_schedule(struct i915_sched_node *node,
 			sched_engine->kick_backend(node_to_request(node), prio);
 	}
 
-	spin_unlock(&sched_engine->lock);
+	lockmgr(&sched_engine->lock, LK_RELEASE);
 }
 
 void i915_schedule(struct i915_request *rq, const struct i915_sched_attr *attr)
@@ -324,7 +324,7 @@ void i915_sched_node_reinit(struct i915_sched_node *node)
 static struct i915_dependency *
 i915_dependency_alloc(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_alloc(slab_dependencies, GFP_KERNEL);
 #else
 	return pool_get(&slab_dependencies, PR_WAITOK);
@@ -334,7 +334,7 @@ i915_dependency_alloc(void)
 static void
 i915_dependency_free(struct i915_dependency *dep)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_free(slab_dependencies, dep);
 #else
 	pool_put(&slab_dependencies, dep);
@@ -475,7 +475,7 @@ i915_sched_engine_create(unsigned int subclass)
 
 	kref_init(&sched_engine->ref);
 
-	sched_engine->queue = RB_ROOT_CACHED;
+	sched_engine->queue = LINUX_RB_ROOT_CACHED;
 	sched_engine->queue_priority_hint = INT_MIN;
 	sched_engine->destroy = default_destroy;
 	sched_engine->disabled = default_disabled;
@@ -503,7 +503,7 @@ i915_sched_engine_create(unsigned int subclass)
 
 void i915_scheduler_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_dependencies);
 	kmem_cache_destroy(slab_priorities);
 #else
@@ -514,7 +514,7 @@ void i915_scheduler_module_exit(void)
 
 int __init i915_scheduler_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_dependencies = KMEM_CACHE(i915_dependency,
 					      SLAB_HWCACHE_ALIGN |
 					      SLAB_TYPESAFE_BY_RCU);

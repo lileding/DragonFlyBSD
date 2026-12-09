@@ -51,6 +51,7 @@ enum intel_pch {
 #define HAS_PCH_NOP(display)			(INTEL_PCH_TYPE(display) == PCH_NOP)
 #define HAS_PCH_SPLIT(display)			(INTEL_PCH_TYPE(display) != PCH_NONE)
 
+struct bsd_device *intel_pch_find(void);
 void intel_pch_detect(struct intel_display *display);
 
 #endif /* __INTEL_PCH__ */

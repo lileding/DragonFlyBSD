@@ -12,6 +12,7 @@
 #include "intel_gt_regs.h"
 #include "intel_sseu_debugfs.h"
 
+#ifdef notyet
 static void cherryview_sseu_device_status(struct intel_gt *gt,
 					  struct sseu_dev_info *sseu)
 {
@@ -269,7 +270,6 @@ int intel_sseu_status(struct seq_file *m, struct intel_gt *gt)
 	return 0;
 }
 
-#ifdef notyet
 
 static int sseu_status_show(struct seq_file *m, void *unused)
 {

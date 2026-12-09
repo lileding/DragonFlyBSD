@@ -37,7 +37,9 @@
 
 #include <drm/ttm/ttm_device.h>
 
+#ifdef __OpenBSD__
 #include "vga.h"
+#endif
 
 #include "gem/i915_gem_context_types.h"
 #include "gem/i915_gem_shrinker.h"
@@ -62,6 +64,7 @@
 #include "intel_step.h"
 #include "intel_uncore.h"
 
+#ifdef __OpenBSD__
 #include "drm.h"
 
 #include <dev/ic/mc6845reg.h>
@@ -74,6 +77,7 @@
 #include <dev/wscons/wsconsio.h>
 #include <dev/wscons/wsdisplayvar.h>
 #include <dev/rasops/rasops.h>
+#endif
 
 struct dram_info;
 struct drm_i915_clock_gating_funcs;
@@ -91,12 +95,12 @@ struct i915_dsm {
 	 * actually allowed to use, given that some portion of it is in fact
 	 * reserved for use by hardware functions.
 	 */
-	struct resource stolen;
+	struct linux_resource stolen;
 
 	/*
 	 * Reserved portion of DSM.
 	 */
-	struct resource reserved;
+	struct linux_resource reserved;
 
 	/*
 	 * Total size minus reserved ranges.
@@ -130,7 +134,7 @@ struct i915_gem_mm {
 	/** Memory allocator for GTT stolen memory */
 	struct drm_mm stolen;
 	/** Protects the usage of the GTT stolen memory allocator */
-	struct rwlock stolen_lock;
+	struct lock stolen_lock;
 
 	/* Protects bound_list/unbound_list and #drm_i915_gem_object.mm.link */
 	spinlock_t obj_lock;
@@ -165,7 +169,11 @@ struct i915_gem_mm {
 
 	struct notifier_block oom_notifier;
 	struct notifier_block vmap_notifier;
+#ifdef __DragonFly__
+	struct delayed_work shrink_work;
+#else
 	struct shrinker *shrinker;
+#endif
 
 	/* shrinker accounting, also useful for userland debugging */
 	u64 shrink_memory;
@@ -173,7 +181,7 @@ struct i915_gem_mm {
 };
 
 struct i915_virtual_gpu {
-	struct rwlock lock; /* serialises sending of g2v_notify command pkts */
+	struct lock lock; /* serialises sending of g2v_notify command pkts */
 	bool active;
 	u32 caps;
 	u32 *initial_mmio;
@@ -264,7 +272,8 @@ struct drm_i915_private {
 
 	struct {
 		struct pci_dev *pdev;
-		struct resource mch_res;
+		struct resource *mch_res;
+		int mch_rid;
 		bool mchbar_need_disable;
 	} gmch;
 
@@ -289,17 +298,17 @@ struct drm_i915_private {
 	bool irqs_enabled;
 
 	/* LPT/WPT IOSF sideband protection */
-	struct rwlock sbi_lock;
+	struct lock sbi_lock;
 
 	/* VLV/CHV IOSF sideband */
 	struct {
-		struct rwlock lock; /* protect sideband access */
+		struct lock lock; /* protect sideband access */
 		unsigned long locked_unit_mask;
 		struct pm_qos_request qos;
 	} vlv_iosf_sb;
 
 	/* Sideband mailbox protection */
-	struct rwlock sb_lock;
+	struct lock sb_lock;
 
 	/** Cached value of IMR to avoid reads in updating the bitfield */
 	u32 irq_mask;

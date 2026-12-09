@@ -579,7 +579,7 @@ err:
 
 	for (id = 0; id < ARRAY_SIZE(requests); id++) {
 		struct i915_request *rq;
-		struct uvm_object *state;
+		struct vm_object *state;
 
 		rq = requests[id];
 		if (!rq)
@@ -892,11 +892,11 @@ static int intel_gt_tile_setup(struct intel_gt *gt, phys_addr_t phys_addr)
 	return 0;
 }
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 
 int intel_gt_probe_all(struct drm_i915_private *i915)
 {
-	struct pci_dev *pdev = to_pci_dev(i915->drm.dev);
+	struct pci_dev *pdev = i915->drm.pdev;
 	struct intel_gt *gt = to_gt(i915);
 	const struct intel_gt_definition *gtdef;
 	phys_addr_t phys_addr;

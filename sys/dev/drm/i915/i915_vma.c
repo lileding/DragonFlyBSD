@@ -56,11 +56,11 @@ static inline void assert_vma_held_evict(const struct i915_vma *vma)
 		assert_object_held_shared(vma->obj);
 }
 
-static struct pool slab_vmas;
+static struct kmem_cache *slab_vmas;
 
 static struct i915_vma *i915_vma_alloc(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_zalloc(slab_vmas, GFP_KERNEL);
 #else
 	return pool_get(&slab_vmas, PR_WAITOK | PR_ZERO);
@@ -69,7 +69,7 @@ static struct i915_vma *i915_vma_alloc(void)
 
 static void i915_vma_free(struct i915_vma *vma)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_free(slab_vmas, vma);
 #else
 	pool_put(&slab_vmas, vma);
@@ -220,7 +220,7 @@ vma_create(struct drm_i915_gem_object *obj,
 	vma->vm = vm;
 	list_add_tail(&vma->vm_link, &vm->unbound_list);
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	if (i915_is_ggtt(vm)) {
 		if (unlikely(overflows_type(vma->size, u32)))
 			goto err_unlock;
@@ -277,13 +277,13 @@ vma_create(struct drm_i915_gem_object *obj,
 	else
 		list_add_tail(&vma->obj_link, &obj->vma.list);
 
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 	mutex_unlock(&vm->mutex);
 
 	return vma;
 
 err_unlock:
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 	list_del_init(&vma->vm_link);
 	mutex_unlock(&vm->mutex);
 err_vma:
@@ -339,9 +339,9 @@ i915_vma_instance(struct drm_i915_gem_object *obj,
 	GEM_BUG_ON(view && !i915_is_ggtt_or_dpt(vm));
 	GEM_BUG_ON(!kref_read(&vm->ref));
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	vma = i915_vma_lookup(obj, vm, view);
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 
 	/* vma_create() will resolve the race if another creates the vma */
 	if (unlikely(!vma))
@@ -594,7 +594,7 @@ void __iomem *i915_vma_pin_iomap(struct i915_vma *vma)
 	int err;
 
 	if (WARN_ON_ONCE(vma->obj->flags & I915_BO_ALLOC_GPU_ONLY))
-		return IOMEM_ERR_PTR(-EINVAL);
+		return ERR_PTR(-EINVAL);
 
 	GEM_BUG_ON(!i915_vma_is_ggtt(vma));
 	GEM_BUG_ON(!i915_vma_is_bound(vma, I915_VMA_GLOBAL_BIND));
@@ -653,7 +653,7 @@ void __iomem *i915_vma_pin_iomap(struct i915_vma *vma)
 err_unpin:
 	__i915_vma_unpin(vma);
 err:
-	return IOMEM_ERR_PTR(err);
+	return ERR_PTR(err);
 }
 
 void i915_vma_flush_writes(struct i915_vma *vma)
@@ -1035,7 +1035,7 @@ intel_rotate_pages(struct intel_rotation_info *rot_info,
 	int i;
 
 	/* Allocate target SG list. */
-	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	st = kmalloc(sizeof(*st), M_DRM, GFP_KERNEL);
 	if (!st)
 		goto err_st_alloc;
 
@@ -1245,7 +1245,7 @@ intel_remap_pages(struct intel_remapped_info *rem_info,
 	int i;
 
 	/* Allocate target SG list. */
-	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	st = kmalloc(sizeof(*st), M_DRM, GFP_KERNEL);
 	if (!st)
 		goto err_st_alloc;
 
@@ -1283,7 +1283,7 @@ intel_partial_pages(const struct i915_gtt_view *view,
 	unsigned int count = view->partial.size;
 	int ret = -ENOMEM;
 
-	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	st = kmalloc(sizeof(*st), M_DRM, GFP_KERNEL);
 	if (!st)
 		goto err_st_alloc;
 
@@ -1729,12 +1729,12 @@ void i915_ggtt_clear_scanout(struct drm_i915_gem_object *obj)
 {
 	struct i915_vma *vma;
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	for_each_ggtt_vma(vma, obj) {
 		i915_vma_clear_scanout(vma);
 		vma->display_alignment = I915_GTT_MIN_ALIGNMENT;
 	}
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 }
 
 static void __vma_close(struct i915_vma *vma, struct intel_gt *gt)
@@ -1792,7 +1792,7 @@ static void force_unbind(struct i915_vma *vma)
 	if (!drm_mm_node_allocated(&vma->node))
 		return;
 
-	atomic_and(~I915_VMA_PIN_MASK, &vma->flags);
+	atomic_andnot(I915_VMA_PIN_MASK, &vma->flags);
 	WARN_ON(__i915_vma_unbind(vma));
 	GEM_BUG_ON(drm_mm_node_allocated(&vma->node));
 }
@@ -1804,12 +1804,12 @@ static void release_references(struct i915_vma *vma, struct intel_gt *gt,
 
 	GEM_BUG_ON(i915_vma_is_active(vma));
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	list_del(&vma->obj_link);
 	if (!RB_EMPTY_NODE(&vma->obj_node))
 		rb_erase(&vma->obj_node, &obj->vma.tree);
 
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 
 	spin_lock_irq(&gt->closed_lock);
 	__i915_vma_remove_closed(vma);
@@ -1936,31 +1936,14 @@ static void __i915_vma_iounmap(struct i915_vma *vma)
 
 void i915_vma_revoke_mmap(struct i915_vma *vma)
 {
-	struct drm_vma_offset_node *node;
-	u64 vma_offset;
-
 	if (!i915_vma_has_userfault(vma))
 		return;
 
 	GEM_BUG_ON(!i915_vma_is_map_and_fenceable(vma));
 	GEM_BUG_ON(!vma->obj->userfault_count);
 
-	node = &vma->mmo->vma_node;
-	vma_offset = vma->gtt_view.partial.offset << PAGE_SHIFT;
-#ifdef __linux__
-	unmap_mapping_range(vma->vm->i915->drm.anon_inode->i_mapping,
-			    drm_vma_node_offset_addr(node) + vma_offset,
-			    vma->size,
-			    1);
-#else
-	struct drm_i915_private *dev_priv = vma->obj->base.dev->dev_private;
-	struct vm_page *pg;
-
-	for (pg = &dev_priv->pgs[atop(vma->node.start)];
-	    pg != &dev_priv->pgs[atop(vma->node.start + vma->size)];
-	    pg++)
-		pmap_page_protect(pg, PROT_NONE);
-#endif
+	/* DragonFly rejects GGTT user mappings at offset creation. */
+	WARN_ON_ONCE(i915_vma_has_userfault(vma));
 
 	i915_vma_unset_userfault(vma);
 	if (!--vma->obj->userfault_count)
@@ -2116,7 +2099,7 @@ struct dma_fence *__i915_vma_evict(struct i915_vma *vma, bool async)
 
 	vma->resource = NULL;
 
-	atomic_and(~(I915_VMA_BIND_MASK | I915_VMA_ERROR | I915_VMA_GGTT_WRITE),
+	atomic_andnot((I915_VMA_BIND_MASK | I915_VMA_ERROR | I915_VMA_GGTT_WRITE),
 		   &vma->flags);
 
 	i915_vma_detach(vma);
@@ -2339,7 +2322,7 @@ void i915_vma_make_purgeable(struct i915_vma *vma)
 
 void i915_vma_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_vmas);
 #else
 	pool_destroy(&slab_vmas);
@@ -2348,7 +2331,7 @@ void i915_vma_module_exit(void)
 
 int __init i915_vma_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_vmas = KMEM_CACHE(i915_vma, SLAB_HWCACHE_ALIGN);
 	if (!slab_vmas)
 		return -ENOMEM;

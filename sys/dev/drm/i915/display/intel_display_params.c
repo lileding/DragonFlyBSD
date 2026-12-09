@@ -200,7 +200,9 @@ void intel_display_params_dump(const struct intel_display_params *params,
 
 __maybe_unused static void _param_dup_charp(char **valp)
 {
-	*valp = kstrdup(*valp ? *valp : "", GFP_ATOMIC);
+	const char *s = *valp ? *valp : "";
+
+	*valp = kmemdup(s, strlen(s) + 1, GFP_ATOMIC);
 }
 
 __maybe_unused static void _param_nop(void *valp)

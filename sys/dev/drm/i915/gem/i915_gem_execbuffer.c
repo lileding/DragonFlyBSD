@@ -5,6 +5,7 @@
 
 #include <linux/dma-resv.h>
 #include <linux/highmem.h>
+#include <linux/file.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -481,7 +482,7 @@ eb_pin_vma(struct i915_execbuffer *eb,
 
 	ev->flags |= __EXEC_OBJECT_HAS_PIN;
 	if (eb_vma_misplaced(entry, vma, ev->flags))
-		return -EBADSLT;
+		return -EINVAL;
 
 	return 0;
 }
@@ -861,14 +862,14 @@ static int __eb_add_lut(struct i915_execbuffer *eb,
 		if (err == 0) { /* And nor has this handle */
 			struct drm_i915_gem_object *obj = vma->obj;
 
-			spin_lock(&obj->lut_lock);
+			lockmgr(&obj->lut_lock, LK_EXCLUSIVE);
 			if (idr_find(&eb->file->object_idr, handle) == obj) {
 				list_add(&lut->obj_link, &obj->lut_list);
 			} else {
 				radix_tree_delete(&ctx->handles_vma, handle);
 				err = -ENOENT;
 			}
-			spin_unlock(&obj->lut_lock);
+			lockmgr(&obj->lut_lock, LK_RELEASE);
 		}
 		mutex_unlock(&ctx->lut_mutex);
 	}
@@ -1155,7 +1156,7 @@ static void reloc_cache_remap(struct reloc_cache *cache,
 		return;
 
 	if (cache->vaddr & KMAP) {
-		struct vm_page *page = i915_gem_object_get_page(obj, cache->page);
+		struct page *page = i915_gem_object_get_page(obj, cache->page);
 
 		vaddr = kmap_local_page(page);
 		cache->vaddr = unmask_flags(cache->vaddr) |
@@ -1216,7 +1217,7 @@ static void *reloc_kmap(struct drm_i915_gem_object *obj,
 			unsigned long pageno)
 {
 	void *vaddr;
-	struct vm_page *page;
+	struct page *page;
 
 	if (cache->vaddr) {
 		kunmap_local(unmask_page(cache->vaddr));
@@ -1694,7 +1695,7 @@ static int eb_copy_relocations(const struct i915_execbuffer *eb)
 		 * happened we would make the mistake of assuming that the
 		 * relocations were valid.
 		 */
-		if (!user_access_begin(urelocs, size))
+		if (!access_ok(urelocs, size))
 			goto end;
 
 		for (copied = 0; copied < nreloc; copied++)
@@ -2005,7 +2006,7 @@ static int eb_capture_stage(struct i915_execbuffer *eb)
 		for_each_batch_create_order(eb, j) {
 			struct i915_capture_list *capture;
 
-			capture = kmalloc(sizeof(*capture), GFP_KERNEL);
+			capture = kmalloc(sizeof(*capture), M_DRM, GFP_KERNEL);
 			if (!capture)
 				continue;
 
@@ -2813,14 +2814,14 @@ add_timeline_fence_array(struct i915_execbuffer *eb,
 	if (!access_ok(user_values, nfences * sizeof(*user_values)))
 		return -EFAULT;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	f = krealloc(eb->fences,
-		     (eb->num_fences + nfences) * sizeof(*f),
+		     (eb->num_fences + nfences) * sizeof(*f), M_DRM,
 		     __GFP_NOWARN | GFP_KERNEL);
 	if (!f)
 		return -ENOMEM;
 #else
-	f = kmalloc((eb->num_fences + nfences) * sizeof(*f),
+	f = kmalloc((eb->num_fences + nfences) * sizeof(*f), M_DRM,
 		     __GFP_NOWARN | GFP_KERNEL);
 	if (!f)
 		return -ENOMEM;
@@ -2954,14 +2955,14 @@ static int add_fence_array(struct i915_execbuffer *eb)
 	if (!access_ok(user, num_fences * sizeof(*user)))
 		return -EFAULT;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	f = krealloc(eb->fences,
-		     (eb->num_fences + num_fences) * sizeof(*f),
+		     (eb->num_fences + num_fences) * sizeof(*f), M_DRM,
 		     __GFP_NOWARN | GFP_KERNEL);
 	if (!f)
 		return -ENOMEM;
 #else
-	f = kmalloc((eb->num_fences + num_fences) * sizeof(*f),
+	f = kmalloc((eb->num_fences + num_fences) * sizeof(*f), M_DRM,
 		     __GFP_NOWARN | GFP_KERNEL);
 	if (!f)
 		return -ENOMEM;
@@ -3432,8 +3433,10 @@ i915_gem_do_execbuffer(struct drm_device *dev,
 
 #define IN_FENCES (I915_EXEC_FENCE_IN | I915_EXEC_FENCE_SUBMIT)
 	if (args->flags & IN_FENCES) {
-		if ((args->flags & IN_FENCES) == IN_FENCES)
-			return -EINVAL;
+		if ((args->flags & IN_FENCES) == IN_FENCES) {
+			err = -EINVAL;
+			goto err_ext;
+		}
 
 		in_fence = sync_file_get_fence(lower_32_bits(args->rsvd2));
 		if (!in_fence) {
@@ -3643,7 +3646,7 @@ i915_gem_execbuffer2_ioctl(struct drm_device *dev, void *data,
 		 * And this range already got effectively checked earlier
 		 * when we did the "copy_from_user()" above.
 		 */
-		if (!user_write_access_begin(user_exec_list,
+		if (!access_ok(user_exec_list,
 					     count * sizeof(*user_exec_list)))
 			goto end;
 
@@ -3658,7 +3661,7 @@ i915_gem_execbuffer2_ioctl(struct drm_device *dev, void *data,
 					end_user);
 		}
 end_user:
-		user_write_access_end();
+		user_access_end();
 end:;
 	}
 

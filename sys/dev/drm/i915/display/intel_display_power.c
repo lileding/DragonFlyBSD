@@ -17,6 +17,7 @@
 #include "intel_clock_gating.h"
 #include "intel_combo_phy.h"
 #include "intel_de.h"
+#include <linux/seq_file.h>
 #include "intel_display_power.h"
 #include "intel_display_power_map.h"
 #include "intel_display_power_well.h"

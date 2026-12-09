@@ -221,7 +221,7 @@ int intel_hdcp_read_valid_bksv(struct intel_digital_port *dig_port,
 }
 
 /* Is HDCP1.4 capable on Platform and Sink */
-static bool intel_hdcp_get_capability(struct intel_connector *connector)
+static __maybe_unused bool intel_hdcp_get_capability(struct intel_connector *connector)
 {
 	struct intel_digital_port *dig_port;
 	const struct intel_hdcp_shim *shim = connector->hdcp.shim;
@@ -291,7 +291,7 @@ static bool intel_hdcp2_get_capability(struct intel_connector *connector)
 	return capable;
 }
 
-static void intel_hdcp_get_remote_capability(struct intel_connector *connector,
+static __maybe_unused void intel_hdcp_get_remote_capability(struct intel_connector *connector,
 					     bool *hdcp_capable,
 					     bool *hdcp2_capable)
 {
@@ -2082,7 +2082,7 @@ static int hdcp2_authenticate_and_encrypt(struct intel_atomic_state *state,
 	return ret;
 }
 
-static int _intel_hdcp2_enable(struct intel_atomic_state *state,
+static __maybe_unused int _intel_hdcp2_enable(struct intel_atomic_state *state,
 			       struct intel_connector *connector)
 {
 	struct intel_display *display = to_intel_display(connector);
@@ -2366,12 +2366,11 @@ static bool is_hdcp2_supported(struct intel_display *display)
 
 void intel_hdcp_component_init(struct intel_display *display)
 {
-	int ret;
-
 	if (!is_hdcp2_supported(display))
 		return;
 
 #ifdef notyet
+	int ret;
 	mutex_lock(&display->hdcp.hdcp_mutex);
 	drm_WARN_ON(display->drm, display->hdcp.comp_added);
 
@@ -2652,8 +2651,10 @@ void intel_hdcp_component_fini(struct intel_display *display)
 
 	if (USE_HDCP_GSC(display))
 		intel_hdcp_gsc_fini(display);
+#ifdef notyet
 	else
 		component_del(display->drm->dev, &i915_hdcp_ops);
+#endif
 }
 
 void intel_hdcp_cleanup(struct intel_connector *connector)

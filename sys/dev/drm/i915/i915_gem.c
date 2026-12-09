@@ -136,7 +136,7 @@ int i915_gem_object_unbind(struct drm_i915_gem_object *obj,
 
 try_again:
 	ret = 0;
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	while (!ret && (vma = list_first_entry_or_null(&obj->vma.list,
 						       struct i915_vma,
 						       obj_link))) {
@@ -160,7 +160,7 @@ try_again:
 		if (!i915_vm_tryget(vma->vm))
 			break;
 
-		spin_unlock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_RELEASE);
 
 		/*
 		 * Since i915_vma_parked() takes the object lock
@@ -187,10 +187,10 @@ try_again:
 		}
 
 		i915_vm_put(vma->vm);
-		spin_lock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	}
 	list_splice_init(&still_in_list, &obj->vma.list);
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 
 	if (ret == -EAGAIN && flags & I915_GEM_OBJECT_UNBIND_BARRIER) {
 		rcu_barrier(); /* flush the i915_vm_release() */
@@ -203,7 +203,7 @@ try_again:
 }
 
 static int
-shmem_pread(struct vm_page *page, int offset, int len, char __user *user_data,
+shmem_pread(struct page *page, int offset, int len, char __user *user_data,
 	    bool needs_clflush)
 {
 	char *vaddr;
@@ -216,7 +216,7 @@ shmem_pread(struct vm_page *page, int offset, int len, char __user *user_data,
 
 	ret = __copy_to_user(user_data, vaddr + offset, len);
 
-	kunmap_va(vaddr);
+	kunmap(page);
 
 	return ret ? -EFAULT : 0;
 }
@@ -251,7 +251,7 @@ i915_gem_shmem_pread(struct drm_i915_gem_object *obj,
 	user_data = u64_to_user_ptr(args->data_ptr);
 	offset = offset_in_page(args->offset);
 	for (idx = args->offset >> PAGE_SHIFT; remain; idx++) {
-		struct vm_page *page = i915_gem_object_get_page(obj, idx);
+		struct page *page = i915_gem_object_get_page(obj, idx);
 		unsigned int length = min_t(u64, remain, PAGE_SIZE - offset);
 
 		ret = shmem_pread(page, offset, length, user_data,
@@ -519,7 +519,7 @@ ggtt_write(struct io_mapping *mapping,
 
 	/* We can use the cpu mem copy function because this is X86. */
 	vaddr = io_mapping_map_atomic_wc(mapping, base);
-	unwritten = copy_from_user_inatomic_nontemporal((void __force *)vaddr + offset,
+	unwritten = __copy_from_user_inatomic_nocache((void __force *)vaddr + offset,
 						      user_data, length);
 	io_mapping_unmap_atomic(vaddr);
 	if (unwritten) {
@@ -639,7 +639,7 @@ out_rpm:
  * writing if needs_clflush is set.
  */
 static int
-shmem_pwrite(struct vm_page *page, int offset, int len, char __user *user_data,
+shmem_pwrite(struct page *page, int offset, int len, char __user *user_data,
 	     bool needs_clflush_before,
 	     bool needs_clflush_after)
 {
@@ -655,7 +655,7 @@ shmem_pwrite(struct vm_page *page, int offset, int len, char __user *user_data,
 	if (!ret && needs_clflush_after)
 		drm_clflush_virt_range(vaddr + offset, len);
 
-	kunmap_va(vaddr);
+	kunmap(page);
 
 	return ret ? -EFAULT : 0;
 }
@@ -693,13 +693,13 @@ i915_gem_shmem_pwrite(struct drm_i915_gem_object *obj,
 	 */
 	partial_cacheline_write = 0;
 	if (needs_clflush & CLFLUSH_BEFORE)
-		partial_cacheline_write = curcpu()->ci_cflushsz - 1;
+		partial_cacheline_write = cpu_clflush_line_size - 1;
 
 	user_data = u64_to_user_ptr(args->data_ptr);
 	remain = args->size;
 	offset = offset_in_page(args->offset);
 	for (idx = args->offset >> PAGE_SHIFT; remain; idx++) {
-		struct vm_page *page = i915_gem_object_get_page(obj, idx);
+		struct page *page = i915_gem_object_get_page(obj, idx);
 		unsigned int length = min_t(u64, remain, PAGE_SIZE - offset);
 
 		ret = shmem_pwrite(page, offset, length, user_data,
@@ -890,12 +890,12 @@ static void discard_ggtt_vma(struct i915_vma *vma)
 {
 	struct drm_i915_gem_object *obj = vma->obj;
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	if (!RB_EMPTY_NODE(&vma->obj_node)) {
 		rb_erase(&vma->obj_node, &obj->vma.tree);
 		RB_CLEAR_NODE(&vma->obj_node);
 	}
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 }
 
 struct i915_vma *
@@ -1260,7 +1260,7 @@ void i915_gem_driver_remove(struct drm_i915_private *dev_priv)
 	i915_gem_suspend_late(dev_priv);
 	for_each_gt(gt, dev_priv, i)
 		intel_gt_driver_remove(gt);
-	dev_priv->uabi_engines = RB_ROOT;
+	dev_priv->uabi_engines = LINUX_RB_ROOT;
 
 	/* Flush any outstanding unpin_work. */
 	i915_gem_drain_workqueue(dev_priv);

@@ -6,6 +6,8 @@
 #include <drm/drm_cache.h>
 #include <drm/drm_panic.h>
 #include <linux/vmalloc.h>
+#include <linux/highmem.h>
+#include "gt/shmem_utils.h"
 
 #include "display/intel_fb.h"
 #include "display/intel_display_types.h"
@@ -189,8 +191,12 @@ static void __i915_gem_object_reset_page_iter(struct drm_i915_gem_object *obj)
 
 static void unmap_object(struct drm_i915_gem_object *obj, void *ptr)
 {
-	if (is_vmalloc_addr(ptr))
-		vunmap(ptr, obj->base.size);
+	if (!ptr)
+		return;
+	if (!i915_gem_object_has_struct_page(obj))
+		i915_vm_unmap_wc(ptr, atop(obj->base.size));
+	else if (is_vmalloc_addr(ptr))
+		vunmap(ptr);
 }
 
 static void flush_tlb_invalidate(struct drm_i915_gem_object *obj)
@@ -274,7 +280,7 @@ static void *i915_gem_object_map_page(struct drm_i915_gem_object *obj,
 				      enum i915_map_type type)
 {
 	unsigned long n_pages = obj->base.size >> PAGE_SHIFT, i;
-	struct vm_page *stack[32], **pages = stack, *page;
+	struct page *stack[32], **pages = stack, *page;
 	struct sgt_iter iter;
 	pgprot_t pgprot;
 	void *vaddr;
@@ -323,6 +329,8 @@ static void *i915_gem_object_map_page(struct drm_i915_gem_object *obj,
 	for_each_sgt_page(page, iter, obj->mm.pages)
 		pages[i++] = page;
 	vaddr = vmap(pages, n_pages, 0, pgprot);
+	if (vaddr && type == I915_MAP_WC)
+		pmap_change_attr((vm_offset_t)vaddr, n_pages, VM_MEMATTR_WRITE_COMBINING);
 	if (pages != stack)
 		kvfree(pages);
 
@@ -352,7 +360,7 @@ static void *i915_gem_object_map_pfn(struct drm_i915_gem_object *obj,
 	i = 0;
 	for_each_sgt_daddr(addr, iter, obj->mm.pages)
 		pfns[i++] = (iomap + addr) >> PAGE_SHIFT;
-	vaddr = vmap_pfn(pfns, n_pfn, pgprot_writecombine(PAGE_KERNEL_IO));
+	vaddr = i915_vm_map_wc(pfns, n_pfn);
 	if (pfns != stack)
 		kvfree(pfns);
 
@@ -360,7 +368,7 @@ static void *i915_gem_object_map_pfn(struct drm_i915_gem_object *obj,
 }
 
 struct intel_panic {
-	struct vm_page **pages;
+	struct page **pages;
 	int page;
 	void *vaddr;
 };
@@ -374,11 +382,11 @@ static void i915_panic_kunmap(struct intel_panic *panic)
 	}
 }
 
-static struct vm_page **i915_gem_object_panic_pages(struct drm_i915_gem_object *obj)
+static struct page **i915_gem_object_panic_pages(struct drm_i915_gem_object *obj)
 {
 	unsigned long n_pages = obj->base.size >> PAGE_SHIFT, i;
-	struct vm_page *page;
-	struct vm_page **pages;
+	struct page *page;
+	struct page **pages;
 	struct sgt_iter iter;
 
 	/* For a 3840x2160 32 bits Framebuffer, this should require ~64K */
@@ -567,7 +575,7 @@ void *i915_gem_object_pin_map(struct drm_i915_gem_object *obj,
 			goto err_unpin;
 		}
 
-		if (GEM_WARN_ON(type == I915_MAP_WC && !pat_enabled()))
+		if (GEM_WARN_ON(type == I915_MAP_WC && !(cpu_feature & CPUID_PAT)))
 			ptr = ERR_PTR(-ENODEV);
 		else if (i915_gem_object_has_struct_page(obj))
 			ptr = i915_gem_object_map_page(obj, type);
@@ -758,7 +766,7 @@ lookup:
 	return sg;
 }
 
-struct vm_page *
+struct page *
 __i915_gem_object_get_page(struct drm_i915_gem_object *obj, pgoff_t n)
 {
 	struct scatterlist *sg;
@@ -771,10 +779,10 @@ __i915_gem_object_get_page(struct drm_i915_gem_object *obj, pgoff_t n)
 }
 
 /* Like i915_gem_object_get_page(), but mark the returned page dirty */
-struct vm_page *
+struct page *
 __i915_gem_object_get_dirty_page(struct drm_i915_gem_object *obj, pgoff_t n)
 {
-	struct vm_page *page;
+	struct page *page;
 
 	page = i915_gem_object_get_page(obj, n);
 	if (!obj->mm.dirty)

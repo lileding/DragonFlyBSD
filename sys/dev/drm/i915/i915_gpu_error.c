@@ -59,8 +59,9 @@
 #include "i915_scatterlist.h"
 #include "i915_sysfs.h"
 #include "i915_utils.h"
+#include <sys/sysctl.h>
 
-#define ALLOW_FAIL (__GFP_KSWAPD_RECLAIM | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
+#define ALLOW_FAIL GFP_NOWAIT
 #define ATOMIC_MAYFAIL (GFP_ATOMIC | __GFP_NOWARN)
 
 static void __sg_set_buf(struct scatterlist *sg,
@@ -116,10 +117,10 @@ static bool __i915_error_grow(struct drm_i915_error_state_buf *e, size_t len)
 	}
 
 	e->size = ALIGN(len + 1, SZ_64K);
-	e->buf = kmalloc(e->size, ALLOW_FAIL);
+	e->buf = kmalloc(e->size, M_DRM, ALLOW_FAIL);
 	if (!e->buf) {
 		e->size = PAGE_ALIGN(len + 1);
-		e->buf = kmalloc(e->size, GFP_KERNEL);
+		e->buf = kmalloc(e->size, M_DRM, GFP_KERNEL);
 	}
 	if (!e->buf) {
 		e->err = -ENOMEM;
@@ -160,7 +161,7 @@ static void i915_error_vprintf(struct drm_i915_error_state_buf *e,
 	e->bytes += len;
 }
 
-static void i915_error_puts(struct drm_i915_error_state_buf *e, const char *str)
+static __maybe_unused void i915_error_puts(struct drm_i915_error_state_buf *e, const char *str)
 {
 	unsigned len;
 
@@ -194,6 +195,7 @@ i915_error_printer(struct drm_i915_error_state_buf *e)
 	return p;
 }
 
+#ifdef notyet
 /* single threaded page allocator with a reserved stash for emergencies */
 static void pool_fini(struct folio_batch *fbatch)
 {
@@ -464,6 +466,7 @@ static void err_compression_marker(struct drm_i915_error_state_buf *m)
 }
 
 #endif
+#endif /* notyet: folio-backed VMA capture */
 
 static void error_print_instdone(struct drm_i915_error_state_buf *m,
 				 const struct intel_engine_coredump *ee)
@@ -940,7 +943,6 @@ static void __err_print_to_sgl(struct drm_i915_error_state_buf *m,
 		   init_utsname()->release,
 		   init_utsname()->machine);
 #else
-	extern char machine[];
 	err_printf(m, "Kernel: %s %s\n",
 		   osrelease,
 		   machine);
@@ -954,7 +956,7 @@ static void __err_print_to_sgl(struct drm_i915_error_state_buf *m,
 	ts = ktime_to_timespec64(error->uptime);
 	err_printf(m, "Uptime: %lld s %ld us\n",
 		   (s64)ts.tv_sec, ts.tv_nsec / NSEC_PER_USEC);
-	err_printf(m, "Capture: %lu jiffies; %d ms ago\n",
+	err_printf(m, "Capture: %lu jiffies; %ld ms ago\n",
 		   error->capture, jiffies_to_msecs(jiffies - error->capture));
 
 	for (ee = error->gt ? error->gt->engine : NULL; ee; ee = ee->next)
@@ -1006,7 +1008,7 @@ static void __err_print_to_sgl(struct drm_i915_error_state_buf *m,
 	intel_display_snapshot_print(error->display_snapshot, &p);
 }
 
-static int err_print_to_sgl(struct i915_gpu_coredump *error)
+static __maybe_unused int err_print_to_sgl(struct i915_gpu_coredump *error)
 {
 	struct drm_i915_error_state_buf m;
 
@@ -1207,7 +1209,7 @@ i915_vma_coredump_create(const struct intel_gt *gt,
 	if (!vma_res || !vma_res->bi.pages || !compress)
 		return NULL;
 
-	dst = kmalloc(sizeof(*dst), ALLOW_FAIL);
+	dst = kmalloc(sizeof(*dst), M_DRM, ALLOW_FAIL);
 	if (!dst)
 		return NULL;
 
@@ -1508,7 +1510,9 @@ static bool record_context(struct i915_gem_context_coredump *e,
 			   struct intel_context *ce)
 {
 	struct i915_gem_context *ctx;
+#ifdef __linux__
 	struct task_struct *task;
+#endif
 	bool simulated;
 
 	rcu_read_lock();
@@ -1561,7 +1565,7 @@ capture_vma_snapshot(struct intel_engine_capture_vma *next,
 	if (!vma_res)
 		return next;
 
-	c = kmalloc(sizeof(*c), gfp);
+	c = kmalloc(sizeof(*c), M_DRM, gfp);
 	if (!c)
 		return next;
 
@@ -1811,8 +1815,10 @@ gt_record_engines(struct intel_gt_coredump *gt,
 	for_each_engine(engine, gt->_gt, id) {
 		struct intel_engine_coredump *ee;
 
+#ifdef notyet
 		/* Refill our page pool before entering atomic section */
 		pool_refill(&compress->pool, ALLOW_FAIL);
+#endif
 
 		ee = capture_engine(engine, compress, dump_flags);
 		if (!ee)
@@ -1881,6 +1887,11 @@ static void gt_record_guc_hw_state(struct intel_uncore *uncore,
 	error_uc->guc.hw_state = hw_state;
 }
 
+static char *error_path_dup(const char *path)
+{
+	return path ? kmemdup(path, strlen(path) + 1, ALLOW_FAIL) : NULL;
+}
+
 static struct intel_uc_coredump *
 gt_record_uc(struct intel_gt_coredump *gt,
 	     struct i915_vma_compress *compress)
@@ -1895,10 +1906,10 @@ gt_record_uc(struct intel_gt_coredump *gt,
 	memcpy(&error_uc->guc_fw, &uc->guc.fw, sizeof(uc->guc.fw));
 	memcpy(&error_uc->huc_fw, &uc->huc.fw, sizeof(uc->huc.fw));
 
-	error_uc->guc_fw.file_selected.path = kstrdup(uc->guc.fw.file_selected.path, ALLOW_FAIL);
-	error_uc->huc_fw.file_selected.path = kstrdup(uc->huc.fw.file_selected.path, ALLOW_FAIL);
-	error_uc->guc_fw.file_wanted.path = kstrdup(uc->guc.fw.file_wanted.path, ALLOW_FAIL);
-	error_uc->huc_fw.file_wanted.path = kstrdup(uc->huc.fw.file_wanted.path, ALLOW_FAIL);
+	error_uc->guc_fw.file_selected.path = error_path_dup(uc->guc.fw.file_selected.path);
+	error_uc->huc_fw.file_selected.path = error_path_dup(uc->huc.fw.file_selected.path);
+	error_uc->guc_fw.file_wanted.path = error_path_dup(uc->guc.fw.file_wanted.path);
+	error_uc->huc_fw.file_wanted.path = error_path_dup(uc->huc.fw.file_wanted.path);
 
 	/*
 	 * Save the GuC log and include a timestamp reference for converting the
@@ -2200,9 +2211,10 @@ intel_gt_coredump_alloc(struct intel_gt *gt, gfp_t gfp, u32 dump_flags)
 struct i915_vma_compress *
 i915_vma_capture_prepare(struct intel_gt_coredump *gt)
 {
+#ifdef notyet
 	struct i915_vma_compress *compress;
 
-	compress = kmalloc(sizeof(*compress), ALLOW_FAIL);
+	compress = kmalloc(sizeof(*compress), M_DRM, ALLOW_FAIL);
 	if (!compress)
 		return NULL;
 
@@ -2212,16 +2224,21 @@ i915_vma_capture_prepare(struct intel_gt_coredump *gt)
 	}
 
 	return compress;
+#else
+	return NULL;
+#endif
 }
 
 void i915_vma_capture_finish(struct intel_gt_coredump *gt,
 			     struct i915_vma_compress *compress)
 {
+#ifdef notyet
 	if (!compress)
 		return;
 
 	compress_fini(compress);
 	kfree(compress);
+#endif
 }
 
 static struct i915_gpu_coredump *
@@ -2277,7 +2294,7 @@ __i915_gpu_coredump(struct intel_gt *gt, intel_engine_mask_t engine_mask, u32 du
 
 static DEFINE_MUTEX(capture_mutex);
 
-static struct i915_gpu_coredump *
+static __maybe_unused struct i915_gpu_coredump *
 i915_gpu_coredump(struct intel_gt *gt, intel_engine_mask_t engine_mask, u32 dump_flags)
 {
 	int ret = mutex_lock_interruptible(&capture_mutex);
@@ -2342,7 +2359,7 @@ void i915_capture_error_state(struct intel_gt *gt,
 #endif
 }
 
-static struct i915_gpu_coredump *
+static __maybe_unused struct i915_gpu_coredump *
 i915_first_error_state(struct drm_i915_private *i915)
 {
 	struct i915_gpu_coredump *error;
@@ -2523,7 +2540,7 @@ static ssize_t gpu_state_read(struct file *file, char __user *ubuf,
 		return 0;
 
 	/* Bounce buffer required because of kernfs __user API convenience. */
-	buf = kmalloc(count, GFP_KERNEL);
+	buf = kmalloc(count, M_DRM, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 
@@ -2681,15 +2698,19 @@ static const struct bin_attribute error_state_attr = {
 
 void i915_gpu_error_sysfs_setup(struct drm_i915_private *i915)
 {
+#ifdef __linux__
 	struct device *kdev = i915->drm.primary->kdev;
 
 	if (sysfs_create_bin_file(&kdev->kobj, &error_state_attr))
 		drm_err(&i915->drm, "error_state sysfs setup failed\n");
+#endif
 }
 
 void i915_gpu_error_sysfs_teardown(struct drm_i915_private *i915)
 {
+#ifdef __linux__
 	struct device *kdev = i915->drm.primary->kdev;
 
 	sysfs_remove_bin_file(&kdev->kobj, &error_state_attr);
+#endif
 }

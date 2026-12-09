@@ -162,12 +162,12 @@ struct intel_engine_execlists {
 	/**
 	 * @timer: kick the current context if its timeslice expires
 	 */
-	struct timeout timer;
+	struct timer_list timer;
 
 	/**
 	 * @preempt: reset the current context if it fails to give way
 	 */
-	struct timeout preempt;
+	struct timer_list preempt;
 
 	/**
 	 * @preempt_target: active request at the time of the preemption request
@@ -457,7 +457,7 @@ struct intel_engine_cs {
 #ifdef __linux__
 	struct file *default_state;
 #else
-	struct uvm_object *default_state;
+	struct vm_object *default_state;
 #endif
 
 	struct {

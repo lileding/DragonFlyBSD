@@ -22,9 +22,11 @@
 /* Private register write, double-word addressing, non-posted */
 #define SB_CRWRDA_NP	0x07
 
+#ifdef notyet
 static void ping(void *info)
 {
 }
+#endif
 
 static void __vlv_punit_get(struct drm_i915_private *i915)
 {

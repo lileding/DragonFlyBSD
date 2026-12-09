@@ -9,11 +9,13 @@
 #include "intel_rom.h"
 #include "intel_uncore.h"
 
+#ifdef __OpenBSD__
 #include <dev/isa/isareg.h>
 #include <dev/isa/isavar.h>
 
 #define VGA_BIOS_ADDR	0xc0000
 #define VGA_BIOS_LEN	0x10000
+#endif
 
 struct intel_rom {
 	/* for PCI ROM */
@@ -88,7 +90,7 @@ static void pci_read_block(struct intel_rom *rom, void *data,
 
 static void pci_free(struct intel_rom *rom)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	pci_unmap_rom(rom->pdev, rom->oprom);
 #endif
 }
@@ -103,7 +105,7 @@ struct intel_rom *intel_rom_pci(struct drm_i915_private *i915)
 
 	rom->pdev = i915->drm.pdev;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	rom->oprom = pci_map_rom(rom->pdev, &rom->size);
 #else
 	rom->oprom = (u8 *)ISA_HOLE_VADDR(VGA_BIOS_ADDR);

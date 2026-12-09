@@ -56,7 +56,7 @@ struct i915_pxp_component {
 	/**
 	 * @mutex: To protect the above members.
 	 */
-	struct mutex mutex;
+	struct lock mutex;
 };
 
 #endif /* _I915_TEE_PXP_INTERFACE_H_ */

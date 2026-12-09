@@ -520,7 +520,8 @@ int intel_panel_register(struct intel_connector *connector)
 		struct device *dev = connector->base.kdev;
 		struct drm_panel *base;
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__)
+		/* No sysfs connector device for panel followers. */
 		return 0;
 #endif
 
@@ -554,9 +555,9 @@ int intel_panel_register(struct intel_connector *connector)
 
 		drm_panel_add(panel->base);
 
-		drm_dbg_kms(display->drm, "[CONNECTOR:%d:%s] Registered panel device '%s', has fwnode: %s\n",
+		drm_dbg_kms(display->drm, "[CONNECTOR:%d:%s] Registered panel device '%s'\n",
 			    connector->base.base.id, connector->base.name,
-			    dev_name(dev), str_yes_no(dev_fwnode(dev)));
+			    dev_name(dev));
 
 		intel_panel_sync_state(connector);
 	}

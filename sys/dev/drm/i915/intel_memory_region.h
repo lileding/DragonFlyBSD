@@ -62,9 +62,9 @@ struct intel_memory_region {
 	const struct intel_memory_region_ops *ops;
 
 	struct io_mapping iomap;
-	struct resource region;
+	struct linux_resource region;
 
-	struct resource io;
+	struct linux_resource io;
 	resource_size_t min_page_size;
 	resource_size_t total;
 
@@ -76,7 +76,7 @@ struct intel_memory_region {
 	bool private; /* not for userspace */
 
 	struct {
-		struct rwlock lock; /* Protects access to objects */
+		struct lock lock; /* Protects access to objects */
 		struct list_head list;
 	} objects;
 

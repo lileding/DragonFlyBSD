@@ -177,6 +177,7 @@ void intel_wm_init(struct intel_display *display)
 		i9xx_wm_init(display);
 }
 
+#ifdef notyet
 static void wm_latency_show(struct seq_file *m, const u16 wm[8])
 {
 	struct intel_display *display = m->private;
@@ -251,7 +252,6 @@ static int cur_wm_latency_show(struct seq_file *m, void *data)
 	return 0;
 }
 
-#ifdef notyet
 
 static int pri_wm_latency_open(struct inode *inode, struct file *file)
 {

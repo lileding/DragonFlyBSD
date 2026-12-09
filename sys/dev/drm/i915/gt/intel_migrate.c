@@ -688,12 +688,12 @@ intel_context_migrate_copy(struct intel_context *ce,
 	struct sgt_dma it_src = sg_sgt(src), it_dst = sg_sgt(dst), it_ccs;
 	struct drm_i915_private *i915 = ce->engine->i915;
 	u64 ccs_bytes_to_cpy = 0, bytes_to_cpy;
-	unsigned int ccs_pat_index;
+	unsigned int ccs_pat_index = 0;
 	u32 src_offset, dst_offset;
-	u8 src_access, dst_access;
+	u8 src_access = 0, dst_access = 0;
 	struct i915_request *rq;
 	u64 src_sz, dst_sz;
-	bool ccs_is_src, overwrite_ccs;
+	bool ccs_is_src = false, overwrite_ccs;
 	int err;
 
 	GEM_BUG_ON(ce->vm != ce->engine->gt->migrate.context->vm);

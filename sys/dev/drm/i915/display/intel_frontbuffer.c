@@ -86,9 +86,9 @@ static void frontbuffer_flush(struct intel_display *display,
 			      enum fb_op_origin origin)
 {
 	/* Delay flushing when rings are still busy.*/
-	spin_lock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 	frontbuffer_bits &= ~display->fb_tracking.busy_bits;
-	spin_unlock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 
 	if (!frontbuffer_bits)
 		return;
@@ -117,11 +117,11 @@ static void frontbuffer_flush(struct intel_display *display,
 void intel_frontbuffer_flip_prepare(struct intel_display *display,
 				    unsigned frontbuffer_bits)
 {
-	spin_lock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 	display->fb_tracking.flip_bits |= frontbuffer_bits;
 	/* Remove stale busy bits due to the old buffer. */
 	display->fb_tracking.busy_bits &= ~frontbuffer_bits;
-	spin_unlock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 }
 
 /**
@@ -137,11 +137,11 @@ void intel_frontbuffer_flip_prepare(struct intel_display *display,
 void intel_frontbuffer_flip_complete(struct intel_display *display,
 				     unsigned frontbuffer_bits)
 {
-	spin_lock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 	/* Mask any cancelled flips. */
 	frontbuffer_bits &= display->fb_tracking.flip_bits;
 	display->fb_tracking.flip_bits &= ~frontbuffer_bits;
-	spin_unlock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 
 	if (frontbuffer_bits)
 		frontbuffer_flush(display, frontbuffer_bits, ORIGIN_FLIP);
@@ -161,10 +161,10 @@ void intel_frontbuffer_flip_complete(struct intel_display *display,
 void intel_frontbuffer_flip(struct intel_display *display,
 			    unsigned frontbuffer_bits)
 {
-	spin_lock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 	/* Remove stale busy bits due to the old buffer. */
 	display->fb_tracking.busy_bits &= ~frontbuffer_bits;
-	spin_unlock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 
 	frontbuffer_flush(display, frontbuffer_bits, ORIGIN_FLIP);
 }
@@ -176,10 +176,10 @@ void __intel_fb_invalidate(struct intel_frontbuffer *front,
 	struct intel_display *display = to_intel_display(front->obj->dev);
 
 	if (origin == ORIGIN_CS) {
-		spin_lock(&display->fb_tracking.lock);
+		lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 		display->fb_tracking.busy_bits |= frontbuffer_bits;
 		display->fb_tracking.flip_bits &= ~frontbuffer_bits;
-		spin_unlock(&display->fb_tracking.lock);
+		lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 	}
 
 	trace_intel_frontbuffer_invalidate(display, frontbuffer_bits, origin);
@@ -197,11 +197,11 @@ void __intel_fb_flush(struct intel_frontbuffer *front,
 	struct intel_display *display = to_intel_display(front->obj->dev);
 
 	if (origin == ORIGIN_CS) {
-		spin_lock(&display->fb_tracking.lock);
+		lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 		/* Filter out new bits since rendering started. */
 		frontbuffer_bits &= display->fb_tracking.busy_bits;
 		display->fb_tracking.busy_bits &= ~frontbuffer_bits;
-		spin_unlock(&display->fb_tracking.lock);
+		lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 	}
 
 	if (frontbuffer_bits)
@@ -267,7 +267,7 @@ static void frontbuffer_release(struct kref *ref)
 
 	ret = intel_bo_set_frontbuffer(obj, NULL);
 	drm_WARN_ON(display->drm, ret);
-	spin_unlock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 
 	i915_active_fini(&front->write);
 
@@ -285,7 +285,7 @@ intel_frontbuffer_get(struct drm_gem_object *obj)
 	if (front)
 		return front;
 
-	front = kmalloc(sizeof(*front), GFP_KERNEL);
+	front = kmalloc(sizeof(*front), M_DRM, GFP_KERNEL);
 	if (!front)
 		return NULL;
 
@@ -300,9 +300,9 @@ intel_frontbuffer_get(struct drm_gem_object *obj)
 			 I915_ACTIVE_RETIRE_SLEEPS);
 	INIT_WORK(&front->flush_work, intel_frontbuffer_flush_work);
 
-	spin_lock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_EXCLUSIVE);
 	cur = intel_bo_set_frontbuffer(obj, front);
-	spin_unlock(&display->fb_tracking.lock);
+	lockmgr(&display->fb_tracking.lock, LK_RELEASE);
 
 	if (cur != front) {
 		drm_gem_object_put(obj);

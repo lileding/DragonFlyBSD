@@ -66,15 +66,9 @@ void intel_vga_disable(struct intel_display *display)
 
 	/* WaEnableVGAAccessThroughIOPort:ctg,elk,ilk,snb,ivb,vlv,hsw */
 	vga_get_uninterruptible(pdev, VGA_RSRC_LEGACY_IO);
-#ifdef __linux__
 	outb(0x01, VGA_SEQ_I);
 	sr1 = inb(VGA_SEQ_D);
 	outb(sr1 | VGA_SR01_SCREEN_OFF, VGA_SEQ_D);
-#else
-	outb(VGA_SEQ_I, 0x01);
-	sr1 = inb(VGA_SEQ_D);
-	outb(VGA_SEQ_D, sr1 | VGA_SR01_SCREEN_OFF);
-#endif
 	vga_put(pdev, VGA_RSRC_LEGACY_IO);
 	udelay(300);
 
@@ -97,17 +91,13 @@ void intel_vga_reset_io_mem(struct intel_display *display)
 	 * and error messages.
 	 */
 	vga_get_uninterruptible(pdev, VGA_RSRC_LEGACY_IO);
-#ifdef __linux__
 	outb(inb(VGA_MIS_R), VGA_MIS_W);
-#else
-	outb(VGA_MIS_W, inb(VGA_MIS_R));
-#endif
 	vga_put(pdev, VGA_RSRC_LEGACY_IO);
 }
 
 int intel_vga_register(struct intel_display *display)
 {
-
+#ifdef CONFIG_VGA_ARB
 	struct pci_dev *pdev = display->drm->pdev;
 	int ret;
 
@@ -122,13 +112,16 @@ int intel_vga_register(struct intel_display *display)
 	ret = vga_client_register(pdev, intel_gmch_vga_set_decode);
 	if (ret && ret != -ENODEV)
 		return ret;
+#endif
 
 	return 0;
 }
 
 void intel_vga_unregister(struct intel_display *display)
 {
+#ifdef CONFIG_VGA_ARB
 	struct pci_dev *pdev = display->drm->pdev;
 
 	vga_client_unregister(pdev);
+#endif
 }

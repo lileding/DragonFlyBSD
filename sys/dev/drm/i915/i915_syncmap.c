@@ -197,7 +197,7 @@ __sync_alloc_leaf(struct i915_syncmap *parent, u64 id)
 {
 	struct i915_syncmap *p;
 
-	p = kmalloc(struct_size(p, seqno, KSYNCMAP), GFP_KERNEL);
+	p = kmalloc(struct_size(p, seqno, KSYNCMAP), M_DRM, GFP_KERNEL);
 	if (unlikely(!p))
 		return NULL;
 

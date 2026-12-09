@@ -125,10 +125,6 @@ i915_gem_object_lookup(struct drm_file *file, u32 handle)
 	return obj;
 }
 
-__deprecated
-struct drm_gem_object *
-drm_gem_object_lookup(struct drm_file *file, u32 handle);
-
 __attribute__((nonnull))
 static inline struct drm_i915_gem_object *
 i915_gem_object_get(struct drm_i915_gem_object *obj)
@@ -507,7 +503,7 @@ __i915_gem_object_get_sg_dma(struct drm_i915_gem_object *obj, pgoff_t n,
  * Recommended to use wrapper macro: i915_gem_object_get_page()
  * See also __i915_gem_object_page_iter_get_sg()
  */
-struct vm_page *
+struct page *
 __i915_gem_object_get_page(struct drm_i915_gem_object *obj, pgoff_t n);
 
 /**
@@ -542,7 +538,7 @@ __i915_gem_object_get_page(struct drm_i915_gem_object *obj, pgoff_t n);
  * Recommended to use wrapper macro: i915_gem_object_get_dirty_page()
  * See also __i915_gem_object_page_iter_get_sg() and __i915_gem_object_get_page()
  */
-struct vm_page *
+struct page *
 __i915_gem_object_get_dirty_page(struct drm_i915_gem_object *obj, pgoff_t n);
 
 /**
@@ -855,10 +851,10 @@ int shmem_sg_alloc_table(struct drm_i915_private *i915, struct sg_table *st,
 			 size_t size, struct intel_memory_region *mr,
 			 struct address_space *mapping,
 			 unsigned int max_segment,
-			 struct uvm_object *);
+			 struct vm_object *);
 void shmem_sg_free_table(struct sg_table *st, struct address_space *mapping,
 			 bool dirty, bool backup,
-			 struct uvm_object *, size_t);
+			 struct vm_object *, size_t);
 #endif
 void __shmem_writeback(size_t size, struct address_space *mapping);
 

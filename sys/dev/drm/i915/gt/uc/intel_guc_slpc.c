@@ -429,7 +429,7 @@ int intel_guc_slpc_set_max_freq(struct intel_guc_slpc *slpc, u32 val)
 {
 	struct drm_i915_private *i915 = slpc_to_i915(slpc);
 	intel_wakeref_t wakeref;
-	int ret;
+	int ret = -EIO;
 
 	if (val < slpc->min_freq ||
 	    val > slpc->rp0_freq ||

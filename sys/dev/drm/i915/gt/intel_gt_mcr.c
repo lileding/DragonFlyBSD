@@ -209,11 +209,12 @@ static u32 rw_with_mcr_steering_fw(struct intel_gt *gt,
 				   int group, int instance, u32 value)
 {
 	struct intel_uncore *uncore = gt->uncore;
-	u32 mcr_mask, mcr_ss, mcr, old_mcr, val = 0;
+	const bool is_mtl_or_later = GRAPHICS_VER_FULL(uncore->i915) >= IP_VER(12, 70);
+	u32 mcr_mask, mcr_ss, mcr, old_mcr = 0, val = 0;
 
 	lockdep_assert_held(&gt->mcr_lock);
 
-	if (GRAPHICS_VER_FULL(uncore->i915) >= IP_VER(12, 70)) {
+	if (is_mtl_or_later) {
 		/*
 		 * Always leave the hardware in multicast mode when doing reads
 		 * (see comment about Wa_22013088509 below) and only change it
@@ -273,9 +274,9 @@ static u32 rw_with_mcr_steering_fw(struct intel_gt *gt,
 	 * to behave as expected.  For MTL and beyond, we need only reinstate
 	 * the 'multicast' bit (and only if we did a write that cleared it).
 	 */
-	if (GRAPHICS_VER_FULL(uncore->i915) >= IP_VER(12, 70) && rw_flag == FW_REG_WRITE)
+	if (is_mtl_or_later && rw_flag == FW_REG_WRITE)
 		intel_uncore_write_fw(uncore, MTL_MCR_SELECTOR, GEN11_MCR_MULTICAST);
-	else if (GRAPHICS_VER_FULL(uncore->i915) < IP_VER(12, 70))
+	else if (!is_mtl_or_later)
 		intel_uncore_write_fw(uncore, GEN8_MCR_SELECTOR, old_mcr);
 
 	return val;
@@ -298,13 +299,13 @@ static u32 rw_with_mcr_steering(struct intel_gt *gt,
 						     FW_REG_READ | FW_REG_WRITE);
 
 	intel_gt_mcr_lock(gt, &flags);
-	spin_lock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_EXCLUSIVE);
 	intel_uncore_forcewake_get__locked(uncore, fw_domains);
 
 	val = rw_with_mcr_steering_fw(gt, reg, rw_flag, group, instance, value);
 
 	intel_uncore_forcewake_put__locked(uncore, fw_domains);
-	spin_unlock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_RELEASE);
 	intel_gt_mcr_unlock(gt, flags);
 
 	return val;

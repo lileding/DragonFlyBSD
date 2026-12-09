@@ -21,7 +21,7 @@
 /* Abuse scatterlist to store pointer instead of struct page. */
 static inline void __set_phys_vaddr(struct scatterlist *sg, void *vaddr)
 {
-	sg_assign_page(sg, (struct vm_page *)vaddr);
+	sg_page(sg) = (struct page *)vaddr;
 }
 
 static inline void *__get_phys_vaddr(struct scatterlist *sg)
@@ -31,8 +31,8 @@ static inline void *__get_phys_vaddr(struct scatterlist *sg)
 
 static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 {
-#ifdef __linux__
-	struct address_space *mapping = obj->base.filp->f_mapping;
+#ifndef __OpenBSD__
+	struct vm_object *mapping = obj->base.uao;
 #else
 	struct drm_dmamem *dmah;
 	int flags = 0;
@@ -57,7 +57,7 @@ static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 	 * to handle all possible callers, and given typical object sizes,
 	 * the alignment of the buddy allocation will naturally match.
 	 */
-#ifdef __linux__
+#ifndef __OpenBSD__
 	vaddr = dma_alloc_coherent(obj->base.dev->dev,
 				   roundup_pow_of_two(obj->base.size),
 				   &dma, GFP_KERNEL);
@@ -74,7 +74,7 @@ static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 	vaddr = dmah->kva;
 #endif
 
-	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	st = kmalloc(sizeof(*st), M_DRM, GFP_KERNEL);
 	if (!st)
 		goto err_pci;
 
@@ -85,7 +85,7 @@ static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 	sg->offset = 0;
 	sg->length = obj->base.size;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	__set_phys_vaddr(sg, vaddr);
 #else
 	__set_phys_vaddr(sg, dmah);
@@ -95,12 +95,14 @@ static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 
 	dst = vaddr;
 	for (i = 0; i < obj->base.size / PAGE_SIZE; i++) {
-		struct vm_page *page;
+		struct page *page;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 		page = shmem_read_mapping_page(mapping, i);
-		if (IS_ERR(page))
+		if (IS_ERR(page)) {
+			sg_free_table(st);
 			goto err_st;
+		}
 #else
 		struct pglist plist;
 		TAILQ_INIT(&plist);
@@ -110,10 +112,10 @@ static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 		page = TAILQ_FIRST(&plist);
 #endif
 
-		memcpy_from_page(dst, page, 0, PAGE_SIZE);
+		memcpy(dst, page_address(page), PAGE_SIZE);
 		drm_clflush_virt_range(dst, PAGE_SIZE);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 		put_page(page);
 #else
 		uvm_obj_unwire(obj->base.uao, i * PAGE_SIZE,
@@ -133,7 +135,7 @@ static int i915_gem_object_get_pages_phys(struct drm_i915_gem_object *obj)
 err_st:
 	kfree(st);
 err_pci:
-#ifdef __linux__
+#ifndef __OpenBSD__
 	dma_free_coherent(obj->base.dev->dev,
 			  roundup_pow_of_two(obj->base.size),
 			  vaddr, dma);
@@ -148,7 +150,7 @@ i915_gem_object_put_pages_phys(struct drm_i915_gem_object *obj,
 			       struct sg_table *pages)
 {
 	dma_addr_t dma = sg_dma_address(pages->sgl);
-#ifdef __linux__
+#ifndef __OpenBSD__
 	void *vaddr = __get_phys_vaddr(pages->sgl);
 #else
 	struct drm_dmamem *dmah = __get_phys_vaddr(pages->sgl);
@@ -159,19 +161,21 @@ i915_gem_object_put_pages_phys(struct drm_i915_gem_object *obj,
 	__i915_gem_object_release_shmem(obj, pages, false);
 
 	if (obj->mm.dirty) {
-#ifdef __linux__
-		struct address_space *mapping = obj->base.filp->f_mapping;
+#ifndef __OpenBSD__
+		struct vm_object *mapping = obj->base.uao;
 #endif
 		void *src = vaddr;
 		int i;
 
 		for (i = 0; i < obj->base.size / PAGE_SIZE; i++) {
-			struct vm_page *page;
+			struct page *page;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 			page = shmem_read_mapping_page(mapping, i);
-			if (IS_ERR(page))
+			if (IS_ERR(page)) {
+				src += PAGE_SIZE;
 				continue;
+			}
 #else
 			struct pglist plist;
 			TAILQ_INIT(&plist);
@@ -182,12 +186,12 @@ i915_gem_object_put_pages_phys(struct drm_i915_gem_object *obj,
 #endif
 
 			drm_clflush_virt_range(src, PAGE_SIZE);
-			memcpy_to_page(page, 0, src, PAGE_SIZE);
+			memcpy(page_address(page), src, PAGE_SIZE);
 
 			set_page_dirty(page);
-#ifdef __linux__
+#ifndef __OpenBSD__
 			if (obj->mm.madv == I915_MADV_WILLNEED)
-				mark_page_accessed(page);
+				vm_page_flag_set((vm_page_t)page, PG_REFERENCED);
 			put_page(page);
 #else
 			uvm_obj_unwire(obj->base.uao, i * PAGE_SIZE,
@@ -202,7 +206,7 @@ i915_gem_object_put_pages_phys(struct drm_i915_gem_object *obj,
 	sg_free_table(pages);
 	kfree(pages);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	dma_free_coherent(obj->base.dev->dev,
 			  roundup_pow_of_two(obj->base.size),
 			  vaddr, dma);
@@ -214,7 +218,7 @@ i915_gem_object_put_pages_phys(struct drm_i915_gem_object *obj,
 int i915_gem_object_pwrite_phys(struct drm_i915_gem_object *obj,
 				const struct drm_i915_gem_pwrite *args)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	void *vaddr = __get_phys_vaddr(obj->mm.pages->sgl) + args->offset;
 #else
 	struct drm_dmamem *dmah = __get_phys_vaddr(obj->mm.pages->sgl);
@@ -250,7 +254,7 @@ int i915_gem_object_pwrite_phys(struct drm_i915_gem_object *obj,
 int i915_gem_object_pread_phys(struct drm_i915_gem_object *obj,
 			       const struct drm_i915_gem_pread *args)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	void *vaddr = __get_phys_vaddr(obj->mm.pages->sgl) + args->offset;
 #else
 	struct drm_dmamem *dmah = __get_phys_vaddr(obj->mm.pages->sgl);

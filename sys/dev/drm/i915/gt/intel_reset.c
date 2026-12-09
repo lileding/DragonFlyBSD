@@ -845,9 +845,7 @@ static void revoke_mmaps(struct intel_gt *gt)
 	int i;
 
 	for (i = 0; i < gt->ggtt->num_fences; i++) {
-		struct drm_vma_offset_node *node;
 		struct i915_vma *vma;
-		u64 vma_offset;
 
 		vma = READ_ONCE(gt->ggtt->fence_regs[i].vma);
 		if (!vma)
@@ -861,25 +859,8 @@ static void revoke_mmaps(struct intel_gt *gt)
 		if (!vma->mmo)
 			continue;
 
-		node = &vma->mmo->vma_node;
-		vma_offset = vma->gtt_view.partial.offset << PAGE_SHIFT;
-
-#ifdef ___linux__
-		unmap_mapping_range(gt->i915->drm.anon_inode->i_mapping,
-				    drm_vma_node_offset_addr(node) + vma_offset,
-				    vma->size,
-				    1);
-#else
-{
-		struct drm_i915_private *dev_priv = vma->obj->base.dev->dev_private;
-		struct vm_page *pg;
-
-		for (pg = &dev_priv->pgs[atop(vma->node.start)];
-		     pg != &dev_priv->pgs[atop(vma->node.start + vma->size)];
-		     pg++)
-			pmap_page_protect(pg, PROT_NONE);
-}
-#endif
+		/* DragonFly rejects GGTT user mappings at offset creation. */
+		WARN_ON_ONCE(i915_vma_has_userfault(vma));
 	}
 }
 
@@ -1048,7 +1029,7 @@ void intel_gt_set_wedged(struct intel_gt *gt)
 		struct intel_engine_cs *engine;
 		enum intel_engine_id id;
 
-		drm_printf(&p, "called from %pS\n", (void *)_RET_IP_);
+		drm_printf(&p, "called from %pS\n", __builtin_return_address(0));
 		for_each_engine(engine, gt, id) {
 			if (intel_engine_is_idle(engine))
 				continue;
@@ -1088,7 +1069,7 @@ static bool __intel_gt_unset_wedged(struct intel_gt *gt)
 	 *
 	 * No more can be submitted until we reset the wedged bit.
 	 */
-	spin_lock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 	list_for_each_entry(tl, &timelines->active_list, link) {
 		struct dma_fence *fence;
 
@@ -1096,7 +1077,7 @@ static bool __intel_gt_unset_wedged(struct intel_gt *gt)
 		if (!fence)
 			continue;
 
-		spin_unlock(&timelines->lock);
+		lockmgr(&timelines->lock, LK_RELEASE);
 
 		/*
 		 * All internal dependencies (i915_requests) will have
@@ -1109,10 +1090,10 @@ static bool __intel_gt_unset_wedged(struct intel_gt *gt)
 		dma_fence_put(fence);
 
 		/* Restart iteration after dropping lock */
-		spin_lock(&timelines->lock);
+		lockmgr(&timelines->lock, LK_EXCLUSIVE);
 		tl = list_entry(&timelines->active_list, typeof(*tl), link);
 	}
-	spin_unlock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_RELEASE);
 
 	/* We must reset pending GPU events before restoring our submission */
 	ok = !HAS_EXECLISTS(gt->i915); /* XXX better agnosticism desired */
@@ -1427,10 +1408,14 @@ static void intel_gt_reset_global(struct intel_gt *gt,
 #endif
 	struct intel_wedge_me w;
 
+#ifdef notyet
 	kobject_uevent_env(kobj, KOBJ_CHANGE, error_event);
+#endif
 
 	GT_TRACE(gt, "resetting chip, engines=%x\n", engine_mask);
+#ifdef notyet
 	kobject_uevent_env(kobj, KOBJ_CHANGE, reset_event);
+#endif
 
 	/* Use a watchdog to ensure that our reset completes */
 	intel_wedge_on_timeout(&w, gt, 60 * HZ) {
@@ -1456,9 +1441,13 @@ static void intel_gt_reset_global(struct intel_gt *gt,
 			intel_display_reset_finish(display, !need_display_reset);
 	}
 
+#ifdef notyet
 	if (!test_bit(I915_WEDGED, &gt->reset.flags))
 		kobject_uevent_env(kobj, KOBJ_CHANGE, reset_done_event);
 	else
+#else
+	if (test_bit(I915_WEDGED, &gt->reset.flags))
+#endif
 		drm_dev_wedged_event(&gt->i915->drm,
 				     DRM_WEDGE_RECOVERY_REBIND | DRM_WEDGE_RECOVERY_BUS_RESET,
 				     NULL);

@@ -2816,7 +2816,7 @@ skl_universal_plane_create(struct intel_display *display,
 	enum drm_plane_type plane_type;
 	unsigned int supported_rotations;
 	unsigned int supported_csc;
-	const u64 *modifiers;
+	const uint64_t *modifiers;
 	const u32 *formats;
 	int num_formats;
 	int ret;

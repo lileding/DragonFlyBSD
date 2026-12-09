@@ -53,13 +53,13 @@ struct intel_rps_freq_caps {
 };
 
 struct intel_rps {
-	struct rwlock lock; /* protects enabling and the worker */
+	struct lock lock; /* protects enabling and the worker */
 
 	/*
 	 * work, interrupts_enabled and pm_iir are protected by
 	 * gt->irq_lock
 	 */
-	struct timeout timer;
+	struct timer_list timer;
 	struct work_struct work;
 	unsigned long flags;
 
@@ -97,7 +97,7 @@ struct intel_rps {
 	int last_adj;
 
 	struct {
-		struct rwlock mutex;
+		struct lock mutex;
 
 		enum { LOW_POWER, BETWEEN, HIGH_POWER } mode;
 		unsigned int interactive;

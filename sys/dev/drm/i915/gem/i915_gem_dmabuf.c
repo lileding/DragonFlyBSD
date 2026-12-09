@@ -15,7 +15,9 @@
 #include "i915_gem_object.h"
 #include "i915_scatterlist.h"
 
+#ifdef __linux__
 MODULE_IMPORT_NS("DMA_BUF");
+#endif
 
 I915_SELFTEST_DECLARE(static bool force_different_devices;)
 
@@ -38,7 +40,7 @@ static struct sg_table *i915_gem_map_dma_buf(struct dma_buf_attachment *attach,
 	 * Make a copy of the object's sgt, so that we can make an independent
 	 * mapping
 	 */
-	sgt = kmalloc(sizeof(*sgt), GFP_KERNEL);
+	sgt = kmalloc(sizeof(*sgt), M_DRM, GFP_KERNEL);
 	if (!sgt) {
 		ret = -ENOMEM;
 		goto err;
@@ -293,10 +295,12 @@ static const struct drm_i915_gem_object_ops i915_gem_object_dmabuf_ops = {
 struct drm_gem_object *i915_gem_prime_import(struct drm_device *dev,
 					     struct dma_buf *dma_buf)
 {
+	struct drm_i915_gem_object *obj;
+#ifdef notyet
 	static struct lock_class_key lock_class;
 	struct dma_buf_attachment *attach;
-	struct drm_i915_gem_object *obj;
 	int ret;
+#endif
 
 	/* is this one of own objects? */
 	if (dma_buf->ops == &i915_dmabuf_ops) {
@@ -315,12 +319,12 @@ struct drm_gem_object *i915_gem_prime_import(struct drm_device *dev,
 	if (i915_gem_object_size_2big(dma_buf->size))
 		return ERR_PTR(-E2BIG);
 
+#ifdef notyet
 	/* need to attach */
 	attach = dma_buf_attach(dma_buf, dev->dev);
 	if (IS_ERR(attach))
 		return ERR_CAST(attach);
 
-#ifdef notyet
 	get_dma_buf(dma_buf);
 
 	obj = i915_gem_object_alloc();
@@ -353,8 +357,7 @@ fail_detach:
 
 	return ERR_PTR(ret);
 #else
-	ret = 0;
-	panic(__func__);
+	return ERR_PTR(-EOPNOTSUPP);
 #endif
 }
 

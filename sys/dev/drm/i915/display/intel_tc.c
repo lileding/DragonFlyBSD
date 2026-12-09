@@ -50,7 +50,7 @@ struct intel_tc_port {
 
 	const struct intel_tc_phy_ops *phy_ops;
 
-	struct rwlock lock;	/* protects the TypeC port mode */
+	struct lock lock;	/* protects the TypeC port mode */
 	intel_wakeref_t lock_wakeref;
 #if IS_ENABLED(CONFIG_DRM_I915_DEBUG_RUNTIME_PM)
 	enum intel_display_power_domain lock_power_domain;
@@ -270,7 +270,7 @@ static u32 get_lane_mask(struct intel_tc_port *tc)
 {
 	struct intel_display *display = to_intel_display(tc->dig_port);
 	intel_wakeref_t wakeref;
-	u32 lane_mask;
+	u32 lane_mask = 0;
 
 	with_intel_display_power(display, POWER_DOMAIN_DISPLAY_CORE, wakeref)
 		lane_mask = intel_de_read(display, PORT_TX_DFLEXDPSP(tc->phy_fia));
@@ -299,7 +299,7 @@ get_pin_assignment(struct intel_tc_port *tc)
 	intel_wakeref_t wakeref;
 	i915_reg_t reg;
 	u32 mask;
-	u32 val;
+	u32 val = 0;
 
 	if (tc->mode == TC_PORT_TBT_ALT)
 		return INTEL_TC_PIN_ASSIGNMENT_NONE;
@@ -528,8 +528,8 @@ static u32 icl_tc_phy_hpd_live_status(struct intel_tc_port *tc)
 	struct intel_digital_port *dig_port = tc->dig_port;
 	u32 isr_bit = display->hotplug.pch_hpd[dig_port->base.hpd_pin];
 	intel_wakeref_t wakeref;
-	u32 fia_isr;
-	u32 pch_isr;
+	u32 fia_isr = 0;
+	u32 pch_isr = 0;
 	u32 mask = 0;
 
 	with_intel_display_power(display, tc_phy_cold_off_domain(tc), wakeref) {
@@ -775,7 +775,7 @@ static void tgl_tc_phy_init(struct intel_tc_port *tc)
 {
 	struct intel_display *display = to_intel_display(tc->dig_port);
 	intel_wakeref_t wakeref;
-	u32 val;
+	u32 val = 0;
 
 	with_intel_display_power(display, tc_phy_cold_off_domain(tc), wakeref)
 		val = intel_de_read(display, PORT_TX_DFLEXDPSP(FIA1));
@@ -820,8 +820,8 @@ static u32 adlp_tc_phy_hpd_live_status(struct intel_tc_port *tc)
 	u32 cpu_isr_bits = display->hotplug.hpd[hpd_pin];
 	u32 pch_isr_bit = display->hotplug.pch_hpd[hpd_pin];
 	intel_wakeref_t wakeref;
-	u32 cpu_isr;
-	u32 pch_isr;
+	u32 cpu_isr = 0;
+	u32 pch_isr = 0;
 	u32 mask = 0;
 
 	with_intel_display_power(display, POWER_DOMAIN_DISPLAY_CORE, wakeref) {
@@ -1016,8 +1016,8 @@ static u32 xelpdp_tc_phy_hpd_live_status(struct intel_tc_port *tc)
 	u32 pica_isr_bits = display->hotplug.hpd[hpd_pin];
 	u32 pch_isr_bit = display->hotplug.pch_hpd[hpd_pin];
 	intel_wakeref_t wakeref;
-	u32 pica_isr;
-	u32 pch_isr;
+	u32 pica_isr = 0;
+	u32 pch_isr = 0;
 	u32 mask = 0;
 
 	with_intel_display_power(display, POWER_DOMAIN_DISPLAY_CORE, wakeref) {

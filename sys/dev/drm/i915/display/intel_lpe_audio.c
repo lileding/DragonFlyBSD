@@ -79,6 +79,7 @@
 
 #define HAS_LPE_AUDIO(display) ((display)->audio.lpe.platdev)
 
+#ifdef notyet
 static struct platform_device *
 lpe_audio_platdev_create(struct intel_display *display)
 {
@@ -190,6 +191,8 @@ static int lpe_audio_irq_init(struct intel_display *display)
 	return 0;
 #endif
 }
+
+#endif
 
 static bool lpe_audio_detect(struct intel_display *display)
 {

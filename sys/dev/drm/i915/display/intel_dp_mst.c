@@ -478,8 +478,13 @@ static int mst_stream_dsc_compute_link_config(struct intel_dp *intel_dp,
 	drm_dbg_kms(display->drm, "DSC Source supported min bpp %d max bpp %d\n",
 		    min_bpp, max_bpp);
 
-	sink_min_bpp = min_array(dsc_bpc, num_bpc) * 3;
-	sink_max_bpp = max_array(dsc_bpc, num_bpc) * 3;
+	if (num_bpc <= 0)
+		return -EINVAL;
+	sink_min_bpp = sink_max_bpp = dsc_bpc[0] * 3;
+	for (int i = 1; i < num_bpc; i++) {
+		sink_min_bpp = min_t(int, sink_min_bpp, dsc_bpc[i] * 3);
+		sink_max_bpp = max_t(int, sink_max_bpp, dsc_bpc[i] * 3);
+	}
 
 	drm_dbg_kms(display->drm, "DSC Sink supported min bpp %d max bpp %d\n",
 		    sink_min_bpp, sink_max_bpp);

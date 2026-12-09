@@ -2373,7 +2373,7 @@ static int
 intel_sdvo_connector_atomic_get_property(struct drm_connector *connector,
 					 const struct drm_connector_state *state,
 					 struct drm_property *property,
-					 u64 *val)
+					 uint64_t *val)
 {
 	struct intel_sdvo_connector *intel_sdvo_connector = to_intel_sdvo_connector(connector);
 	const struct intel_sdvo_connector_state *sdvo_state = to_intel_sdvo_connector_state(state);
@@ -2432,7 +2432,7 @@ static int
 intel_sdvo_connector_atomic_set_property(struct drm_connector *connector,
 					 struct drm_connector_state *state,
 					 struct drm_property *property,
-					 u64 val)
+					 uint64_t val)
 {
 	struct intel_sdvo_connector *intel_sdvo_connector = to_intel_sdvo_connector(connector);
 	struct intel_sdvo_connector_state *sdvo_state = to_intel_sdvo_connector_state(state);
@@ -3356,7 +3356,7 @@ intel_sdvo_init_ddc_proxy(struct intel_sdvo_ddc *ddc,
 #endif
 	snprintf(ddc->ddc.name, I2C_NAME_SIZE, "SDVO %c DDC%d",
 		 port_name(sdvo->base.port), ddc_bus);
-#ifdef __linux__
+#ifndef __OpenBSD__
 	ddc->ddc.dev.parent = &pdev->dev;
 #endif
 	ddc->ddc.algo_data = ddc;

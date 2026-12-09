@@ -11,6 +11,7 @@
 struct pci_dev;
 struct drm_i915_private;
 
+void intel_init_stolen_res(struct drm_i915_private *i915);
 int intel_gmch_bridge_setup(struct drm_i915_private *i915);
 void intel_gmch_bar_setup(struct drm_i915_private *i915);
 void intel_gmch_bar_teardown(struct drm_i915_private *i915);

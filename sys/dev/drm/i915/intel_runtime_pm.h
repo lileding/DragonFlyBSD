@@ -181,6 +181,7 @@ enable_rpm_wakeref_asserts(struct intel_runtime_pm *rpm)
 }
 
 void intel_runtime_pm_init_early(struct intel_runtime_pm *rpm);
+void intel_runtime_pm_fini(struct intel_runtime_pm *rpm);
 void intel_runtime_pm_enable(struct intel_runtime_pm *rpm);
 void intel_runtime_pm_disable(struct intel_runtime_pm *rpm);
 void intel_runtime_pm_driver_release(struct intel_runtime_pm *rpm);

@@ -103,7 +103,7 @@ struct intel_audio {
 	struct i915_audio_component *component;
 	bool component_registered;
 	/* mutex for audio/video sync */
-	struct rwlock mutex;
+	struct lock mutex;
 	int power_refcount;
 	u32 freq_cntrl;
 
@@ -123,7 +123,7 @@ struct intel_audio {
  * dpll, because on some platforms plls share registers.
  */
 struct intel_dpll_global {
-	struct rwlock lock;
+	struct lock lock;
 
 	int num_dpll;
 	struct intel_dpll dplls[I915_NUM_PLLS];
@@ -276,7 +276,7 @@ struct intel_wm {
 	 * protects * intel_crtc->wm.active and
 	 * crtc_state->wm.need_postvbl_update.
 	 */
-	struct rwlock wm_mutex;
+	struct lock wm_mutex;
 
 	bool ipc_enabled;
 };
@@ -320,12 +320,12 @@ struct intel_display {
 
 	struct {
 		bool any_task_allowed;
-		struct proc *allowed_task;
+		struct thread *allowed_task;
 	} access;
 
 	struct {
 		/* backlight registers and fields in struct intel_panel */
-		struct rwlock lock;
+		struct lock lock;
 	} backlight;
 
 	struct {
@@ -412,7 +412,7 @@ struct intel_display {
 		 * gmbus.mutex protects against concurrent usage of the single
 		 * hw gmbus controller on different i2c buses.
 		 */
-		struct rwlock mutex;
+		struct lock mutex;
 
 		struct intel_gmbus *bus[GMBUS_NUM_PINS];
 
@@ -430,7 +430,7 @@ struct intel_display {
 		 */
 		struct intel_hdcp_gsc_context *gsc_context;
 		/* Mutex to protect the above hdcp related values. */
-		struct rwlock hdcp_mutex;
+		struct lock hdcp_mutex;
 	} hdcp;
 
 	struct {
@@ -490,7 +490,7 @@ struct intel_display {
 		wait_queue_head_t waitqueue;
 
 		/* mutex to protect pmdemand programming sequence */
-		struct rwlock lock;
+		struct lock lock;
 
 		struct intel_global_obj obj;
 	} pmdemand;
@@ -509,7 +509,7 @@ struct intel_display {
 		u32 mmio_base;
 
 		/* protects panel power sequencer state */
-		struct rwlock mutex;
+		struct lock mutex;
 	} pps;
 
 	struct {
@@ -547,7 +547,7 @@ struct intel_display {
 
 	struct {
 		/* LPT/WPT IOSF sideband protection */
-		struct rwlock lock;
+		struct lock lock;
 	} sbi;
 
 	struct {

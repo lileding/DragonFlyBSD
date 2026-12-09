@@ -17,7 +17,7 @@ struct i915_page_table *alloc_pt(struct i915_address_space *vm, int sz)
 {
 	struct i915_page_table *pt;
 
-	pt = kmalloc(sizeof(*pt), I915_GFP_ALLOW_FAIL);
+	pt = kmalloc(sizeof(*pt), M_DRM, I915_GFP_ALLOW_FAIL);
 	if (unlikely(!pt))
 		return ERR_PTR(-ENOMEM);
 
@@ -132,12 +132,12 @@ release_pd_entry(struct i915_page_directory * const pd,
 	if (atomic_add_unless(&pt->used, -1, 1))
 		return false;
 
-	spin_lock(&pd->lock);
+	lockmgr(&pd->lock, LK_EXCLUSIVE);
 	if (atomic_dec_and_test(&pt->used)) {
 		clear_pd_entry(pd, idx, scratch);
 		free = true;
 	}
-	spin_unlock(&pd->lock);
+	lockmgr(&pd->lock, LK_RELEASE);
 
 	return free;
 }
@@ -315,7 +315,6 @@ void ppgtt_init(struct i915_ppgtt *ppgtt, struct intel_gt *gt,
 	ppgtt->vm.total = BIT_ULL(RUNTIME_INFO(i915)->ppgtt_size);
 	ppgtt->vm.lmem_pt_obj_flags = lmem_pt_obj_flags;
 
-	dma_resv_init(&ppgtt->vm._resv);
 	i915_address_space_init(&ppgtt->vm, VM_CLASS_PPGTT);
 
 	ppgtt->vm.vma_ops.bind_vma    = ppgtt_bind_vma;

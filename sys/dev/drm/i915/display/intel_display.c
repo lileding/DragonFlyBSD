@@ -771,12 +771,12 @@ bool intel_has_pending_fb_unpin(struct intel_display *display)
 
 	drm_for_each_crtc(crtc, display->drm) {
 		struct drm_crtc_commit *commit;
-		spin_lock(&crtc->commit_lock);
+		lockmgr(&crtc->commit_lock, LK_EXCLUSIVE);
 		commit = list_first_entry_or_null(&crtc->commit_list,
 						  struct drm_crtc_commit, commit_entry);
 		cleanup_done = commit ?
 			try_wait_for_completion(&commit->cleanup_done) : true;
-		spin_unlock(&crtc->commit_lock);
+		lockmgr(&crtc->commit_lock, LK_RELEASE);
 
 		if (cleanup_done)
 			continue;
@@ -6072,7 +6072,7 @@ static int intel_async_flip_check_hw(struct intel_atomic_state *state, struct in
 				    "[PLANE:%d:%s] pixel format %p4cc / modifier 0x%llx does not support async flip\n",
 				    plane->base.base.id, plane->base.name,
 				    &new_plane_state->hw.fb->format->format,
-				    new_plane_state->hw.fb->modifier);
+				    (u64)new_plane_state->hw.fb->modifier);
 			return -EINVAL;
 		}
 

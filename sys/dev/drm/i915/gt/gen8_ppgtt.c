@@ -334,13 +334,13 @@ static void __gen8_ppgtt_alloc(struct i915_address_space * const vm,
 		  idx, len, atomic_read(px_used(pd)));
 	GEM_BUG_ON(!len || (idx + len - 1) >> gen8_pd_shift(1));
 
-	spin_lock(&pd->lock);
+	lockmgr(&pd->lock, LK_EXCLUSIVE);
 	GEM_BUG_ON(!atomic_read(px_used(pd))); /* Must be pinned! */
 	do {
 		struct i915_page_table *pt = pd->entry[idx];
 
 		if (!pt) {
-			spin_unlock(&pd->lock);
+			lockmgr(&pd->lock, LK_RELEASE);
 
 			GTT_TRACE("%s(%p):{ lvl:%d, idx:%d } allocating new tree\n",
 				  __func__, vm, lvl + 1, idx);
@@ -350,7 +350,7 @@ static void __gen8_ppgtt_alloc(struct i915_address_space * const vm,
 
 			fill_px(pt, vm->scratch[lvl]->encode);
 
-			spin_lock(&pd->lock);
+			lockmgr(&pd->lock, LK_EXCLUSIVE);
 			if (likely(!pd->entry[idx])) {
 				stash->pt[!!lvl] = pt->stash;
 				atomic_set(&pt->used, 0);
@@ -362,12 +362,12 @@ static void __gen8_ppgtt_alloc(struct i915_address_space * const vm,
 
 		if (lvl) {
 			atomic_inc(&pt->used);
-			spin_unlock(&pd->lock);
+			lockmgr(&pd->lock, LK_RELEASE);
 
 			__gen8_ppgtt_alloc(vm, stash,
 					   as_pd(pt), start, end, lvl);
 
-			spin_lock(&pd->lock);
+			lockmgr(&pd->lock, LK_EXCLUSIVE);
 			atomic_dec(&pt->used);
 			GEM_BUG_ON(!atomic_read(&pt->used));
 		} else {
@@ -384,7 +384,7 @@ static void __gen8_ppgtt_alloc(struct i915_address_space * const vm,
 			*start += count;
 		}
 	} while (idx++, --len);
-	spin_unlock(&pd->lock);
+	lockmgr(&pd->lock, LK_RELEASE);
 }
 
 static void gen8_ppgtt_alloc(struct i915_address_space *vm,
@@ -415,12 +415,12 @@ static void __gen8_ppgtt_foreach(struct i915_address_space *vm,
 
 	len = gen8_pd_range(*start, end, lvl--, &idx);
 
-	spin_lock(&pd->lock);
+	lockmgr(&pd->lock, LK_EXCLUSIVE);
 	do {
 		struct i915_page_table *pt = pd->entry[idx];
 
 		atomic_inc(&pt->used);
-		spin_unlock(&pd->lock);
+		lockmgr(&pd->lock, LK_RELEASE);
 
 		if (lvl) {
 			__gen8_ppgtt_foreach(vm, as_pd(pt), start, end, lvl,
@@ -430,10 +430,10 @@ static void __gen8_ppgtt_foreach(struct i915_address_space *vm,
 			*start += gen8_pt_count(*start, end);
 		}
 
-		spin_lock(&pd->lock);
+		lockmgr(&pd->lock, LK_EXCLUSIVE);
 		atomic_dec(&pt->used);
 	} while (idx++, --len);
-	spin_unlock(&pd->lock);
+	lockmgr(&pd->lock, LK_RELEASE);
 }
 
 static void gen8_ppgtt_foreach(struct i915_address_space *vm,

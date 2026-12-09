@@ -115,6 +115,8 @@ struct drm_i915_gem_object_ops {
 
 #ifdef __linux__
 	const struct vm_operations_struct *mmap_ops;
+#elif defined(__DragonFly__)
+	const struct cdev_pager_ops *mmap_ops;
 #else
 	const struct uvm_pagerops *mmap_ops;
 #endif
@@ -237,7 +239,7 @@ struct i915_gem_object_page_iter {
 	unsigned int sg_idx; /* in pages, but 32bit eek! */
 
 	struct radix_tree_root radix;
-	struct rwlock lock; /* protects this cache */
+	struct lock lock; /* protects this cache */
 };
 
 struct drm_i915_gem_object {

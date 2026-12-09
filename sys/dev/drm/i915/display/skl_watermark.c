@@ -1421,7 +1421,7 @@ skl_crtc_allocate_plane_ddb(struct intel_atomic_state *state,
 	struct skl_plane_ddb_iter iter;
 	enum plane_id plane_id;
 	u16 cursor_size;
-	u32 blocks;
+	u32 blocks = 0;
 	int level;
 
 	/* Clear the partitioning for disabled planes. */

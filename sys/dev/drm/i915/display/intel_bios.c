@@ -3016,11 +3016,13 @@ static const struct bdb_header *get_bdb_header(const struct vbt_header *vbt)
 static const char vbt_signature[] = "$VBT";
 static const int vbt_signature_len = 4;
 
+#ifdef __OpenBSD__
 #include <dev/isa/isareg.h>
 #include <dev/isa/isavar.h>
 
 #define VGA_BIOS_ADDR	0xc0000
 #define VGA_BIOS_LEN	0x10000
+#endif
 
 /**
  * intel_bios_is_valid_vbt - does the given buffer contain a valid VBT
@@ -3093,13 +3095,13 @@ static struct vbt_header *firmware_get_vbt(struct intel_display *display,
 		return NULL;
 	}
 
-	if (intel_bios_is_valid_vbt(display, fw->data, fw->size)) {
-		vbt = kmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (intel_bios_is_valid_vbt(display, fw->data, fw->datasize)) {
+		vbt = kmemdup(fw->data, fw->datasize, GFP_KERNEL);
 		if (vbt) {
 			drm_dbg_kms(display->drm,
 				    "Found valid VBT firmware \"%s\"\n", name);
 			if (size)
-				*size = fw->size;
+				*size = fw->datasize;
 		}
 	} else {
 		drm_dbg_kms(display->drm, "Invalid VBT firmware \"%s\"\n",

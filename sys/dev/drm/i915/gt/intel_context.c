@@ -15,11 +15,11 @@
 #include "intel_engine_pm.h"
 #include "intel_ring.h"
 
-static struct pool slab_ce;
+static struct kmem_cache *slab_ce;
 
 static struct intel_context *intel_context_alloc(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_zalloc(slab_ce, GFP_KERNEL);
 #else
 	return pool_get(&slab_ce, PR_WAITOK | PR_ZERO);
@@ -32,8 +32,8 @@ static void rcu_context_free(struct rcu_head *rcu)
 
 	trace_intel_context_free(ce);
 	if (intel_context_has_own_state(ce))
-		uao_detach(ce->default_state);
-#ifdef __linux__
+		vm_object_deallocate(ce->default_state);
+#ifndef __OpenBSD__
 	kmem_cache_free(slab_ce, ce);
 #else
 	pool_put(&slab_ce, ce);
@@ -463,7 +463,7 @@ void intel_context_fini(struct intel_context *ce)
 
 void i915_context_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_ce);
 #else
 	pool_destroy(&slab_ce);
@@ -472,7 +472,7 @@ void i915_context_module_exit(void)
 
 int __init i915_context_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_ce = KMEM_CACHE(intel_context, SLAB_HWCACHE_ALIGN);
 	if (!slab_ce)
 		return -ENOMEM;
@@ -553,10 +553,12 @@ retry:
 	 * timeline->mutex should be the inner lock, but is used as outer lock.
 	 * Hack around this to shut up lockdep in selftests..
 	 */
+#ifdef CONFIG_LOCKDEP
 	lockdep_unpin_lock(&ce->timeline->mutex, rq->cookie);
 	mutex_release(&ce->timeline->mutex.dep_map, _RET_IP_);
 	mutex_acquire(&ce->timeline->mutex.dep_map, SINGLE_DEPTH_NESTING, 0, _RET_IP_);
 	rq->cookie = lockdep_pin_lock(&ce->timeline->mutex);
+#endif
 
 	return rq;
 }

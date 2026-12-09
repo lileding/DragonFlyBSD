@@ -47,8 +47,8 @@ static unsigned int cpu_max_MHz(void)
 
 	return max_khz / 1000;
 #else
-	/* XXX we ideally want the max not cpuspeed... */
-	return cpuspeed;
+	/* Use the measured TSC rate as the cpufreq fallback. */
+	return tsc_frequency / 1000000;
 #endif
 }
 

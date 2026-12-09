@@ -1559,7 +1559,9 @@ static int ext_pwm_setup_backlight(struct intel_connector *connector,
 	struct intel_display *display = to_intel_display(connector);
 	struct intel_panel *panel = &connector->panel;
 	const char *desc;
+#ifdef notyet
 	u32 level;
+#endif
 
 	/* Get the right PWM chip for DSI backlight according to VBT */
 	if (connector->panel.vbt.dsi.config->pwm_blc == PPS_BLC_PMIC) {

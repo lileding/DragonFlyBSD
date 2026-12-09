@@ -212,7 +212,7 @@ struct intel_overlay {
 static void i830_overlay_clock_gating(struct intel_display *display,
 				      bool enable)
 {
-	struct pci_dev *pdev = display->drm->pdev;
+	struct pci_dev *pdev = to_i915(display->drm)->gmch.pdev;
 	u8 val;
 
 	/* WA_OVERLAY_CLKGATE:alm */
@@ -222,14 +222,12 @@ static void i830_overlay_clock_gating(struct intel_display *display,
 		intel_de_write(display, DSPCLK_GATE_D, OVRUNIT_CLOCK_GATE_DISABLE);
 
 	/* WA_DISABLE_L2CACHE_CLOCK_GATING:alm */
-	pci_bus_read_config_byte(pdev->bus,
-				 PCI_DEVFN(0, 0), I830_CLOCK_GATE, &val);
+	pci_read_config_byte(pdev, I830_CLOCK_GATE, &val);
 	if (enable)
 		val &= ~I830_L2_CACHE_CLOCK_GATE_DISABLE;
 	else
 		val |= I830_L2_CACHE_CLOCK_GATE_DISABLE;
-	pci_bus_write_config_byte(pdev->bus,
-				  PCI_DEVFN(0, 0), I830_CLOCK_GATE, val);
+	pci_write_config_byte(pdev, I830_CLOCK_GATE, val);
 }
 
 static struct i915_request *
@@ -1487,7 +1485,7 @@ intel_overlay_snapshot_capture(struct intel_display *display)
 	if (!overlay || !overlay->active)
 		return NULL;
 
-	error = kmalloc(sizeof(*error), GFP_ATOMIC);
+	error = kmalloc(sizeof(*error), M_DRM, GFP_ATOMIC);
 	if (error == NULL)
 		return NULL;
 

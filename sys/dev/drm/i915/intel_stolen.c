@@ -5,29 +5,30 @@
 #include <linux/pci.h>
 #include <drm/intel/i915_drm.h>
 #include "i915_drv.h"
+#include "soc/intel_gmch.h"
 
-struct resource intel_graphics_stolen_res = DEFINE_RES_MEM(0, 0);
+struct linux_resource intel_graphics_stolen_res = DEFINE_RES_MEM(0, 0);
 
-bus_addr_t
+static bus_addr_t
 gen3_stolen_base(struct drm_i915_private *dev_priv)
 {
-	uint32_t bsm = pci_conf_read(dev_priv->pc, dev_priv->tag,
-	    INTEL_BSM);
+	u32 bsm;
+
+	pci_read_config_dword(dev_priv->drm.pdev, INTEL_BSM, &bsm);
 	return bsm & INTEL_BSM_MASK;
 }
 
-bus_addr_t
+static bus_addr_t
 gen11_stolen_base(struct drm_i915_private *dev_priv)
 {
-	uint64_t bsm = pci_conf_read(dev_priv->pc, dev_priv->tag,
-	    INTEL_GEN11_BSM_DW0);
-	bsm &= INTEL_BSM_MASK;
-	bsm |= (uint64_t)pci_conf_read(dev_priv->pc, dev_priv->tag,
-	    INTEL_GEN11_BSM_DW1) << 32;
-	return bsm;
+	u32 lo, hi;
+
+	pci_read_config_dword(dev_priv->drm.pdev, INTEL_GEN11_BSM_DW0, &lo);
+	pci_read_config_dword(dev_priv->drm.pdev, INTEL_GEN11_BSM_DW1, &hi);
+	return ((u64)hi << 32) | (lo & INTEL_BSM_MASK);
 }
 
-bus_size_t
+static bus_size_t
 i830_stolen_size(struct drm_i915_private *dev_priv)
 {
 	uint16_t gmch_ctl, gms;
@@ -48,7 +49,7 @@ i830_stolen_size(struct drm_i915_private *dev_priv)
 	return 0;
 }
 
-bus_size_t
+static bus_size_t
 gen3_stolen_size(struct drm_i915_private *dev_priv)
 {
 	uint16_t gmch_ctl, gms;
@@ -89,7 +90,7 @@ gen3_stolen_size(struct drm_i915_private *dev_priv)
 	return 0;
 }
 
-bus_size_t
+static bus_size_t
 gen6_stolen_size(struct drm_i915_private *dev_priv)
 {
 	struct pci_dev *pdev = dev_priv->drm.pdev;
@@ -101,7 +102,7 @@ gen6_stolen_size(struct drm_i915_private *dev_priv)
 	return gms * (32 * 1024 * 1024);
 }
 
-bus_size_t
+static bus_size_t
 chv_stolen_size(struct drm_i915_private *dev_priv)
 {
 	struct pci_dev *pdev = dev_priv->drm.pdev;
@@ -118,7 +119,7 @@ chv_stolen_size(struct drm_i915_private *dev_priv)
 		return (gms - 0x17) + (4 * 1024 * 1024) + (36 * 1024 * 1024);
 }
 
-bus_size_t
+static bus_size_t
 gen8_stolen_size(struct drm_i915_private *dev_priv)
 {
 	struct pci_dev *pdev = dev_priv->drm.pdev;
@@ -130,7 +131,7 @@ gen8_stolen_size(struct drm_i915_private *dev_priv)
 	return gms * (32 * 1024 * 1024);
 }
 
-bus_size_t
+static bus_size_t
 gen9_stolen_size(struct drm_i915_private *dev_priv)
 {
 	struct pci_dev *pdev = dev_priv->drm.pdev;

@@ -103,6 +103,7 @@ static void gsc_init_error(struct intel_huc *huc)
 	__gsc_init_error(huc);
 }
 
+#ifdef notyet
 static void gsc_init_done(struct intel_huc *huc)
 {
 	hrtimer_cancel(&huc->delayed_load.timer);
@@ -110,7 +111,7 @@ static void gsc_init_done(struct intel_huc *huc)
 	/* MEI-GSC init is done, now we wait for MEI-PXP to bind */
 	huc->delayed_load.status = INTEL_HUC_WAITING_ON_PXP;
 	if (!i915_sw_fence_done(&huc->delayed_load.fence))
-#ifdef __linux__
+#ifndef __OpenBSD__
 		hrtimer_start(&huc->delayed_load.timer,
 			      ms_to_ktime(PXP_INIT_TIMEOUT_MS),
 			      HRTIMER_MODE_REL);
@@ -119,9 +120,11 @@ static void gsc_init_done(struct intel_huc *huc)
 #endif
 }
 
-static void huc_delayed_load_timer_callback(void *arg)
+#endif
+
+static enum hrtimer_restart huc_delayed_load_timer_callback(struct hrtimer *timer)
 {
-	struct intel_huc *huc = arg;
+	struct intel_huc *huc = container_of(timer, struct intel_huc, delayed_load.timer);
 
 	if (!intel_huc_is_authenticated(huc, INTEL_HUC_AUTH_BY_GSC)) {
 		if (huc->delayed_load.status == INTEL_HUC_WAITING_ON_GSC)
@@ -133,6 +136,7 @@ static void huc_delayed_load_timer_callback(void *arg)
 
 		__gsc_init_error(huc);
 	}
+	return HRTIMER_NORESTART;
 }
 
 static void huc_delayed_load_start(struct intel_huc *huc)
@@ -169,7 +173,7 @@ static void huc_delayed_load_start(struct intel_huc *huc)
 	i915_sw_fence_await(&huc->delayed_load.fence);
 	i915_sw_fence_commit(&huc->delayed_load.fence);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	hrtimer_start(&huc->delayed_load.timer, delay, HRTIMER_MODE_REL);
 #else
 	timeout_add_nsec(&huc->delayed_load.timer, ktime_to_ns(delay));
@@ -241,7 +245,7 @@ static void delayed_huc_load_init(struct intel_huc *huc)
 			   sw_fence_dummy_notify);
 	i915_sw_fence_commit(&huc->delayed_load.fence);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	hrtimer_setup(&huc->delayed_load.timer, huc_delayed_load_timer_callback, CLOCK_MONOTONIC,
 		      HRTIMER_MODE_REL);
 #else

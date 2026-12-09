@@ -410,7 +410,7 @@ static void display_pipe_crc_irq_handler(struct intel_display *display,
 
 	trace_intel_pipe_crc(crtc, crcs);
 
-	spin_lock(&pipe_crc->lock);
+	lockmgr(&pipe_crc->lock, LK_EXCLUSIVE);
 	/*
 	 * For some not yet identified reason, the first CRC is
 	 * bonkers. So let's just wait for the next vblank and read
@@ -422,10 +422,10 @@ static void display_pipe_crc_irq_handler(struct intel_display *display,
 	if (pipe_crc->skipped <= 0 ||
 	    (DISPLAY_VER(display) >= 8 && pipe_crc->skipped == 1)) {
 		pipe_crc->skipped++;
-		spin_unlock(&pipe_crc->lock);
+		lockmgr(&pipe_crc->lock, LK_RELEASE);
 		return;
 	}
-	spin_unlock(&pipe_crc->lock);
+	lockmgr(&pipe_crc->lock, LK_RELEASE);
 
 	drm_crtc_add_crc_entry(&crtc->base, true,
 			       drm_crtc_accurate_vblank_count(&crtc->base),
@@ -445,7 +445,7 @@ static void flip_done_handler(struct intel_display *display,
 {
 	struct intel_crtc *crtc = intel_crtc_for_pipe(display, pipe);
 
-	spin_lock(&display->drm->event_lock);
+	lockmgr(&display->drm->event_lock, LK_EXCLUSIVE);
 
 	if (crtc->flip_done_event) {
 		trace_intel_crtc_flip_done(crtc);
@@ -453,7 +453,7 @@ static void flip_done_handler(struct intel_display *display,
 		crtc->flip_done_event = NULL;
 	}
 
-	spin_unlock(&display->drm->event_lock);
+	lockmgr(&display->drm->event_lock, LK_RELEASE);
 }
 
 static void hsw_pipe_crc_irq_handler(struct intel_display *display,
@@ -515,11 +515,11 @@ void i9xx_pipestat_irq_ack(struct intel_display *display,
 {
 	enum pipe pipe;
 
-	spin_lock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_EXCLUSIVE);
 
 	if ((display->platform.valleyview || display->platform.cherryview) &&
 	    !display->irq.vlv_display_irqs_enabled) {
-		spin_unlock(&display->irq.lock);
+		lockmgr(&display->irq.lock, LK_RELEASE);
 		return;
 	}
 
@@ -574,7 +574,7 @@ void i9xx_pipestat_irq_ack(struct intel_display *display,
 			intel_de_write(display, reg, enable_mask);
 		}
 	}
-	spin_unlock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_RELEASE);
 }
 
 void i915_pipestat_irq_handler(struct intel_display *display,

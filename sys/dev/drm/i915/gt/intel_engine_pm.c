@@ -133,7 +133,7 @@ __queue_and_release_pm(struct i915_request *rq,
 	 * after we finish queueing, nor could we allow that submitter
 	 * to retire us before we are ready!
 	 */
-	spin_lock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 
 	/* Let intel_gt_retire_requests() retire us (acquired under lock) */
 	if (!atomic_fetch_inc(&tl->active_count))
@@ -145,7 +145,7 @@ __queue_and_release_pm(struct i915_request *rq,
 	/* Let new submissions commence (and maybe retire this timeline) */
 	__intel_wakeref_defer_park(&engine->wakeref);
 
-	spin_unlock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_RELEASE);
 }
 
 static bool switch_to_kernel_context(struct intel_engine_cs *engine)

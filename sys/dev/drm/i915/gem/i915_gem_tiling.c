@@ -193,7 +193,7 @@ i915_gem_object_fence_prepare(struct drm_i915_gem_object *obj,
 
 	mutex_lock(&ggtt->vm.mutex);
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	for_each_ggtt_vma(vma, obj) {
 		GEM_BUG_ON(vma->vm != &ggtt->vm);
 
@@ -202,7 +202,7 @@ i915_gem_object_fence_prepare(struct drm_i915_gem_object *obj,
 
 		list_move(&vma->vm_link, &unbind);
 	}
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 
 	list_for_each_entry_safe(vma, vn, &unbind, vm_link) {
 		ret = __i915_vma_unbind(vma);
@@ -290,7 +290,7 @@ i915_gem_object_set_tiling(struct drm_i915_gem_object *obj,
 		}
 	}
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	for_each_ggtt_vma(vma, obj) {
 		vma->fence_size =
 			i915_gem_fence_size(i915, vma->size, tiling, stride);
@@ -301,7 +301,7 @@ i915_gem_object_set_tiling(struct drm_i915_gem_object *obj,
 		if (vma->fence)
 			vma->fence->dirty = true;
 	}
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 
 	obj->tiling_and_stride = tiling | stride;
 

@@ -1596,7 +1596,7 @@ intel_sprite_plane_create(struct intel_display *display,
 	struct intel_plane *plane;
 	const struct drm_plane_funcs *plane_funcs;
 	unsigned int supported_rotations;
-	const u64 *modifiers;
+	const uint64_t *modifiers;
 	const u32 *formats;
 	int num_formats;
 	int ret, zpos;

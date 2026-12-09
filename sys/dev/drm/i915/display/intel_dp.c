@@ -37,7 +37,7 @@
 #include <linux/string_helpers.h>
 #include <linux/timekeeping.h>
 #include <linux/types.h>
-#include <asm/byteorder.h>
+#include <linux/byteorder/generic.h>
 
 #include <drm/display/drm_dp_helper.h>
 #include <drm/display/drm_dp_tunnel.h>
@@ -6121,7 +6121,6 @@ static int
 intel_dp_connector_register(struct drm_connector *_connector)
 {
 	struct intel_connector *connector = to_intel_connector(_connector);
-	struct intel_display *display = to_intel_display(connector);
 	struct intel_dp *intel_dp = intel_attached_dp(connector);
 	struct intel_digital_port *dig_port = dp_to_dig_port(intel_dp);
 	int ret;
@@ -6131,7 +6130,7 @@ intel_dp_connector_register(struct drm_connector *_connector)
 		return ret;
 
 #ifdef notyet
-	drm_dbg_kms(display->drm, "registering %s bus for %s\n",
+	drm_dbg_kms(connector->base.dev, "registering %s bus for %s\n",
 		    intel_dp->aux.name, connector->base.kdev->kobj.name);
 #endif
 

@@ -48,12 +48,12 @@ intel_dkl_phy_read(struct intel_display *display, struct intel_dkl_phy_reg reg)
 {
 	u32 val;
 
-	spin_lock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_EXCLUSIVE);
 
 	dkl_phy_set_hip_idx(display, reg);
 	val = intel_de_read(display, DKL_REG_MMIO(reg));
 
-	spin_unlock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_RELEASE);
 
 	return val;
 }
@@ -69,12 +69,12 @@ intel_dkl_phy_read(struct intel_display *display, struct intel_dkl_phy_reg reg)
 void
 intel_dkl_phy_write(struct intel_display *display, struct intel_dkl_phy_reg reg, u32 val)
 {
-	spin_lock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_EXCLUSIVE);
 
 	dkl_phy_set_hip_idx(display, reg);
 	intel_de_write(display, DKL_REG_MMIO(reg), val);
 
-	spin_unlock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_RELEASE);
 }
 
 /**
@@ -90,12 +90,12 @@ intel_dkl_phy_write(struct intel_display *display, struct intel_dkl_phy_reg reg,
 void
 intel_dkl_phy_rmw(struct intel_display *display, struct intel_dkl_phy_reg reg, u32 clear, u32 set)
 {
-	spin_lock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_EXCLUSIVE);
 
 	dkl_phy_set_hip_idx(display, reg);
 	intel_de_rmw(display, DKL_REG_MMIO(reg), clear, set);
 
-	spin_unlock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_RELEASE);
 }
 
 /**
@@ -108,10 +108,10 @@ intel_dkl_phy_rmw(struct intel_display *display, struct intel_dkl_phy_reg reg, u
 void
 intel_dkl_phy_posting_read(struct intel_display *display, struct intel_dkl_phy_reg reg)
 {
-	spin_lock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_EXCLUSIVE);
 
 	dkl_phy_set_hip_idx(display, reg);
 	intel_de_posting_read(display, DKL_REG_MMIO(reg));
 
-	spin_unlock(&display->dkl.phy_lock);
+	lockmgr(&display->dkl.phy_lock, LK_RELEASE);
 }

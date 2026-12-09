@@ -24,7 +24,7 @@ struct active_node;
 
 struct i915_active {
 	atomic_t count;
-	struct rwlock mutex;
+	struct lock mutex;
 
 	spinlock_t tree_lock;
 	struct active_node *cache;

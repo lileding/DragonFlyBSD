@@ -124,7 +124,7 @@ static int guc_hwconfig_init(struct intel_gt *gt)
 	if (ret)
 		return ret;
 
-	hwconfig->ptr = kmalloc(hwconfig->size, GFP_KERNEL);
+	hwconfig->ptr = kmalloc(hwconfig->size, M_DRM, GFP_KERNEL);
 	if (!hwconfig->ptr) {
 		hwconfig->size = 0;
 		return -ENOMEM;

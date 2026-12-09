@@ -16,43 +16,26 @@
 #include "intel_gmch.h"
 #include "intel_pci_config.h"
 
-static void intel_gmch_bridge_release(struct drm_device *dev, void *bridge)
-{
-	pci_dev_put(bridge);
-}
-
-#ifdef __linux__
 int intel_gmch_bridge_setup(struct drm_i915_private *i915)
 {
-	int domain = pci_domain_nr(to_pci_dev(i915->drm.dev)->bus);
+	struct pci_dev *bridge;
+	device_t dev;
 
-	i915->gmch.pdev = pci_get_domain_bus_and_slot(domain, 0, PCI_DEVFN(0, 0));
-	if (!i915->gmch.pdev) {
+	if (i915->gmch.pdev)
+		return 0;
+
+	dev = pci_find_dbsf(pci_get_domain(i915->drm.pdev->dev.bsddev), 0, 0, 0);
+	if (!dev) {
 		drm_err(&i915->drm, "bridge device not found\n");
 		return -EIO;
 	}
-
-	return drmm_add_action_or_reset(&i915->drm, intel_gmch_bridge_release,
-					i915->gmch.pdev);
+	bridge = drmm_kzalloc(&i915->drm, sizeof(*bridge), GFP_KERNEL);
+	if (!bridge)
+		return -ENOMEM;
+	bridge->dev.bsddev = dev;
+	i915->gmch.pdev = bridge;
+	return 0;
 }
-#else
-int intel_gmch_bridge_setup(struct drm_i915_private *i915)
-{
-	struct drm_device *dev = &i915->drm;
-
-	/* may be already called from attach */
-	if (i915->gmch.pdev != NULL)
-		return 0;
-
-	i915->gmch.pdev = malloc(sizeof(*i915->gmch.pdev),
-	    M_DEVBUF, M_WAITOK);
-	i915->gmch.pdev->pc = dev->pdev->pc;
-	i915->gmch.pdev->tag = pci_make_tag(dev->pdev->pc, 0, 0, 0);
-
-	return drmm_add_action_or_reset(&i915->drm, intel_gmch_bridge_release,
-					i915->gmch.pdev);
-}
-#endif
 
 static int mchbar_reg(struct drm_i915_private *i915)
 {
@@ -63,50 +46,23 @@ static int mchbar_reg(struct drm_i915_private *i915)
 static int
 intel_alloc_mchbar_resource(struct drm_i915_private *i915)
 {
-	u32 temp_lo, temp_hi = 0;
-	u64 mchbar_addr;
-	int ret;
+	device_t dev = i915->gmch.pdev->dev.bsddev;
+	device_t bus = device_get_parent(device_get_parent(dev));
 
-	if (GRAPHICS_VER(i915) >= 4)
-		pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915) + 4, &temp_hi);
-	pci_read_config_dword(i915->gmch.pdev, mchbar_reg(i915), &temp_lo);
-	mchbar_addr = ((u64)temp_hi << 32) | temp_lo;
-
-	/* If ACPI doesn't have it, assume we need to allocate it ourselves */
-#ifdef CONFIG_PNP
-	if (IS_ENABLED(CONFIG_PNP) && mchbar_addr &&
-	    pnp_range_reserved(mchbar_addr, mchbar_addr + MCHBAR_SIZE))
-		return 0;
-#endif
-
-#ifdef __linux__
-	/* Get some space for it */
-	i915->gmch.mch_res.name = "i915 MCHBAR";
-	i915->gmch.mch_res.flags = IORESOURCE_MEM;
-	ret = pci_bus_alloc_resource(i915->gmch.pdev->bus,
-				     &i915->gmch.mch_res,
-				     MCHBAR_SIZE, MCHBAR_SIZE,
-				     PCIBIOS_MIN_MEM,
-				     0, pcibios_align_resource,
-				     i915->gmch.pdev);
-	if (ret) {
-		drm_dbg(&i915->drm, "failed bus alloc: %d\n", ret);
-		i915->gmch.mch_res.start = 0;
-		return ret;
-	}
-#else
-	if (i915->memex == NULL || extent_alloc(i915->memex,
-	    MCHBAR_SIZE, MCHBAR_SIZE, 0, 0, 0, &i915->gmch.mch_res.start)) {
+	/* Use the same host bridge resource path as DragonFly's i915. */
+	i915->gmch.mch_rid = 0x100;
+	i915->gmch.mch_res = BUS_ALLOC_RESOURCE(bus, dev, SYS_RES_MEMORY,
+	    &i915->gmch.mch_rid, 0, ~0UL, MCHBAR_SIZE,
+	    RF_ACTIVE | RF_ALIGNMENT_LOG2(ilog2(MCHBAR_SIZE)), -1);
+	if (!i915->gmch.mch_res)
 		return -ENOMEM;
-	}
-#endif
 
 	if (GRAPHICS_VER(i915) >= 4)
 		pci_write_config_dword(i915->gmch.pdev, mchbar_reg(i915) + 4,
-				       upper_32_bits(i915->gmch.mch_res.start));
+				       upper_32_bits(rman_get_start(i915->gmch.mch_res)));
 
 	pci_write_config_dword(i915->gmch.pdev, mchbar_reg(i915),
-			       lower_32_bits(i915->gmch.mch_res.start));
+			       lower_32_bits(rman_get_start(i915->gmch.mch_res)));
 	return 0;
 }
 
@@ -170,13 +126,16 @@ void intel_gmch_bar_teardown(struct drm_i915_private *i915)
 		}
 	}
 
-	if (i915->gmch.mch_res.start)
-#ifdef __linux__
-		release_resource(&i915->gmch.mch_res);
-#else
-		extent_free(i915->memex, i915->gmch.mch_res.start,
-		    MCHBAR_SIZE, 0);
-#endif
+	if (i915->gmch.mch_res) {
+		device_t dev = i915->gmch.pdev->dev.bsddev;
+		device_t bus = device_get_parent(device_get_parent(dev));
+
+		BUS_DEACTIVATE_RESOURCE(bus, dev, SYS_RES_MEMORY,
+		    i915->gmch.mch_rid, i915->gmch.mch_res);
+		BUS_RELEASE_RESOURCE(bus, dev, SYS_RES_MEMORY,
+		    i915->gmch.mch_rid, i915->gmch.mch_res);
+		i915->gmch.mch_res = NULL;
+	}
 }
 
 int intel_gmch_vga_set_state(struct drm_i915_private *i915, bool enable_decode)

@@ -76,13 +76,13 @@ void i915_gem_stolen_remove_node(struct drm_i915_private *i915,
 	mutex_unlock(&i915->mm.stolen_lock);
 }
 
-static bool valid_stolen_size(struct drm_i915_private *i915, struct resource *dsm)
+static bool valid_stolen_size(struct drm_i915_private *i915, struct linux_resource *dsm)
 {
 	return (dsm->start != 0 || HAS_LMEMBAR_SMEM_STOLEN(i915)) && dsm->end > dsm->start;
 }
 
 static int adjust_stolen(struct drm_i915_private *i915,
-			 struct resource *dsm)
+			 struct linux_resource *dsm)
 {
 	struct i915_ggtt *ggtt = to_gt(i915)->ggtt;
 	struct intel_uncore *uncore = ggtt->vm.gt->uncore;
@@ -98,8 +98,8 @@ static int adjust_stolen(struct drm_i915_private *i915,
 	 */
 	if (GRAPHICS_VER(i915) <= 4 &&
 	    !IS_G33(i915) && !IS_PINEVIEW(i915) && !IS_G4X(i915)) {
-		struct resource stolen[2] = {*dsm, *dsm};
-		struct resource ggtt_res;
+		struct linux_resource stolen[2] = {*dsm, *dsm};
+		struct linux_resource ggtt_res;
 		resource_size_t ggtt_start;
 
 		ggtt_start = intel_uncore_read(uncore, PGTBL_CTL);
@@ -139,11 +139,10 @@ static int adjust_stolen(struct drm_i915_private *i915,
 }
 
 static int request_smem_stolen(struct drm_i915_private *i915,
-			       struct resource *dsm)
+			       struct linux_resource *dsm)
 {
-	struct resource *r;
-
 #ifdef __linux__
+	struct linux_resource *r;
 	/*
 	 * With stolen lmem, we don't need to request system memory for the
 	 * address range since it's local to the gpu.
@@ -626,7 +625,7 @@ i915_pages_create_for_stolen(struct drm_device *dev,
 	 * dma mapping in a single scatterlist.
 	 */
 
-	st = kmalloc(sizeof(*st), GFP_KERNEL);
+	st = kmalloc(sizeof(*st), M_DRM, GFP_KERNEL);
 	if (st == NULL)
 		return ERR_PTR(-ENOMEM);
 
@@ -842,7 +841,7 @@ static int init_stolen_lmem(struct intel_memory_region *mem)
 		return 0;
 	}
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	if (resource_size(&mem->io) &&
 	    !io_mapping_init_wc(&mem->iomap, mem->io.start, resource_size(&mem->io)))
 		goto err_cleanup;
@@ -873,10 +872,10 @@ static int init_stolen_lmem(struct intel_memory_region *mem)
 
 	return 0;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 err_cleanup:
 	i915_gem_cleanup_stolen(mem->i915);
-	return err;
+	return -ENOMEM;
 #endif
 }
 
@@ -931,14 +930,16 @@ i915_gem_stolen_lmem_setup(struct drm_i915_private *i915, u16 type,
 	resource_size_t io_start, io_size;
 	resource_size_t min_page_size;
 	int ret;
+#ifdef __OpenBSD__
 	pcireg_t mtype;
 	bus_addr_t lmem_start;
 	bus_size_t lmem_len;
+#endif
 
 	if (WARN_ON_ONCE(instance))
 		return ERR_PTR(-ENODEV);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	if (!i915_pci_resource_valid(pdev, GEN12_LMEM_BAR))
 		return ERR_PTR(-ENXIO);
 #else
@@ -951,7 +952,7 @@ i915_gem_stolen_lmem_setup(struct drm_i915_private *i915, u16 type,
 #endif
 
 	if (HAS_LMEMBAR_SMEM_STOLEN(i915) || IS_DG1(i915)) {
-#ifdef __linux__
+#ifndef __OpenBSD__
 		lmem_size = pci_resource_len(pdev, GEN12_LMEM_BAR);
 #else
 		lmem_size = lmem_len;
@@ -991,10 +992,10 @@ i915_gem_stolen_lmem_setup(struct drm_i915_private *i915, u16 type,
 				&lmem_size, &dsm_base);
 			return NULL;
 		}
-		dsm_size = ALIGN_DOWN(lmem_size - dsm_base, SZ_1M);
+		dsm_size = round_down(lmem_size - dsm_base, SZ_1M);
 	}
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	if (i915_direct_stolen_access(i915)) {
 		drm_dbg(&i915->drm, "Using direct DSM access\n");
 		io_start = intel_uncore_read64(uncore, GEN6_DSMBASE) & GEN11_BDSM_MASK;

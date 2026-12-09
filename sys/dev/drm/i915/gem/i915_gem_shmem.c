@@ -3,6 +3,7 @@
  * Copyright © 2014-2016 Intel Corporation
  */
 
+#include <linux/mm.h>
 #include <linux/pagevec.h>
 #include <linux/shmem_fs.h>
 #include <linux/swap.h>
@@ -12,12 +13,32 @@
 
 #include "gem/i915_gem_region.h"
 #include "i915_drv.h"
+#include "gt/shmem_utils.h"
 #include "i915_gem_object.h"
 #include "i915_gem_tiling.h"
 #include "i915_gemfs.h"
 #include "i915_scatterlist.h"
 #include "i915_trace.h"
 
+#ifdef __DragonFly__
+void shmem_sg_free_table(struct sg_table *st, struct address_space *mapping,
+			 bool dirty, bool backup,
+			 struct vm_object *uao, size_t uao_size)
+{
+	i915_vm_unpin_pages(st, st->orig_nents, dirty, backup);
+}
+
+int shmem_sg_alloc_table(struct drm_i915_private *i915, struct sg_table *st,
+			 size_t size, struct intel_memory_region *mr,
+			 struct address_space *mapping,
+			 unsigned int max_segment, struct vm_object *uao)
+{
+	if (size > resource_size(&mr->region))
+		return -ENOMEM;
+	return i915_vm_pin_pages(uao, size, st);
+}
+
+#else
 /*
  * Move folios to appropriate lru and release the batch, decrementing the
  * ref count of those folios.
@@ -246,6 +267,8 @@ err_sg:
 	return ret;
 }
 
+#endif
+
 static int shmem_get_pages(struct drm_i915_gem_object *obj)
 {
 	struct drm_i915_private *i915 = to_i915(obj->base.dev);
@@ -266,7 +289,7 @@ static int shmem_get_pages(struct drm_i915_gem_object *obj)
 	GEM_BUG_ON(obj->write_domain & I915_GEM_GPU_DOMAINS);
 
 rebuild_st:
-	st = kmalloc(sizeof(*st), GFP_KERNEL | __GFP_NOWARN);
+	st = kmalloc(sizeof(*st), M_DRM, GFP_KERNEL | __GFP_NOWARN);
 	if (!st)
 		return -ENOMEM;
 
@@ -352,10 +375,7 @@ shmem_truncate(struct drm_i915_gem_object *obj)
 #ifdef __linux__
 	shmem_truncate_range(file_inode(obj->base.filp), 0, (loff_t)-1);
 #else
-	rw_enter(obj->base.uao->vmobjlock, RW_WRITE);
-	obj->base.uao->pgops->pgo_flush(obj->base.uao, 0, obj->base.size,
-	    PGO_ALLPAGES | PGO_FREE);
-	rw_exit(obj->base.uao->vmobjlock);
+	vm_object_page_remove(obj->base.uao, 0, atop(obj->base.size), FALSE);
 #endif
 	obj->mm.madv = __I915_MADV_PURGED;
 	obj->mm.pages = ERR_PTR(-EFAULT);
@@ -489,8 +509,10 @@ shmem_pwrite(struct drm_i915_gem_object *obj,
 	loff_t pos;
 	unsigned int pg;
 #endif
+#ifdef __linux__
 	ssize_t written;
 	u64 size = arg->size;
+#endif
 
 	/* Caller already validated user args */
 	GEM_BUG_ON(!access_ok(user_data, arg->size));
@@ -535,52 +557,28 @@ shmem_pwrite(struct drm_i915_gem_object *obj,
 #else
 	remain = arg->size;
 	pos = arg->offset;
-	pg = offset_in_page(pos);
-
-	do {
-		unsigned int len, unwritten;
-		struct pglist plist;
-		struct vm_page *page;
-		void *data, *vaddr;
+	while (remain) {
+		struct page *page;
+		unsigned int len;
+		void *addr;
 		int err;
-		char __maybe_unused c;
 
-		len = PAGE_SIZE - pg;
-		if (len > remain)
-			len = remain;
-
-		/* Prefault the user page to reduce potential recursion */
-		err = __get_user(c, user_data);
+		pg = offset_in_page(pos);
+		len = min_t(u64, remain, PAGE_SIZE - pg);
+		page = shmem_read_mapping_page(obj->base.uao, OFF_TO_IDX(pos));
+		if (IS_ERR(page))
+			return PTR_ERR(page);
+		addr = kmap(page);
+		err = copyin(user_data, addr + pg, len);
+		set_page_dirty(page);
+		kunmap(page);
+		put_page(page);
 		if (err)
-			return err;
-
-		err = __get_user(c, user_data + len - 1);
-		if (err)
-			return err;
-
-		TAILQ_INIT(&plist);
-		if (uvm_obj_wire(obj->base.uao, trunc_page(pos),
-		    trunc_page(pos) + PAGE_SIZE, &plist)) {
-			return -ENOMEM;
-		}
-		page = TAILQ_FIRST(&plist);
-		vaddr = kmap_atomic(page);
-		unwritten = __copy_from_user_inatomic(vaddr + pg,
-		    user_data, len);
-		kunmap_atomic(vaddr);
-
-		uvm_obj_unwire(obj->base.uao, trunc_page(pos),
-		    trunc_page(pos) + PAGE_SIZE);
-
-		/* We don't handle -EFAULT, leave it to the caller to check */
-		if (unwritten)
-			return -ENODEV;
-
-		remain -= len;
+			return -EFAULT;
 		user_data += len;
 		pos += len;
-		pg = 0;
-	} while (remain);
+		remain -= len;
+	}
 #endif
 
 	return 0;
@@ -674,7 +672,9 @@ static int shmem_object_init(struct intel_memory_region *mem,
 {
 	static struct lock_class_key lock_class;
 	struct drm_i915_private *i915 = mem->i915;
+#ifdef __linux__
 	struct address_space *mapping;
+#endif
 	unsigned int cache_level;
 	gfp_t mask;
 	int ret;
@@ -785,8 +785,6 @@ i915_gem_object_create_shmem_from_data(struct drm_i915_private *dev_priv,
 				       const void *data, resource_size_t size)
 {
 	struct drm_i915_gem_object *obj;
-	struct uvm_object *uao;
-	resource_size_t offset;
 	int err;
 
 	GEM_WARN_ON(IS_DGFX(dev_priv));
@@ -796,37 +794,10 @@ i915_gem_object_create_shmem_from_data(struct drm_i915_private *dev_priv,
 
 	GEM_BUG_ON(obj->write_domain != I915_GEM_DOMAIN_CPU);
 
-	uao = obj->base.uao;
-	offset = 0;
-	do {
-		unsigned int len = min_t(typeof(size), size, PAGE_SIZE);
-		struct vm_page *page;
-		void *pgdata, *vaddr;
-		struct pglist plist;
+	err = uao_write(obj->base.uao, 0, data, size);
+	if (!err)
+		return obj;
 
-		TAILQ_INIT(&plist);
-		if (uvm_obj_wire(uao, trunc_page(offset),
-		    trunc_page(offset) + PAGE_SIZE, &plist)) {
-			err = -ENOMEM;
-			goto fail;
-		}
-		page = TAILQ_FIRST(&plist);
-
-		vaddr = kmap(page);
-		memcpy(vaddr, data, len);
-		kunmap_va(vaddr);
-
-		uvm_obj_unwire(uao, trunc_page(offset),
-		    trunc_page(offset) + PAGE_SIZE);
-
-		size -= len;
-		data += len;
-		offset += len;
-	} while (size);
-
-	return obj;
-
-fail:
 	i915_gem_object_put(obj);
 	return ERR_PTR(err);
 }

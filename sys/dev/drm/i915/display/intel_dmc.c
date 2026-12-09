@@ -1207,7 +1207,7 @@ static u32 parse_dmc_fw_header(struct intel_dmc *dmc,
 		return 0;
 	}
 
-	dmc_info->payload = kmalloc(payload_size, GFP_KERNEL);
+	dmc_info->payload = kmalloc(payload_size, M_DRM, GFP_KERNEL);
 	if (!dmc_info->payload)
 		return 0;
 
@@ -1322,7 +1322,7 @@ static int parse_dmc_fw(struct intel_dmc *dmc, const struct firmware *fw)
 
 	/* Extract CSS Header information */
 	css_header = (struct intel_css_header *)fw->data;
-	r = parse_dmc_fw_css(dmc, css_header, fw->size);
+	r = parse_dmc_fw_css(dmc, css_header, fw->datasize);
 	if (!r)
 		return -EINVAL;
 
@@ -1330,7 +1330,7 @@ static int parse_dmc_fw(struct intel_dmc *dmc, const struct firmware *fw)
 
 	/* Extract Package Header information */
 	package_header = (struct intel_package_header *)&fw->data[readcount];
-	r = parse_dmc_fw_package(dmc, package_header, si, fw->size - readcount);
+	r = parse_dmc_fw_package(dmc, package_header, si, fw->datasize - readcount);
 	if (!r)
 		return -EINVAL;
 
@@ -1341,13 +1341,13 @@ static int parse_dmc_fw(struct intel_dmc *dmc, const struct firmware *fw)
 			continue;
 
 		offset = readcount + dmc->dmc_info[dmc_id].dmc_offset * 4;
-		if (offset > fw->size) {
+		if (offset > fw->datasize) {
 			drm_err(display->drm, "Reading beyond the fw_size\n");
 			continue;
 		}
 
 		dmc_header = (struct intel_dmc_header_base *)&fw->data[offset];
-		parse_dmc_fw_header(dmc, dmc_header, fw->size - offset, dmc_id);
+		parse_dmc_fw_header(dmc, dmc_header, fw->datasize - offset, dmc_id);
 	}
 
 	if (!intel_dmc_has_payload(display)) {
@@ -1627,6 +1627,7 @@ void intel_dmc_update_dc6_allowed_count(struct intel_display *display,
 	dmc->dc6_allowed.dc5_start = dc5_cur_count;
 }
 
+#ifdef notyet
 static bool intel_dmc_get_dc6_allowed_count(struct intel_display *display, u32 *count)
 {
 	struct i915_power_domains *power_domains = &display->power.domains;
@@ -1646,8 +1647,6 @@ static bool intel_dmc_get_dc6_allowed_count(struct intel_display *display, u32 *
 
 	return true;
 }
-
-#ifdef notyet
 
 static int intel_dmc_debugfs_status_show(struct seq_file *m, void *unused)
 {
@@ -1745,7 +1744,7 @@ void intel_pipedmc_irq_handler(struct intel_display *display, enum pipe pipe)
 		intel_de_write(display, PIPEDMC_INTERRUPT(pipe), tmp);
 
 		if (tmp & PIPEDMC_FLIPQ_PROG_DONE) {
-			spin_lock(&display->drm->event_lock);
+			lockmgr(&display->drm->event_lock, LK_EXCLUSIVE);
 
 			if (crtc->flipq_event) {
 				/*
@@ -1758,7 +1757,7 @@ void intel_pipedmc_irq_handler(struct intel_display *display, enum pipe pipe)
 				crtc->flipq_event = NULL;
 			}
 
-			spin_unlock(&display->drm->event_lock);
+			lockmgr(&display->drm->event_lock, LK_RELEASE);
 		}
 
 		if (tmp & PIPEDMC_ATS_FAULT)

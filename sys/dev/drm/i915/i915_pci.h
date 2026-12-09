@@ -6,9 +6,9 @@
 #ifndef __I915_PCI_H__
 #define __I915_PCI_H__
 
-#include <linux/types.h>
+#include <linux/pci.h>
 
-struct pci_dev;
+extern const struct pci_device_id pciidlist[];
 
 int i915_pci_register_driver(void);
 void i915_pci_unregister_driver(void);

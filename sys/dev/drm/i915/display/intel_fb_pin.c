@@ -33,7 +33,7 @@ intel_fb_pin_to_dpt(const struct drm_framebuffer *fb,
 	struct drm_gem_object *_obj = intel_fb_bo(fb);
 	struct drm_i915_gem_object *obj = to_intel_bo(_obj);
 	struct i915_gem_ww_ctx ww;
-	struct i915_vma *vma;
+	struct i915_vma *vma = ERR_PTR(-EIO);
 	int ret;
 
 	/*
@@ -122,7 +122,7 @@ intel_fb_pin_to_ggtt(const struct drm_framebuffer *fb,
 	struct drm_i915_gem_object *obj = to_intel_bo(_obj);
 	struct ref_tracker *wakeref;
 	struct i915_gem_ww_ctx ww;
-	struct i915_vma *vma;
+	struct i915_vma *vma = ERR_PTR(-EIO);
 	unsigned int pinctl;
 	int ret;
 

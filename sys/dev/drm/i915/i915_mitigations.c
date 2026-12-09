@@ -18,9 +18,11 @@ enum {
 	CLEAR_RESIDUALS = 0,
 };
 
+#ifdef __linux__
 static const char * const names[] = {
 	[CLEAR_RESIDUALS] = "residuals",
 };
+#endif
 
 bool i915_mitigate_clear_residuals(void)
 {

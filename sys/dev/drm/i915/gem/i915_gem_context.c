@@ -88,11 +88,11 @@
 
 #define ALL_L3_SLICES(dev) (1 << NUM_L3_SLICES(dev)) - 1
 
-static struct pool slab_luts;
+static struct kmem_cache *slab_luts;
 
 struct i915_lut_handle *i915_lut_handle_alloc(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_alloc(slab_luts, GFP_KERNEL);
 #else
 	return pool_get(&slab_luts, PR_WAITOK);
@@ -101,7 +101,7 @@ struct i915_lut_handle *i915_lut_handle_alloc(void)
 
 void i915_lut_handle_free(struct i915_lut_handle *lut)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_free(slab_luts, lut);
 #else
 	pool_put(&slab_luts, lut);
@@ -123,7 +123,7 @@ static void lut_close(struct i915_gem_context *ctx)
 		if (!kref_get_unless_zero(&obj->base.refcount))
 			continue;
 
-		spin_lock(&obj->lut_lock);
+		lockmgr(&obj->lut_lock, LK_EXCLUSIVE);
 		list_for_each_entry(lut, &obj->lut_list, obj_link) {
 			if (lut->ctx != ctx)
 				continue;
@@ -134,7 +134,7 @@ static void lut_close(struct i915_gem_context *ctx)
 			list_del(&lut->obj_link);
 			break;
 		}
-		spin_unlock(&obj->lut_lock);
+		lockmgr(&obj->lut_lock, LK_RELEASE);
 
 		if (&lut->obj_link != &obj->lut_list) {
 			i915_lut_handle_free(lut);
@@ -591,7 +591,7 @@ set_proto_ctx_engines_parallel_submit(struct i915_user_extension __user *base,
 		container_of_user(base, typeof(*ext), base);
 	const struct set_proto_ctx_engines *set = data;
 	struct drm_i915_private *i915 = set->i915;
-	struct i915_engine_class_instance prev_engine;
+	struct i915_engine_class_instance prev_engine = {};
 	u64 flags;
 	int err = 0, n, i, j;
 	u16 slot, width, num_siblings;
@@ -1107,7 +1107,6 @@ engines_notify(struct i915_sw_fence *fence, enum i915_sw_fence_notify state)
 		break;
 
 	case FENCE_FREE:
-		init_rcu_head(&engines->rcu);
 		call_rcu(&engines->rcu, free_engines_rcu);
 		break;
 	}
@@ -1302,9 +1301,9 @@ static void i915_gem_context_release_work(struct work_struct *work)
 	trace_i915_context_free(ctx);
 	GEM_BUG_ON(!i915_gem_context_is_closed(ctx));
 
-	spin_lock(&ctx->i915->gem.contexts.lock);
+	lockmgr(&ctx->i915->gem.contexts.lock, LK_EXCLUSIVE);
 	list_del(&ctx->link);
-	spin_unlock(&ctx->i915->gem.contexts.lock);
+	lockmgr(&ctx->i915->gem.contexts.lock, LK_RELEASE);
 
 	if (ctx->syncobj)
 		drm_syncobj_put(ctx->syncobj);
@@ -1567,9 +1566,9 @@ static void context_close(struct i915_gem_context *ctx)
 
 	client = ctx->client;
 	if (client) {
-		spin_lock(&client->ctx_lock);
-		list_del_rcu(&ctx->client_link);
-		spin_unlock(&client->ctx_lock);
+		lockmgr(&client->ctx_lock, LK_EXCLUSIVE);
+		__list_del_entry(&ctx->client_link);
+		lockmgr(&client->ctx_lock, LK_RELEASE);
 	}
 
 	mutex_unlock(&ctx->mutex);
@@ -1756,20 +1755,20 @@ static void gem_context_register(struct i915_gem_context *ctx,
 	snprintf(ctx->name, sizeof(ctx->name), "%s[%d]",
 		 current->comm, pid_nr(ctx->pid));
 #else
-	ctx->pid = curproc->p_p->ps_pid;
+	ctx->pid = curproc->p_pid;
 	ctx->client = i915_drm_client_get(fpriv->client);
 
 	snprintf(ctx->name, sizeof(ctx->name), "%s[%d]",
-		 curproc->p_p->ps_comm, ctx->pid);
+		 curproc->p_comm, ctx->pid);
 #endif
 
-	spin_lock(&ctx->client->ctx_lock);
-	list_add_tail_rcu(&ctx->client_link, &ctx->client->ctx_list);
-	spin_unlock(&ctx->client->ctx_lock);
+	lockmgr(&ctx->client->ctx_lock, LK_EXCLUSIVE);
+	list_add_tail(&ctx->client_link, &ctx->client->ctx_list);
+	lockmgr(&ctx->client->ctx_lock, LK_RELEASE);
 
-	spin_lock(&i915->gem.contexts.lock);
+	lockmgr(&i915->gem.contexts.lock, LK_EXCLUSIVE);
 	list_add_tail(&ctx->link, &i915->gem.contexts.list);
-	spin_unlock(&i915->gem.contexts.lock);
+	lockmgr(&i915->gem.contexts.lock, LK_RELEASE);
 
 	/* And finally expose ourselves to userspace via the idr */
 	old = xa_store(&fpriv->context_xa, id, ctx, GFP_KERNEL);
@@ -2146,7 +2145,7 @@ static int set_context_image(struct i915_gem_context *ctx,
 {
 	struct i915_gem_context_param_context_image user;
 	struct intel_context *ce;
-	struct uvm_object *shmem_state;
+	struct vm_object *shmem_state;
 	unsigned long lookup;
 	void *state;
 	int ret = 0;
@@ -2194,10 +2193,15 @@ static int set_context_image(struct i915_gem_context *ctx,
 		goto out_ce;
 	}
 
-	state = memdup_user(u64_to_user_ptr(user.image), ce->engine->context_size);
-	if (IS_ERR(state)) {
-		ret = PTR_ERR(state);
+	state = kmalloc(ce->engine->context_size, M_DRM, GFP_KERNEL);
+	if (!state) {
+		ret = -ENOMEM;
 		goto out_ce;
+	}
+	if (copy_from_user(state, u64_to_user_ptr(user.image),
+			   ce->engine->context_size)) {
+		ret = -EFAULT;
+		goto out_state;
 	}
 
 	shmem_state = uao_create_from_data(ce->engine->name,
@@ -2209,7 +2213,7 @@ static int set_context_image(struct i915_gem_context *ctx,
 
 	if (intel_context_set_own_state(ce)) {
 		ret = -EBUSY;
-		uao_detach(shmem_state);
+		vm_object_deallocate(shmem_state);
 		goto out_state;
 	}
 
@@ -2426,7 +2430,7 @@ int i915_gem_context_create_ioctl(struct drm_device *dev, void *data,
 #else
 		drm_dbg(&i915->drm,
 			"client %s[%d] banned from creating ctx\n",
-			curproc->p_p->ps_comm, curproc->p_p->ps_pid);
+			curproc->p_comm, curproc->p_pid);
 #endif
 		return -EIO;
 	}
@@ -2734,7 +2738,7 @@ i915_gem_engines_iter_next(struct i915_gem_engines_iter *it)
 
 void i915_gem_context_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_luts);
 #else
 	pool_destroy(&slab_luts);
@@ -2743,7 +2747,7 @@ void i915_gem_context_module_exit(void)
 
 int __init i915_gem_context_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_luts = KMEM_CACHE(i915_lut_handle, 0);
 	if (!slab_luts)
 		return -ENOMEM;

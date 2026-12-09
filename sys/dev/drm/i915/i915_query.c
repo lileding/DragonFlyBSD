@@ -207,18 +207,14 @@ static int copy_perf_config_registers_or_number(const struct i915_oa_reg *kernel
 
 	*user_n_regs = kernel_n_regs;
 
-	if (!user_write_access_begin(p, 2 * sizeof(u32) * kernel_n_regs))
-		return -EFAULT;
-
+	/* DragonFly unsafe_put_user checks each copyout. */
 	for (r = 0; r < kernel_n_regs; r++, p += 2) {
 		unsafe_put_user(i915_mmio_reg_offset(kernel_regs[r].addr),
 				p, Efault);
 		unsafe_put_user(kernel_regs[r].value, p + 1, Efault);
 	}
-	user_write_access_end();
 	return 0;
 Efault:
-	user_write_access_end();
 	return -EFAULT;
 }
 
@@ -407,7 +403,7 @@ static int query_perf_config_list(struct drm_i915_private *i915,
 			return -ENOMEM;
 		}
 #else
-		ids = kmalloc(n_configs * sizeof(*oa_config_ids),
+		ids = kmalloc(n_configs * sizeof(*oa_config_ids), M_DRM,
 			       GFP_KERNEL);
 		if (!ids) {
 			kfree(oa_config_ids);
@@ -521,7 +517,7 @@ static int query_memregion_info(struct drm_i915_private *i915,
 		else
 			info.probed_cpu_visible_size = mr->total;
 
-		if (perfmon_capable()) {
+		if (capable(CAP_SYS_ADMIN)) {
 			intel_memory_region_avail(mr,
 						  &info.unallocated_size,
 						  &info.unallocated_cpu_visible_size);

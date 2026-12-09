@@ -61,7 +61,7 @@ static void mmio_invalidate_full(struct intel_gt *gt)
 	intel_uncore_forcewake_get(uncore, FORCEWAKE_ALL);
 
 	intel_gt_mcr_lock(gt, &flags);
-	spin_lock(&uncore->lock); /* serialise invalidate with GT reset */
+	lockmgr(&uncore->lock, LK_EXCLUSIVE); /* serialise invalidate with GT reset */
 
 	awake = 0;
 	for_each_engine(engine, gt, id) {
@@ -91,7 +91,7 @@ static void mmio_invalidate_full(struct intel_gt *gt)
 	     IS_ALDERLAKE_P(i915)))
 		intel_uncore_write_fw(uncore, GEN12_OA_TLB_INV_CR, 1);
 
-	spin_unlock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_RELEASE);
 	intel_gt_mcr_unlock(gt, flags);
 
 	for_each_engine_masked(engine, gt, awake, tmp) {
@@ -155,7 +155,7 @@ void intel_gt_invalidate_tlb_full(struct intel_gt *gt, u32 seqno)
 		write_seqcount_invalidate(&gt->tlb.seqno);
 #else
 		barrier();
-		gt->tlb.seqno.seq.sequence += 2;
+		gt->tlb.seqno.sequence += 2;
 #endif
 unlock:
 		mutex_unlock(&gt->tlb.invalidate_lock);

@@ -13,7 +13,7 @@
 
 #include "gt/intel_gtt.h"
 
-static struct pool slab_vma_resources;
+static struct kmem_cache *slab_vma_resources;
 
 /**
  * DOC:
@@ -110,7 +110,7 @@ vma_res_itree_insert(struct i915_vma_resource *node,
  */
 struct i915_vma_resource *i915_vma_resource_alloc(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	struct i915_vma_resource *vma_res =
 		kmem_cache_zalloc(slab_vma_resources, GFP_KERNEL);
 #else
@@ -127,7 +127,7 @@ struct i915_vma_resource *i915_vma_resource_alloc(void)
  */
 void i915_vma_resource_free(struct i915_vma_resource *vma_res)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	if (vma_res)
 		kmem_cache_free(slab_vma_resources, vma_res);
 #else
@@ -482,7 +482,7 @@ int i915_vma_resource_bind_dep_await(struct i915_address_space *vm,
 
 void i915_vma_resource_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_vma_resources);
 #else
 	pool_destroy(&slab_vma_resources);
@@ -491,7 +491,7 @@ void i915_vma_resource_module_exit(void)
 
 int __init i915_vma_resource_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_vma_resources = KMEM_CACHE(i915_vma_resource, SLAB_HWCACHE_ALIGN);
 	if (!slab_vma_resources)
 		return -ENOMEM;

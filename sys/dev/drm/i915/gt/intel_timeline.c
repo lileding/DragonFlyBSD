@@ -258,7 +258,7 @@ void intel_timeline_enter(struct intel_timeline *tl)
 	if (atomic_add_unless(&tl->active_count, 1, 0))
 		return;
 
-	spin_lock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 	if (!atomic_fetch_inc(&tl->active_count)) {
 		/*
 		 * The HWSP is volatile, and may have been lost while inactive,
@@ -269,7 +269,7 @@ void intel_timeline_enter(struct intel_timeline *tl)
 		intel_timeline_reset_seqno(tl);
 		list_add_tail(&tl->link, &timelines->active_list);
 	}
-	spin_unlock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_RELEASE);
 }
 
 void intel_timeline_exit(struct intel_timeline *tl)
@@ -283,10 +283,10 @@ void intel_timeline_exit(struct intel_timeline *tl)
 	if (atomic_add_unless(&tl->active_count, -1, 1))
 		return;
 
-	spin_lock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 	if (atomic_dec_and_test(&tl->active_count))
 		list_del(&tl->link);
-	spin_unlock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_RELEASE);
 
 	/*
 	 * Since this timeline is idle, all bariers upon which we were waiting
@@ -418,7 +418,7 @@ void intel_gt_show_timelines(struct intel_gt *gt,
 	struct intel_timeline *tl, *tn;
 	DRM_LIST_HEAD(free);
 
-	spin_lock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 	list_for_each_entry_safe(tl, tn, &timelines->active_list, link) {
 		unsigned long count, ready, inflight;
 		struct i915_request *rq, *rn;
@@ -433,7 +433,7 @@ void intel_gt_show_timelines(struct intel_gt *gt,
 		intel_timeline_get(tl);
 		GEM_BUG_ON(!atomic_read(&tl->active_count));
 		atomic_inc(&tl->active_count); /* pin the list element */
-		spin_unlock(&timelines->lock);
+		lockmgr(&timelines->lock, LK_RELEASE);
 
 		count = 0;
 		ready = 0;
@@ -468,7 +468,7 @@ void intel_gt_show_timelines(struct intel_gt *gt,
 		}
 
 		mutex_unlock(&tl->mutex);
-		spin_lock(&timelines->lock);
+		lockmgr(&timelines->lock, LK_EXCLUSIVE);
 
 		/* Resume list iteration after reacquiring spinlock */
 		list_safe_reset_next(tl, tn, link);
@@ -481,7 +481,7 @@ void intel_gt_show_timelines(struct intel_gt *gt,
 			list_add(&tl->link, &free);
 		}
 	}
-	spin_unlock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_RELEASE);
 
 	list_for_each_entry_safe(tl, tn, &free, link)
 		__intel_timeline_free(&tl->kref);

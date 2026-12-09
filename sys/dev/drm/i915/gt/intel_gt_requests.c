@@ -139,7 +139,7 @@ long intel_gt_retire_requests_timeout(struct intel_gt *gt, long timeout,
 	DRM_LIST_HEAD(free);
 
 	flush_submission(gt, timeout); /* kick the ksoftirqd tasklets */
-	spin_lock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 	list_for_each_entry_safe(tl, tn, &timelines->active_list, link) {
 		if (!mutex_trylock(&tl->mutex)) {
 			active_count++; /* report busy to caller, try again? */
@@ -149,7 +149,7 @@ long intel_gt_retire_requests_timeout(struct intel_gt *gt, long timeout,
 		intel_timeline_get(tl);
 		GEM_BUG_ON(!atomic_read(&tl->active_count));
 		atomic_inc(&tl->active_count); /* pin the list element */
-		spin_unlock(&timelines->lock);
+		lockmgr(&timelines->lock, LK_RELEASE);
 
 		if (timeout > 0) {
 			struct dma_fence *fence;
@@ -175,7 +175,7 @@ long intel_gt_retire_requests_timeout(struct intel_gt *gt, long timeout,
 			active_count++;
 		mutex_unlock(&tl->mutex);
 
-out_active:	spin_lock(&timelines->lock);
+out_active:	lockmgr(&timelines->lock, LK_EXCLUSIVE);
 
 		/* Resume list iteration after reacquiring spinlock */
 		list_safe_reset_next(tl, tn, link);
@@ -188,7 +188,7 @@ out_active:	spin_lock(&timelines->lock);
 			list_add(&tl->link, &free);
 		}
 	}
-	spin_unlock(&timelines->lock);
+	lockmgr(&timelines->lock, LK_RELEASE);
 
 	list_for_each_entry_safe(tl, tn, &free, link)
 		__intel_timeline_free(&tl->kref);

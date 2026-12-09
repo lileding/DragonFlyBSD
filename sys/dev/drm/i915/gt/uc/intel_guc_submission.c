@@ -723,7 +723,7 @@ static int __guc_add_request(struct intel_guc *guc, struct i915_request *rq)
 			return err;
 	}
 
-	spin_lock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 
 	/*
 	 * The request / context will be run on the hardware when scheduling
@@ -772,7 +772,7 @@ static int __guc_add_request(struct intel_guc *guc, struct i915_request *rq)
 		trace_i915_request_guc_submit(rq);
 
 out:
-	spin_unlock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_RELEASE);
 	return err;
 }
 
@@ -1097,7 +1097,7 @@ static void scrub_guc_desc_for_outstanding_g2h(struct intel_guc *guc)
 			intel_context_sched_disable_unpin(ce);
 		}
 
-		spin_lock(&ce->guc_state.lock);
+		lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 
 		/*
 		 * Once we are at this point submission_disabled() is guaranteed
@@ -1113,7 +1113,7 @@ static void scrub_guc_desc_for_outstanding_g2h(struct intel_guc *guc)
 		banned = context_banned(ce);
 		init_sched_state(ce);
 
-		spin_unlock(&ce->guc_state.lock);
+		lockmgr(&ce->guc_state.lock, LK_RELEASE);
 
 		if (pending_enable || destroyed || deregister) {
 			decr_outstanding_submission_g2h(guc);
@@ -1138,9 +1138,9 @@ static void scrub_guc_desc_for_outstanding_g2h(struct intel_guc *guc)
 			intel_context_sched_disable_unpin(ce);
 			decr_outstanding_submission_g2h(guc);
 
-			spin_lock(&ce->guc_state.lock);
+			lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 			guc_blocked_fence_complete(ce);
-			spin_unlock(&ce->guc_state.lock);
+			lockmgr(&ce->guc_state.lock, LK_RELEASE);
 
 			intel_context_put(ce);
 		}
@@ -1285,7 +1285,7 @@ static void guc_update_engine_gt_clks(struct intel_engine_cs *engine)
 static u32 gpm_timestamp_shift(struct intel_gt *gt)
 {
 	intel_wakeref_t wakeref;
-	u32 reg;
+	u32 reg = 0;
 
 	with_intel_runtime_pm(gt->uncore->rpm, wakeref)
 		reg = intel_uncore_read(gt->uncore, RPM_CONFIG0);
@@ -1604,7 +1604,7 @@ static int guc_init_engine_stats(struct intel_guc *guc)
 {
 	struct intel_gt *gt = guc_to_gt(guc);
 	intel_wakeref_t wakeref;
-	int ret;
+	int ret = -EIO;
 
 	with_intel_runtime_pm(&gt->i915->runtime_pm, wakeref)
 		ret = guc_action_enable_usage_stats(guc);
@@ -1822,14 +1822,14 @@ static void
 __unwind_incomplete_requests(struct intel_context *ce)
 {
 	struct i915_request *rq, *rn;
-	struct list_head *pl;
+	struct list_head *pl = NULL;
 	int prio = I915_PRIORITY_INVALID;
 	struct i915_sched_engine * const sched_engine =
 		ce->engine->sched_engine;
 	unsigned long flags;
 
 	spin_lock_irqsave(&sched_engine->lock, flags);
-	spin_lock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 	list_for_each_entry_safe_reverse(rq, rn,
 					 &ce->guc_state.requests,
 					 sched.link) {
@@ -1841,7 +1841,7 @@ __unwind_incomplete_requests(struct intel_context *ce)
 
 		/* Push the request back into the queue for later resubmission. */
 		GEM_BUG_ON(rq_prio(rq) == I915_PRIORITY_INVALID);
-		if (rq_prio(rq) != prio) {
+		if (!pl || rq_prio(rq) != prio) {
 			prio = rq_prio(rq);
 			pl = i915_sched_lookup_priolist(sched_engine, prio);
 		}
@@ -1850,7 +1850,7 @@ __unwind_incomplete_requests(struct intel_context *ce)
 		list_add(&rq->sched.link, pl);
 		set_bit(I915_FENCE_FLAG_PQUEUE, &rq->fence.flags);
 	}
-	spin_unlock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_RELEASE);
 	spin_unlock_irqrestore(&sched_engine->lock, flags);
 }
 
@@ -1964,10 +1964,10 @@ static void guc_cancel_context_requests(struct intel_context *ce)
 
 	/* Mark all executing requests as skipped. */
 	spin_lock_irqsave(&sched_engine->lock, flags);
-	spin_lock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 	list_for_each_entry(rq, &ce->guc_state.requests, sched.link)
 		i915_request_put(i915_request_mark_eio(rq));
-	spin_unlock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_RELEASE);
 	spin_unlock_irqrestore(&sched_engine->lock, flags);
 }
 
@@ -2017,7 +2017,7 @@ guc_cancel_sched_engine_requests(struct i915_sched_engine *sched_engine)
 	/* Remaining _unready_ requests will be nop'ed when submitted */
 
 	sched_engine->queue_priority_hint = INT_MIN;
-	sched_engine->queue = RB_ROOT_CACHED;
+	sched_engine->queue = LINUX_RB_ROOT_CACHED;
 
 	spin_unlock_irqrestore(&sched_engine->lock, flags);
 }
@@ -2340,9 +2340,9 @@ static int steal_guc_id(struct intel_guc *guc, struct intel_context *ce)
 		list_del_init(&cn->guc_id.link);
 		ce->guc_id.id = cn->guc_id.id;
 
-		spin_lock(&cn->guc_state.lock);
+		lockmgr(&cn->guc_state.lock, LK_EXCLUSIVE);
 		clr_context_registered(cn);
-		spin_unlock(&cn->guc_state.lock);
+		lockmgr(&cn->guc_state.lock, LK_RELEASE);
 
 		set_context_guc_id_invalid(cn);
 
@@ -3727,7 +3727,7 @@ static void add_to_context(struct i915_request *rq)
 	GEM_BUG_ON(intel_context_is_child(ce));
 	GEM_BUG_ON(rq->guc_prio == GUC_PRIO_FINI);
 
-	spin_lock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 	list_move_tail(&rq->sched.link, &ce->guc_state.requests);
 
 	if (rq->guc_prio == GUC_PRIO_INIT) {
@@ -3740,7 +3740,7 @@ static void add_to_context(struct i915_request *rq)
 	}
 	update_context_prio(ce);
 
-	spin_unlock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_RELEASE);
 }
 
 static void guc_prio_fini(struct i915_request *rq, struct intel_context *ce)
@@ -4340,7 +4340,7 @@ static void guc_bump_inflight_request_prio(struct i915_request *rq,
 	if (prio < I915_PRIORITY_NORMAL)
 		return;
 
-	spin_lock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 
 	if (rq->guc_prio == GUC_PRIO_FINI)
 		goto exit;
@@ -4356,16 +4356,16 @@ static void guc_bump_inflight_request_prio(struct i915_request *rq,
 	update_context_prio(ce);
 
 exit:
-	spin_unlock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_RELEASE);
 }
 
 static void guc_retire_inflight_request_prio(struct i915_request *rq)
 {
 	struct intel_context *ce = request_to_scheduling_context(rq);
 
-	spin_lock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 	guc_prio_fini(rq, ce);
-	spin_unlock(&ce->guc_state.lock);
+	lockmgr(&ce->guc_state.lock, LK_RELEASE);
 }
 
 static void sanitize_hwsp(struct intel_engine_cs *engine)
@@ -4741,7 +4741,7 @@ static int guc_init_global_schedule_policy(struct intel_guc *guc)
 	struct scheduling_policy policy;
 	struct intel_gt *gt = guc_to_gt(guc);
 	intel_wakeref_t wakeref;
-	int ret;
+	int ret = -EIO;
 
 	if (GUC_SUBMIT_VER(guc) < MAKE_GUC_VER(1, 1, 0))
 		return 0;
@@ -4908,7 +4908,7 @@ static void wait_wake_outstanding_tlb_g2h(struct intel_guc *guc, u32 seqno)
 	unsigned long flags;
 
 	xa_lock_irqsave(&guc->tlb_lookup, flags);
-	wait = xa_load(&guc->tlb_lookup, seqno);
+	wait = __xa_load(&guc->tlb_lookup, seqno);
 
 	if (wait)
 		wake_up(&wait->wq);
@@ -4940,7 +4940,7 @@ static long must_wait_woken(struct wait_queue_entry *wq_entry, long timeout)
 	 */
 	do {
 		set_current_state(TASK_UNINTERRUPTIBLE);
-		if (wq_entry->flags & WQ_FLAG_WOKEN)
+		if (READ_ONCE(wq_entry->flags) & WQ_FLAG_WOKEN)
 			break;
 
 		timeout = schedule_timeout(timeout);
@@ -4993,16 +4993,10 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 				GFP_ATOMIC | __GFP_NOWARN) < 0) {
 		/* Under severe memory pressure? Serialise TLB allocations */
 		xa_lock_irq(&guc->tlb_lookup);
-		wq = xa_load(&guc->tlb_lookup, guc->serial_slot);
-		wait_event_lock_irq(wq->wq,
-				    !READ_ONCE(wq->busy),
-				    guc->tlb_lookup.xa_lock);
-		/*
-		 * Update wq->busy under lock to ensure only one waiter can
-		 * issue the TLB invalidation command using the serial slot at a
-		 * time. The condition is set to true before releasing the lock
-		 * so that other caller continue to wait until woken up again.
-		 */
+		wq = __xa_load(&guc->tlb_lookup, guc->serial_slot);
+		/* Keep slot contenders off the firmware completion queue. */
+		while (wq->busy)
+			lksleep(&wq->busy, &guc->tlb_lookup.xa_lock, 0, "guctlb", 0);
 		wq->busy = true;
 		xa_unlock_irq(&guc->tlb_lookup);
 
@@ -5032,8 +5026,14 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 	}
 out:
 	remove_wait_queue(&wq->wq, &wait);
-	if (seqno != guc->serial_slot)
+	if (seqno != guc->serial_slot) {
 		xa_erase_irq(&guc->tlb_lookup, seqno);
+	} else {
+		xa_lock_irq(&guc->tlb_lookup);
+		wq->busy = false;
+		wakeup_one(&wq->busy);
+		xa_unlock_irq(&guc->tlb_lookup);
+	}
 
 	return err;
 }
@@ -5420,7 +5420,7 @@ void intel_guc_find_hung_context(struct intel_engine_cs *engine)
 		}
 
 		found = false;
-		spin_lock(&ce->guc_state.lock);
+		lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 		list_for_each_entry(rq, &ce->guc_state.requests, sched.link) {
 			if (i915_test_request_state(rq) != I915_REQUEST_ACTIVE)
 				continue;
@@ -5428,7 +5428,7 @@ void intel_guc_find_hung_context(struct intel_engine_cs *engine)
 			found = true;
 			break;
 		}
-		spin_unlock(&ce->guc_state.lock);
+		lockmgr(&ce->guc_state.lock, LK_RELEASE);
 
 		if (found) {
 			intel_engine_set_hung_context(engine, ce);
@@ -5478,10 +5478,10 @@ void intel_guc_dump_active_requests(struct intel_engine_cs *engine,
 				goto next;
 		}
 
-		spin_lock(&ce->guc_state.lock);
+		lockmgr(&ce->guc_state.lock, LK_EXCLUSIVE);
 		intel_engine_dump_active_requests(&ce->guc_state.requests,
 						  hung_rq, m);
-		spin_unlock(&ce->guc_state.lock);
+		lockmgr(&ce->guc_state.lock, LK_RELEASE);
 
 next:
 		intel_context_put(ce);

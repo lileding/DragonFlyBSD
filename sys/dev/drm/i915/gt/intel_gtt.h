@@ -202,7 +202,7 @@ struct i915_page_directory {
 	__px_choose_expr(px, struct i915_page_directory *, __x->pt.base, \
 	(void)0)))
 
-struct vm_page *__px_page(struct drm_i915_gem_object *p);
+struct page *__px_page(struct drm_i915_gem_object *p);
 dma_addr_t __px_dma(struct drm_i915_gem_object *p);
 #define px_dma(px) (__px_dma(px_base(px)))
 
@@ -263,7 +263,7 @@ struct i915_address_space {
 
 	unsigned int bind_async_flags;
 
-	struct rwlock mutex; /* protects vma and our lists */
+	struct lock mutex; /* protects vma and our lists */
 
 	struct kref resv_ref; /* kref to keep the reservation lock alive. */
 	struct dma_resv _resv; /* reservation lock for all pd objects, and buffer pool */
@@ -370,7 +370,7 @@ struct i915_ggtt {
 	struct i915_address_space vm;
 
 	struct io_mapping iomap;	/* Mapping to our CPU mappable region */
-	struct resource gmadr;          /* GMADR resource */
+	struct linux_resource gmadr;          /* GMADR resource */
 	resource_size_t mappable_end;	/* End offset that we can CPU map */
 
 	/** "Graphics Stolen Memory" holds the global PTEs */
@@ -403,7 +403,7 @@ struct i915_ggtt {
 	 */
 	struct list_head userfault_list;
 
-	struct rwlock error_mutex;
+	struct lock error_mutex;
 	struct drm_mm_node error_capture;
 	struct drm_mm_node uc_fw;
 

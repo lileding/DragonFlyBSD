@@ -48,7 +48,7 @@ struct intel_guc_log {
 	 * This lock replaces the legacy struct_mutex usage in
 	 * intel_guc_log system.
 	 */
-	struct rwlock guc_lock;
+	struct lock guc_lock;
 
 	/* Allocation settings */
 	struct {
@@ -69,7 +69,7 @@ struct intel_guc_log {
 		bool started;
 		struct work_struct flush_work;
 		struct rchan *channel;
-		struct rwlock lock;
+		struct lock lock;
 		u32 full_count;
 	} relay;
 

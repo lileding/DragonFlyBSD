@@ -773,9 +773,9 @@ retry:
 	request.response_len = response_buf_size;
 	request.response_buf = response_buf;
 
-	spin_lock(&ct->requests.lock);
+	lockmgr(&ct->requests.lock, LK_EXCLUSIVE);
 	list_add_tail(&request.link, &ct->requests.pending);
-	spin_unlock(&ct->requests.lock);
+	lockmgr(&ct->requests.lock, LK_RELEASE);
 
 	err = ct_write(ct, action, len, fence, 0);
 	g2h_reserve_space(ct, GUC_CTB_HXG_MSG_MAX_LEN);
@@ -877,7 +877,7 @@ static struct ct_incoming_msg *ct_alloc_msg(u32 num_dwords)
 {
 	struct ct_incoming_msg *msg;
 
-	msg = kmalloc(struct_size(msg, msg, num_dwords), GFP_ATOMIC);
+	msg = kmalloc(struct_size(msg, msg, num_dwords), M_DRM, GFP_ATOMIC);
 	if (msg)
 		msg->size = num_dwords;
 	return msg;

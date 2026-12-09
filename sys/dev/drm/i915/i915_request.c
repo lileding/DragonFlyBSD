@@ -50,12 +50,13 @@
 #include "i915_trace.h"
 
 struct execute_cb {
+	struct llist_node link;
 	struct irq_work work;
 	struct i915_sw_fence *fence;
 };
 
-static struct pool slab_requests;
-static struct pool slab_execute_cbs;
+static struct kmem_cache *slab_requests;
+static struct kmem_cache *slab_execute_cbs;
 
 static const char *i915_fence_get_driver_name(struct dma_fence *fence)
 {
@@ -104,7 +105,7 @@ static signed long i915_fence_wait(struct dma_fence *fence,
 					 timeout);
 }
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 struct kmem_cache *i915_request_slab_cache(void)
 {
 	return slab_requests;
@@ -174,7 +175,8 @@ static void i915_fence_release(struct dma_fence *fence)
 	    !cmpxchg(&rq->engine->request_pool, NULL, rq))
 		return;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
+	destroy_delayed_work_on_stack(&rq->watchdog.timer);
 	kmem_cache_free(slab_requests, rq);
 #else
 	pool_put(&slab_requests, rq);
@@ -195,7 +197,7 @@ static void irq_execute_cb(struct irq_work *wrk)
 	struct execute_cb *cb = container_of(wrk, typeof(*cb), work);
 
 	i915_sw_fence_complete(cb->fence);
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_free(slab_execute_cbs, cb);
 #else
 	pool_put(&slab_execute_cbs, cb);
@@ -212,7 +214,7 @@ __notify_execute_cb(struct i915_request *rq, bool (*fn)(struct irq_work *wrk))
 
 	llist_for_each_entry_safe(cb, cn,
 				  llist_del_all(&rq->execute_cb),
-				  work.node.llist)
+				  link)
 		fn(&cb->work);
 }
 
@@ -226,7 +228,7 @@ static bool irq_work_imm(struct irq_work *wrk)
 #ifdef __linux__
 	wrk->func(wrk);
 #else
-	wrk->task.t_func(wrk);
+	irq_execute_cb(wrk);
 #endif
 	return false;
 }
@@ -276,9 +278,9 @@ i915_request_active_engine(struct i915_request *rq,
 	locked = READ_ONCE(rq->engine);
 	spin_lock_irq(&locked->sched_engine->lock);
 	while (unlikely(locked != (engine = READ_ONCE(rq->engine)))) {
-		spin_unlock(&locked->sched_engine->lock);
+		lockmgr(&locked->sched_engine->lock, LK_RELEASE);
 		locked = engine;
-		spin_lock(&locked->sched_engine->lock);
+		lockmgr(&locked->sched_engine->lock, LK_EXCLUSIVE);
 	}
 
 	if (i915_request_is_active(rq)) {
@@ -292,12 +294,10 @@ i915_request_active_engine(struct i915_request *rq,
 	return ret;
 }
 
-#ifdef __linux__
-
-static enum hrtimer_restart __rq_watchdog_expired(struct hrtimer *hrtimer)
+static void __rq_watchdog_expired(struct work_struct *work)
 {
-	struct i915_request *rq =
-		container_of(hrtimer, struct i915_request, watchdog.timer);
+	struct i915_request *rq = container_of(to_delayed_work(work),
+					      struct i915_request, watchdog.timer);
 	struct intel_gt *gt = rq->engine->gt;
 
 	if (!i915_request_completed(rq)) {
@@ -306,37 +306,6 @@ static enum hrtimer_restart __rq_watchdog_expired(struct hrtimer *hrtimer)
 	} else {
 		i915_request_put(rq);
 	}
-
-	return HRTIMER_NORESTART;
-}
-
-#else
-
-static void
-__rq_watchdog_expired(void *arg)
-{
-	struct i915_request *rq = (struct i915_request *)arg;
-	struct intel_gt *gt = rq->engine->gt;
-
-	if (!i915_request_completed(rq)) {
-		if (llist_add(&rq->watchdog.link, &gt->watchdog.list))
-			queue_work(gt->i915->unordered_wq, &gt->watchdog.work);
-	} else {
-		i915_request_put(rq);
-	}
-}
-
-#endif
-
-static void __rq_init_watchdog(struct i915_request *rq)
-{
-	struct i915_request_watchdog *wdg = &rq->watchdog;
-
-#ifdef __linux__
-	hrtimer_setup(&wdg->timer, __rq_watchdog_expired, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-#else
-	timeout_set(&wdg->timer, __rq_watchdog_expired, rq);
-#endif
 }
 
 static void __rq_arm_watchdog(struct i915_request *rq)
@@ -349,22 +318,16 @@ static void __rq_arm_watchdog(struct i915_request *rq)
 
 	i915_request_get(rq);
 
-#ifdef __linux__
-	hrtimer_start_range_ns(&wdg->timer,
-			       ns_to_ktime(ce->watchdog.timeout_us *
-					   NSEC_PER_USEC),
-			       NSEC_PER_MSEC,
-			       HRTIMER_MODE_REL);
-#else
-	timeout_add_msec(&wdg->timer, 1);
-#endif
+	if (!queue_delayed_work(system_highpri_wq, &wdg->timer,
+	    DIV_ROUND_UP_ULL((u64)ce->watchdog.timeout_us * hz, USEC_PER_SEC)))
+		i915_request_put(rq);
 }
 
 static void __rq_cancel_watchdog(struct i915_request *rq)
 {
 	struct i915_request_watchdog *wdg = &rq->watchdog;
 
-	if (hrtimer_try_to_cancel(&wdg->timer) > 0)
+	if (cancel_delayed_work(&wdg->timer))
 		i915_request_put(rq);
 }
 
@@ -554,7 +517,7 @@ __await_execution(struct i915_request *rq,
 	if (i915_request_is_active(signal))
 		return 0;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	cb = kmem_cache_alloc(slab_execute_cbs, gfp);
 #else
 	cb = pool_get(&slab_execute_cbs,
@@ -580,7 +543,7 @@ __await_execution(struct i915_request *rq,
 	 * callback first, then checking the ACTIVE bit, we serialise with
 	 * the completed/retired request.
 	 */
-	if (llist_add(&cb->work.node.llist, &signal->execute_cb)) {
+	if (llist_add(&cb->link, &signal->execute_cb)) {
 		if (i915_request_is_active(signal) ||
 		    __request_in_flight(signal))
 			i915_request_notify_execute_cb_imm(signal);
@@ -907,7 +870,7 @@ request_alloc_slow(struct intel_timeline *tl,
 	rq = list_first_entry(&tl->requests, typeof(*rq), link);
 	i915_request_retire(rq);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	rq = kmem_cache_alloc(slab_requests,
 			      gfp | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 #else
@@ -927,7 +890,7 @@ request_alloc_slow(struct intel_timeline *tl,
 	retire_requests(tl);
 
 out:
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_alloc(slab_requests, gfp);
 #else
 	rq = pool_get(&slab_requests,
@@ -946,7 +909,7 @@ static void __i915_request_ctor(void *arg)
 	 * witness does not understand spin_lock_nested()
 	 * order reversal in i915 with this lock
 	 */
-	mtx_init_flags(&rq->lock, IPL_TTY, NULL, MTX_NOWITNESS);
+	lockinit(&rq->lock, "i915rq", 0, 0);
 	i915_sched_node_init(&rq->sched);
 	i915_sw_fence_init(&rq->submit, submit_notify);
 	i915_sw_fence_init(&rq->semaphore, semaphore_notify);
@@ -955,6 +918,7 @@ static void __i915_request_ctor(void *arg)
 	rq->batch_res = NULL;
 
 	init_llist_head(&rq->execute_cb);
+	INIT_DELAYED_WORK(&rq->watchdog.timer, __rq_watchdog_expired);
 }
 
 #if IS_ENABLED(CONFIG_DRM_I915_SELFTEST)
@@ -1005,7 +969,7 @@ __i915_request_create(struct intel_context *ce, gfp_t gfp)
 	 *
 	 * Do not use kmem_cache_zalloc() here!
 	 */
-#ifdef __linux__
+#ifndef __OpenBSD__
 	rq = kmem_cache_alloc(slab_requests,
 			      gfp | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 #else
@@ -1051,7 +1015,6 @@ __i915_request_create(struct intel_context *ce, gfp_t gfp)
 
 	/* No zalloc, everything must be cleared after use */
 	clear_batch_ptr(rq);
-	__rq_init_watchdog(rq);
 	assert_capture_list_is_null(rq);
 	GEM_BUG_ON(!llist_empty(&rq->execute_cb));
 	GEM_BUG_ON(rq->batch_res);
@@ -1098,7 +1061,8 @@ err_unwind:
 	GEM_BUG_ON(!list_empty(&rq->sched.waiters_list));
 
 err_free:
-#ifdef __linux__
+#ifndef __OpenBSD__
+	destroy_delayed_work_on_stack(&rq->watchdog.timer);
 	kmem_cache_free(slab_requests, rq);
 #else
 	pool_put(&slab_requests, rq);
@@ -2025,14 +1989,14 @@ static bool __i915_spin_request(struct i915_request * const rq, int state)
 			break;
 
 		cpu_relax();
-	} while (!drm_need_resched());
+	} while (!need_resched());
 
 	return false;
 }
 
 struct request_wait {
 	struct dma_fence_cb cb;
-#ifdef __linux__
+#ifndef __OpenBSD__
 	struct task_struct *tsk;
 #else
 	struct proc *tsk;
@@ -2090,7 +2054,9 @@ long i915_request_wait_timeout(struct i915_request *rq,
 	 * serialise wait/reset with an explicit lock, we do want
 	 * lockdep to detect potential dependency cycles.
 	 */
+#ifdef CONFIG_LOCKDEP
 	mutex_acquire(&rq->engine->gt->reset.mutex.dep_map, 0, 0, _THIS_IP_);
+#endif
 
 	/*
 	 * Optimistic spin before touching IRQs.
@@ -2134,7 +2100,7 @@ long i915_request_wait_timeout(struct i915_request *rq,
 	if (flags & I915_WAIT_PRIORITY && !i915_request_started(rq))
 		intel_rps_boost(rq);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	wait.tsk = current;
 #else
 	wait.tsk = curproc;
@@ -2185,7 +2151,9 @@ long i915_request_wait_timeout(struct i915_request *rq,
 	GEM_BUG_ON(!list_empty(&wait.cb.node));
 
 out:
+#ifdef CONFIG_LOCKDEP
 	mutex_release(&rq->engine->gt->reset.mutex.dep_map, _THIS_IP_);
+#endif
 	trace_i915_request_wait_end(rq);
 	return timeout;
 }
@@ -2314,7 +2282,7 @@ void i915_request_show(struct drm_printer *m,
 
 	rcu_read_lock();
 	timeline = dma_fence_timeline_name((struct dma_fence *)&rq->fence);
-	drm_printf(m, "%s%.*s%c %llx:%lld%s%s %s @ %dms: %s\n",
+	drm_printf(m, "%s%.*s%c %llx:%lld%s%s %s @ %ldms: %s\n",
 		   prefix, indent, "                ",
 		   queue_status(rq),
 		   rq->fence.context, rq->fence.seqno,
@@ -2374,7 +2342,7 @@ enum i915_request_state i915_test_request_state(struct i915_request *rq)
 
 void i915_request_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_execute_cbs);
 	kmem_cache_destroy(slab_requests);
 #else
@@ -2385,7 +2353,7 @@ void i915_request_module_exit(void)
 
 int __init i915_request_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_requests =
 		kmem_cache_create("i915_request",
 				  sizeof(struct i915_request),
@@ -2412,7 +2380,7 @@ int __init i915_request_module_init(void)
 
 	return 0;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 err_requests:
 	kmem_cache_destroy(slab_requests);
 	return -ENOMEM;

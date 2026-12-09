@@ -46,7 +46,7 @@ struct intel_reset {
 #define I915_WEDGED_ON_FINI	(BITS_PER_LONG - 2)
 #define I915_WEDGED		(BITS_PER_LONG - 1)
 
-	struct rwlock mutex; /* serialises wedging/unwedging */
+	struct lock mutex; /* serialises wedging/unwedging */
 
 	/**
 	 * Waitqueue to signal when the reset has completed. Used by clients

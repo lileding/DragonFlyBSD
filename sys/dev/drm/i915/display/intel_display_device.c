@@ -1513,15 +1513,18 @@ static const struct {
 static const struct intel_display_device_info *
 probe_gmdid_display(struct intel_display *display, struct intel_display_ip_ver *ip_ver)
 {
-	struct drm_i915_private *i915 = to_i915(display->drm);
 	struct pci_dev *pdev = display->drm->pdev;
 	struct intel_display_ip_ver gmd_id;
 	void __iomem *addr;
 	u32 val;
 	int i;
 
-#ifdef __linux__
-	addr = pci_iomap_range(pdev, 0, i915_mmio_reg_offset(GMD_ID_DISPLAY), sizeof(u32));
+#ifndef __OpenBSD__
+	u32 offset = i915_mmio_reg_offset(GMD_ID_DISPLAY);
+
+	if (pci_resource_len(pdev, 0) < (u64)offset + sizeof(u32))
+		return NULL;
+	addr = pci_iomap_range(pdev, 0, offset, sizeof(u32));
 	if (!addr) {
 		drm_err(display->drm,
 			"Cannot map MMIO BAR to read display GMD_ID\n");
@@ -1531,6 +1534,7 @@ probe_gmdid_display(struct intel_display *display, struct intel_display_ip_ver *
 	val = ioread32(addr);
 	pci_iounmap(pdev, addr);
 #else
+	struct drm_i915_private *i915 = to_i915(display->drm);
 	val = bus_space_read_4(i915->vga_regs->bst, i915->vga_regs->bsh,
 	    i915_mmio_reg_offset(GMD_ID_DISPLAY));
 #endif

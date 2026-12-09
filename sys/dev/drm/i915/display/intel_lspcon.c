@@ -313,7 +313,7 @@ static void lspcon_resume_in_pcon_wa(struct intel_lspcon *lspcon)
 
 	while (1) {
 		if (intel_digital_port_connected(&dig_port->base)) {
-			drm_dbg_kms(display->drm, "LSPCON recovering in PCON mode after %u ms\n",
+			drm_dbg_kms(display->drm, "LSPCON recovering in PCON mode after %ld ms\n",
 				    jiffies_to_msecs(jiffies - start));
 			return;
 		}

@@ -128,7 +128,7 @@ struct i915_vma *intel_dpt_pin_to_ggtt(struct i915_address_space *vm,
 	struct intel_display *display = i915->display;
 	struct i915_dpt *dpt = i915_vm_to_dpt(vm);
 	struct ref_tracker *wakeref;
-	struct i915_vma *vma;
+	struct i915_vma *vma = ERR_PTR(-EIO);
 	void __iomem *iomem;
 	struct i915_gem_ww_ctx ww;
 	u64 pin_flags = 0;

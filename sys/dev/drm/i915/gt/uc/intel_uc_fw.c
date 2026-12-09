@@ -702,12 +702,12 @@ static int check_gsc_manifest(struct intel_gt *gt,
 
 	switch (uc_fw->type) {
 	case INTEL_UC_FW_TYPE_HUC:
-		ret = intel_huc_fw_get_binary_info(uc_fw, fw->data, fw->size);
+		ret = intel_huc_fw_get_binary_info(uc_fw, fw->data, fw->datasize);
 		if (ret)
 			return ret;
 		break;
 	case INTEL_UC_FW_TYPE_GSC:
-		ret = intel_gsc_fw_get_binary_info(uc_fw, fw->data, fw->size);
+		ret = intel_gsc_fw_get_binary_info(uc_fw, fw->data, fw->datasize);
 		if (ret)
 			return ret;
 		break;
@@ -719,7 +719,7 @@ static int check_gsc_manifest(struct intel_gt *gt,
 	if (uc_fw->dma_start_offset) {
 		u32 delta = uc_fw->dma_start_offset;
 
-		__check_ccs_header(gt, fw->data + delta, fw->size - delta, uc_fw);
+		__check_ccs_header(gt, fw->data + delta, fw->datasize - delta, uc_fw);
 	}
 
 	return 0;
@@ -729,7 +729,7 @@ static int check_ccs_header(struct intel_gt *gt,
 			    const struct firmware *fw,
 			    struct intel_uc_fw *uc_fw)
 {
-	return __check_ccs_header(gt, fw->data, fw->size, uc_fw);
+	return __check_ccs_header(gt, fw->data, fw->datasize, uc_fw);
 }
 
 static bool is_ver_8bit(struct intel_uc_fw_ver *ver)
@@ -796,10 +796,10 @@ static int try_firmware_load(struct intel_uc_fw *uc_fw, const struct firmware **
 	if (err)
 		return err;
 
-	if (uc_fw->needs_ggtt_mapping && (*fw)->size > INTEL_UC_RSVD_GGTT_PER_FW) {
+	if (uc_fw->needs_ggtt_mapping && (*fw)->datasize > INTEL_UC_RSVD_GGTT_PER_FW) {
 		gt_err(gt, "%s firmware %s: size (%zuKB) exceeds max supported size (%uKB)\n",
 		       intel_uc_fw_type_repr(uc_fw->type), uc_fw->file_selected.path,
-		       (*fw)->size / SZ_1K, INTEL_UC_RSVD_GGTT_PER_FW / SZ_1K);
+		       (*fw)->datasize / SZ_1K, INTEL_UC_RSVD_GGTT_PER_FW / SZ_1K);
 
 		/* try to find another blob to load */
 		release_firmware(*fw);
@@ -976,11 +976,11 @@ int intel_uc_fw_fetch(struct intel_uc_fw *uc_fw)
 	}
 
 	if (HAS_LMEM(i915)) {
-		obj = i915_gem_object_create_lmem_from_data(i915, fw->data, fw->size);
+		obj = i915_gem_object_create_lmem_from_data(i915, fw->data, fw->datasize);
 		if (!IS_ERR(obj))
 			obj->flags |= I915_BO_ALLOC_PM_EARLY;
 	} else {
-		obj = i915_gem_object_create_shmem_from_data(i915, fw->data, fw->size);
+		obj = i915_gem_object_create_shmem_from_data(i915, fw->data, fw->datasize);
 	}
 
 	if (IS_ERR(obj)) {
@@ -989,7 +989,7 @@ int intel_uc_fw_fetch(struct intel_uc_fw *uc_fw)
 	}
 
 	uc_fw->obj = obj;
-	uc_fw->size = fw->size;
+	uc_fw->size = fw->datasize;
 	intel_uc_fw_change_status(uc_fw, INTEL_UC_FIRMWARE_AVAILABLE);
 
 	release_firmware(fw);
@@ -1349,7 +1349,7 @@ size_t intel_uc_fw_copy_rsa(struct intel_uc_fw *uc_fw, void *dst, u32 max_len)
 	idx = offset >> PAGE_SHIFT;
 	offset = offset_in_page(offset);
 	if (i915_gem_object_has_struct_page(uc_fw->obj)) {
-		struct vm_page *page;
+		struct page *page;
 
 		for_each_sgt_page(page, iter, uc_fw->obj->mm.pages) {
 			u32 len = min_t(u32, size, PAGE_SIZE - offset);
@@ -1359,7 +1359,9 @@ size_t intel_uc_fw_copy_rsa(struct intel_uc_fw *uc_fw, void *dst, u32 max_len)
 				continue;
 			}
 
-			memcpy_from_page(dst, page, offset, len);
+			void *src = kmap_local_page(page);
+			memcpy(dst, src + offset, len);
+			kunmap_local(src);
 
 			offset = 0;
 			dst += len;

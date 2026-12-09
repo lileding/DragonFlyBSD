@@ -58,7 +58,7 @@ void intel_display_rps_boost_after_vblank(struct drm_crtc *crtc,
 	if (drm_crtc_vblank_get(crtc))
 		return;
 
-	wait = kmalloc(sizeof(*wait), GFP_KERNEL);
+	wait = kmalloc(sizeof(*wait), M_DRM, GFP_KERNEL);
 	if (!wait) {
 		drm_crtc_vblank_put(crtc);
 		return;
@@ -88,16 +88,16 @@ void intel_display_rps_mark_interactive(struct intel_display *display,
 
 void ilk_display_rps_enable(struct intel_display *display)
 {
-	spin_lock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_EXCLUSIVE);
 	ilk_enable_display_irq(display, DE_PCU_EVENT);
-	spin_unlock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_RELEASE);
 }
 
 void ilk_display_rps_disable(struct intel_display *display)
 {
-	spin_lock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_EXCLUSIVE);
 	ilk_disable_display_irq(display, DE_PCU_EVENT);
-	spin_unlock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_RELEASE);
 }
 
 void ilk_display_rps_irq_handler(struct intel_display *display)

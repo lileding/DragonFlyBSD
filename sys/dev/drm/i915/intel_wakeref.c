@@ -141,81 +141,79 @@ int intel_wakeref_wait_for_idle(struct intel_wakeref *wf)
 static void wakeref_auto_timeout(void *arg)
 {
 	struct intel_wakeref_auto *wf = arg;
-	intel_wakeref_t wakeref;
+	intel_wakeref_t wakeref = NULL;
 	unsigned long flags;
 
-	if (!refcount_dec_and_lock_irqsave(&wf->count, &wf->lock, &flags))
-		return;
+	spin_lock_irqsave(&wf->lock, flags);
+	/* A callback already dispatched before an extension may arrive late. */
+	if (wf->wakeref) {
+		int remaining = (int)(wf->expires - (unsigned int)ticks);
 
-	wakeref = xchg(&wf->wakeref, NULL);
+		if (remaining > 0)
+			callout_reset(&wf->timer, remaining, wakeref_auto_timeout, wf);
+		else
+			wakeref = fetch_and_zero(&wf->wakeref);
+	}
 	spin_unlock_irqrestore(&wf->lock, flags);
 
-	intel_runtime_pm_put(&wf->i915->runtime_pm, wakeref);
+	if (wakeref)
+		intel_runtime_pm_put(&wf->i915->runtime_pm, wakeref);
 }
 
 void intel_wakeref_auto_init(struct intel_wakeref_auto *wf,
 			     struct drm_i915_private *i915)
 {
 	mtx_init(&wf->lock, IPL_TTY);
-#ifdef __linux__
-	timer_setup(&wf->timer, wakeref_auto_timeout, 0);
-#else
-	timeout_set(&wf->timer, wakeref_auto_timeout, wf);
-#endif
-	refcount_set(&wf->count, 0);
+	callout_init_mp(&wf->timer);
 	wf->wakeref = NULL;
 	wf->i915 = i915;
 }
 
 void intel_wakeref_auto(struct intel_wakeref_auto *wf, unsigned long timeout)
 {
+	intel_wakeref_t wakeref = NULL;
 	unsigned long flags;
 
-	if (!timeout) {
-		if (timer_delete_sync(&wf->timer))
-			wakeref_auto_timeout(&wf->timer);
-		return;
-	}
+	if (timeout)
+		assert_rpm_wakelock_held(&wf->i915->runtime_pm);
 
-	/* Our mission is that we only extend an already active wakeref */
-	assert_rpm_wakelock_held(&wf->i915->runtime_pm);
+	/* One reference per armed callout, regardless of how often it is reset. */
+	spin_lock_irqsave(&wf->lock, flags);
+	if (timeout) {
+		int delay = min_t(unsigned long, timeout, INT_MAX);
 
-	if (!refcount_inc_not_zero(&wf->count)) {
-		spin_lock_irqsave(&wf->lock, flags);
-		if (!refcount_inc_not_zero(&wf->count)) {
-			INTEL_WAKEREF_BUG_ON(wf->wakeref);
-			wf->wakeref =
-				intel_runtime_pm_get_if_in_use(&wf->i915->runtime_pm);
-			refcount_set(&wf->count, 1);
+		if (!wf->wakeref)
+			wf->wakeref = intel_runtime_pm_get_if_in_use(&wf->i915->runtime_pm);
+		if (wf->wakeref) {
+			wf->expires = (unsigned int)ticks + delay;
+			callout_reset(&wf->timer, delay, wakeref_auto_timeout, wf);
 		}
-		spin_unlock_irqrestore(&wf->lock, flags);
+	} else {
+		callout_stop_async(&wf->timer);
+		wakeref = fetch_and_zero(&wf->wakeref);
 	}
+	spin_unlock_irqrestore(&wf->lock, flags);
 
-	/*
-	 * If we extend a pending timer, we will only get a single timer
-	 * callback and so need to cancel the local inc by running the
-	 * elided callback to keep the wf->count balanced.
-	 */
-	if (mod_timer(&wf->timer, jiffies + timeout))
-		wakeref_auto_timeout(&wf->timer);
+	if (wakeref)
+		intel_runtime_pm_put(&wf->i915->runtime_pm, wakeref);
 }
 
 void intel_wakeref_auto_fini(struct intel_wakeref_auto *wf)
 {
 	intel_wakeref_auto(wf, 0);
+	callout_drain(&wf->timer);
 	INTEL_WAKEREF_BUG_ON(wf->wakeref);
 }
 
+#ifdef notyet
 void intel_ref_tracker_show(struct ref_tracker_dir *dir,
 			    struct drm_printer *p)
 {
-	STUB();
-#ifdef notyet
 	const size_t buf_size = PAGE_SIZE;
 	char *buf, *sb, *se;
 	size_t count;
 
-	buf = kmalloc(buf_size, GFP_NOWAIT);
+	buf = kmalloc(buf_size, M_DRM, GFP_NOWAIT);
 	if (!buf)
 		return;
 
@@ -234,5 +232,5 @@ void intel_ref_tracker_show(struct ref_tracker_dir *dir,
 			   count + 1 - buf_size);
 free:
 	kfree(buf);
-#endif
 }
+#endif

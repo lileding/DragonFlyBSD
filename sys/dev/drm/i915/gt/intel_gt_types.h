@@ -108,7 +108,7 @@ struct intel_gt {
 
 	struct {
 		/* Serialize global tlb invalidations */
-		struct rwlock invalidate_lock;
+		struct lock invalidate_lock;
 
 		/*
 		 * Batch TLB invalidations

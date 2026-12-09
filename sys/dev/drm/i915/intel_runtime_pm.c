@@ -241,6 +241,7 @@ intel_wakeref_t intel_runtime_pm_get(struct intel_runtime_pm *rpm)
 static intel_wakeref_t __intel_runtime_pm_get_if_active(struct intel_runtime_pm *rpm,
 							bool ignore_usecount)
 {
+#ifdef CONFIG_PM
 	if (IS_ENABLED(CONFIG_PM)) {
 		/*
 		 * In cases runtime PM is disabled by the RPM core and we get
@@ -254,6 +255,7 @@ static intel_wakeref_t __intel_runtime_pm_get_if_active(struct intel_runtime_pm 
 		     pm_runtime_get_if_in_use(rpm->kdev) <= 0))
 			return NULL;
 	}
+#endif
 
 	intel_runtime_pm_acquire(rpm, true);
 
@@ -288,7 +290,9 @@ intel_wakeref_t intel_runtime_pm_get_if_active(struct intel_runtime_pm *rpm)
 intel_wakeref_t intel_runtime_pm_get_noresume(struct intel_runtime_pm *rpm)
 {
 	assert_rpm_raw_wakeref_held(rpm);
+#ifdef CONFIG_PM
 	pm_runtime_get_noresume(rpm->kdev);
+#endif
 
 	intel_runtime_pm_acquire(rpm, true);
 
@@ -369,6 +373,7 @@ void intel_runtime_pm_put(struct intel_runtime_pm *rpm, intel_wakeref_t wref)
  */
 void intel_runtime_pm_enable(struct intel_runtime_pm *rpm)
 {
+#ifdef CONFIG_PM
 	struct drm_i915_private *i915 = rpm_to_i915(rpm);
 	struct device *kdev = rpm->kdev;
 
@@ -418,10 +423,12 @@ void intel_runtime_pm_enable(struct intel_runtime_pm *rpm)
 	 * intel_power_domains_fini().
 	 */
 	pm_runtime_put_autosuspend(kdev);
+#endif
 }
 
 void intel_runtime_pm_disable(struct intel_runtime_pm *rpm)
 {
+#ifdef CONFIG_PM
 	struct drm_i915_private *i915 = rpm_to_i915(rpm);
 	struct device *kdev = rpm->kdev;
 
@@ -433,6 +440,7 @@ void intel_runtime_pm_disable(struct intel_runtime_pm *rpm)
 
 	if (!rpm->available)
 		pm_runtime_put(kdev);
+#endif
 }
 
 void intel_runtime_pm_driver_release(struct intel_runtime_pm *rpm)
@@ -454,16 +462,21 @@ void intel_runtime_pm_driver_last_release(struct intel_runtime_pm *rpm)
 	untrack_all_intel_runtime_pm_wakerefs(rpm);
 }
 
+/* Suspend and shutdown can drain the timer without destroying the device. */
+void intel_runtime_pm_fini(struct intel_runtime_pm *rpm)
+{
+	intel_wakeref_auto_fini(&rpm->userfault_wakeref);
+	callout_terminate(&rpm->userfault_wakeref.timer);
+	lockuninit(&rpm->userfault_wakeref.lock);
+	lockuninit(&rpm->lmem_userfault_lock);
+}
+
 void intel_runtime_pm_init_early(struct intel_runtime_pm *rpm)
 {
 	struct drm_i915_private *i915 = rpm_to_i915(rpm);
-#ifdef notyet
-	struct pci_dev *pdev = to_pci_dev(i915->drm.dev);
-	struct device *kdev = &pdev->dev;
-
-	rpm->kdev = kdev;
-#endif
-	rpm->available = HAS_RUNTIME_PM(i915);
+	rpm->kdev = i915->drm.dev;
+	/* Keep driver wakerefs, but DragonFly does not autosuspend PCI devices. */
+	rpm->available = IS_ENABLED(CONFIG_PM) && HAS_RUNTIME_PM(i915);
 	atomic_set(&rpm->wakeref_count, 0);
 
 	init_intel_runtime_pm_wakeref(rpm);

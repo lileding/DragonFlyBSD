@@ -3316,6 +3316,9 @@ static struct drm_property_blob *i9xx_read_lut_10(struct intel_crtc *crtc)
 	u32 ldw, udw;
 	int i;
 
+	if (lut_size < 2)
+		return NULL;
+
 	blob = drm_property_create_blob(display->drm,
 					lut_size * sizeof(lut[0]), NULL);
 	if (IS_ERR(blob))

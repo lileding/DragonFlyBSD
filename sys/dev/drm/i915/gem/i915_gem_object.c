@@ -43,7 +43,7 @@
 #include "i915_memcpy.h"
 #include "i915_trace.h"
 
-static struct pool slab_objects;
+static struct kmem_cache *slab_objects;
 
 static const struct drm_gem_object_funcs i915_gem_object_funcs;
 
@@ -78,7 +78,7 @@ struct drm_i915_gem_object *i915_gem_object_alloc(void)
 {
 	struct drm_i915_gem_object *obj;
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 	obj = kmem_cache_zalloc(slab_objects, GFP_KERNEL);
 #else
 	obj = pool_get(&slab_objects, PR_WAITOK | PR_ZERO);
@@ -93,7 +93,7 @@ struct drm_i915_gem_object *i915_gem_object_alloc(void)
 void i915_gem_object_free(struct drm_i915_gem_object *obj)
 {
 	dma_resv_fini(&obj->base._resv);
-#ifdef __linux__
+#ifndef __OpenBSD__
 	return kmem_cache_free(slab_objects, obj);
 #else
 	pool_put(&slab_objects, obj);
@@ -124,9 +124,8 @@ void i915_gem_object_init(struct drm_i915_gem_object *obj,
 	mtx_init(&obj->lut_lock, IPL_NONE);
 
 	mtx_init(&obj->mmo.lock, IPL_NONE);
-	obj->mmo.offsets = RB_ROOT;
+	obj->mmo.offsets = LINUX_RB_ROOT;
 
-	init_rcu_head(&obj->rcu);
 
 	obj->ops = ops;
 	GEM_BUG_ON(flags & ~I915_BO_ALLOC_FLAGS);
@@ -252,7 +251,7 @@ static void i915_gem_close_object(struct drm_gem_object *gem, struct drm_file *f
 	struct i915_lut_handle *lut, *ln;
 	DRM_LIST_HEAD(close);
 
-	spin_lock(&obj->lut_lock);
+	lockmgr(&obj->lut_lock, LK_EXCLUSIVE);
 	list_for_each_entry_safe(lut, ln, &obj->lut_list, obj_link) {
 		struct i915_gem_context *ctx = lut->ctx;
 
@@ -264,17 +263,19 @@ static void i915_gem_close_object(struct drm_gem_object *gem, struct drm_file *f
 		/* Break long locks, and carefully continue on from this spot */
 		if (&ln->obj_link != &obj->lut_list) {
 			list_add_tail(&bookmark.obj_link, &ln->obj_link);
-			if (cond_resched_lock(&obj->lut_lock))
-				list_safe_reset_next(&bookmark, ln, obj_link);
+			lockmgr(&obj->lut_lock, LK_RELEASE);
+			cond_resched();
+			lockmgr(&obj->lut_lock, LK_EXCLUSIVE);
+			list_safe_reset_next(&bookmark, ln, obj_link);
 			__list_del_entry(&bookmark.obj_link);
 		}
 	}
-	spin_unlock(&obj->lut_lock);
+	lockmgr(&obj->lut_lock, LK_RELEASE);
 
-	spin_lock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_EXCLUSIVE);
 	rbtree_postorder_for_each_entry_safe(mmo, mn, &obj->mmo.offsets, offset)
 		drm_vma_node_revoke(&mmo->vma_node, file);
-	spin_unlock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_RELEASE);
 
 	list_for_each_entry_safe(lut, ln, &close, obj_link) {
 		struct i915_gem_context *ctx = lut->ctx;
@@ -340,7 +341,7 @@ static void __i915_gem_object_free_mmaps(struct drm_i915_gem_object *obj)
 					      &mmo->vma_node);
 			kfree(mmo);
 		}
-		obj->mmo.offsets = RB_ROOT;
+		obj->mmo.offsets = LINUX_RB_ROOT;
 	}
 }
 
@@ -360,18 +361,18 @@ void __i915_gem_object_pages_fini(struct drm_i915_gem_object *obj)
 	if (!list_empty(&obj->vma.list)) {
 		struct i915_vma *vma;
 
-		spin_lock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 		while ((vma = list_first_entry_or_null(&obj->vma.list,
 						       struct i915_vma,
 						       obj_link))) {
 			GEM_BUG_ON(vma->obj != obj);
-			spin_unlock(&obj->vma.lock);
+			lockmgr(&obj->vma.lock, LK_RELEASE);
 
 			i915_vma_destroy(vma);
 
-			spin_lock(&obj->vma.lock);
+			lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 		}
-		spin_unlock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_RELEASE);
 	}
 
 	__i915_gem_object_free_mmaps(obj);
@@ -606,16 +607,16 @@ bool i915_gem_object_evictable(struct drm_i915_gem_object *obj)
 	if (!pin_count)
 		return true;
 
-	spin_lock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 	list_for_each_entry(vma, &obj->vma.list, obj_link) {
 		if (i915_vma_is_pinned(vma)) {
-			spin_unlock(&obj->vma.lock);
+			lockmgr(&obj->vma.lock, LK_RELEASE);
 			return false;
 		}
 		if (atomic_read(&vma->pages_count))
 			pin_count--;
 	}
-	spin_unlock(&obj->vma.lock);
+	lockmgr(&obj->vma.lock, LK_RELEASE);
 	GEM_WARN_ON(pin_count < 0);
 
 	return pin_count == 0;
@@ -918,7 +919,7 @@ void i915_gem_init__objects(struct drm_i915_private *i915)
 
 void i915_objects_module_exit(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	kmem_cache_destroy(slab_objects);
 #else
 	pool_destroy(&slab_objects);
@@ -927,7 +928,7 @@ void i915_objects_module_exit(void)
 
 int __init i915_objects_module_init(void)
 {
-#ifdef __linux__
+#ifndef __OpenBSD__
 	slab_objects = KMEM_CACHE(drm_i915_gem_object, SLAB_HWCACHE_ALIGN);
 	if (!slab_objects)
 		return -ENOMEM;

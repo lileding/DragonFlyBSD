@@ -255,7 +255,7 @@ struct i915_gem_context {
 	struct i915_gem_engines __rcu *engines;
 
 	/** @engines_mutex: guards writes to engines */
-	struct rwlock engines_mutex;
+	struct lock engines_mutex;
 
 	/**
 	 * @syncobj: Shared timeline syncobj
@@ -373,7 +373,7 @@ struct i915_gem_context {
 	intel_wakeref_t pxp_wakeref;
 
 	/** @mutex: guards everything that isn't engines or handles_vma */
-	struct rwlock mutex;
+	struct lock mutex;
 
 	/** @sched: scheduler parameters */
 	struct i915_sched_attr sched;
@@ -403,7 +403,7 @@ struct i915_gem_context {
 	struct radix_tree_root handles_vma;
 
 	/** @lut_mutex: Locks handles_vma */
-	struct rwlock lut_mutex;
+	struct lock lut_mutex;
 
 	/**
 	 * @name: arbitrary name, used for user debug

@@ -185,7 +185,7 @@ struct i915_perf_stream {
 	/**
 	 * @lock: Lock associated with operations on stream
 	 */
-	struct rwlock lock;
+	struct lock lock;
 
 	/**
 	 * @sample_flags: Flags representing the `DRM_I915_PERF_PROP_SAMPLE_*`
@@ -438,7 +438,7 @@ struct i915_perf_gt {
 	/*
 	 * Lock associated with anything below within this structure.
 	 */
-	struct rwlock lock;
+	struct lock lock;
 
 	/**
 	 * @sseu: sseu configuration selected to run while perf is active,
@@ -466,7 +466,7 @@ struct i915_perf {
 	 * Lock associated with adding/modifying/removing OA configs
 	 * in perf->metrics_idr.
 	 */
-	struct rwlock metrics_lock;
+	struct lock metrics_lock;
 
 	/*
 	 * List of dynamic configurations (struct i915_oa_config), you

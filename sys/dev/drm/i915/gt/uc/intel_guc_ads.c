@@ -206,7 +206,7 @@ int intel_guc_global_policies_update(struct intel_guc *guc)
 	struct intel_gt *gt = guc_to_gt(guc);
 	u32 scheduler_policies;
 	intel_wakeref_t wakeref;
-	int ret;
+	int ret = -EIO;
 
 	if (iosys_map_is_null(&guc->ads_map))
 		return -EOPNOTSUPP;
@@ -287,7 +287,7 @@ __mmio_reg_add(struct temp_regset *regset, struct guc_mmio_reg *reg)
 			return ERR_PTR(-ENOMEM);
 		}
 #else
-		struct guc_mmio_reg *r = kmalloc(size, GFP_KERNEL);
+		struct guc_mmio_reg *r = kmalloc(size, M_DRM, GFP_KERNEL);
 		if (!r) {
 			WARN_ONCE(1, "Incomplete regset list: can't add register (%d)\n",
 				  -ENOMEM);
@@ -479,7 +479,7 @@ static void guc_mmio_reg_state_init(struct intel_guc *guc)
 	struct intel_gt *gt = guc_to_gt(guc);
 	struct intel_engine_cs *engine;
 	enum intel_engine_id id;
-	u32 addr_ggtt, offset;
+	u32 addr_ggtt = 0, offset = 0;
 
 	offset = guc_ads_regset_offset(guc);
 	addr_ggtt = intel_guc_ggtt_offset(guc, guc->ads_vma) + offset;
@@ -541,7 +541,7 @@ static void fill_engine_enable_masks(struct intel_gt *gt,
 static int guc_prep_golden_context(struct intel_guc *guc)
 {
 	struct intel_gt *gt = guc_to_gt(guc);
-	u32 addr_ggtt, offset;
+	u32 addr_ggtt = 0, offset = 0;
 	u32 total_size = 0, alloc_size, real_size;
 	u8 engine_class, guc_class;
 	struct guc_gt_system_info local_info;
@@ -716,7 +716,7 @@ static int
 guc_capture_prep_lists(struct intel_guc *guc)
 {
 	struct intel_gt *gt = guc_to_gt(guc);
-	u32 ads_ggtt, capture_offset, null_ggtt, total_size = 0;
+	u32 ads_ggtt = 0, capture_offset = 0, null_ggtt = 0, total_size = 0;
 	struct guc_gt_system_info local_info;
 	struct iosys_map info_map;
 	bool ads_is_mapped;
@@ -821,7 +821,7 @@ engine_instance_list:
 	}
 
 	if (guc->ads_capture_size && guc->ads_capture_size != PAGE_ALIGN(total_size))
-		guc_warn(guc, "ADS capture alloc size changed from %d to %d\n",
+		guc_warn(guc, "ADS capture alloc size changed from %u to %lu\n",
 			 guc->ads_capture_size, PAGE_ALIGN(total_size));
 
 	return PAGE_ALIGN(total_size);

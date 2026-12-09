@@ -583,10 +583,10 @@ static bool plane_has_modifier(struct intel_display *display,
  * Returns the list of modifiers allowed by the @display platform and @plane_caps.
  * The caller must free the returned buffer.
  */
-u64 *intel_fb_plane_get_modifiers(struct intel_display *display,
+uint64_t *intel_fb_plane_get_modifiers(struct intel_display *display,
 				  u8 plane_caps)
 {
-	u64 *list, *p;
+	uint64_t *list, *p;
 	int count = 1;		/* +1 for invalid modifier terminator */
 	int i;
 
@@ -2175,7 +2175,7 @@ static int intel_user_framebuffer_dirty(struct drm_framebuffer *fb,
 	if (ret || !fence)
 		goto flush;
 
-	cb = kmalloc(sizeof(*cb), GFP_KERNEL);
+	cb = kmalloc(sizeof(*cb), M_DRM, GFP_KERNEL);
 	if (!cb) {
 		dma_fence_put(fence);
 		ret = -ENOMEM;

@@ -77,7 +77,7 @@ static bool grab_vma(struct i915_vma *vma, struct i915_gem_ww_ctx *ww)
 		}
 	} else {
 		/* Dead objects don't need pins */
-		atomic_and(~I915_VMA_PIN_MASK, &vma->flags);
+		atomic_andnot(I915_VMA_PIN_MASK, &vma->flags);
 	}
 
 	return true;

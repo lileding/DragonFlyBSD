@@ -174,7 +174,8 @@
 struct virtual_engine {
 	struct intel_engine_cs base;
 	struct intel_context context;
-	struct rcu_work rcu;
+	struct rcu_head rcu;
+	struct work_struct destroy_work;
 
 	/*
 	 * We allow only a single request through the virtual engine at a time
@@ -371,7 +372,7 @@ static struct i915_request *
 __unwind_incomplete_requests(struct intel_engine_cs *engine)
 {
 	struct i915_request *rq, *rn, *active = NULL;
-	struct list_head *pl;
+	struct list_head *pl = NULL;
 	int prio = I915_PRIORITY_INVALID;
 
 	lockdep_assert_held(&engine->sched_engine->lock);
@@ -387,7 +388,7 @@ __unwind_incomplete_requests(struct intel_engine_cs *engine)
 		__i915_request_unsubmit(rq);
 
 		GEM_BUG_ON(rq_prio(rq) == I915_PRIORITY_INVALID);
-		if (rq_prio(rq) != prio) {
+		if (!pl || rq_prio(rq) != prio) {
 			prio = rq_prio(rq);
 			pl = i915_sched_lookup_priolist(engine->sched_engine,
 							prio);
@@ -1301,7 +1302,7 @@ static void execlists_dequeue(struct intel_engine_cs *engine)
 	 * and context switches) submission.
 	 */
 
-	spin_lock(&sched_engine->lock);
+	lockmgr(&sched_engine->lock, LK_EXCLUSIVE);
 
 	/*
 	 * If the queue is higher priority than the last
@@ -1401,7 +1402,7 @@ static void execlists_dequeue(struct intel_engine_cs *engine)
 				 * Even if ELSP[1] is occupied and not worthy
 				 * of timeslices, our queue might be.
 				 */
-				spin_unlock(&sched_engine->lock);
+				lockmgr(&sched_engine->lock, LK_RELEASE);
 				return;
 			}
 		}
@@ -1411,7 +1412,7 @@ static void execlists_dequeue(struct intel_engine_cs *engine)
 	while ((ve = first_virtual_engine(engine))) {
 		struct i915_request *rq;
 
-		spin_lock(&ve->base.sched_engine->lock);
+		lockmgr(&ve->base.sched_engine->lock, LK_EXCLUSIVE);
 
 		rq = ve->request;
 		if (unlikely(!virtual_matches(ve, rq, engine)))
@@ -1421,13 +1422,13 @@ static void execlists_dequeue(struct intel_engine_cs *engine)
 		GEM_BUG_ON(rq->context != &ve->context);
 
 		if (unlikely(rq_prio(rq) < queue_prio(sched_engine))) {
-			spin_unlock(&ve->base.sched_engine->lock);
+			lockmgr(&ve->base.sched_engine->lock, LK_RELEASE);
 			break;
 		}
 
 		if (last && !can_merge_rq(last, rq)) {
-			spin_unlock(&ve->base.sched_engine->lock);
-			spin_unlock(&engine->sched_engine->lock);
+			lockmgr(&ve->base.sched_engine->lock, LK_RELEASE);
+			lockmgr(&engine->sched_engine->lock, LK_RELEASE);
 			return; /* leave this for another sibling */
 		}
 
@@ -1473,7 +1474,7 @@ static void execlists_dequeue(struct intel_engine_cs *engine)
 
 		i915_request_put(rq);
 unlock:
-		spin_unlock(&ve->base.sched_engine->lock);
+		lockmgr(&ve->base.sched_engine->lock, LK_RELEASE);
 
 		/*
 		 * Hmm, we have a bunch of virtual engine requests,
@@ -1589,7 +1590,7 @@ done:
 	 */
 	sched_engine->queue_priority_hint = queue_prio(sched_engine);
 	i915_sched_engine_reset_on_empty(sched_engine);
-	spin_unlock(&sched_engine->lock);
+	lockmgr(&sched_engine->lock, LK_RELEASE);
 
 	/*
 	 * We can skip poking the HW if we ended up with exactly the same set
@@ -2220,7 +2221,7 @@ struct execlists_capture {
 static void execlists_capture_work(struct work_struct *work)
 {
 	struct execlists_capture *cap = container_of(work, typeof(*cap), work);
-	const gfp_t gfp = __GFP_KSWAPD_RECLAIM | __GFP_RETRY_MAYFAIL |
+	const gfp_t gfp = GFP_NOWAIT | __GFP_RETRY_MAYFAIL |
 		__GFP_NOWARN;
 	struct intel_engine_cs *engine = cap->rq->engine;
 	struct intel_gt_coredump *gt = cap->error->gt;
@@ -2255,7 +2256,7 @@ static struct execlists_capture *capture_regs(struct intel_engine_cs *engine)
 	const gfp_t gfp = GFP_ATOMIC | __GFP_NOWARN;
 	struct execlists_capture *cap;
 
-	cap = kmalloc(sizeof(*cap), gfp);
+	cap = kmalloc(sizeof(*cap), M_DRM, gfp);
 	if (!cap)
 		return NULL;
 
@@ -2410,7 +2411,7 @@ static void execlists_reset(struct intel_engine_cs *engine, const char *msg)
 
 static bool preempt_timeout(const struct intel_engine_cs *const engine)
 {
-	const struct timeout *t = &engine->execlists.preempt;
+	const struct timer_list *t = &engine->execlists.preempt;
 
 	if (!CONFIG_DRM_I915_PREEMPT_TIMEOUT)
 		return false;
@@ -2535,15 +2536,13 @@ static void __execlists_kick(struct intel_engine_execlists *execlists)
 #define execlists_kick(t, member) \
 	__execlists_kick(container_of(t, struct intel_engine_execlists, member))
 
-static void execlists_timeslice(void *arg)
+static void execlists_timeslice(struct timer_list *timer)
 {
-	struct timeout *timer = (struct timeout *)arg;
 	execlists_kick(timer, timer);
 }
 
-static void execlists_preempt(void *arg)
+static void execlists_preempt(struct timer_list *timer)
 {
-	struct timeout *timer = (struct timeout *)arg;
 	execlists_kick(timer, preempt);
 }
 
@@ -2649,7 +2648,7 @@ static void execlists_context_cancel_request(struct intel_context *ce,
 	if (engine && intel_engine_pulse(engine))
 		intel_gt_handle_error(engine->gt, engine->mask, 0,
 				      "request cancellation by %s",
-				      curproc->p_p->ps_comm);
+				      curthread->td_comm);
 }
 
 static struct intel_context *
@@ -3205,7 +3204,7 @@ static void execlists_reset_cancel(struct intel_engine_cs *engine)
 		rb_erase_cached(rb, &execlists->virtual);
 		RB_CLEAR_NODE(rb);
 
-		spin_lock(&ve->base.sched_engine->lock);
+		lockmgr(&ve->base.sched_engine->lock, LK_EXCLUSIVE);
 		rq = fetch_and_zero(&ve->request);
 		if (rq) {
 			if (i915_request_mark_eio(rq)) {
@@ -3217,13 +3216,13 @@ static void execlists_reset_cancel(struct intel_engine_cs *engine)
 
 			ve->base.sched_engine->queue_priority_hint = INT_MIN;
 		}
-		spin_unlock(&ve->base.sched_engine->lock);
+		lockmgr(&ve->base.sched_engine->lock, LK_RELEASE);
 	}
 
 	/* Remaining _unready_ requests will be nop'ed when submitted */
 
 	sched_engine->queue_priority_hint = INT_MIN;
-	sched_engine->queue = RB_ROOT_CACHED;
+	sched_engine->queue = LINUX_RB_ROOT_CACHED;
 
 	GEM_BUG_ON(__tasklet_is_enabled(&engine->sched_engine->tasklet));
 	engine->sched_engine->tasklet.callback = nop_submission_tasklet;
@@ -3296,8 +3295,8 @@ static void remove_from_engine(struct i915_request *rq)
 	locked = READ_ONCE(rq->engine);
 	spin_lock_irq(&locked->sched_engine->lock);
 	while (unlikely(locked != (engine = READ_ONCE(rq->engine)))) {
-		spin_unlock(&locked->sched_engine->lock);
-		spin_lock(&engine->sched_engine->lock);
+		lockmgr(&locked->sched_engine->lock, LK_RELEASE);
+		lockmgr(&engine->sched_engine->lock, LK_EXCLUSIVE);
 		locked = engine;
 	}
 	list_del_init(&rq->sched.link);
@@ -3541,7 +3540,7 @@ int intel_execlists_submission_setup(struct intel_engine_cs *engine)
 	u32 base = engine->mmio_base;
 
 	tasklet_setup(&engine->sched_engine->tasklet, execlists_submission_tasklet);
-#ifdef __linux__
+#ifndef __OpenBSD__
 	timer_setup(&engine->execlists.timer, execlists_timeslice, 0);
 	timer_setup(&engine->execlists.preempt, execlists_preempt, 0);
 #else
@@ -3608,7 +3607,7 @@ static struct list_head *virtual_queue(struct virtual_engine *ve)
 static void rcu_virtual_context_destroy(struct work_struct *wrk)
 {
 	struct virtual_engine *ve =
-		container_of(wrk, typeof(*ve), rcu.work);
+		container_of(wrk, typeof(*ve), destroy_work);
 	unsigned int n;
 
 	GEM_BUG_ON(ve->context.inflight);
@@ -3669,6 +3668,13 @@ static void rcu_virtual_context_destroy(struct work_struct *wrk)
 	kfree(ve);
 }
 
+static void virtual_context_queue_destroy(struct rcu_head *head)
+{
+	struct virtual_engine *ve = container_of(head, typeof(*ve), rcu);
+
+	queue_work(ve->context.engine->i915->unordered_wq, &ve->destroy_work);
+}
+
 static void virtual_context_destroy(struct kref *kref)
 {
 	struct virtual_engine *ve =
@@ -3686,8 +3692,8 @@ static void virtual_context_destroy(struct kref *kref)
 	 * and since we can guard the resubmit onto the engine with an RCU read
 	 * lock, we can delegate the free of the engine to an RCU worker.
 	 */
-	INIT_RCU_WORK(&ve->rcu, rcu_virtual_context_destroy);
-	queue_rcu_work(ve->context.engine->i915->unordered_wq, &ve->rcu);
+	INIT_WORK(&ve->destroy_work, rcu_virtual_context_destroy);
+	call_rcu(&ve->rcu, virtual_context_queue_destroy);
 }
 
 static void virtual_engine_initial_hint(struct virtual_engine *ve)

@@ -284,6 +284,37 @@ unsigned long i915_gem_shrink_all(struct drm_i915_private *i915)
 	return freed;
 }
 
+#ifdef __DragonFly__
+#include <vm/vm_page2.h>
+
+/* DragonFly has no Linux shrinker registry. Reclaim on VM pressure from
+ * a sleepable worker, never from the pageout daemon or a timer callback. */
+static void
+i915_gem_shrink_work(struct work_struct *work)
+{
+	struct drm_i915_private *i915 =
+		container_of(to_delayed_work(work), struct drm_i915_private,
+			     mm.shrink_work);
+	long deficit = vm_paging_target1_count();
+
+	if (deficit > 0 && READ_ONCE(i915->mm.shrink_count))
+		i915_gem_shrink(NULL, i915, min_t(long, deficit, 4096), NULL,
+				I915_SHRINK_BOUND | I915_SHRINK_UNBOUND);
+	schedule_delayed_work(&i915->mm.shrink_work, hz);
+}
+
+void i915_gem_driver_register__shrinker(struct drm_i915_private *i915)
+{
+	INIT_DELAYED_WORK(&i915->mm.shrink_work, i915_gem_shrink_work);
+	schedule_delayed_work(&i915->mm.shrink_work, hz);
+}
+
+void i915_gem_driver_unregister__shrinker(struct drm_i915_private *i915)
+{
+	cancel_delayed_work_sync(&i915->mm.shrink_work);
+	destroy_delayed_work_on_stack(&i915->mm.shrink_work);
+}
+#else
 static unsigned long
 i915_gem_shrinker_count(struct shrinker *shrinker, struct shrink_control *sc)
 {
@@ -460,8 +491,10 @@ void i915_gem_driver_unregister__shrinker(struct drm_i915_private *i915)
 	shrinker_free(i915->mm.shrinker);
 }
 
+#endif
+
 void i915_gem_shrinker_taints_mutex(struct drm_i915_private *i915,
-				    struct rwlock *mutex)
+				    struct lock *mutex)
 {
 #ifdef notyet
 	if (!IS_ENABLED(CONFIG_LOCKDEP))

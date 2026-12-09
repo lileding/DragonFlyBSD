@@ -100,14 +100,14 @@ initial_plane_phys(struct intel_display *display,
 	if (intel_memory_type_is_local(mem->type) != is_local) {
 		drm_err(display->drm,
 			"Initial plane FB PTE unsuitable for %s\n",
-			mem->region.name);
+			mem->name);
 		return false;
 	}
 
 	if (dma_addr < mem->region.start || dma_addr > mem->region.end) {
 		drm_err(display->drm,
 			"Initial plane programming using invalid range, dma_addr=%pa (%s [%pa-%pa])\n",
-			&dma_addr, mem->region.name, &mem->region.start, &mem->region.end);
+			&dma_addr, mem->name, &mem->region.start, &mem->region.end);
 		return false;
 	}
 
@@ -165,7 +165,7 @@ initial_plane_vma(struct intel_display *display,
 					       I915_BO_PREALLOC);
 	if (IS_ERR(obj)) {
 		drm_dbg_kms(display->drm, "Failed to preallocate initial FB in %s\n",
-			    mem->region.name);
+			    mem->name);
 		return NULL;
 	}
 
@@ -273,7 +273,7 @@ intel_alloc_initial_plane_obj(struct intel_crtc *crtc,
 	default:
 		drm_dbg(display->drm,
 			"Unsupported modifier for initial FB: 0x%llx\n",
-			fb->modifier);
+			(u64)fb->modifier);
 		return false;
 	}
 

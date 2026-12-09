@@ -77,9 +77,9 @@ static void set(struct intel_uncore *uncore, i915_reg_t reg, u32 val)
 	intel_uncore_write_fw(uncore, reg, val);
 }
 
-static void rps_timer(void *arg)
+static void rps_timer(struct timer_list *timer)
 {
-	struct intel_rps *rps = arg;
+	struct intel_rps *rps = from_timer(rps, timer, timer);
 	struct intel_gt *gt = rps_to_gt(rps);
 	struct intel_engine_cs *engine;
 	ktime_t dt, last, timestamp;
@@ -1936,7 +1936,7 @@ void gen6_rps_irq_handler(struct intel_rps *rps, u32 pm_iir)
 
 	events = pm_iir & rps->pm_events;
 	if (events) {
-		spin_lock(gt->irq_lock);
+		lockmgr(gt->irq_lock, LK_EXCLUSIVE);
 
 		GT_TRACE(gt, "irq events:%x\n", events);
 
@@ -1944,7 +1944,7 @@ void gen6_rps_irq_handler(struct intel_rps *rps, u32 pm_iir)
 		rps->pm_iir |= events;
 
 		queue_work(gt->i915->unordered_wq, &rps->work);
-		spin_unlock(gt->irq_lock);
+		lockmgr(gt->irq_lock, LK_RELEASE);
 	}
 
 	if (GRAPHICS_VER(gt->i915) >= 8)
@@ -1964,7 +1964,7 @@ void gen5_rps_irq_handler(struct intel_rps *rps)
 	u32 busy_up, busy_down, max_avg, min_avg;
 	u8 new_freq;
 
-	spin_lock(&mchdev_lock);
+	lockmgr(&mchdev_lock, LK_EXCLUSIVE);
 
 	intel_uncore_write16(uncore,
 			     MEMINTRSTS,
@@ -1989,7 +1989,7 @@ void gen5_rps_irq_handler(struct intel_rps *rps)
 	if (new_freq != rps->cur_freq && !__gen5_rps_set(rps, new_freq))
 		rps->cur_freq = new_freq;
 
-	spin_unlock(&mchdev_lock);
+	lockmgr(&mchdev_lock, LK_RELEASE);
 }
 
 void intel_rps_init_early(struct intel_rps *rps)
@@ -1998,7 +1998,7 @@ void intel_rps_init_early(struct intel_rps *rps)
 	rw_init(&rps->power.mutex, "rpspwr");
 
 	INIT_WORK(&rps->work, rps_work);
-#ifdef __linux__
+#ifndef __OpenBSD__
 	timer_setup(&rps->timer, rps_timer, 0);
 #else
 	timeout_set(&rps->timer, rps_timer, rps);
@@ -2718,7 +2718,7 @@ static u32 rps_read_mmio(struct intel_rps *rps, i915_reg_t reg32)
 {
 	struct intel_gt *gt = rps_to_gt(rps);
 	intel_wakeref_t wakeref;
-	u32 val;
+	u32 val = 0;
 
 	with_intel_runtime_pm(gt->uncore->rpm, wakeref)
 		val = intel_uncore_read(gt->uncore, reg32);

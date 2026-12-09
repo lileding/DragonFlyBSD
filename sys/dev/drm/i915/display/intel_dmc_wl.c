@@ -184,7 +184,7 @@ static void intel_dmc_wl_work(struct work_struct *work)
 	if (__intel_de_wait_for_register_atomic_nowl(display, DMC_WAKELOCK1_CTL,
 						     DMC_WAKELOCK_CTL_ACK, 0,
 						     DMC_WAKELOCK_CTL_TIMEOUT_US)) {
-		WARN_RATELIMIT(1, "DMC wakelock release timed out");
+		WARN_ONCE(1, "DMC wakelock release timed out");
 		goto out_unlock;
 	}
 
@@ -218,7 +218,7 @@ static void __intel_dmc_wl_take(struct intel_display *display)
 						     DMC_WAKELOCK_CTL_ACK,
 						     DMC_WAKELOCK_CTL_ACK,
 						     DMC_WAKELOCK_CTL_TIMEOUT_US)) {
-		WARN_RATELIMIT(1, "DMC wakelock ack timed out");
+		WARN_ONCE(1, "DMC wakelock ack timed out");
 		return;
 	}
 
@@ -479,7 +479,7 @@ void intel_dmc_wl_put(struct intel_display *display, i915_reg_t reg)
 	    !intel_dmc_wl_check_range(display, reg, wl->dc_state))
 		goto out_unlock;
 
-	if (WARN_RATELIMIT(!refcount_read(&wl->refcount),
+	if (WARN_ONCE(!refcount_read(&wl->refcount),
 			   "Tried to put wakelock with refcount zero\n"))
 		goto out_unlock;
 

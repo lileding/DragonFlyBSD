@@ -24,7 +24,7 @@
 
 #include <linux/kernel.h>
 #include <linux/string.h>
-#include <linux/cpufeature.h>
+#include <asm/cpufeature.h>
 #include <linux/bug.h>
 #include <linux/build_bug.h>
 #include <asm/fpu/api.h>

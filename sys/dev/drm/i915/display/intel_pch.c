@@ -275,22 +275,25 @@ intel_virt_detect_pch(const struct intel_display *display,
 	*pch_id = id;
 }
 
-static int
-intel_pch_match(struct pci_attach_args *pa)
+device_t
+intel_pch_find(void)
 {
-	if (PCI_VENDOR(pa->pa_id) == PCI_VENDOR_INTEL &&
-	    PCI_CLASS(pa->pa_class) == PCI_CLASS_BRIDGE &&
-	    PCI_SUBCLASS(pa->pa_class) == PCI_SUBCLASS_BRIDGE_ISA)
-		return 1;
-	return 0;
+	struct pci_devinfo *di;
+
+	STAILQ_FOREACH(di, &pci_devq, pci_links) {
+		if (di->cfg.vendor == PCI_VENDOR_ID_INTEL &&
+		    di->cfg.baseclass == PCIC_BRIDGE &&
+		    di->cfg.subclass == PCIS_BRIDGE_ISA)
+			return di->cfg.dev;
+	}
+	return NULL;
 }
 
 void intel_pch_detect(struct intel_display *display)
 {
-	struct pci_attach_args pa;
+	device_t pch;
 	unsigned short id;
 	enum intel_pch pch_type;
-	pcireg_t subsys;
 
 	pch_type = intel_pch_fake_for_south_display(display);
 	if (pch_type != PCH_NONE) {
@@ -312,15 +315,15 @@ void intel_pch_detect(struct intel_display *display)
 	 * all the ISA bridge devices and check for the first match, instead
 	 * of only checking the first one.
 	 */
-	if (pci_find_device(&pa, intel_pch_match)) {
-		id = PCI_PRODUCT(pa.pa_id) & INTEL_PCH_DEVICE_ID_MASK;
-		subsys = pci_conf_read(pa.pa_pc, pa.pa_tag, PCI_SUBSYS_ID_REG);
+	pch = intel_pch_find();
+	if (pch) {
+		id = pci_get_device(pch) & INTEL_PCH_DEVICE_ID_MASK;
 
 		pch_type = intel_pch_type(display, id);
 		if (pch_type != PCH_NONE) {
 			display->pch_type = pch_type;
-		} else if (intel_is_virt_pch(id, PCI_VENDOR(subsys),
-					     PCI_PRODUCT(subsys))) {
+		} else if (intel_is_virt_pch(id, pci_get_subvendor(pch),
+					     pci_get_subdevice(pch))) {
 			intel_virt_detect_pch(display, &id, &pch_type);
 			display->pch_type = pch_type;
 		}
@@ -330,11 +333,11 @@ void intel_pch_detect(struct intel_display *display)
 	 * Use PCH_NOP (PCH but no South Display) for PCH platforms without
 	 * display.
 	 */
-	if (pci_find_device(&pa, intel_pch_match) && !HAS_DISPLAY(display)) {
+	if (pch && !HAS_DISPLAY(display)) {
 		drm_dbg_kms(display->drm,
 			    "Display disabled, reverting to NOP PCH\n");
 		display->pch_type = PCH_NOP;
-	} else if (!pci_find_device(&pa, intel_pch_match)) {
+	} else if (!pch) {
 		if (i915_run_as_guest() && HAS_DISPLAY(display)) {
 			intel_virt_detect_pch(display, &id, &pch_type);
 			display->pch_type = pch_type;
@@ -342,6 +345,4 @@ void intel_pch_detect(struct intel_display *display)
 			drm_dbg_kms(display->drm, "No PCH found.\n");
 		}
 	}
-
-	pci_dev_put(pch);
 }

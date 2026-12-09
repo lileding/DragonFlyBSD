@@ -956,7 +956,7 @@ static int glk_force_audio_cdclk_commit(struct intel_atomic_state *state,
 	return drm_atomic_commit(&state->base);
 }
 
-static void glk_force_audio_cdclk(struct intel_display *display,
+static __maybe_unused void glk_force_audio_cdclk(struct intel_display *display,
 				  bool enable)
 {
 	struct drm_modeset_acquire_ctx ctx;
@@ -1039,6 +1039,7 @@ int intel_audio_min_cdclk(const struct intel_crtc_state *crtc_state)
 	return min_cdclk;
 }
 
+#ifdef notyet
 static unsigned long intel_audio_component_get_power(struct device *kdev)
 {
 	struct intel_display *display = to_intel_display(kdev);
@@ -1243,8 +1244,6 @@ static int intel_audio_component_get_eld(struct device *kdev, int port,
 	return ret;
 }
 
-#ifdef notyet
-
 static const struct drm_audio_component_ops intel_audio_component_ops = {
 	.owner = THIS_MODULE,
 	.get_power = intel_audio_component_get_power,
@@ -1392,11 +1391,13 @@ static void intel_audio_component_register(struct intel_display *display)
  */
 static void intel_audio_component_cleanup(struct intel_display *display)
 {
+#ifdef notyet
 	if (!display->audio.component_registered)
 		return;
 
 	component_del(display->drm->dev, &intel_audio_component_bind_ops);
 	display->audio.component_registered = false;
+#endif
 }
 
 /**

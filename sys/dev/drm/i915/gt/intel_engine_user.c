@@ -306,7 +306,7 @@ void intel_engines_driver_register(struct drm_i915_private *i915)
 
 		if (drm_WARN(&i915->drm, errors,
 			     "Invalid UABI engine mapping found"))
-			i915->uabi_engines = RB_ROOT;
+			i915->uabi_engines = LINUX_RB_ROOT;
 	}
 
 	set_scheduler_caps(i915);

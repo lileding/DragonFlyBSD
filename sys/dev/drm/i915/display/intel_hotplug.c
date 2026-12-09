@@ -597,7 +597,7 @@ void intel_hpd_irq_handler(struct intel_display *display,
 	if (!pin_mask)
 		return;
 
-	spin_lock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_EXCLUSIVE);
 
 	/*
 	 * Determine whether ->hpd_pulse() exists for each pin, and
@@ -698,7 +698,7 @@ void intel_hpd_irq_handler(struct intel_display *display,
 		queue_delayed_detection_work(display,
 					     &display->hotplug.hotplug_work, 0);
 
-	spin_unlock(&display->irq.lock);
+	lockmgr(&display->irq.lock, LK_RELEASE);
 }
 
 /**
@@ -1173,6 +1173,7 @@ bool intel_hpd_schedule_detection(struct intel_display *display)
 	return ret;
 }
 
+#ifdef notyet
 static int i915_hpd_storm_ctl_show(struct seq_file *m, void *data)
 {
 	struct intel_display *display = m->private;
@@ -1193,7 +1194,6 @@ static int i915_hpd_storm_ctl_show(struct seq_file *m, void *data)
 	return 0;
 }
 
-#ifdef notyet
 
 static ssize_t i915_hpd_storm_ctl_write(struct file *file,
 					const char __user *ubuf, size_t len,
@@ -1342,6 +1342,8 @@ void intel_hpd_debugfs_register(struct intel_display *display)
 			    display, &i915_hpd_storm_ctl_fops);
 	debugfs_create_file("i915_hpd_short_storm_ctl", 0644, debugfs_root,
 			    display, &i915_hpd_short_storm_ctl_fops);
+#ifdef notyet
 	debugfs_create_bool("i915_ignore_long_hpd", 0644, debugfs_root,
 			    &display->hotplug.ignore_long_hpd);
+#endif
 }

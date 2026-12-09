@@ -82,10 +82,6 @@ static void intel_fbdev_invalidate(struct intel_fbdev *ifbdev)
 	intel_frontbuffer_invalidate(to_frontbuffer(ifbdev), ORIGIN_CPU);
 }
 
-FB_GEN_DEFAULT_DEFERRED_IOMEM_OPS(intel_fbdev,
-				  drm_fb_helper_damage_range,
-				  drm_fb_helper_damage_area)
-
 static int intel_fbdev_set_par(struct fb_info *info)
 {
 	struct intel_fbdev *ifbdev = to_intel_fbdev(info->par);
@@ -123,57 +119,23 @@ static int intel_fbdev_pan_display(struct fb_var_screeninfo *var,
 	return ret;
 }
 
-#ifdef notyet
-static int intel_fbdev_mmap(struct fb_info *info, struct vm_area_struct *vma)
-{
-	struct drm_fb_helper *fb_helper = info->par;
-	struct drm_gem_object *obj = drm_gem_fb_get_obj(fb_helper->fb, 0);
-
-	return intel_bo_fb_mmap(obj, vma);
-}
-
-static void intel_fbdev_fb_destroy(struct fb_info *info)
-{
-	struct drm_fb_helper *fb_helper = info->par;
-	struct intel_fbdev *ifbdev = to_intel_fbdev(fb_helper);
-
-	drm_fb_helper_fini(fb_helper);
-
-	/*
-	 * We rely on the object-free to release the VMA pinning for
-	 * the info->screen_base mmaping. Leaking the VMA is simpler than
-	 * trying to rectify all the possible error paths leading here.
-	 */
-	intel_fb_unpin_vma(ifbdev->vma, ifbdev->vma_flags);
-	drm_framebuffer_remove(fb_helper->fb);
-
-	drm_client_release(&fb_helper->client);
-	drm_fb_helper_unprepare(fb_helper);
-	kfree(fb_helper);
-}
-
-__diag_push();
-__diag_ignore_all("-Woverride-init", "Allow field initialization overrides for fb ops");
-
-#endif /* notyet */
-
 static const struct fb_ops intelfb_ops = {
-#ifdef notyet
-	.owner = THIS_MODULE,
-	__FB_DEFAULT_DEFERRED_OPS_RDWR(intel_fbdev),
-	DRM_FB_HELPER_DEFAULT_OPS,
-#endif
 	.fb_set_par = intel_fbdev_set_par,
 	.fb_blank = intel_fbdev_blank,
-#ifdef notyet
 	.fb_pan_display = intel_fbdev_pan_display,
-	__FB_DEFAULT_DEFERRED_OPS_DRAW(intel_fbdev),
-	.fb_mmap = intel_fbdev_mmap,
-	.fb_destroy = intel_fbdev_fb_destroy,
-#endif
 };
 
-__diag_pop();
+static void intel_fbdev_release(struct drm_fb_helper *helper)
+{
+	struct intel_fbdev *ifbdev = to_intel_fbdev(helper);
+
+	i915_vma_unpin_iomap(ifbdev->vma);
+	intel_fb_unpin_vma(ifbdev->vma, ifbdev->vma_flags);
+	drm_framebuffer_put(helper->fb);
+	ifbdev->vma = NULL;
+	ifbdev->fb = NULL;
+	helper->fb = NULL;
+}
 
 static int intelfb_dirty(struct drm_fb_helper *helper, struct drm_clip_rect *clip)
 {
@@ -204,12 +166,13 @@ static void intelfb_set_suspend(struct drm_fb_helper *fb_helper, bool suspend)
 	 * was left in there. Clear it to zero in this case.
 	 */
 	if (!suspend && !intel_bo_is_shmem(intel_fb_bo(fb_helper->fb)))
-		memset_io(info->screen_base, 0, info->screen_size);
+		memset_io((void *)info->vaddr, 0, intel_fb_bo(fb_helper->fb)->size);
 
-	fb_set_suspend(info, suspend);
+	drm_fb_helper_blank(suspend ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK, info);
 }
 
 static const struct drm_fb_helper_funcs intel_fb_helper_funcs = {
+	.fb_release = intel_fbdev_release,
 	.fb_dirty = intelfb_dirty,
 	.fb_restore = intelfb_restore,
 	.fb_set_suspend = intelfb_set_suspend,
@@ -292,7 +255,7 @@ int intel_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 #endif
 	}
 
-	/* Pin the GGTT vma for our access via info->screen_base.
+	/* Pin the GGTT vma for our access via info->vaddr.
 	 * This also validates that any existing fb inherited from the
 	 * BIOS is suitable for own access.
 	 */
@@ -303,13 +266,13 @@ int intel_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 				   false, &flags);
 	if (IS_ERR(vma)) {
 		ret = PTR_ERR(vma);
-		goto out_unlock;
+		goto out_put;
 	}
 
 	helper->funcs = &intel_fb_helper_funcs;
 	helper->fb = &fb->base;
 
-	info->fbops = &intelfb_ops;
+	info->fbops = intelfb_ops;
 
 	obj = intel_fb_bo(&fb->base);
 
@@ -324,7 +287,7 @@ int intel_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 	 * garbage was left in there.
 	 */
 	if (!intel_bo_is_shmem(obj) && !prealloc)
-		memset_io(info->screen_base, 0, info->screen_size);
+		memset_io((void *)info->vaddr, 0, obj->size);
 
 	/* Use default scratch pixmap (info->pixmap.flags = FB_PIXMAP_SYSTEM) */
 
@@ -336,41 +299,14 @@ int intel_fbdev_driver_fbdev_probe(struct drm_fb_helper *helper,
 	ifbdev->vma_flags = flags;
 
 	intel_display_rpm_put(display, wakeref);
-{
-	struct drm_framebuffer *fb = helper->fb;
-	struct drm_i915_private *i915 = to_i915(display->drm);
-	struct rasops_info *ri = &i915->ro;
-
-	ri->ri_bits = info->screen_base;
-	ri->ri_depth = fb->format->cpp[0] * 8;
-	ri->ri_stride = fb->pitches[0];
-	ri->ri_width = sizes->fb_width;
-	ri->ri_height = sizes->fb_height;
-
-	switch (fb->format->format) {
-	case DRM_FORMAT_XRGB8888:
-		ri->ri_rnum = 8;
-		ri->ri_rpos = 16;
-		ri->ri_gnum = 8;
-		ri->ri_gpos = 8;
-		ri->ri_bnum = 8;
-		ri->ri_bpos = 0;
-		break;
-	case DRM_FORMAT_RGB565:
-		ri->ri_rnum = 5;
-		ri->ri_rpos = 11;
-		ri->ri_gnum = 6;
-		ri->ri_gpos = 5;
-		ri->ri_bnum = 5;
-		ri->ri_bpos = 0;
-		break;
-	}
 	intel_fbdev_invalidate(ifbdev);
-}
 	return 0;
 
 out_unpin:
+	helper->fb = NULL;
 	intel_fb_unpin_vma(vma, flags);
+out_put:
+	drm_framebuffer_put(&fb->base);
 out_unlock:
 	intel_display_rpm_put(display, wakeref);
 

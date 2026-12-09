@@ -1017,7 +1017,7 @@ int intel_engine_emit_ctx_wa(struct i915_request *rq)
 	fw = wal_get_fw_for_rmw(uncore, wal);
 
 	intel_gt_mcr_lock(wal->gt, &flags);
-	spin_lock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_EXCLUSIVE);
 	intel_uncore_forcewake_get__locked(uncore, fw);
 
 	*cs++ = MI_LOAD_REGISTER_IMM(wal->count);
@@ -1050,7 +1050,7 @@ int intel_engine_emit_ctx_wa(struct i915_request *rq)
 	}
 
 	intel_uncore_forcewake_put__locked(uncore, fw);
-	spin_unlock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_RELEASE);
 	intel_gt_mcr_unlock(wal->gt, flags);
 
 	intel_ring_advance(rq, cs);
@@ -1769,7 +1769,7 @@ static void wa_list_apply(const struct i915_wa_list *wal)
 	fw = wal_get_fw_for_rmw(uncore, wal);
 
 	intel_gt_mcr_lock(gt, &flags);
-	spin_lock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_EXCLUSIVE);
 	intel_uncore_forcewake_get__locked(uncore, fw);
 
 	for (i = 0, wa = wal->list; i < wal->count; i++, wa++) {
@@ -1798,7 +1798,7 @@ static void wa_list_apply(const struct i915_wa_list *wal)
 	}
 
 	intel_uncore_forcewake_put__locked(uncore, fw);
-	spin_unlock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_RELEASE);
 	intel_gt_mcr_unlock(gt, flags);
 }
 
@@ -1821,7 +1821,7 @@ static bool wa_list_verify(struct intel_gt *gt,
 	fw = wal_get_fw_for_rmw(uncore, wal);
 
 	intel_gt_mcr_lock(gt, &flags);
-	spin_lock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_EXCLUSIVE);
 	intel_uncore_forcewake_get__locked(uncore, fw);
 
 	for (i = 0, wa = wal->list; i < wal->count; i++, wa++)
@@ -1831,7 +1831,7 @@ static bool wa_list_verify(struct intel_gt *gt,
 				wal->name, from);
 
 	intel_uncore_forcewake_put__locked(uncore, fw);
-	spin_unlock(&uncore->lock);
+	lockmgr(&uncore->lock, LK_RELEASE);
 	intel_gt_mcr_unlock(gt, flags);
 
 	return ok;

@@ -3,6 +3,11 @@
  * Copyright © 2014-2016 Intel Corporation
  */
 
+#include <sys/mman.h>
+#include <vm/vm_map.h>
+#include <vm/vm_param.h>
+#include <vm/vm_extern.h>
+#include <vm/vm_pager.h>
 #include <linux/anon_inodes.h>
 #include <linux/mman.h>
 #include <linux/sizes.h>
@@ -10,6 +15,7 @@
 #include <drm/drm_cache.h>
 
 #include "gt/intel_gt.h"
+#include "gt/shmem_utils.h"
 #include "gt/intel_gt_requests.h"
 
 #include "i915_drv.h"
@@ -64,12 +70,13 @@ i915_gem_mmap_ioctl(struct drm_device *dev, void *data,
 	struct drm_i915_private *i915 = to_i915(dev);
 	struct drm_i915_gem_mmap *args = data;
 	struct drm_i915_gem_object *obj;
-	vaddr_t addr;
-	vsize_t size;
+	vm_offset_t addr;
+	vm_size_t size;
 	int ret;
 
-#ifdef __OpenBSD__
-	if (args->size == 0 || args->offset & PAGE_MASK)
+#ifndef __linux__
+	if (args->size == 0 || args->size > SIZE_MAX - PAGE_MASK ||
+	    args->offset & PAGE_MASK)
 		return -EINVAL;
 	size = round_page(args->size);
 	if (args->offset + size < args->offset)
@@ -86,7 +93,7 @@ i915_gem_mmap_ioctl(struct drm_device *dev, void *data,
 	if (args->flags & ~(I915_MMAP_WC))
 		return -EINVAL;
 
-	if (args->flags & I915_MMAP_WC && !pat_enabled())
+	if (args->flags & I915_MMAP_WC && !(cpu_feature & CPUID_PAT))
 		return -ENODEV;
 
 	obj = i915_gem_object_lookup(file, args->handle);
@@ -137,6 +144,39 @@ i915_gem_mmap_ioctl(struct drm_device *dev, void *data,
 		mmap_write_unlock(mm);
 		if (IS_ERR_VALUE(addr))
 			goto err;
+	}
+	i915_gem_object_put(obj);
+#elif defined(__DragonFly__)
+	vm_map_t map = &curproc->p_vmspace->vm_map;
+	vm_object_t vm;
+
+	if (i915_gem_object_is_readonly(obj)) {
+		addr = -EACCES;
+		goto err;
+	}
+	vm = i915_vm_reference(obj->base.uao, (args->flags & I915_MMAP_WC) ?
+	    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_DEFAULT);
+	if (!vm) {
+		addr = -EBUSY;
+		goto err;
+	}
+	/* Keep the address hint and alignment used by DragonFly's i915. */
+	addr = round_page((vm_offset_t)curproc->p_vmspace->vm_taddr +
+	    maxtsiz + maxdsiz);
+	ret = vm_map_find(map, vm, NULL, args->offset, &addr, size,
+	    256 * 1024, TRUE, VM_MAPTYPE_NORMAL, VM_SUBSYS_DRM_GEM,
+	    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE,
+	    COWF_SHARED);
+	if (ret != KERN_SUCCESS) {
+		vm_object_deallocate(vm);
+		addr = -vm_mmap_to_errno(ret);
+		goto err;
+	}
+	ret = vm_map_inherit(map, addr, addr + size, VM_INHERIT_SHARE);
+	if (ret != KERN_SUCCESS) {
+		vm_map_remove(map, addr, addr + size);
+		addr = -vm_mmap_to_errno(ret);
+		goto err;
 	}
 	i915_gem_object_put(obj);
 #else
@@ -590,7 +630,7 @@ out:
 	return len;
 }
 
-#else /* !__linux__ */
+#elif defined(__OpenBSD__)
 
 static int i915_error_to_vmf_fault(int err)
 {
@@ -1004,10 +1044,10 @@ out:
 
 void i915_gem_object_runtime_pm_release_mmap_offset(struct drm_i915_gem_object *obj)
 {
+#ifdef __linux__
 	struct ttm_buffer_object *bo = i915_gem_to_ttm(obj);
 	struct ttm_device *bdev = bo->bdev;
 
-#ifdef __linux__
 	drm_vma_node_unmap(&bo->base.vma_node, bdev->dev_mapping);
 #endif
 
@@ -1027,7 +1067,7 @@ void i915_gem_object_release_mmap_offset(struct drm_i915_gem_object *obj)
 	if (obj->ops->unmap_virtual)
 		obj->ops->unmap_virtual(obj);
 
-	spin_lock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_EXCLUSIVE);
 	rbtree_postorder_for_each_entry_safe(mmo, mn,
 					     &obj->mmo.offsets, offset) {
 		/*
@@ -1037,14 +1077,14 @@ void i915_gem_object_release_mmap_offset(struct drm_i915_gem_object *obj)
 		if (mmo->mmap_type == I915_MMAP_TYPE_GTT)
 			continue;
 
-		spin_unlock(&obj->mmo.lock);
+		lockmgr(&obj->mmo.lock, LK_RELEASE);
 #ifdef __linux__
 		drm_vma_node_unmap(&mmo->vma_node,
 				   obj->base.dev->anon_inode->i_mapping);
 #endif
-		spin_lock(&obj->mmo.lock);
+		lockmgr(&obj->mmo.lock, LK_EXCLUSIVE);
 	}
-	spin_unlock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_RELEASE);
 }
 
 static struct i915_mmap_offset *
@@ -1053,14 +1093,14 @@ lookup_mmo(struct drm_i915_gem_object *obj,
 {
 	struct rb_node *rb;
 
-	spin_lock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_EXCLUSIVE);
 	rb = obj->mmo.offsets.rb_node;
 	while (rb) {
 		struct i915_mmap_offset *mmo =
 			rb_entry(rb, typeof(*mmo), offset);
 
 		if (mmo->mmap_type == mmap_type) {
-			spin_unlock(&obj->mmo.lock);
+			lockmgr(&obj->mmo.lock, LK_RELEASE);
 			return mmo;
 		}
 
@@ -1069,7 +1109,7 @@ lookup_mmo(struct drm_i915_gem_object *obj,
 		else
 			rb = rb->rb_left;
 	}
-	spin_unlock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_RELEASE);
 
 	return NULL;
 }
@@ -1079,7 +1119,7 @@ insert_mmo(struct drm_i915_gem_object *obj, struct i915_mmap_offset *mmo)
 {
 	struct rb_node *rb, **p;
 
-	spin_lock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_EXCLUSIVE);
 	rb = NULL;
 	p = &obj->mmo.offsets.rb_node;
 	while (*p) {
@@ -1089,7 +1129,7 @@ insert_mmo(struct drm_i915_gem_object *obj, struct i915_mmap_offset *mmo)
 		pos = rb_entry(rb, typeof(*pos), offset);
 
 		if (pos->mmap_type == mmo->mmap_type) {
-			spin_unlock(&obj->mmo.lock);
+			lockmgr(&obj->mmo.lock, LK_RELEASE);
 			drm_vma_offset_remove(obj->base.dev->vma_offset_manager,
 					      &mmo->vma_node);
 			kfree(mmo);
@@ -1103,7 +1143,7 @@ insert_mmo(struct drm_i915_gem_object *obj, struct i915_mmap_offset *mmo)
 	}
 	rb_link_node(&mmo->offset, rb, p);
 	rb_insert_color(&mmo->offset, &obj->mmo.offsets);
-	spin_unlock(&obj->mmo.lock);
+	lockmgr(&obj->mmo.lock, LK_RELEASE);
 
 	return mmo;
 }
@@ -1123,13 +1163,16 @@ mmap_offset_attach(struct drm_i915_gem_object *obj,
 	if (mmo)
 		goto out;
 
-	mmo = kmalloc(sizeof(*mmo), GFP_KERNEL);
+	mmo = kmalloc(sizeof(*mmo), M_DRM, GFP_KERNEL);
 	if (!mmo)
 		return ERR_PTR(-ENOMEM);
 
 	mmo->obj = obj;
 	mmo->mmap_type = mmap_type;
 	drm_vma_node_reset(&mmo->vma_node);
+#ifdef __DragonFly__
+	mmo->vma_node.driver_private = mmo;
+#endif
 
 	err = drm_vma_offset_add(obj->base.dev->vma_offset_manager,
 				 &mmo->vma_node, obj->base.size / PAGE_SIZE);
@@ -1152,8 +1195,11 @@ insert:
 	mmo = insert_mmo(obj, mmo);
 	GEM_BUG_ON(lookup_mmo(obj, mmap_type) != mmo);
 out:
-	if (file)
-		drm_vma_node_allow_once(&mmo->vma_node, file);
+	if (file) {
+		err = drm_vma_node_allow_once(&mmo->vma_node, file);
+		if (err)
+			return ERR_PTR(err);
+	}
 	return mmo;
 
 err:
@@ -1181,6 +1227,9 @@ __assign_mmap_offset(struct drm_i915_gem_object *obj,
 
 	if (mmap_type == I915_MMAP_TYPE_FIXED)
 		return -ENODEV;
+	/* A raw shmem mapping cannot emulate a fenced GGTT aperture. */
+	if (mmap_type == I915_MMAP_TYPE_GTT || !obj->base.uao)
+		return -EOPNOTSUPP;
 
 	if (mmap_type != I915_MMAP_TYPE_GTT &&
 	    !i915_gem_object_has_struct_page(obj) &&
@@ -1229,7 +1278,7 @@ i915_gem_dumb_mmap_offset(struct drm_file *file,
 
 	if (HAS_LMEM(to_i915(dev)))
 		mmap_type = I915_MMAP_TYPE_FIXED;
-	else if (pat_enabled())
+	else if ((cpu_feature & CPUID_PAT))
 		mmap_type = I915_MMAP_TYPE_WC;
 	else if (!i915_ggtt_has_aperture(to_gt(i915)->ggtt))
 		return -ENODEV;
@@ -1285,7 +1334,7 @@ i915_gem_mmap_offset_ioctl(struct drm_device *dev, void *data,
 		break;
 
 	case I915_MMAP_OFFSET_WC:
-		if (!pat_enabled())
+		if (!(cpu_feature & CPUID_PAT))
 			return -ENODEV;
 		type = I915_MMAP_TYPE_WC;
 		break;
@@ -1295,7 +1344,7 @@ i915_gem_mmap_offset_ioctl(struct drm_device *dev, void *data,
 		break;
 
 	case I915_MMAP_OFFSET_UC:
-		if (!pat_enabled())
+		if (!(cpu_feature & CPUID_PAT))
 			return -ENODEV;
 		type = I915_MMAP_TYPE_UC;
 		break;
@@ -1516,59 +1565,64 @@ int i915_gem_mmap(struct file *filp, struct vm_area_struct *vma)
  * be able to resolve multiple mmap offsets which could be tied
  * to a single gem object.
  */
-struct uvm_object *
+struct vm_object *
 i915_gem_mmap(struct file *filp, vm_prot_t accessprot,
-    voff_t off, vsize_t size)
+    vm_ooffset_t off, vm_size_t size)
 {
 	struct drm_vma_offset_node *node;
-	struct drm_file *priv = (void *)filp;
+	struct drm_file *priv = filp->private_data;
 	struct drm_device *dev = priv->minor->dev;
 	struct drm_i915_gem_object *obj = NULL;
 	struct i915_mmap_offset *mmo = NULL;
+	vm_object_t vm = NULL;
 
-	if (drm_dev_is_unplugged(dev))
+	if ((off & PAGE_MASK) || !size || size > SIZE_MAX - PAGE_MASK ||
+	    drm_dev_is_unplugged(dev))
 		return NULL;
 
-	rcu_read_lock();
 	drm_vma_offset_lock_lookup(dev->vma_offset_manager);
 	node = drm_vma_offset_exact_lookup_locked(dev->vma_offset_manager,
-						  off >> PAGE_SHIFT,
-						  atop(round_page(size)));
+	    atop(off), atop(round_page(size)));
 	if (node && drm_vma_node_is_allowed(node, priv)) {
-		/*
-		 * Skip 0-refcnted objects as it is in the process of being
-		 * destroyed and will be invalid when the vma manager lock
-		 * is released.
-		 */
-		if (!node->driver_private) {
-			mmo = container_of(node, struct i915_mmap_offset, vma_node);
+		if (node->driver_private) {
+			mmo = node->driver_private;
 			obj = i915_gem_object_get_rcu(mmo->obj);
-
-			GEM_BUG_ON(obj && obj->ops->mmap_ops);
 		} else {
-			obj = i915_gem_object_get_rcu
-				(container_of(node, struct drm_i915_gem_object,
-					      base.vma_node));
-
-			GEM_BUG_ON(obj && !obj->ops->mmap_ops);
+			obj = i915_gem_object_get_rcu(container_of(node,
+			    struct drm_i915_gem_object, base.vma_node));
 		}
 	}
 	drm_vma_offset_unlock_lookup(dev->vma_offset_manager);
-	rcu_read_unlock();
 	if (!obj)
 		return NULL;
 
-	if (i915_gem_object_is_readonly(obj)) {
-		if (accessprot & PROT_WRITE) {
-			i915_gem_object_put(obj);
-			return NULL;
+	if ((accessprot & VM_PROT_WRITE) && i915_gem_object_is_readonly(obj))
+		goto out;
+	if (!mmo && obj->ops->mmap_ops) {
+		vm = cdev_pager_allocate(&obj->base, OBJT_MGTDEVICE,
+		    (struct cdev_pager_ops *)obj->ops->mmap_ops, size, accessprot,
+		    0, curthread->td_ucred);
+	} else if (mmo) {
+		vm_memattr_t attr;
+
+		switch (mmo->mmap_type) {
+		case I915_MMAP_TYPE_WB:
+			attr = VM_MEMATTR_DEFAULT;
+			break;
+		case I915_MMAP_TYPE_WC:
+			attr = VM_MEMATTR_WRITE_COMBINING;
+			break;
+		case I915_MMAP_TYPE_UC:
+			attr = VM_MEMATTR_UNCACHEABLE;
+			break;
+		default:
+			goto out;
 		}
+		vm = i915_vm_reference(obj->base.uao, attr);
 	}
-
-	if (obj->ops->mmap_ops)
-		uvm_obj_init(&obj->base.uobj, obj->ops->mmap_ops, 1);
-
-	return &obj->base.uobj;
+out:
+	i915_gem_object_put(obj);
+	return vm;
 }
 
 #endif /* !__linux__ */

@@ -241,7 +241,7 @@ struct intel_guc {
 	u32 mmio_msg;
 
 	/** @send_mutex: used to serialize the intel_guc_send actions */
-	struct rwlock send_mutex;
+	struct lock send_mutex;
 
 	/**
 	 * @timestamp: GT timestamp object that stores a copy of the timestamp
@@ -314,7 +314,7 @@ struct intel_guc {
 };
 
 struct intel_guc_tlb_wait {
-	struct wait_queue_head wq;
+	wait_queue_head_t wq;
 	bool busy;
 };
 

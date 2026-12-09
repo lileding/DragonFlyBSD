@@ -621,7 +621,7 @@ static const char *sequence_name(enum mipi_seq seq_id)
 	return "(unknown)";
 }
 
-static void intel_dsi_vbt_exec(struct intel_dsi *intel_dsi,
+static __maybe_unused void intel_dsi_vbt_exec(struct intel_dsi *intel_dsi,
 			       enum mipi_seq seq_id)
 {
 	struct intel_display *display = to_intel_display(&intel_dsi->base);

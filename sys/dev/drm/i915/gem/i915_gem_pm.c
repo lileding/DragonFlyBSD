@@ -182,7 +182,7 @@ void i915_gem_suspend_late(struct drm_i915_private *i915)
 	}
 	spin_unlock_irqrestore(&i915->mm.obj_lock, flags);
 	if (flush)
-		wbinvd_on_all_cpus();
+		cpu_wbinvd_on_all_cpus();
 }
 
 int i915_gem_freeze(struct drm_i915_private *i915)
@@ -219,7 +219,7 @@ int i915_gem_freeze_late(struct drm_i915_private *i915)
 		i915_gem_shrink(NULL, i915, -1UL, NULL, ~0);
 	i915_gem_drain_freed_objects(i915);
 
-	wbinvd_on_all_cpus();
+	cpu_wbinvd_on_all_cpus();
 	list_for_each_entry(obj, &i915->mm.shrink_list, mm.link)
 		__start_cpu_write(obj);
 

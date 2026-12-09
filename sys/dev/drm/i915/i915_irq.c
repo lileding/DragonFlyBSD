@@ -26,6 +26,7 @@
  *
  */
 
+#undef pr_fmt
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/slab.h>
@@ -1305,18 +1306,11 @@ bool intel_irqs_enabled(struct drm_i915_private *dev_priv)
 
 void intel_synchronize_irq(struct drm_i915_private *i915)
 {
-#ifdef __linux__
-	synchronize_irq(to_pci_dev(i915->drm.dev)->irq);
-#else
-	intr_barrier(i915->irqh);
-#endif
+	synchronize_irq(i915->drm.pdev->irq);
 }
 
 void intel_synchronize_hardirq(struct drm_i915_private *i915)
 {
-#ifdef __linux__
-	synchronize_hardirq(to_pci_dev(i915->drm.dev)->irq);
-#else
-	intr_barrier(i915->irqh);
-#endif
+	/* DragonFly dispatches both paths through the same serializer. */
+	intel_synchronize_irq(i915);
 }

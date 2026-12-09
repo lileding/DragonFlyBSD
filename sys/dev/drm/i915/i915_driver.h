@@ -18,9 +18,12 @@ struct drm_printer;
 
 extern const struct dev_pm_ops i915_pm_ops;
 
-#ifdef __linux__
-int i915_driver_probe(struct pci_dev *pdev, const struct pci_device_id *ent);
-#endif
+int i915_init(void);
+struct drm_i915_private *i915_driver_create(struct pci_dev *pdev,
+					   const struct pci_device_id *ent);
+int i915_driver_suspend(struct drm_i915_private *i915);
+int i915_driver_resume(struct drm_i915_private *i915);
+int i915_driver_probe(struct drm_i915_private *i915, const struct pci_device_id *ent);
 void i915_driver_remove(struct drm_i915_private *i915);
 void i915_driver_shutdown(struct drm_i915_private *i915);
 

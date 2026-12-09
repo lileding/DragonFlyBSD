@@ -39,7 +39,7 @@ struct intel_wakeref_ops {
 
 struct intel_wakeref {
 	atomic_t count;
-	struct rwlock mutex;
+	struct lock mutex;
 
 	intel_wakeref_t wakeref;
 
@@ -323,10 +323,10 @@ static inline void intel_wakeref_untrack(struct intel_wakeref *wf,
 
 struct intel_wakeref_auto {
 	struct drm_i915_private *i915;
-	struct timeout timer;
+	struct callout timer;
 	intel_wakeref_t wakeref;
 	spinlock_t lock;
-	refcount_t count;
+	unsigned int expires;
 };
 
 /**

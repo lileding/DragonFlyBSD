@@ -180,19 +180,19 @@ static void gen6_alloc_va_range(struct i915_address_space *vm,
 	u64 from = start;
 	unsigned int pde;
 
-	spin_lock(&pd->lock);
+	lockmgr(&pd->lock, LK_EXCLUSIVE);
 	gen6_for_each_pde(pt, pd, start, length, pde) {
 		const unsigned int count = gen6_pte_count(start, length);
 
 		if (!pt) {
-			spin_unlock(&pd->lock);
+			lockmgr(&pd->lock, LK_RELEASE);
 
 			pt = stash->pt[0];
 			__i915_gem_object_pin_pages(pt->base);
 
 			fill32_px(pt, vm->scratch[0]->encode);
 
-			spin_lock(&pd->lock);
+			lockmgr(&pd->lock, LK_EXCLUSIVE);
 			if (!pd->entry[pde]) {
 				stash->pt[0] = pt->stash;
 				atomic_set(&pt->used, 0);
@@ -206,7 +206,7 @@ static void gen6_alloc_va_range(struct i915_address_space *vm,
 
 		atomic_add(count, &pt->used);
 	}
-	spin_unlock(&pd->lock);
+	lockmgr(&pd->lock, LK_RELEASE);
 
 	if (flush && i915_vma_is_bound(ppgtt->vma, I915_VMA_GLOBAL_BIND)) {
 		intel_wakeref_t wakeref;

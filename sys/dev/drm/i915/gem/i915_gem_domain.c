@@ -63,10 +63,10 @@ flush_write_domain(struct drm_i915_gem_object *obj, unsigned int flush_domains)
 
 	switch (obj->write_domain) {
 	case I915_GEM_DOMAIN_GTT:
-		spin_lock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 		for_each_ggtt_vma(vma, obj)
 			i915_vma_flush_writes(vma);
-		spin_unlock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_RELEASE);
 
 		i915_gem_object_flush_frontbuffer(obj, ORIGIN_CPU);
 		break;
@@ -237,11 +237,11 @@ i915_gem_object_set_to_gtt_domain(struct drm_i915_gem_object *obj, bool write)
 		obj->write_domain = I915_GEM_DOMAIN_GTT;
 		obj->mm.dirty = true;
 
-		spin_lock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_EXCLUSIVE);
 		for_each_ggtt_vma(vma, obj)
 			if (i915_vma_is_bound(vma, I915_VMA_GLOBAL_BIND))
 				i915_vma_set_ggtt_write(vma);
-		spin_unlock(&obj->vma.lock);
+		lockmgr(&obj->vma.lock, LK_RELEASE);
 	}
 
 	i915_gem_object_unpin_pages(obj);

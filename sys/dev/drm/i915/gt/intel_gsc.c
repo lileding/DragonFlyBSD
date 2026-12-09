@@ -33,6 +33,7 @@ static struct irq_chip gsc_irq_chip = {
 };
 #endif
 
+#ifdef notyet
 static int gsc_irq_init(int irq)
 {
 	STUB();
@@ -133,6 +134,8 @@ static void gsc_release_dev(struct device *dev)
 	kfree(adev);
 #endif
 }
+
+#endif
 
 static void gsc_destroy_one(struct drm_i915_private *i915,
 			    struct intel_gsc *gsc, unsigned int intf_id)

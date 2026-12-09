@@ -922,7 +922,7 @@ int intel_guc_log_dump(struct intel_guc_log *log, struct drm_printer *p,
 	if (!obj)
 		return 0;
 
-	page = (u32 *)__get_free_page(GFP_KERNEL);
+	page = kmalloc(PAGE_SIZE, M_DRM, GFP_KERNEL);
 	if (!page)
 		return -ENOMEM;
 
@@ -932,7 +932,7 @@ int intel_guc_log_dump(struct intel_guc_log *log, struct drm_printer *p,
 	if (IS_ERR(map)) {
 		guc_dbg(guc, "Failed to pin log object: %pe\n", map);
 		drm_puts(p, "(log data unaccessible)\n");
-		free_page((unsigned long)page);
+		kfree(page);
 		return PTR_ERR(map);
 	}
 
@@ -949,7 +949,7 @@ int intel_guc_log_dump(struct intel_guc_log *log, struct drm_printer *p,
 	drm_puts(p, "\n");
 
 	i915_gem_object_unpin_map(obj);
-	free_page((unsigned long)page);
+	kfree(page);
 
 	return 0;
 }

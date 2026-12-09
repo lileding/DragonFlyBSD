@@ -8,7 +8,29 @@
 
 #include "intel_cpu_info.h"
 
-#ifdef CONFIG_X86
+#ifdef __DragonFly__
+#include <machine/md_var.h>
+#include <machine/specialreg.h>
+#include <machine/cputypes.h>
+
+bool intel_match_g8_cpu(void)
+{
+	if (cpu_vendor_id != CPU_VENDOR_INTEL || CPUID_TO_FAMILY(cpu_id) != 6)
+		return false;
+
+	/* Same family 6 models as the g8_cpu_ids table below. */
+	switch (CPUID_TO_MODEL(cpu_id)) {
+	case 0x97: case 0x9a:		/* Alder Lake */
+	case 0xa5:			/* Comet Lake */
+	case 0x9e: case 0x8e:		/* Kaby Lake */
+	case 0xb7: case 0xba: case 0xbf:	/* Raptor Lake */
+	case 0xa7:			/* Rocket Lake */
+		return true;
+	default:
+		return false;
+	}
+}
+#elif defined(CONFIG_X86)
 #include <asm/cpu_device_id.h>
 #include <asm/intel-family.h>
 

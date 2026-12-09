@@ -848,6 +848,7 @@ void intel_sseu_print_topology(struct drm_i915_private *i915,
 		sseu_print_hsw_topology(sseu, p);
 }
 
+#ifdef notyet
 void intel_sseu_print_ss_info(const char *type,
 			      const struct sseu_dev_info *sseu,
 			      struct seq_file *m)
@@ -867,6 +868,8 @@ void intel_sseu_print_ss_info(const char *type,
 				   s, hweight8(sseu->subslice_mask.hsw[s]));
 	}
 }
+
+#endif
 
 u16 intel_slicemask_from_xehp_dssmask(intel_sseu_ss_mask_t dss_mask,
 				      int dss_per_slice)

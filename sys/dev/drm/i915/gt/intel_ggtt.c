@@ -57,6 +57,7 @@ static int ggtt_init_hw(struct i915_ggtt *ggtt)
 	struct drm_i915_private *i915 = ggtt->vm.i915;
 
 	i915_address_space_init(&ggtt->vm, VM_CLASS_GGTT);
+	rw_init(&ggtt->error_mutex, "ggtter");
 
 	ggtt->vm.is_ggtt = true;
 
@@ -67,16 +68,18 @@ static int ggtt_init_hw(struct i915_ggtt *ggtt)
 		ggtt->vm.mm.color_adjust = i915_ggtt_color_adjust;
 
 	if (ggtt->mappable_end) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 		if (!io_mapping_init_wc(&ggtt->iomap,
 					ggtt->gmadr.start,
 					ggtt->mappable_end)) {
-			ggtt->vm.cleanup(&ggtt->vm);
+			/* The probe error path owns GGTT teardown. */
 			return -EIO;
 		}
 
+#ifdef __linux__
 		ggtt->mtrr = arch_phys_wc_add(ggtt->gmadr.start,
 					      ggtt->mappable_end);
+#endif
 #else
 		bus_space_handle_t bsh;
 		int i;
@@ -884,7 +887,6 @@ static void cleanup_init_ggtt(struct i915_ggtt *ggtt)
 	ggtt_release_guc_top(ggtt);
 	if (drm_mm_node_allocated(&ggtt->error_capture))
 		drm_mm_remove_node(&ggtt->error_capture);
-	mutex_destroy(&ggtt->error_mutex);
 }
 
 static int init_ggtt(struct i915_ggtt *ggtt)
@@ -916,7 +918,6 @@ static int init_ggtt(struct i915_ggtt *ggtt)
 	if (ret)
 		return ret;
 
-	rw_init(&ggtt->error_mutex, "ggtter");
 	if (ggtt->mappable_end) {
 		/*
 		 * Reserve a mappable slot for our lockless error capture.
@@ -1101,7 +1102,7 @@ int i915_init_ggtt(struct drm_i915_private *i915)
 			cleanup_init_ggtt(to_gt(i915)->ggtt);
 	}
 
-	return 0;
+	return ret;
 }
 
 static void ggtt_cleanup_hw(struct i915_ggtt *ggtt)
@@ -1139,12 +1140,11 @@ static void ggtt_cleanup_hw(struct i915_ggtt *ggtt)
 	mutex_unlock(&ggtt->vm.mutex);
 	i915_address_space_fini(&ggtt->vm);
 
-#ifdef notyet
+#ifdef __linux__
 	arch_phys_wc_del(ggtt->mtrr);
-
-	if (ggtt->iomap.size)
-		io_mapping_fini(&ggtt->iomap);
 #endif
+	if (ggtt->iomap.vaddr)
+		io_mapping_fini(&ggtt->iomap);
 }
 
 /**
@@ -1223,16 +1223,19 @@ static unsigned int gen6_gttadr_offset(struct drm_i915_private *i915)
 	return gen6_gttmmadr_size(i915) / 2;
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 
 static int ggtt_probe_common(struct i915_ggtt *ggtt, u64 size)
 {
 	struct drm_i915_private *i915 = ggtt->vm.i915;
 	struct intel_uncore *uncore = ggtt->vm.gt->uncore;
-	struct pci_dev *pdev = to_pci_dev(i915->drm.dev);
+	struct pci_dev *pdev = i915->drm.pdev;
 	phys_addr_t phys_addr;
 	u32 pte_flags;
 	int ret;
+
+	if (!size || !i915_pci_resource_valid(pdev, GEN4_GTTMMADR_BAR))
+		return -ENXIO;
 
 	GEM_WARN_ON(pci_resource_len(pdev, GEN4_GTTMMADR_BAR) != gen6_gttmmadr_size(i915));
 
@@ -1240,6 +1243,9 @@ static int ggtt_probe_common(struct i915_ggtt *ggtt, u64 size)
 		drm_dbg(&i915->drm, "Using direct GSM access\n");
 		phys_addr = intel_uncore_read64(uncore, GEN6_GSMBASE) & GEN11_BDSM_MASK;
 	} else {
+		if (gen6_gttadr_offset(i915) + size >
+		    pci_resource_len(pdev, GEN4_GTTMMADR_BAR))
+			return -ENXIO;
 		phys_addr = pci_resource_start(pdev, GEN4_GTTMMADR_BAR) + gen6_gttadr_offset(i915);
 	}
 
@@ -1351,7 +1357,7 @@ static void gen6_gmch_remove(struct i915_address_space *vm)
 {
 	struct i915_ggtt *ggtt = i915_vm_to_ggtt(vm);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	iounmap(ggtt->gsm);
 #else
 	bus_space_unmap(vm->i915->bst, ggtt->gsm_bsh, ggtt->gsm_size);
@@ -1359,8 +1365,8 @@ static void gen6_gmch_remove(struct i915_address_space *vm)
 	free_scratch(vm);
 }
 
-#ifdef __linux__
-static struct resource pci_resource(struct pci_dev *pdev, int bar)
+#if defined(__linux__) || defined(__DragonFly__)
+static struct linux_resource pci_resource(struct pci_dev *pdev, int bar)
 {
 	return DEFINE_RES_MEM(pci_resource_start(pdev, bar),
 			      pci_resource_len(pdev, bar));
@@ -1375,7 +1381,7 @@ static int gen8_gmch_probe(struct i915_ggtt *ggtt)
 	u16 snb_gmch_ctl;
 
 	if (!HAS_LMEM(i915) && !HAS_LMEMBAR_SMEM_STOLEN(i915)) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 		if (!i915_pci_resource_valid(pdev, GEN4_GMADR_BAR))
 			return -ENXIO;
 
@@ -1577,7 +1583,7 @@ static int gen6_gmch_probe(struct i915_ggtt *ggtt)
 	unsigned int size;
 	u16 snb_gmch_ctl;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	if (!i915_pci_resource_valid(pdev, GEN4_GMADR_BAR))
 		return -ENXIO;
 
@@ -1817,7 +1823,7 @@ void i915_ggtt_resume(struct i915_ggtt *ggtt)
 	ggtt->invalidate(ggtt);
 
 	if (flush)
-		wbinvd_on_all_cpus();
+		cpu_wbinvd_on_all_cpus();
 
 	intel_ggtt_restore_fences(ggtt);
 }

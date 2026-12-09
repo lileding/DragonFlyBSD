@@ -918,7 +918,7 @@ static int init_hash_table(struct intel_engine_cs *engine,
 			const struct drm_i915_cmd_descriptor *desc =
 				&table->table[j];
 			struct cmd_node *desc_node =
-				kmalloc(sizeof(*desc_node), GFP_KERNEL);
+				kmalloc(sizeof(*desc_node), M_DRM, GFP_KERNEL);
 
 			if (!desc_node)
 				return -ENOMEM;
@@ -1208,7 +1208,7 @@ static u32 *copy_batch(struct drm_i915_gem_object *dst_obj,
 					  boot_cpu_data.x86_clflush_size);
 #else
 			remain = round_up(remain,
-					  curcpu()->ci_cflushsz);
+					  cpu_clflush_line_size);
 #endif
 
 		ptr = dst;

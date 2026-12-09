@@ -360,7 +360,7 @@ static int __i915_sw_fence_await_sw_fence(struct i915_sw_fence *fence,
 
 	pending = I915_SW_FENCE_FLAG_FENCE;
 	if (!wq) {
-		wq = kmalloc(sizeof(*wq), gfp);
+		wq = kmalloc(sizeof(*wq), M_DRM, gfp);
 		if (!wq) {
 			if (!gfpflags_allow_blocking(gfp))
 				return -ENOMEM;
@@ -410,7 +410,7 @@ int i915_sw_fence_await_sw_fence_gfp(struct i915_sw_fence *fence,
 struct i915_sw_dma_fence_cb_timer {
 	struct i915_sw_dma_fence_cb base;
 	struct dma_fence *dma;
-	struct timeout timer;
+	struct timer_list timer;
 	struct irq_work work;
 	struct rcu_head rcu;
 };
@@ -425,9 +425,9 @@ static void dma_i915_sw_fence_wake(struct dma_fence *dma,
 	kfree(cb);
 }
 
-static void timer_i915_sw_fence_wake(void *arg)
+static void timer_i915_sw_fence_wake(struct timer_list *timer)
 {
-	struct i915_sw_dma_fence_cb_timer *cb = arg;
+	struct i915_sw_dma_fence_cb_timer *cb = from_timer(cb, timer, timer);
 	struct i915_sw_fence *fence;
 	const char __rcu *timeline;
 	const char __rcu *driver;
@@ -471,7 +471,7 @@ static void irq_i915_sw_fence_work(struct irq_work *wrk)
 	struct i915_sw_dma_fence_cb_timer *cb =
 		container_of(wrk, typeof(*cb), work);
 
-	timer_shutdown_sync(&cb->timer);
+	timer_delete_sync(&cb->timer);
 	dma_fence_put(cb->dma);
 
 	kfree_rcu(cb, rcu);
@@ -497,7 +497,7 @@ int i915_sw_fence_await_dma_fence(struct i915_sw_fence *fence,
 	cb = kmalloc(timeout ?
 		     sizeof(struct i915_sw_dma_fence_cb_timer) :
 		     sizeof(struct i915_sw_dma_fence_cb),
-		     gfp);
+		     M_DRM, gfp);
 	if (!cb) {
 		if (!gfpflags_allow_blocking(gfp))
 			return -ENOMEM;
@@ -521,7 +521,7 @@ int i915_sw_fence_await_dma_fence(struct i915_sw_fence *fence,
 		timer->dma = dma_fence_get(dma);
 		init_irq_work(&timer->work, irq_i915_sw_fence_work);
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 		timer_setup(&timer->timer,
 			    timer_i915_sw_fence_wake, TIMER_IRQSAFE);
 #else

@@ -532,7 +532,7 @@ static void rpm_get(struct intel_rc6 *rc6)
 static void rpm_put(struct intel_rc6 *rc6)
 {
 	GEM_BUG_ON(!rc6->wakeref);
-	pm_runtime_put(rc6_to_i915(rc6)->drm.dev);
+	pm_runtime_put_autosuspend(rc6_to_i915(rc6)->drm.dev);
 	rc6->wakeref = false;
 }
 
@@ -849,6 +849,7 @@ u64 intel_rc6_residency_us(struct intel_rc6 *rc6, enum intel_rc6_res_type id)
 	return DIV_ROUND_UP_ULL(intel_rc6_residency_ns(rc6, id), 1000);
 }
 
+#ifdef CONFIG_DEBUG_FS
 void intel_rc6_print_residency(struct seq_file *m, const char *title,
 			       enum intel_rc6_res_type id)
 {
@@ -861,6 +862,7 @@ void intel_rc6_print_residency(struct seq_file *m, const char *title,
 			   intel_uncore_read(gt->uncore, reg),
 			   intel_rc6_residency_us(&gt->rc6, id));
 }
+#endif
 
 #if IS_ENABLED(CONFIG_DRM_I915_SELFTEST)
 #include "selftest_rc6.c"

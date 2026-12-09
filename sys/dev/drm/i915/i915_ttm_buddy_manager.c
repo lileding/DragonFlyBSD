@@ -19,7 +19,7 @@ struct i915_ttm_buddy_manager {
 	struct ttm_resource_manager manager;
 	struct gpu_buddy mm;
 	struct list_head reserved;
-	struct rwlock lock;
+	struct lock lock;
 	unsigned long visible_size;
 	unsigned long visible_avail;
 	unsigned long visible_reserved;

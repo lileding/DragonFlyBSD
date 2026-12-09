@@ -12,6 +12,7 @@
 #include "intel_guc_log_debugfs.h"
 #include "intel_uc.h"
 
+#ifdef notyet
 static u32 obj_to_guc_log_dump_size(struct drm_i915_gem_object *obj)
 {
 	u32 size;
@@ -41,7 +42,6 @@ static u32 guc_log_dump_size(struct intel_guc_log *log)
 	return obj_to_guc_log_dump_size(log->vma->obj);
 }
 
-#ifdef notyet
 
 static int guc_log_dump_show(struct seq_file *m, void *data)
 {

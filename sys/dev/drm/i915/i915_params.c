@@ -189,7 +189,8 @@ void i915_params_dump(const struct i915_params *params, struct drm_printer *p)
 
 static void _param_dup_charp(char **valp)
 {
-	*valp = kstrdup(*valp, GFP_ATOMIC);
+	if (*valp)
+		*valp = kmemdup(*valp, strlen(*valp) + 1, GFP_ATOMIC);
 }
 
 static void _param_nop(void *valp)

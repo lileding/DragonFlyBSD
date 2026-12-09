@@ -79,18 +79,16 @@ int intel_fbdev_fb_fill_info(struct intel_display *display, struct fb_info *info
 		struct intel_memory_region *mem = obj->mm.region;
 
 		/* Use fbdev's framebuffer from lmem for discrete */
-		info->fix.smem_start =
+		info->paddr =
 			(unsigned long)(mem->io.start +
 					i915_gem_object_get_dma_address(obj, 0) -
 					mem->region.start);
-		info->fix.smem_len = obj->base.size;
 	} else {
 		struct i915_ggtt *ggtt = to_gt(i915)->ggtt;
 
 		/* Our framebuffer is the entirety of fbdev's system memory */
-		info->fix.smem_start =
+		info->paddr =
 			(unsigned long)(ggtt->gmadr.start + i915_ggtt_offset(vma));
-		info->fix.smem_len = vma->size;
 	}
 
 	for_i915_gem_ww(&ww, ret, false) {
@@ -111,8 +109,7 @@ int intel_fbdev_fb_fill_info(struct intel_display *display, struct fb_info *info
 	if (ret)
 		return ret;
 
-	info->screen_base = vaddr;
-	info->screen_size = intel_bo_to_drm_bo(obj)->size;
+	info->vaddr = (vm_offset_t)vaddr;
 
 	return 0;
 }

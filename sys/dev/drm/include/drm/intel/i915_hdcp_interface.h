@@ -5,6 +5,8 @@
 
 #include <drm/display/drm_hdcp.h>
 
+struct device;
+
 enum hdcp_wired_protocol {
 	HDCP_PROTOCOL_INVALID,
 	HDCP_PROTOCOL_HDMI,

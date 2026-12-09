@@ -12,6 +12,7 @@
 #include "intel_gsc_uc_debugfs.h"
 #include "i915_drv.h"
 
+#ifdef notyet
 static int gsc_info_show(struct seq_file *m, void *data)
 {
 	struct drm_printer p = drm_seq_file_printer(m);
@@ -24,7 +25,6 @@ static int gsc_info_show(struct seq_file *m, void *data)
 
 	return 0;
 }
-#ifdef notyet
 DEFINE_INTEL_GT_DEBUGFS_ATTRIBUTE(gsc_info);
 #endif
 

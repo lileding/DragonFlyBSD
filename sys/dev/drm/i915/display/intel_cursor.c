@@ -1007,7 +1007,7 @@ intel_cursor_plane_create(struct intel_display *display,
 {
 	struct intel_plane *cursor;
 	int ret, zpos;
-	u64 *modifiers;
+	uint64_t *modifiers;
 
 	cursor = intel_plane_alloc();
 	if (IS_ERR(cursor))

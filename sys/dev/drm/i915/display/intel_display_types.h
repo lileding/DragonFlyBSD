@@ -449,7 +449,7 @@ struct intel_digital_port;
 struct intel_hdcp {
 	const struct intel_hdcp_shim *shim;
 	/* Mutex for hdcp state of the connector */
-	struct rwlock mutex;
+	struct lock mutex;
 	u64 value;
 	struct delayed_work check_work;
 	struct work_struct prop_work;
@@ -1438,7 +1438,7 @@ struct intel_crtc {
 	} wm;
 
 	struct {
-		struct rwlock mutex;
+		struct lock mutex;
 		struct delayed_work work;
 		enum drrs_refresh_rate refresh_rate;
 		unsigned int frontbuffer_bits;
@@ -1643,7 +1643,7 @@ struct intel_pps {
 
 struct intel_psr {
 	/* Mutex for PSR state of the transcoder */
-	struct rwlock lock;
+	struct lock lock;
 
 #define I915_PSR_DEBUG_MODE_MASK		0x0f
 #define I915_PSR_DEBUG_DEFAULT			0x00
@@ -1857,7 +1857,7 @@ struct intel_dp {
 		u8 io_wake_lines;
 		u8 fast_wake_lines;
 		enum transcoder transcoder;
-		struct rwlock lock;
+		struct lock lock;
 
 		/* LNL and beyond */
 		u8 check_entry_lines;
@@ -1908,7 +1908,7 @@ struct intel_digital_port {
 
 	struct {
 		/* protects num_streams reference count, port_data and auth_status */
-		struct rwlock mutex;
+		struct lock mutex;
 		/* the number of pipes using HDCP signalling out of this port */
 		unsigned int num_streams;
 		/* port HDCP auth status */

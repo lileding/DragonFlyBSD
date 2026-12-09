@@ -324,7 +324,7 @@ struct i915_request {
 	/* Watchdog support fields. */
 	struct i915_request_watchdog {
 		struct llist_node link;
-		struct timeout timer;
+		struct delayed_work timer;
 	} watchdog;
 
 	/*
@@ -369,7 +369,7 @@ static inline bool dma_fence_is_i915(const struct dma_fence *fence)
 	return fence->ops == &i915_fence_ops;
 }
 
-#ifdef __linux__
+#ifndef __OpenBSD__
 struct kmem_cache *i915_request_slab_cache(void);
 #else
 struct pool *i915_request_slab_cache(void);

@@ -498,11 +498,13 @@ static u32 asle_set_backlight(struct intel_display *display, u32 bclp)
 
 	drm_dbg(display->drm, "bclp = 0x%08x\n", bclp);
 
+#ifndef __DragonFly__
 	if (acpi_video_get_backlight_type() == acpi_backlight_native) {
 		drm_dbg_kms(display->drm,
 			    "opregion backlight request ignored\n");
 		return 0;
 	}
+#endif
 
 	if (!(bclp & ASLE_BCLP_VALID))
 		return ASLC_BACKLIGHT_FAILED;
@@ -882,7 +884,6 @@ int intel_opregion_setup(struct intel_display *display)
 {
 	struct intel_opregion *opregion;
 	struct pci_dev *pdev = display->drm->pdev;
-	struct drm_i915_private *dev_priv = to_i915(display->drm);
 	u32 asls, mboxes;
 	char buf[sizeof(OPREGION_SIGNATURE)];
 	int err = 0;
@@ -913,20 +914,11 @@ int intel_opregion_setup(struct intel_display *display)
 
 	INIT_WORK(&opregion->asle_work, asle_work);
 
-#ifdef __linux__
-	base = memremap(asls, OPREGION_SIZE, MEMREMAP_WB);
+	base = __ioremap_common(asls, OPREGION_SIZE, PAT_WRITE_BACK);
 	if (!base) {
 		err = -ENOMEM;
 		goto err_memremap;
 	}
-#else
-	if (bus_space_map(dev_priv->bst, asls, OPREGION_SIZE,
-	    BUS_SPACE_MAP_LINEAR, &dev_priv->opregion_ioh)) {
-		err = -ENOMEM;
-		goto err_memremap;
-	}
-	base = bus_space_vaddr(dev_priv->bst, dev_priv->opregion_ioh);
-#endif
 
 	memcpy(buf, base, sizeof(buf));
 
@@ -1005,21 +997,12 @@ int intel_opregion_setup(struct intel_display *display)
 			rvda += asls;
 		}
 
-#ifdef __linux__
-		opregion->rvda = memremap(rvda, opregion->asle->rvds,
-					  MEMREMAP_WB);
-#else
-		if (bus_space_map(dev_priv->bst, rvda, opregion->asle->rvds,
-		    BUS_SPACE_MAP_LINEAR, &dev_priv->opregion_rvda_ioh))
-			return -ENOMEM;
-		opregion->rvda = bus_space_vaddr(dev_priv->bst,
-		    dev_priv->opregion_rvda_ioh);
-		dev_priv->opregion_rvda_size = opregion->asle->rvds;
-#endif
+		opregion->rvda = __ioremap_common(rvda, opregion->asle->rvds,
+					  PAT_WRITE_BACK);
 
 		vbt = opregion->rvda;
 		vbt_size = opregion->asle->rvds;
-		if (intel_bios_is_valid_vbt(display, vbt, vbt_size)) {
+		if (vbt && intel_bios_is_valid_vbt(display, vbt, vbt_size)) {
 			drm_dbg_kms(display->drm,
 				    "Found valid VBT in ACPI OpRegion (RVDA)\n");
 			opregion->vbt = vbt;
@@ -1028,12 +1011,8 @@ int intel_opregion_setup(struct intel_display *display)
 		} else {
 			drm_dbg_kms(display->drm,
 				    "Invalid VBT in ACPI OpRegion (RVDA)\n");
-#ifdef __linux__
-			memunmap(opregion->rvda);
-#else
-			bus_space_unmap(dev_priv->bst, dev_priv->opregion_rvda_ioh,
-			    dev_priv->opregion_rvda_size);
-#endif
+			if (opregion->rvda)
+				iounmap(opregion->rvda);
 			opregion->rvda = NULL;
 		}
 	}
@@ -1063,11 +1042,7 @@ out:
 	return 0;
 
 err_out:
-#ifdef __linux__
-	memunmap(base);
-#else
-	bus_space_unmap(dev_priv->bst, dev_priv->opregion_ioh, OPREGION_SIZE);
-#endif
+	iounmap(base);
 err_memremap:
 	kfree(opregion);
 	display->opregion = NULL;
@@ -1303,30 +1278,24 @@ void intel_opregion_unregister(struct intel_display *display)
 	if (!opregion)
 		return;
 
+#ifdef notyet
 	if (opregion->acpi_notifier.notifier_call) {
 		unregister_acpi_notifier(&opregion->acpi_notifier);
 		opregion->acpi_notifier.notifier_call = NULL;
 	}
+#endif
 }
 
 void intel_opregion_cleanup(struct intel_display *display)
 {
 	struct intel_opregion *opregion = display->opregion;
-	struct drm_i915_private *i915 = to_i915(display->drm);
 
 	if (!opregion)
 		return;
 
-#ifdef __linux__
-	memunmap(opregion->header);
+	iounmap(opregion->header);
 	if (opregion->rvda)
-		memunmap(opregion->rvda);
-#else
-	bus_space_unmap(i915->bst, i915->opregion_ioh, OPREGION_SIZE);
-	if (opregion->rvda)
-		bus_space_unmap(i915->bst, i915->opregion_rvda_ioh,
-		    i915->opregion_rvda_size);
-#endif
+		iounmap(opregion->rvda);
 	kfree(opregion);
 	display->opregion = NULL;
 }
