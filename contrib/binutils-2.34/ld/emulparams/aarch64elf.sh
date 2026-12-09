@@ -37,3 +37,10 @@ ATTRS_SECTIONS='.ARM.attributes 0 : { KEEP (*(.ARM.attributes)) KEEP (*(.gnu.att
 
 # This sets the stack to the top of the simulator memory (2^19 bytes).
 STACK_ADDR=0x80000
+
+case "$target" in
+  aarch64*-*-dragonfly*)
+    # Map the ELF and program headers for the process auxiliary vector.
+    unset EMBEDDED STACK_ADDR
+    ;;
+esac

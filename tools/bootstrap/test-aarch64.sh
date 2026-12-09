@@ -34,3 +34,5 @@ ASM
 "$bin/readelf" -h "$out" | grep -Eq 'Machine: +AArch64'
 "$bin/readelf" -n "$out" | grep -q DragonFly
 "$bin/objdump" -d "$out" | grep -q 'svc'
+# libc reads PT_TLS through AT_PHDR, so the headers must be mapped.
+"$bin/readelf" -Wl "$out" | awk '$1 == "LOAD" { exit ($2 != "0x000000") }'
