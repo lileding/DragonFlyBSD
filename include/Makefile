@@ -155,7 +155,7 @@ mtree_setup:
 		rm -f ${DESTDIR}/usr/include/$i; \
 	fi
 .endfor
-	mtree -deU -f ${.CURDIR}/../etc/mtree/BSD.include.dist \
+	mtree ${DFLY_INSTALL_META:D-W} -deU -f ${.CURDIR}/../etc/mtree/BSD.include.dist \
 		-p ${DESTDIR}/usr/include
 
 copies:		mtree_setup

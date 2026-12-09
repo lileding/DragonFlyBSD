@@ -102,13 +102,17 @@ check_dirs() {
 calc_initrd_size() {
 	log "Calculating required initrd size ..."
 	isize=0
+	du_flags=-kst
+	if [ -n "$DFLY_INSTALL_META" ]; then
+		du_flags=-Ask
+	fi
 	for _dir; do
-		csize=$(du -kst ${_dir} | awk '{ print $1 }')  # KB
+		csize=$(du "$du_flags" "${_dir}" | awk '{ print $1 }')  # KB
 		log "* ${_dir}: ${csize} KB"
 		isize=$((isize + csize))
 	done
 	# Round initrd size up by MB
-	isize_mb=$(bc -e "(${isize} + 1023) / 1024" -e quit)
+	isize_mb=$(((isize + 1023) / 1024))
 	# Reserve another 1 MB for advanced user to add custom files to the
 	# initrd without creating it from scratch.
 	echo $((isize_mb + 1))
@@ -235,8 +239,11 @@ INITRD_DEST="${BOOT_DIR}/kernel/initrd.img.gz"
 make_hier
 copy_rescue
 copy_content
-strip_binary
-print_info
+# The cross install has already stripped rescue and oinit.
+if [ -z "$DFLY_INSTALL_META" ]; then
+	strip_binary
+	print_info
+fi
 check_initrd
 
 CSIZE=$(calc_initrd_size ${BUILD_DIR})
@@ -255,7 +262,7 @@ if [ -n "${INITRD_SIZE_MAX}" -a "${INITRD_SIZE_MAX}" != "0" ] && \
 	error 1 "Exceeded the maximum size (${INITRD_SIZE_MAX} MB)"
 fi
 
-make_img
+make_img || error 1 "Failed to create initrd"
 rm -rf ${BUILD_DIR}
 
 echo -n "Compressing ${INITRD_FILE} ..."
@@ -269,6 +276,12 @@ if [ -f "${INITRD_DEST}" ]; then
 fi
 
 echo -n "Installing ${INITRD_FILE}.gz to ${INITRD_DEST} ..."
-install -o root -g wheel -m 444 ${INITRD_FILE}.gz ${INITRD_DEST}
+if [ -n "$DFLY_INSTALL_META" ]; then
+	set -- -U
+else
+	set --
+fi
+install "$@" -o root -g wheel -m 444 ${INITRD_FILE}.gz ${INITRD_DEST} ||
+    error 1 "Failed to install initrd"
 echo " OK"
 rm -f ${INITRD_FILE}.gz

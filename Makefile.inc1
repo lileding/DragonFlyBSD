@@ -660,7 +660,12 @@ installworld: installcheck
 	    ${DESTDIR}/etc/upgrade/
 	cd ${.CURDIR}; ${IMAKE} -DWORLDINSTALL os-release
 .if !defined(NO_INITRD)
+# The recursive make sees the target MACHINE_ARCH.  Keep the host tool paths.
+.if defined(CROSSBUILD_HOST)
+	cd ${.CURDIR}; ${IMAKE} STRICTTMPPATH="${STRICTTMPPATH}" -DWORLDINSTALL initrd
+.else
 	cd ${.CURDIR}; ${IMAKE} -DWORLDINSTALL initrd
+.endif
 .endif
 	sync
 	@echo "--------------------------------------------------------------"

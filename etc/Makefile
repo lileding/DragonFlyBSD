@@ -392,8 +392,10 @@ distrib-dirs:
 		-p ${DESTDIR}/usr
 	mtree ${MTREE_FSCHG} -deU -f ${.CURDIR}/mtree/BSD.include.dist \
 		-p ${DESTDIR}/usr/include
+.if !defined(DFLY_INSTALL_META)
 	-chflags xlink ${DESTDIR}/* ${DESTDIR}/usr/* ${DESTDIR}/var/* \
 		${DESTDIR}/home/*
+.endif
 	cd ${DESTDIR}/; test -e sys || (rm -f sys;  ${LN} -s usr/src/sys sys)
 .if !defined(NO_SHARE)
 	cd ${DESTDIR}/usr/share/nls; \
