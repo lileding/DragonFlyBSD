@@ -1,0 +1,400 @@
+#include <linux/anon_inodes.h>
+#include <linux/dma-fence-unwrap.h>
+#include <linux/eventfd.h>
+#include <linux/export.h>
+#include <linux/file.h>
+#include <linux/fs.h>
+#include <linux/sched/signal.h>
+#include <linux/sync_file.h>
+#include <linux/uaccess.h>
+
+#include <drm/drm.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_gem.h>
+#include <drm/drm_print.h>
+#include <drm/drm_syncobj.h>
+#include <linux/dma-fence-array.h>
+#include <drm/drm_utils.h>
+
+#include "drm_internal.h"
+#include <sys/kern_syscall.h>
+#include <linux/dma-buf.h>
+#include <drm/drm_gem_dma_helper.h>
+#include <drm/drm_prime.h>
+#include <sys/conf.h>
+#include <sys/device.h>
+#include <vm/vm_pager.h>
+#include <linux/shmem_fs.h>
+#include <drm/ttm/ttm_bo.h>
+#include <drm/ttm/ttm_tt.h>
+#include <drm/gpu_scheduler.h>
+#include <drm/ttm/ttm_device.h>
+#include <linux/workqueue.h>
+#include <drm/drm_atomic.h>
+#include <drm/drm_atomic_helper.h>
+#include <drm/drm_atomic_uapi.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_encoder.h>
+#include <drm/drm_connector.h>
+#include <drm/drm_plane.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_fourcc.h>
+#include <drm/drm_modeset_helper_vtables.h>
+#define CK(x)                                                                          \
+	do {                                                                           \
+		if (!(x)) {                                                            \
+			kprintf("KMS FAIL %d %s\n", __LINE__, #x);                     \
+			return EINVAL;                                                 \
+		}                                                                      \
+	} while (0)
+#define OK(x)                                                                          \
+	do {                                                                           \
+		int rc = (x);                                                          \
+		if (rc) {                                                              \
+			kprintf("KMS ERROR %d %s %d\n", __LINE__, #x, rc);             \
+			return EINVAL;                                                 \
+		}                                                                      \
+	} while (0)
+static struct device hw;
+static struct drm_device *d;
+#include <drm/drm_gem_framebuffer_helper.h>
+static struct drm_driver drv = {.dumb_create = drm_gem_dma_dumb_create,
+    .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
+    .name = "kmstest",
+    .desc = "test"};
+static struct drm_plane p;
+static struct drm_crtc c;
+static struct drm_connector con;
+static struct drm_encoder enc;
+static struct drm_framebuffer fb[2];
+static struct drm_gem_object gem[2];
+static struct drm_private_obj priv[2];
+static struct drm_private_state *
+dup_priv(struct drm_private_obj *o)
+{
+	struct drm_private_state *st = kzalloc(sizeof(*st), GFP_KERNEL);
+	if (st)
+		__drm_atomic_helper_private_obj_duplicate_state(o, st);
+	return st;
+}
+static void
+free_priv(struct drm_private_obj *o, struct drm_private_state *st)
+{
+	kfree(st);
+}
+static const struct drm_private_state_funcs prf = {
+    .atomic_duplicate_state = dup_priv, .atomic_destroy_state = free_priv};
+static int on, off, updates, dropped, enc_on, enc_off;
+static const u32 fmt[] = {DRM_FORMAT_XRGB8888};
+static const struct drm_mode_config_funcs mc = {.fb_create = drm_gem_fb_create,
+    .atomic_check = drm_atomic_helper_check,
+    .atomic_commit = drm_atomic_helper_commit};
+#include <drm/drm_vblank.h>
+static void
+send_flip(struct drm_crtc *cr, struct drm_atomic_state *s)
+{
+	struct drm_pending_vblank_event *e = cr->state->event;
+	if (!e)
+		return;
+	cr->state->event = NULL;
+	lockmgr(&d->event_lock, LK_EXCLUSIVE);
+	if (cr->state->active && !drm_crtc_vblank_get(cr))
+		drm_crtc_arm_vblank_event(cr, e);
+	else
+		drm_crtc_send_vblank_event(cr, e);
+	lockmgr(&d->event_lock, LK_RELEASE);
+}
+static void
+enable(struct drm_crtc *cr, struct drm_atomic_state *s)
+{
+	on++;
+	drm_crtc_vblank_on(cr);
+}
+static void
+disable(struct drm_crtc *cr, struct drm_atomic_state *s)
+{
+	off++;
+	drm_crtc_vblank_off(cr);
+	send_flip(cr, s);
+}
+static void
+eon(struct drm_encoder *e)
+{
+	enc_on++;
+}
+static void
+eoff(struct drm_encoder *e)
+{
+	enc_off++;
+}
+static int scans, errors;
+static void
+update(struct drm_plane *pl, struct drm_atomic_state *s)
+{
+	struct drm_framebuffer *active = pl->state->fb;
+	updates++;
+	if (!active || active == fb || active == fb + 1)
+		return;
+	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(active->obj[0]);
+	unsigned *pixels = (unsigned *)obj->vaddr;
+	for (unsigned k = 0; k < 640 * 480; k++)
+		if (pixels[k] !=
+		    ((scans ? 0x55000000u ^ ((scans - 1) << 20) : 0x66000000u) ^ k)) {
+			errors++;
+			break;
+		}
+	scans++;
+}
+static int
+check_plane(struct drm_plane *pl, struct drm_atomic_state *s)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(s, pl);
+	if (!ps->crtc)
+		return 0;
+	return drm_atomic_helper_check_plane_state(
+	    ps, drm_atomic_get_new_crtc_state(s, ps->crtc), 65536, 65536, false, false);
+}
+static void
+drop(struct drm_framebuffer *f)
+{
+	dropped++;
+	drm_framebuffer_cleanup(f);
+	drm_gem_object_release(f->obj[0]);
+}
+static const struct drm_framebuffer_funcs ff = {.destroy = drop};
+static const struct drm_plane_funcs pf = {.destroy = drm_plane_cleanup,
+    .reset = drm_atomic_helper_plane_reset,
+    .atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
+    .atomic_destroy_state = drm_atomic_helper_plane_destroy_state,
+    .update_plane = drm_atomic_helper_update_plane,
+    .disable_plane = drm_atomic_helper_disable_plane};
+static const struct drm_crtc_funcs cf = {.enable_vblank = drm_crtc_vblank_start_timer,
+    .disable_vblank = drm_crtc_vblank_cancel_timer,
+    .destroy = drm_crtc_cleanup,
+    .reset = drm_atomic_helper_crtc_reset,
+    .atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
+    .atomic_destroy_state = drm_atomic_helper_crtc_destroy_state,
+    .set_config = drm_atomic_helper_set_config,
+    .page_flip = drm_atomic_helper_page_flip};
+static const struct drm_encoder_funcs ef = {.destroy = drm_encoder_cleanup};
+#include <drm/drm_client.h>
+#include "ed.inc"
+static const struct drm_connector_funcs kf = {
+    .fill_modes = drm_helper_probe_single_connector_modes,
+    .destroy = drm_connector_cleanup,
+    .reset = drm_atomic_helper_connector_reset,
+    .atomic_duplicate_state = drm_atomic_helper_connector_duplicate_state,
+    .atomic_destroy_state = drm_atomic_helper_connector_destroy_state};
+static const struct drm_plane_helper_funcs ph = {
+    .atomic_update = update, .atomic_check = check_plane};
+static const struct drm_crtc_helper_funcs ch = {
+    .atomic_flush = send_flip, .atomic_enable = enable, .atomic_disable = disable};
+static const struct drm_encoder_helper_funcs eh = {.enable = eon, .disable = eoff};
+static const struct drm_connector_helper_funcs kh = {
+    .get_modes = drm_connector_helper_get_modes,
+    .detect_ctx = drm_connector_helper_detect_from_ddc};
+static struct drm_display_mode mode = {.clock = 25175,
+    .hdisplay = 640,
+    .hsync_start = 656,
+    .hsync_end = 752,
+    .htotal = 800,
+    .vdisplay = 480,
+    .vsync_start = 490,
+    .vsync_end = 492,
+    .vtotal = 525,
+    .type = DRM_MODE_TYPE_DRIVER,
+    .name = "640x480"};
+static int
+clients(void)
+{
+	struct drm_client_dev cl = {.dev = d, .name = "kmstest"};
+	OK(drm_client_modeset_create(&cl));
+	for (int i = 0; i < 3; i++) {
+		OK(drm_client_modeset_probe(&cl, 0, 0));
+		CK(cl.modesets[0].crtc == &c && cl.modesets[0].num_connectors == 1);
+		CK(cl.modesets[0].connectors[0] == &con && cl.modesets[0].mode &&
+		    cl.modesets[0].mode->hdisplay == 640);
+	}
+	drm_client_modeset_free(&cl);
+	kprintf("KMS PASS client connector discovery and 3 preferred-mode probes\n");
+	return 0;
+}
+static int
+submit(int kind)
+{
+	struct drm_modeset_acquire_ctx ctx;
+	struct drm_atomic_state *s;
+	struct drm_crtc_state *cs;
+	struct drm_plane_state *ps;
+	struct drm_connector_state *ks;
+	int ret;
+	drm_modeset_acquire_init(&ctx, 0);
+	s = drm_atomic_state_alloc(d);
+	CK(s);
+	s->acquire_ctx = &ctx;
+	cs = drm_atomic_get_crtc_state(s, &c);
+	CK(!IS_ERR(cs));
+	ks = drm_atomic_get_connector_state(s, &con);
+	CK(!IS_ERR(ks));
+	ps = drm_atomic_get_plane_state(s, &p);
+	CK(!IS_ERR(ps));
+	for (int i = 0; i < 2; i++)
+		CK(!IS_ERR(drm_atomic_get_private_obj_state(s, &priv[i])));
+	if (kind != 3) {
+		OK(drm_atomic_set_mode_for_crtc(cs, kind == 4 ? NULL : &mode));
+		cs->active = kind != 4;
+		OK(drm_atomic_set_crtc_for_connector(ks, kind == 4 ? NULL : &c));
+		OK(drm_atomic_set_crtc_for_plane(ps, kind == 4 ? NULL : &c));
+	}
+	drm_atomic_set_fb_for_plane(ps, kind == 4 ? NULL : &fb[kind == 3]);
+	if (kind != 4) {
+		ps->src_x = ps->src_y = ps->crtc_x = ps->crtc_y = 0;
+		ps->src_w = (kind == 0 ? 641 : 640) << 16;
+		ps->src_h = 480 << 16;
+		ps->crtc_w = 640;
+		ps->crtc_h = 480;
+	}
+	ret = kind < 2    ? drm_atomic_check_only(s)
+	      : kind == 3 ? drm_atomic_nonblocking_commit(s)
+	                  : drm_atomic_commit(s);
+	drm_atomic_state_put(s);
+	drm_modeset_drop_locks(&ctx);
+	drm_modeset_acquire_fini(&ctx);
+	if (kind == 3)
+		flush_workqueue(system_unbound_wq);
+	kprintf("KMS submit=%d ret=%d CRTC=%d/%d encoder=%d/%d updates=%d\n", kind, ret,
+	    on, off, enc_on, enc_off, updates);
+	return ret;
+}
+#include "drm_crtc_internal.h"
+#include <drm/drm_property.h>
+
+static int finish(void);
+static int
+op(struct dev_open_args *ap)
+{
+	return 0;
+}
+static int
+io(struct dev_ioctl_args *ap)
+{
+	if (ap->a_cmd == _IOW('Z', 3, int)) {
+		struct dma_fence *f = sync_file_get_fence(*(int *)ap->a_data);
+		CK(f);
+		CK(dma_fence_wait_timeout(f, false, hz) > 0);
+		dma_fence_put(f);
+		flush_workqueue(system_unbound_wq);
+		return 0;
+	}
+	if (ap->a_cmd == _IOW('Z', 5, int)) {
+		int prev = present;
+		present = *(int *)ap->a_data;
+		bool changed = present ? drm_helper_hpd_irq_event(d)
+		                       : drm_connector_helper_hpd_irq_event(&con);
+		CK(changed == (prev != present));
+		return 0;
+	}
+	if (ap->a_cmd == _IO('Z', 4))
+		return finish();
+	return ENOTTY;
+}
+static struct dev_ops ops = {
+    {"kmstest", 0, D_TRACKCLOSE | D_MPSAFE}, .d_open = op, .d_ioctl = io};
+static int
+test(void)
+{
+	kprintf("KMS begin\n");
+	hw.bsddev = devclass_get_device(devclass_find("vgapci"), 0);
+	CK(hw.bsddev);
+	drm_mode_set_crtcinfo(&mode, 0);
+	d = drm_dev_alloc(&drv, &hw);
+	CK(!IS_ERR_OR_NULL(d));
+	OK(drmm_mode_config_init(d));
+	d->mode_config.funcs = &mc;
+	d->mode_config.max_width = 1920;
+	d->mode_config.max_height = 1080;
+	kprintf("KMS config\n");
+	OK(drm_universal_plane_init(
+	    d, &p, 1, &pf, fmt, 1, NULL, DRM_PLANE_TYPE_PRIMARY, NULL));
+	drm_plane_helper_add(&p, &ph);
+	OK(drm_crtc_init_with_planes(d, &c, &p, NULL, &cf, NULL));
+	drm_crtc_helper_add(&c, &ch);
+	OK(drm_encoder_init(d, &enc, &ef, DRM_MODE_ENCODER_VIRTUAL, NULL));
+	enc.possible_crtcs = drm_crtc_mask(&c);
+	drm_encoder_helper_add(&enc, &eh);
+	aux.drm_dev = d;
+	OK(drm_dp_aux_register(&aux));
+	OK(drm_connector_init_with_ddc(
+	    d, &con, &kf, DRM_MODE_CONNECTOR_DisplayPort, &aux.ddc));
+	con.polled = DRM_CONNECTOR_POLL_HPD;
+	drm_connector_helper_add(&con, &kh);
+	OK(drm_connector_attach_encoder(&con, &enc));
+	con.status = connector_status_connected;
+	OK(drm_vblank_init(d, 1));
+	drm_crtc_vblank_reset(&c);
+	drm_mode_config_reset(d);
+	CK(p.state && c.state && con.state);
+	for (int i = 0; i < 2; i++) {
+		drm_atomic_private_obj_init(d, &priv[i],
+		    kzalloc(sizeof(struct drm_private_state), GFP_KERNEL), &prf);
+		OK(drm_gem_object_init(d, &gem[i], 640 * 480 * 4));
+		fb[i].obj[0] = &gem[i];
+		fb[i].dev = d;
+		fb[i].format = drm_format_info(fmt[0]);
+		fb[i].width = 640;
+		fb[i].height = 480;
+		fb[i].pitches[0] = 2560;
+		OK(drm_framebuffer_init(d, &fb[i], &ff));
+	}
+	kprintf("KMS objects plane=%u crtc=%u encoder=%u connector=%u\n", p.base.id,
+	    c.base.id, enc.base.id, con.base.id);
+	OK(testedid());
+	OK(clients());
+	CK(submit(0) < 0);
+	OK(submit(1));
+	CK(!c.state->active && !p.state->fb && !updates && !on);
+	OK(submit(2));
+	CK(c.state->active && p.state->fb == fb && con.state->best_encoder == &enc &&
+	    con.state->crtc == &c && on == 1 && enc_on == 1 && updates == 1);
+	OK(submit(3));
+	CK(p.state->fb == fb + 1 && updates == 2 && on == 1 && !off);
+	OK(submit(4));
+	CK(!c.state->active && !p.state->fb);
+	OK(drm_dev_register(d, 0));
+	drm_kms_helper_poll_init(d);
+	CK(make_dev(&ops, 0, 0, 0, 0600, "kmstest") != NULL);
+	return 0;
+}
+static int
+finish(void)
+{
+	kprintf("DUMB scanout frames=%d mismatch=%d\n", scans, errors);
+	CK(updates == 20 && scans == 17 && !errors);
+
+	OK(submit(4));
+	CK(!c.state->active && !p.state->fb && !con.state->crtc && off == 2 &&
+	    enc_off == 2);
+	CK(d->mode_config.num_fb == 2);
+	drm_framebuffer_put(&fb[0]);
+	drm_framebuffer_put(&fb[1]);
+	CK(dropped == 2);
+	for (int i = 0; i < 2; i++)
+		drm_atomic_private_obj_fini(&priv[i]);
+	drm_kms_helper_poll_fini(d);
+	drm_dev_unregister(d);
+	drm_dp_aux_unregister(&aux);
+	drm_dev_put(d);
+	kprintf("KMS PASS bad source, test-only, modeset, nonblocking flip, disable, "
+	        "cleanup\n");
+	return 0;
+}
+static int
+probe_event(module_t mod, int type, void *arg)
+{
+	if (type == MOD_LOAD)
+		test();
+	return 0;
+}
+static moduledata_t kprobe = {"drm_kms_probe", probe_event, NULL};
+DECLARE_MODULE(drm_kms_probe, kprobe, SI_SUB_DRIVERS, SI_ORDER_MIDDLE);

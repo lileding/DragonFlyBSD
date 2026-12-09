@@ -1,0 +1,25 @@
+PATH=/bin
+export PATH
+uname -a
+echo DRM-TEST-BEGIN
+kldload /boot/kernel/drm.ko
+echo DRM-LOAD=$?
+kldload /boot/kernel/kms.ko
+echo KMS-LOAD=$?
+/bin/kmstest
+echo KMSTEST=$?
+kldload /boot/kernel/ts.ko
+echo TS-LOAD=$?
+kldstat
+kldload /boot/kernel/probe.ko
+echo PROBE-LOAD=$?
+/bin/vmtest
+echo VMTEST=$?
+kldload /boot/kernel/prime.ko
+echo PRIME-LOAD=$?
+kldload /boot/kernel/sync.ko
+echo SYNC-LOAD=$?
+kldstat
+sleep 1
+echo DRM-TEST-END
+halt -p

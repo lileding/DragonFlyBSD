@@ -1,0 +1,25 @@
+DragonFly DRM guest regression
+=============================
+
+On DragonFly x86-64, run from this checkout with a configured kernel
+build directory matching /boot/kernel/kernel. The host needs GCC, makefs,
+the libdrm headers and qemu-system-x86_64. For a different matching boot
+tree set BOOTDIR. JOBS defaults to 8.
+
+    KERNBUILDDIR=/path/to/sys/X86_64_GENERIC tools/regression/drm/run.sh
+
+The script prints the fresh output directory before building. It contains
+drm.ko, separate build logs, the bootable drm.iso and serial.log. To check
+an existing log, run sh tools/regression/drm/check.sh /path/to/serial.log.
+
+The guest has no network or host disks. Load the probe modules only inside
+this disposable guest. They create synthetic devices, run tests at load
+time and rely on guest shutdown for final teardown.
+
+kms-probe.c and kms.c exercise a timer-backed display, EDID, hotplug,
+atomic modesetting, dumb buffers, pixel checks and devfs events.
+ttm-sched.c tests memory management, migration and job scheduling.
+probe.c and vmtest.c exercise GEM mappings. prime.c and sync.c cover
+DMA-BUF sharing and synchronization. The guest deliberately submits a
+bad EDID extension and a failing scheduler job. Check the final assertions
+and exit codes, since a successful kldload alone does not imply success.

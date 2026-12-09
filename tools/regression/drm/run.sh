@@ -1,0 +1,43 @@
+#!/bin/sh
+# Build a fresh guest. Never load test modules on the host.
+set -eu
+testdir=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$testdir/../../.." && pwd)
+: "${KERNBUILDDIR:?Set KERNBUILDDIR to the build directory matching the guest kernel}"
+boot=${BOOTDIR:-/boot}
+jobs=${JOBS:-8}
+out=$(mktemp -d /tmp/drm-regression.XXXXXX)
+echo "Artifacts in $out"
+export KERNBUILDDIR MAKEOBJDIRPREFIX="$out" SYSDIR="$root/sys"
+iso=$out/iso
+mod=$root/sys/dev/drm/drm
+mkdir -p "$out$mod" "$iso/boot/kernel" "$iso/boot/defaults" "$iso/bin" "$iso/sbin" \
+    "$iso/dev" "$iso/root" "$iso/etc" "$iso/tmp" "$iso/var/run"
+cd "$mod"
+make -j"$jobs" depend >"$out/depend.log" 2>&1
+make -j"$jobs" all >"$out/build.log" 2>&1
+cp "$out$mod/drm.ko" "$out/"
+cp "$out/drm.ko" "$iso/boot/kernel/"
+make -f "$testdir/probes.mk" OUT="$out" TESTDIR="$testdir" probes >"$out/probes.log" 2>&1
+cd "$testdir"
+cc -static -O2 -I/usr/local/include/libdrm -o "$iso/bin/kmstest" kms.c
+cc -static -O2 -o "$iso/bin/vmtest" vmtest.c
+cc -static -O2 -DDEBUGSHELL -DSECURE -DLOGIN_CAP -DCOMPAT_SYSV_INIT \
+    -o "$iso/sbin/init" "$root/sbin/init/init.c" -lutil -lcrypt
+cp rc "$iso/etc/"
+cp loader.conf "$boot/cdboot" "$boot/loader" "$boot/dloader.rc" "$iso/boot/"
+cp "$boot/defaults/"* "$iso/boot/defaults/"
+for f in kernel acpi.ko ahci.ko xhci.ko ehci.ko; do
+    cp "$boot/kernel/$f" "$iso/boot/kernel/"
+done
+for f in sh uname kldload kldstat sleep halt; do
+    cp "/rescue/$f" "$iso/bin/"
+done
+cd "$iso"
+makefs -t cd9660 -o rockridge -o label=DRMTEST -o 'bootimage=i386;boot/cdboot' \
+    -o no-emul-boot "$out/drm.iso" . >"$out/iso.log" 2>&1
+cd "$out"
+timeout 120 qemu-system-x86_64 -accel tcg -cpu max -m 1024 -smp 2 -nic none \
+    -boot d -cdrom drm.iso -display none -serial file:serial.log -monitor none \
+    -no-reboot >qemu.log 2>&1
+sh "$testdir/check.sh" serial.log
