@@ -157,7 +157,8 @@ vsock_get_local_cid(void)
 		cid = tr->get_local_cid(tr->priv);
 		mtx_lock(&vsock_tbl_mtx);
 		vsock_tr_inflight--;
-		wakeup(&vsock_tr_inflight);
+		if (vsock_tr_inflight == 0)
+			wakeup(&vsock_tr_inflight);
 	}
 	mtx_unlock(&vsock_tbl_mtx);
 	return (cid);

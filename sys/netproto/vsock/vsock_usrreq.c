@@ -28,6 +28,7 @@
 #include <sys/param.h>
 #include <sys/caps.h>
 #include <sys/kernel.h>
+#include <sys/limits.h>
 #include <sys/malloc.h>
 #include <sys/mbuf.h>
 #include <sys/mutex2.h>
@@ -63,6 +64,7 @@ static __inline void
 vpcb_drop(struct vsock_pcb *vpcb)
 {
 	if (refcount_release(&vpcb->vpcb_refcnt)) {
+		callout_terminate(&vpcb->vpcb_connect_timer);
 		mtx_uninit(&vpcb->vpcb_mtx);
 		kfree(vpcb, M_VSOCK_PCB);
 	}
@@ -76,6 +78,26 @@ vpcb_tx_credit(const struct vsock_pcb *vpcb)
 	if (vpcb->vpcb_peer_buf_alloc > in_flight)
 		return (vpcb->vpcb_peer_buf_alloc - in_flight);
 	return (0);
+}
+
+static int
+vsock_timeout_ticks(uint32_t timeout_ms)
+{
+	uint64_t ticks = ((uint64_t)timeout_ms * (uint64_t)hz) / 1000ULL;
+
+	if (ticks < 1)
+		return (1);
+	if (ticks > INT_MAX)
+		return (INT_MAX);
+	return ((int)ticks);
+}
+
+static void
+vsock_so_disconnect(struct socket *so)
+{
+	lwkt_gettoken(&so->so_snd.ssb_token);
+	soisdisconnected(so);
+	lwkt_reltoken(&so->so_snd.ssb_token);
 }
 
 static int
@@ -118,9 +140,19 @@ vsock_make_ctrl_pkt(uint32_t src_cid, uint32_t src_port,
 	pkt->flags = flags;
 	pkt->buf_alloc = buf_alloc;
 	pkt->fwd_cnt = fwd_cnt;
-	pkt->len = 0;
-	pkt->data = NULL;
 	return (pkt);
+}
+
+static struct vsock_pkt *
+vsock_make_vpcb_pkt(const struct vsock_pcb *vpcb, uint16_t op,
+    uint32_t flags, int mflags)
+{
+	uint32_t buf_alloc = (op == VIRTIO_VSOCK_OP_RST) ? 0 : vpcb->vpcb_buf_alloc;
+	uint32_t fwd_cnt = (op == VIRTIO_VSOCK_OP_RST) ? 0 : vpcb->vpcb_fwd_cnt;
+
+	return (vsock_make_ctrl_pkt(vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
+	    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port, op, flags,
+	    buf_alloc, fwd_cnt, mflags));
 }
 
 static void
@@ -154,9 +186,7 @@ vsock_validate_sockaddr(const struct sockaddr *sa, struct sockaddr_vm *out)
 {
 	const struct sockaddr_vm *svm;
 
-	if (sa == NULL)
-		return (EINVAL);
-	if (sa->sa_len != sizeof(struct sockaddr_vm))
+	if (sa == NULL || sa->sa_len != sizeof(struct sockaddr_vm))
 		return (EINVAL);
 	if (sa->sa_family != AF_VSOCK)
 		return (EAFNOSUPPORT);
@@ -168,6 +198,17 @@ vsock_validate_sockaddr(const struct sockaddr *sa, struct sockaddr_vm *out)
 }
 
 static void
+vsock_conn_remove_locked(struct vsock_pcb *vpcb)
+{
+	KKASSERT(mtx_owned(&vsock_tbl_mtx));
+	if (vpcb->vpcb_in_conn) {
+		LIST_REMOVE(vpcb, vpcb_conn_link);
+		vpcb->vpcb_in_conn = false;
+		vpcb_drop(vpcb);
+	}
+}
+
+static void
 vsock_table_remove_locked(struct vsock_pcb *vpcb)
 {
 	KKASSERT(mtx_owned(&vsock_tbl_mtx));
@@ -176,11 +217,24 @@ vsock_table_remove_locked(struct vsock_pcb *vpcb)
 		vpcb->vpcb_in_bound = false;
 		vpcb_drop(vpcb);
 	}
-	if (vpcb->vpcb_in_conn) {
-		LIST_REMOVE(vpcb, vpcb_conn_link);
-		vpcb->vpcb_in_conn = false;
-		vpcb_drop(vpcb);
+	vsock_conn_remove_locked(vpcb);
+}
+
+static struct vsock_pcb *
+vsock_find_conn_locked(uint32_t local_cid, uint32_t local_port,
+    uint32_t peer_cid, uint32_t peer_port)
+{
+	struct vsock_pcb *p;
+
+	KKASSERT(mtx_owned(&vsock_tbl_mtx));
+	LIST_FOREACH(p, &vsock_conn_list, vpcb_conn_link) {
+		if (p->vpcb_local_cid == local_cid &&
+		    p->vpcb_local_port == local_port &&
+		    p->vpcb_peer_cid == peer_cid &&
+		    p->vpcb_peer_port == peer_port)
+			return (p);
 	}
+	return (NULL);
 }
 
 static bool
@@ -231,18 +285,11 @@ vsock_find_connected(uint32_t local_cid, uint32_t local_port,
 	struct vsock_pcb *p;
 
 	mtx_lock(&vsock_tbl_mtx);
-	LIST_FOREACH(p, &vsock_conn_list, vpcb_conn_link) {
-		if (p->vpcb_local_cid == local_cid &&
-		    p->vpcb_local_port == local_port &&
-		    p->vpcb_peer_cid == peer_cid &&
-		    p->vpcb_peer_port == peer_port) {
-			vpcb_ref(p);
-			mtx_unlock(&vsock_tbl_mtx);
-			return (p);
-		}
-	}
+	p = vsock_find_conn_locked(local_cid, local_port, peer_cid, peer_port);
+	if (p != NULL)
+		vpcb_ref(p);
 	mtx_unlock(&vsock_tbl_mtx);
-	return (NULL);
+	return (p);
 }
 
 static struct vsock_pcb *
@@ -274,11 +321,9 @@ vsock_has_active_remote(void)
 {
 	struct vsock_pcb *p;
 
+	KKASSERT(mtx_owned(&vsock_tbl_mtx));
 	LIST_FOREACH(p, &vsock_conn_list, vpcb_conn_link) {
-		if (!p->vpcb_is_loopback &&
-		    (p->vpcb_state == VSOCK_STATE_CONNECTING ||
-		     p->vpcb_state == VSOCK_STATE_CONNECTED ||
-		     p->vpcb_state == VSOCK_STATE_CLOSING))
+		if (!p->vpcb_is_loopback)
 			return (true);
 	}
 	LIST_FOREACH(p, &vsock_bound_list, vpcb_bound_link) {
@@ -318,12 +363,8 @@ vsock_flush_tx_unlock(struct vsock_pcb *vpcb)
 		credit = vpcb_tx_credit(vpcb);
 		if (credit == 0) {
 			if (!vpcb->vpcb_credit_req_sent) {
-				pkt = vsock_make_ctrl_pkt(
-				    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-				    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
-				    VIRTIO_VSOCK_OP_CREDIT_REQUEST, 0,
-				    vpcb->vpcb_buf_alloc, vpcb->vpcb_fwd_cnt,
-				    M_NOWAIT);
+				pkt = vsock_make_vpcb_pkt(vpcb,
+				    VIRTIO_VSOCK_OP_CREDIT_REQUEST, 0, M_NOWAIT);
 				if (pkt != NULL) {
 					vpcb->vpcb_credit_req_sent = true;
 					STAILQ_INSERT_TAIL(&pkts, pkt, link);
@@ -339,7 +380,7 @@ vsock_flush_tx_unlock(struct vsock_pcb *vpcb)
 		m = m_copym(so->so_snd.sb.sb_mb, 0, chunk, M_NOWAIT);
 		if (m == NULL)
 			break;
-		pkt = vsock_pkt_alloc(M_NOWAIT);
+		pkt = vsock_make_vpcb_pkt(vpcb, VIRTIO_VSOCK_OP_RW, 0, M_NOWAIT);
 		if (pkt == NULL) {
 			m_freem(m);
 			break;
@@ -350,28 +391,16 @@ vsock_flush_tx_unlock(struct vsock_pcb *vpcb)
 		vpcb->vpcb_tx_cnt += chunk;
 		vpcb->vpcb_last_fwd_cnt = vpcb->vpcb_fwd_cnt;
 
-		pkt->src_cid = vpcb->vpcb_local_cid;
-		pkt->dst_cid = vpcb->vpcb_peer_cid;
-		pkt->src_port = vpcb->vpcb_local_port;
-		pkt->dst_port = vpcb->vpcb_peer_port;
 		pkt->len = chunk;
-		pkt->type = VIRTIO_VSOCK_TYPE_STREAM;
-		pkt->op = VIRTIO_VSOCK_OP_RW;
-		pkt->buf_alloc = vpcb->vpcb_buf_alloc;
-		pkt->fwd_cnt = vpcb->vpcb_fwd_cnt;
 		pkt->data = m;
 		STAILQ_INSERT_TAIL(&pkts, pkt, link);
 	}
 
 	if (vpcb->vpcb_shutdown_pending && so->so_snd.ssb_cc == 0 &&
 	    vpcb->vpcb_state == VSOCK_STATE_CONNECTED) {
-		struct vsock_pkt *pkt;
-
-		pkt = vsock_make_ctrl_pkt(
-		    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-		    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
+		struct vsock_pkt *pkt = vsock_make_vpcb_pkt(vpcb,
 		    VIRTIO_VSOCK_OP_SHUTDOWN, VIRTIO_VSOCK_SHUTDOWN_SEND,
-		    vpcb->vpcb_buf_alloc, vpcb->vpcb_fwd_cnt, M_NOWAIT);
+		    M_NOWAIT);
 		if (pkt != NULL) {
 			vpcb->vpcb_shutdown_pending = false;
 			STAILQ_INSERT_TAIL(&pkts, pkt, link);
@@ -394,18 +423,12 @@ vsock_connect_timeout(void *arg)
 	struct vsock_pkt *rst = NULL;
 	bool is_loopback;
 
+	mtx_lock(&vsock_tbl_mtx);
 	mtx_lock(&vpcb->vpcb_mtx);
-	if (!vpcb->vpcb_timer_armed) {
-		mtx_unlock(&vpcb->vpcb_mtx);
-		vpcb_drop(vpcb);
-		return;
-	}
-	vpcb->vpcb_timer_armed = false;
-
 	if (vpcb->vpcb_state != VSOCK_STATE_CONNECTING ||
 	    vpcb->vpcb_so == NULL) {
 		mtx_unlock(&vpcb->vpcb_mtx);
-		vpcb_drop(vpcb);
+		mtx_unlock(&vsock_tbl_mtx);
 		return;
 	}
 
@@ -413,33 +436,22 @@ vsock_connect_timeout(void *arg)
 	is_loopback = vpcb->vpcb_is_loopback;
 	so = vpcb->vpcb_so;
 	soreference(so);
-
 	if (!vpcb->vpcb_rst_sent) {
-		rst = vsock_make_ctrl_pkt(
-		    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-		    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
-		    VIRTIO_VSOCK_OP_RST, 0, 0, 0, M_NOWAIT);
+		rst = vsock_make_vpcb_pkt(vpcb, VIRTIO_VSOCK_OP_RST, 0,
+		    M_NOWAIT);
 		if (rst != NULL)
 			vpcb->vpcb_rst_sent = true;
 	}
+	vsock_conn_remove_locked(vpcb);
 	mtx_unlock(&vpcb->vpcb_mtx);
-
-	mtx_lock(&vsock_tbl_mtx);
-	if (vpcb->vpcb_in_conn) {
-		LIST_REMOVE(vpcb, vpcb_conn_link);
-		vpcb->vpcb_in_conn = false;
-		vpcb_drop(vpcb);
-	}
 	mtx_unlock(&vsock_tbl_mtx);
 
 	so->so_error = ETIMEDOUT;
-	soisdisconnected(so);
+	vsock_so_disconnect(so);
 	sofree(so);
 
 	if (rst != NULL)
 		vsock_dispatch_pkt(is_loopback, rst);
-
-	vpcb_drop(vpcb);
 }
 
 static void
@@ -568,6 +580,7 @@ vsock_listen(netmsg_t msg)
 		return;
 	}
 
+	mtx_lock(&vsock_tbl_mtx);
 	mtx_lock(&vpcb->vpcb_mtx);
 	if (vpcb->vpcb_state != VSOCK_STATE_BOUND &&
 	    vpcb->vpcb_state != VSOCK_STATE_LISTENING) {
@@ -576,6 +589,7 @@ vsock_listen(netmsg_t msg)
 		vpcb->vpcb_state = VSOCK_STATE_LISTENING;
 	}
 	mtx_unlock(&vpcb->vpcb_mtx);
+	mtx_unlock(&vsock_tbl_mtx);
 	lwkt_replymsg(&msg->lmsg, error);
 }
 
@@ -608,8 +622,8 @@ vsock_connect(netmsg_t msg)
 	struct sockaddr_vm svm;
 	struct vsock_pkt *req_pkt = NULL;
 	uint32_t active_cid, dst_cid, dst_port, src_cid, src_port;
-	uint32_t buf_alloc, timeout_ms;
-	bool is_loopback;
+	uint32_t prev_cid = VMADDR_CID_ANY, timeout_ms;
+	bool is_loopback, was_bound = false;
 	int error;
 
 	if (vpcb == NULL) {
@@ -653,48 +667,33 @@ vsock_connect(netmsg_t msg)
 		error = (vpcb->vpcb_state == VSOCK_STATE_CONNECTED ||
 		    vpcb->vpcb_state == VSOCK_STATE_CONNECTING) ?
 		    EISCONN : EINVAL;
-		mtx_unlock(&vpcb->vpcb_mtx);
-		mtx_unlock(&vsock_tbl_mtx);
-		lwkt_replymsg(&msg->lmsg, error);
-		return;
+		goto fail_locked;
 	}
 
 	if (vpcb->vpcb_state == VSOCK_STATE_CLOSED) {
 		error = vsock_alloc_eph_port(src_cid, &src_port);
-		if (error != 0) {
-			mtx_unlock(&vpcb->vpcb_mtx);
-			mtx_unlock(&vsock_tbl_mtx);
-			lwkt_replymsg(&msg->lmsg, error);
-			return;
-		}
+		if (error != 0)
+			goto fail_locked;
 	} else {
+		was_bound = true;
+		prev_cid = vpcb->vpcb_local_cid;
+		if (prev_cid != VMADDR_CID_ANY && prev_cid != src_cid) {
+			error = EADDRNOTAVAIL;
+			goto fail_locked;
+		}
 		src_port = vpcb->vpcb_local_port;
 	}
 
-	/* Reject duplicate 4-tuple. */
-	{
-		struct vsock_pcb *dup;
-
-		LIST_FOREACH(dup, &vsock_conn_list, vpcb_conn_link) {
-			if (dup->vpcb_local_cid == src_cid &&
-			    dup->vpcb_local_port == src_port &&
-			    dup->vpcb_peer_cid == dst_cid &&
-			    dup->vpcb_peer_port == dst_port) {
-				mtx_unlock(&vpcb->vpcb_mtx);
-				mtx_unlock(&vsock_tbl_mtx);
-				lwkt_replymsg(&msg->lmsg, EADDRINUSE);
-				return;
-			}
-		}
+	if (vsock_find_conn_locked(src_cid, src_port, dst_cid, dst_port) != NULL) {
+		error = EADDRINUSE;
+		goto fail_locked;
 	}
 
 	req_pkt = vsock_make_ctrl_pkt(src_cid, src_port, dst_cid, dst_port,
 	    VIRTIO_VSOCK_OP_REQUEST, 0, vpcb->vpcb_buf_alloc, 0, M_NOWAIT);
 	if (req_pkt == NULL) {
-		mtx_unlock(&vpcb->vpcb_mtx);
-		mtx_unlock(&vsock_tbl_mtx);
-		lwkt_replymsg(&msg->lmsg, ENOMEM);
-		return;
+		error = ENOMEM;
+		goto fail_locked;
 	}
 
 	vpcb->vpcb_local_cid = src_cid;
@@ -711,9 +710,9 @@ vsock_connect(netmsg_t msg)
 	vpcb->vpcb_last_fwd_cnt = 0;
 	vpcb->vpcb_peer_buf_alloc = 0;
 	vpcb->vpcb_peer_fwd_cnt = 0;
+	vpcb->vpcb_credit_req_sent = false;
 	vpcb->vpcb_rst_sent = false;
 	vpcb->vpcb_shutdown_pending = false;
-	buf_alloc = vpcb->vpcb_buf_alloc;
 	timeout_ms = vpcb->vpcb_connect_timeout_ms;
 
 	if (!vpcb->vpcb_in_conn) {
@@ -721,25 +720,38 @@ vsock_connect(netmsg_t msg)
 		vpcb_ref(vpcb);
 		LIST_INSERT_HEAD(&vsock_conn_list, vpcb, vpcb_conn_link);
 	}
-	if (!vpcb->vpcb_timer_armed) {
-		vpcb->vpcb_timer_armed = true;
-		vpcb_ref(vpcb);
-		callout_reset(&vpcb->vpcb_connect_timer,
-		    imax(1, (timeout_ms * hz) / 1000),
-		    vsock_connect_timeout, vpcb);
-	}
+	callout_reset(&vpcb->vpcb_connect_timer,
+	    vsock_timeout_ticks(timeout_ms), vsock_connect_timeout, vpcb);
 	soisconnecting(so);
 	mtx_unlock(&vpcb->vpcb_mtx);
 	mtx_unlock(&vsock_tbl_mtx);
 
 	error = vsock_dispatch_pkt(is_loopback, req_pkt);
 	if (error != 0) {
+		callout_stop(&vpcb->vpcb_connect_timer);
+		mtx_lock(&vsock_tbl_mtx);
 		mtx_lock(&vpcb->vpcb_mtx);
-		vpcb->vpcb_state = VSOCK_STATE_CLOSED;
+		if (vpcb->vpcb_state == VSOCK_STATE_CONNECTING) {
+			vsock_conn_remove_locked(vpcb);
+			vpcb->vpcb_state = was_bound ?
+			    VSOCK_STATE_BOUND : VSOCK_STATE_CLOSED;
+			vpcb->vpcb_local_cid = prev_cid;
+			if (!was_bound)
+				vpcb->vpcb_local_port = VMADDR_PORT_ANY;
+			vpcb->vpcb_peer_cid = VMADDR_CID_ANY;
+			vpcb->vpcb_peer_port = VMADDR_PORT_ANY;
+		}
 		mtx_unlock(&vpcb->vpcb_mtx);
-		soisdisconnected(so);
+		mtx_unlock(&vsock_tbl_mtx);
+		vsock_so_disconnect(so);
 	}
 
+	lwkt_replymsg(&msg->lmsg, error);
+	return;
+
+fail_locked:
+	mtx_unlock(&vpcb->vpcb_mtx);
+	mtx_unlock(&vsock_tbl_mtx);
 	lwkt_replymsg(&msg->lmsg, error);
 }
 
@@ -753,39 +765,30 @@ vsock_send(netmsg_t msg)
 	int flags = msg->send.nm_flags;
 	int error = 0;
 
-	if (control != NULL) {
+	if (control != NULL)
 		m_freem(control);
-		control = NULL;
-	}
+
 	if (flags & PRUS_OOB) {
-		if (m != NULL)
-			m_freem(m);
-		lwkt_replymsg(&msg->lmsg, EOPNOTSUPP);
-		return;
+		error = EOPNOTSUPP;
+		goto drop_m;
 	}
 	if (vpcb == NULL) {
-		if (m != NULL)
-			m_freem(m);
-		lwkt_replymsg(&msg->lmsg, EINVAL);
-		return;
+		error = EINVAL;
+		goto drop_m;
 	}
 
 	mtx_lock(&vpcb->vpcb_mtx);
 	if (vpcb->vpcb_state != VSOCK_STATE_CONNECTED) {
 		mtx_unlock(&vpcb->vpcb_mtx);
-		if (m != NULL)
-			m_freem(m);
-		lwkt_replymsg(&msg->lmsg, ENOTCONN);
-		return;
+		error = ENOTCONN;
+		goto drop_m;
 	}
 	if ((vpcb->vpcb_local_shutdown & VIRTIO_VSOCK_SHUTDOWN_SEND) ||
 	    (vpcb->vpcb_peer_shutdown & VIRTIO_VSOCK_SHUTDOWN_RCV) ||
 	    (so->so_state & SS_CANTSENDMORE)) {
 		mtx_unlock(&vpcb->vpcb_mtx);
-		if (m != NULL)
-			m_freem(m);
-		lwkt_replymsg(&msg->lmsg, EPIPE);
-		return;
+		error = EPIPE;
+		goto drop_m;
 	}
 
 	if (m != NULL) {
@@ -800,6 +803,12 @@ vsock_send(netmsg_t msg)
 	}
 
 	vsock_flush_tx_unlock(vpcb);
+	lwkt_replymsg(&msg->lmsg, 0);
+	return;
+
+drop_m:
+	if (m != NULL)
+		m_freem(m);
 	lwkt_replymsg(&msg->lmsg, error);
 }
 
@@ -825,11 +834,8 @@ vsock_rcvd(netmsg_t msg)
 	    !(vpcb->vpcb_peer_shutdown & VIRTIO_VSOCK_SHUTDOWN_SEND) &&
 	    (delta >= vpcb->vpcb_buf_alloc / 4 ||
 	     (so->so_rcv.ssb_cc == 0 && delta > 0))) {
-		upd = vsock_make_ctrl_pkt(
-		    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-		    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
-		    VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0,
-		    vpcb->vpcb_buf_alloc, vpcb->vpcb_fwd_cnt, M_NOWAIT);
+		upd = vsock_make_vpcb_pkt(vpcb, VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+		    0, M_NOWAIT);
 		if (upd != NULL) {
 			vpcb->vpcb_last_fwd_cnt = vpcb->vpcb_fwd_cnt;
 			is_loopback = vpcb->vpcb_is_loopback;
@@ -881,6 +887,7 @@ vsock_disconnect(netmsg_t msg)
 		return;
 	}
 
+	mtx_lock(&vsock_tbl_mtx);
 	mtx_lock(&vpcb->vpcb_mtx);
 	is_loopback = vpcb->vpcb_is_loopback;
 	if (vpcb->vpcb_state == VSOCK_STATE_CONNECTED ||
@@ -888,26 +895,24 @@ vsock_disconnect(netmsg_t msg)
 		vpcb->vpcb_local_shutdown |=
 		    VIRTIO_VSOCK_SHUTDOWN_RCV | VIRTIO_VSOCK_SHUTDOWN_SEND;
 		if (vpcb->vpcb_state == VSOCK_STATE_CONNECTED) {
-			pkt = vsock_make_ctrl_pkt(
-			    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-			    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
+			pkt = vsock_make_vpcb_pkt(vpcb,
 			    VIRTIO_VSOCK_OP_SHUTDOWN,
-			    VIRTIO_VSOCK_SHUTDOWN_RCV | VIRTIO_VSOCK_SHUTDOWN_SEND,
-			    vpcb->vpcb_buf_alloc, vpcb->vpcb_fwd_cnt,
-			    M_NOWAIT);
+			    VIRTIO_VSOCK_SHUTDOWN_RCV |
+			    VIRTIO_VSOCK_SHUTDOWN_SEND, M_NOWAIT);
 		} else if (!vpcb->vpcb_rst_sent) {
-			pkt = vsock_make_ctrl_pkt(
-			    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-			    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
-			    VIRTIO_VSOCK_OP_RST, 0, 0, 0, M_NOWAIT);
+			pkt = vsock_make_vpcb_pkt(vpcb,
+			    VIRTIO_VSOCK_OP_RST, 0, M_NOWAIT);
 			if (pkt != NULL)
 				vpcb->vpcb_rst_sent = true;
 		}
-		vpcb->vpcb_state = VSOCK_STATE_CLOSING;
+		vpcb->vpcb_state = VSOCK_STATE_CLOSED;
+		vsock_conn_remove_locked(vpcb);
 	}
 	mtx_unlock(&vpcb->vpcb_mtx);
+	mtx_unlock(&vsock_tbl_mtx);
 
-	soisdisconnected(so);
+	callout_stop(&vpcb->vpcb_connect_timer);
+	vsock_so_disconnect(so);
 	if (pkt != NULL)
 		vsock_dispatch_pkt(is_loopback, pkt);
 
@@ -920,7 +925,6 @@ vsock_detach_common(struct socket *so, int abort_err)
 	struct vsock_pcb *vpcb = so->so_pcb;
 	struct vsock_pkt *rst = NULL;
 	bool is_loopback = false;
-	bool stop_timer = false;
 
 	if (vpcb == NULL)
 		return;
@@ -931,31 +935,28 @@ vsock_detach_common(struct socket *so, int abort_err)
 	if ((vpcb->vpcb_state == VSOCK_STATE_CONNECTING ||
 	     vpcb->vpcb_state == VSOCK_STATE_CONNECTED) &&
 	    !vpcb->vpcb_rst_sent) {
-		rst = vsock_make_ctrl_pkt(
-		    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-		    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
-		    VIRTIO_VSOCK_OP_RST, 0, 0, 0, M_NOWAIT);
+		rst = vsock_make_vpcb_pkt(vpcb, VIRTIO_VSOCK_OP_RST, 0,
+		    M_NOWAIT);
 		if (rst != NULL)
 			vpcb->vpcb_rst_sent = true;
 	}
 	vpcb->vpcb_state = VSOCK_STATE_CLOSED;
 	vpcb->vpcb_so = NULL;
 	so->so_pcb = NULL;
-	if (vpcb->vpcb_timer_armed) {
-		vpcb->vpcb_timer_armed = false;
-		stop_timer = true;
-	}
 	vsock_table_remove_locked(vpcb);
 	mtx_unlock(&vpcb->vpcb_mtx);
 	mtx_unlock(&vsock_tbl_mtx);
 
-	if (stop_timer && callout_stop(&vpcb->vpcb_connect_timer))
-		vpcb_drop(vpcb);
-	callout_terminate(&vpcb->vpcb_connect_timer);
+	/*
+	 * Synchronously wait for any running connect timeout callback before
+	 * dropping the socket's reference to vpcb.  callout_terminate() runs
+	 * inside vpcb_drop() once the final reference is released.
+	 */
+	callout_cancel(&vpcb->vpcb_connect_timer);
 
 	if (abort_err != 0)
 		so->so_error = abort_err;
-	soisdisconnected(so);
+	vsock_so_disconnect(so);
 	sofree(so);
 
 	if (rst != NULL)
@@ -1077,9 +1078,13 @@ vsock_ctloutput(netmsg_t msg)
 				val64 = vpcb->vpcb_buf_min;
 			if (val64 > vpcb->vpcb_buf_max)
 				val64 = vpcb->vpcb_buf_max;
-			vpcb->vpcb_buf_alloc = (uint32_t)val64;
 			mtx_unlock(&vpcb->vpcb_mtx);
 			error = soreserve(so, (u_long)val64, (u_long)val64, NULL);
+			if (error == 0) {
+				mtx_lock(&vpcb->vpcb_mtx);
+				vpcb->vpcb_buf_alloc = (uint32_t)val64;
+				mtx_unlock(&vpcb->vpcb_mtx);
+			}
 			break;
 		case SO_VM_SOCKETS_BUFFER_MIN_SIZE:
 			error = soopt_to_kbuf(sopt, &val64, sizeof(val64),
@@ -1091,12 +1096,10 @@ vsock_ctloutput(netmsg_t msg)
 				break;
 			}
 			mtx_lock(&vpcb->vpcb_mtx);
-			if (val64 > vpcb->vpcb_buf_max) {
-				mtx_unlock(&vpcb->vpcb_mtx);
+			if (val64 > vpcb->vpcb_buf_max)
 				error = EINVAL;
-				break;
-			}
-			vpcb->vpcb_buf_min = (uint32_t)val64;
+			else
+				vpcb->vpcb_buf_min = (uint32_t)val64;
 			mtx_unlock(&vpcb->vpcb_mtx);
 			break;
 		case SO_VM_SOCKETS_BUFFER_MAX_SIZE:
@@ -1110,14 +1113,17 @@ vsock_ctloutput(netmsg_t msg)
 			}
 			mtx_lock(&vpcb->vpcb_mtx);
 			if (val64 < vpcb->vpcb_buf_min) {
-				mtx_unlock(&vpcb->vpcb_mtx);
 				error = EINVAL;
-				break;
+			} else {
+				vpcb->vpcb_buf_max = (uint32_t)val64;
+				if (vpcb->vpcb_buf_alloc > vpcb->vpcb_buf_max)
+					vpcb->vpcb_buf_alloc = vpcb->vpcb_buf_max;
 			}
-			vpcb->vpcb_buf_max = (uint32_t)val64;
 			mtx_unlock(&vpcb->vpcb_mtx);
 			break;
-		case SO_VM_SOCKETS_CONNECT_TIMEOUT:
+		case SO_VM_SOCKETS_CONNECT_TIMEOUT: {
+			uint64_t ms;
+
 			error = soopt_to_kbuf(sopt, &tv, sizeof(tv), sizeof(tv));
 			if (error != 0)
 				break;
@@ -1126,13 +1132,18 @@ vsock_ctloutput(netmsg_t msg)
 				error = EINVAL;
 				break;
 			}
+			if ((uint64_t)tv.tv_sec > (UINT32_MAX - 1000U) / 1000U)
+				ms = UINT32_MAX;
+			else
+				ms = (uint64_t)tv.tv_sec * 1000ULL +
+				    (uint64_t)(tv.tv_usec / 1000);
+			if (ms == 0)
+				ms = 1;
 			mtx_lock(&vpcb->vpcb_mtx);
-			vpcb->vpcb_connect_timeout_ms =
-			    (uint32_t)(tv.tv_sec * 1000 + tv.tv_usec / 1000);
-			if (vpcb->vpcb_connect_timeout_ms == 0)
-				vpcb->vpcb_connect_timeout_ms = 1;
+			vpcb->vpcb_connect_timeout_ms = (uint32_t)ms;
 			mtx_unlock(&vpcb->vpcb_mtx);
 			break;
+		}
 		default:
 			error = ENOPROTOOPT;
 			break;
@@ -1212,32 +1223,33 @@ vsock_rx_listen(struct vsock_pkt *pkt, bool is_loopback)
 	}
 
 	child_so = sonewconn_faddr(head_so, 0, NULL, TRUE);
-	sofree(head_so);
 	if (child_so == NULL) {
+		sofree(head_so);
 		vsock_send_rst_reply(pkt, is_loopback);
 		return;
 	}
 
-	child_vpcb = child_so->so_pcb;
 	mtx_lock(&vsock_tbl_mtx);
+	child_vpcb = child_so->so_pcb;
+	if (child_vpcb == NULL) {
+		mtx_unlock(&vsock_tbl_mtx);
+		soabort_async(child_so, FALSE);
+		sofree(child_so);
+		sofree(head_so);
+		vsock_send_rst_reply(pkt, is_loopback);
+		return;
+	}
 	mtx_lock(&child_vpcb->vpcb_mtx);
-	/* Re-check duplicate 4-tuple under table lock. */
-	{
-		struct vsock_pcb *dup;
-
-		LIST_FOREACH(dup, &vsock_conn_list, vpcb_conn_link) {
-			if (dup->vpcb_local_cid == local_cid &&
-			    dup->vpcb_local_port == pkt->dst_port &&
-			    dup->vpcb_peer_cid == peer_cid &&
-			    dup->vpcb_peer_port == pkt->src_port) {
-				mtx_unlock(&child_vpcb->vpcb_mtx);
-				mtx_unlock(&vsock_tbl_mtx);
-				soabort_async(child_so, TRUE);
-				sofree(child_so);
-				vsock_send_rst_reply(pkt, is_loopback);
-				return;
-			}
-		}
+	if (child_vpcb->vpcb_so != child_so ||
+	    vsock_find_conn_locked(local_cid, pkt->dst_port,
+	    peer_cid, pkt->src_port) != NULL) {
+		mtx_unlock(&child_vpcb->vpcb_mtx);
+		mtx_unlock(&vsock_tbl_mtx);
+		soabort_async(child_so, FALSE);
+		sofree(child_so);
+		sofree(head_so);
+		vsock_send_rst_reply(pkt, is_loopback);
+		return;
 	}
 
 	child_vpcb->vpcb_local_cid = local_cid;
@@ -1257,6 +1269,7 @@ vsock_rx_listen(struct vsock_pkt *pkt, bool is_loopback)
 
 	soisconnected(child_so);
 	sofree(child_so);
+	sofree(head_so);
 
 	resp = vsock_make_ctrl_pkt(local_cid, pkt->dst_port,
 	    peer_cid, pkt->src_port, VIRTIO_VSOCK_OP_RESPONSE, 0,
@@ -1264,15 +1277,49 @@ vsock_rx_listen(struct vsock_pkt *pkt, bool is_loopback)
 	vsock_dispatch_pkt(is_loopback, resp);
 }
 
+static void
+vsock_rx_rst(struct vsock_pcb *vpcb)
+{
+	struct socket *so;
+	bool was_connecting, peer_sent_eof;
+
+	mtx_lock(&vsock_tbl_mtx);
+	mtx_lock(&vpcb->vpcb_mtx);
+	so = vpcb->vpcb_so;
+	if (so == NULL || vpcb->vpcb_state == VSOCK_STATE_CLOSED) {
+		mtx_unlock(&vpcb->vpcb_mtx);
+		mtx_unlock(&vsock_tbl_mtx);
+		return;
+	}
+	soreference(so);
+	was_connecting = (vpcb->vpcb_state == VSOCK_STATE_CONNECTING);
+	peer_sent_eof =
+	    (vpcb->vpcb_peer_shutdown & VIRTIO_VSOCK_SHUTDOWN_SEND) != 0;
+	vpcb->vpcb_state = VSOCK_STATE_CLOSED;
+	vsock_conn_remove_locked(vpcb);
+	mtx_unlock(&vpcb->vpcb_mtx);
+	mtx_unlock(&vsock_tbl_mtx);
+
+	callout_stop(&vpcb->vpcb_connect_timer);
+	if (was_connecting)
+		so->so_error = ECONNREFUSED;
+	else if (!peer_sent_eof)
+		so->so_error = ECONNRESET;
+	vsock_so_disconnect(so);
+	sofree(so);
+}
+
 void
 vsock_core_rx(struct vsock_pkt *pkt)
 {
 	struct vsock_pcb *vpcb;
-	struct socket *so;
-	bool is_loopback;
-	bool credit_grew;
+	struct socket *so = NULL;
+	struct vsock_pkt *reply = NULL;
+	bool is_loopback, credit_grew, send_rst = false, unlock_vpcb = false;
 
 	if (pkt == NULL || pkt->type != VIRTIO_VSOCK_TYPE_STREAM)
+		return;
+	if (pkt->src_cid > UINT32_MAX || pkt->dst_cid > UINT32_MAX)
 		return;
 
 	is_loopback = (pkt->src_cid == VMADDR_CID_LOCAL &&
@@ -1290,15 +1337,21 @@ vsock_core_rx(struct vsock_pkt *pkt)
 		return;
 	}
 
-	mtx_lock(&vpcb->vpcb_mtx);
-	so = vpcb->vpcb_so;
-	if (so == NULL) {
-		mtx_unlock(&vpcb->vpcb_mtx);
+	if (pkt->op == VIRTIO_VSOCK_OP_RST) {
+		vsock_rx_rst(vpcb);
 		vpcb_drop(vpcb);
-		vsock_send_rst_reply(pkt, is_loopback);
 		return;
 	}
+
+	mtx_lock(&vpcb->vpcb_mtx);
+	unlock_vpcb = true;
+	so = vpcb->vpcb_so;
+	if (so == NULL) {
+		send_rst = true;
+		goto out;
+	}
 	soreference(so);
+	is_loopback = vpcb->vpcb_is_loopback;
 
 	credit_grew = (pkt->buf_alloc != vpcb->vpcb_peer_buf_alloc) ||
 	    (pkt->fwd_cnt != vpcb->vpcb_peer_fwd_cnt);
@@ -1310,43 +1363,37 @@ vsock_core_rx(struct vsock_pkt *pkt)
 	switch (pkt->op) {
 	case VIRTIO_VSOCK_OP_RESPONSE:
 		if (vpcb->vpcb_state == VSOCK_STATE_CONNECTING) {
-			bool stop_timer = vpcb->vpcb_timer_armed;
-
-			vpcb->vpcb_timer_armed = false;
 			vpcb->vpcb_state = VSOCK_STATE_CONNECTED;
 			mtx_unlock(&vpcb->vpcb_mtx);
-			if (stop_timer && callout_stop(&vpcb->vpcb_connect_timer))
-				vpcb_drop(vpcb);
+			unlock_vpcb = false;
+			callout_stop(&vpcb->vpcb_connect_timer);
 			soisconnected(so);
-			sofree(so);
-			vpcb_drop(vpcb);
-			return;
 		}
-		mtx_unlock(&vpcb->vpcb_mtx);
-		sofree(so);
-		vpcb_drop(vpcb);
-		return;
+		break;
 
 	case VIRTIO_VSOCK_OP_RW:
 		if (vpcb->vpcb_state != VSOCK_STATE_CONNECTED ||
-		    (vpcb->vpcb_peer_shutdown & VIRTIO_VSOCK_SHUTDOWN_SEND) ||
-		    (vpcb->vpcb_local_shutdown & VIRTIO_VSOCK_SHUTDOWN_RCV) ||
+		    (vpcb->vpcb_peer_shutdown & VIRTIO_VSOCK_SHUTDOWN_SEND)) {
+			send_rst = true;
+			break;
+		}
+		if ((vpcb->vpcb_local_shutdown & VIRTIO_VSOCK_SHUTDOWN_RCV) ||
 		    (so->so_state & SS_CANTRCVMORE)) {
-			mtx_unlock(&vpcb->vpcb_mtx);
-			sofree(so);
-			vpcb_drop(vpcb);
-			vsock_send_rst_reply(pkt, is_loopback);
-			return;
+			/* Half-closed receive side: notify peer, keep TX intact. */
+			if (!(vpcb->vpcb_local_shutdown & VIRTIO_VSOCK_SHUTDOWN_RCV)) {
+				vpcb->vpcb_local_shutdown |= VIRTIO_VSOCK_SHUTDOWN_RCV;
+				reply = vsock_make_vpcb_pkt(vpcb,
+				    VIRTIO_VSOCK_OP_SHUTDOWN,
+				    VIRTIO_VSOCK_SHUTDOWN_RCV, M_NOWAIT);
+			}
+			break;
 		}
 		lwkt_gettoken(&so->so_rcv.ssb_token);
-		if ((uint32_t)so->so_rcv.ssb_cc + pkt->len >
-		    vpcb->vpcb_buf_max) {
+		if ((uint32_t)so->so_rcv.ssb_cc > vpcb->vpcb_buf_alloc ||
+		    pkt->len > vpcb->vpcb_buf_alloc - (uint32_t)so->so_rcv.ssb_cc) {
 			lwkt_reltoken(&so->so_rcv.ssb_token);
-			mtx_unlock(&vpcb->vpcb_mtx);
-			sofree(so);
-			vpcb_drop(vpcb);
-			vsock_send_rst_reply(pkt, is_loopback);
-			return;
+			send_rst = true;
+			break;
 		}
 		if (pkt->data != NULL && pkt->len > 0) {
 			sbappendstream(&so->so_rcv.sb, pkt->data);
@@ -1357,131 +1404,97 @@ vsock_core_rx(struct vsock_pkt *pkt)
 		lwkt_reltoken(&so->so_rcv.ssb_token);
 		if (credit_grew) {
 			vsock_flush_tx_unlock(vpcb);
-			sofree(so);
-			vpcb_drop(vpcb);
-			return;
+			unlock_vpcb = false;
 		}
-		mtx_unlock(&vpcb->vpcb_mtx);
-		sofree(so);
-		vpcb_drop(vpcb);
-		return;
+		break;
 
 	case VIRTIO_VSOCK_OP_CREDIT_UPDATE:
 		vsock_flush_tx_unlock(vpcb);
-		sofree(so);
-		vpcb_drop(vpcb);
-		return;
+		unlock_vpcb = false;
+		break;
 
-	case VIRTIO_VSOCK_OP_CREDIT_REQUEST: {
-		struct vsock_pkt *upd = NULL;
-
+	case VIRTIO_VSOCK_OP_CREDIT_REQUEST:
 		if (vpcb->vpcb_state == VSOCK_STATE_CONNECTED) {
-			upd = vsock_make_ctrl_pkt(
-			    vpcb->vpcb_local_cid, vpcb->vpcb_local_port,
-			    vpcb->vpcb_peer_cid, vpcb->vpcb_peer_port,
-			    VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0,
-			    vpcb->vpcb_buf_alloc, vpcb->vpcb_fwd_cnt,
-			    M_NOWAIT);
-			if (upd != NULL)
+			reply = vsock_make_vpcb_pkt(vpcb,
+			    VIRTIO_VSOCK_OP_CREDIT_UPDATE, 0, M_NOWAIT);
+			if (reply != NULL)
 				vpcb->vpcb_last_fwd_cnt = vpcb->vpcb_fwd_cnt;
 		}
-		mtx_unlock(&vpcb->vpcb_mtx);
-		sofree(so);
-		vpcb_drop(vpcb);
-		if (upd != NULL)
-			vsock_dispatch_pkt(is_loopback, upd);
-		return;
-	}
+		break;
 
-	case VIRTIO_VSOCK_OP_SHUTDOWN:
-		vpcb->vpcb_peer_shutdown |= (int)(pkt->flags &
-		    (VIRTIO_VSOCK_SHUTDOWN_RCV | VIRTIO_VSOCK_SHUTDOWN_SEND));
+	case VIRTIO_VSOCK_OP_SHUTDOWN: {
+		uint32_t flags = pkt->flags &
+		    (VIRTIO_VSOCK_SHUTDOWN_RCV | VIRTIO_VSOCK_SHUTDOWN_SEND);
+
+		vpcb->vpcb_peer_shutdown |= (int)flags;
 		mtx_unlock(&vpcb->vpcb_mtx);
-		if (pkt->flags & VIRTIO_VSOCK_SHUTDOWN_SEND)
+		unlock_vpcb = false;
+		if (flags & VIRTIO_VSOCK_SHUTDOWN_SEND)
 			socantrcvmore(so);
-		if (pkt->flags & VIRTIO_VSOCK_SHUTDOWN_RCV)
+		if (flags & VIRTIO_VSOCK_SHUTDOWN_RCV)
 			socantsendmore(so);
-		sofree(so);
-		vpcb_drop(vpcb);
-		return;
-
-	case VIRTIO_VSOCK_OP_RST: {
-		bool was_connecting = (vpcb->vpcb_state == VSOCK_STATE_CONNECTING);
-		bool peer_sent_eof =
-		    (vpcb->vpcb_peer_shutdown & VIRTIO_VSOCK_SHUTDOWN_SEND) != 0;
-		bool stop_timer = vpcb->vpcb_timer_armed;
-
-		vpcb->vpcb_timer_armed = false;
-		vpcb->vpcb_state = VSOCK_STATE_CLOSED;
-		mtx_unlock(&vpcb->vpcb_mtx);
-
-		if (stop_timer && callout_stop(&vpcb->vpcb_connect_timer))
-			vpcb_drop(vpcb);
-
-		mtx_lock(&vsock_tbl_mtx);
-		if (vpcb->vpcb_in_conn) {
-			LIST_REMOVE(vpcb, vpcb_conn_link);
-			vpcb->vpcb_in_conn = false;
-			vpcb_drop(vpcb);
-		}
-		mtx_unlock(&vsock_tbl_mtx);
-
-		if (was_connecting)
-			so->so_error = ECONNREFUSED;
-		else if (!peer_sent_eof)
-			so->so_error = ECONNRESET;
-		soisdisconnected(so);
-		sofree(so);
-		vpcb_drop(vpcb);
-		return;
+		break;
 	}
 
 	default:
-		mtx_unlock(&vpcb->vpcb_mtx);
-		sofree(so);
-		vpcb_drop(vpcb);
-		return;
+		break;
 	}
+
+out:
+	if (unlock_vpcb)
+		mtx_unlock(&vpcb->vpcb_mtx);
+	if (so != NULL)
+		sofree(so);
+	vpcb_drop(vpcb);
+	if (send_rst)
+		vsock_send_rst_reply(pkt, is_loopback);
+	else if (reply != NULL)
+		vsock_dispatch_pkt(is_loopback, reply);
 }
 
 void
 vsock_core_transport_reset(void)
 {
+	struct vsock_pcb *batch[32];
 	struct vsock_pcb *p, *tmp;
-	struct vsock_pcb_list reset_list = LIST_HEAD_INITIALIZER(reset_list);
+	size_t i, n;
 
-	mtx_lock(&vsock_tbl_mtx);
-	LIST_FOREACH_MUTABLE(p, &vsock_conn_list, vpcb_conn_link, tmp) {
-		if (p->vpcb_is_loopback)
-			continue;
-		LIST_REMOVE(p, vpcb_conn_link);
-		p->vpcb_in_conn = false;
-		LIST_INSERT_HEAD(&reset_list, p, vpcb_conn_link);
-	}
-	mtx_unlock(&vsock_tbl_mtx);
-
-	LIST_FOREACH_MUTABLE(p, &reset_list, vpcb_conn_link, tmp) {
-		struct socket *so;
-		bool stop_timer;
-
-		LIST_REMOVE(p, vpcb_conn_link);
-		mtx_lock(&p->vpcb_mtx);
-		stop_timer = p->vpcb_timer_armed;
-		p->vpcb_timer_armed = false;
-		p->vpcb_state = VSOCK_STATE_CLOSED;
-		so = p->vpcb_so;
-		if (so != NULL)
-			soreference(so);
-		mtx_unlock(&p->vpcb_mtx);
-
-		if (stop_timer && callout_stop(&p->vpcb_connect_timer))
-			vpcb_drop(p);
-		if (so != NULL) {
-			so->so_error = ECONNRESET;
-			soisdisconnected(so);
-			sofree(so);
+	for (;;) {
+		n = 0;
+		mtx_lock(&vsock_tbl_mtx);
+		LIST_FOREACH_MUTABLE(p, &vsock_conn_list, vpcb_conn_link, tmp) {
+			if (p->vpcb_is_loopback)
+				continue;
+			LIST_REMOVE(p, vpcb_conn_link);
+			p->vpcb_in_conn = false;
+			batch[n++] = p;
+			if (n == nitems(batch))
+				break;
 		}
-		vpcb_drop(p);
+		mtx_unlock(&vsock_tbl_mtx);
+
+		if (n == 0)
+			break;
+
+		for (i = 0; i < n; i++) {
+			struct socket *so;
+
+			p = batch[i];
+			mtx_lock(&p->vpcb_mtx);
+			p->vpcb_state = VSOCK_STATE_CLOSED;
+			so = p->vpcb_so;
+			if (so != NULL)
+				soreference(so);
+			mtx_unlock(&p->vpcb_mtx);
+
+			callout_stop(&p->vpcb_connect_timer);
+			if (so != NULL) {
+				so->so_error = ECONNRESET;
+				vsock_so_disconnect(so);
+				sofree(so);
+			}
+			vpcb_drop(p);
+		}
 	}
 }
 

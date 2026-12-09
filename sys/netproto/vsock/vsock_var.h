@@ -50,7 +50,6 @@ enum vsock_conn_state {
 	VSOCK_STATE_LISTENING,
 	VSOCK_STATE_CONNECTING,
 	VSOCK_STATE_CONNECTED,
-	VSOCK_STATE_CLOSING,
 };
 
 struct vsock_pcb {
@@ -72,7 +71,6 @@ struct vsock_pcb {
 	bool			vpcb_credit_req_sent;
 	bool			vpcb_shutdown_pending;
 	bool			vpcb_rst_sent;
-	bool			vpcb_timer_armed;
 
 	uint32_t		vpcb_buf_alloc;
 	uint32_t		vpcb_buf_min;

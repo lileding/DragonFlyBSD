@@ -64,8 +64,13 @@ vsock_loopback_thread(void *arg __unused)
 void
 vsock_loopback_init(void)
 {
+	int error;
+
 	mtx_init(&vsock_lb_mtx, "vsocklb");
-	kthread_create(vsock_loopback_thread, NULL, &vsock_lb_td, "vsock_lb");
+	error = kthread_create(vsock_loopback_thread, NULL, &vsock_lb_td,
+	    "vsock_lb");
+	if (error != 0)
+		kprintf("vsock: failed to start loopback thread: %d\n", error);
 }
 
 int
