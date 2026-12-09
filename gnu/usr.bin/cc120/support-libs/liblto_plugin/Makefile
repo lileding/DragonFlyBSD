@@ -39,4 +39,13 @@ SYMLINKS+=	../../${CC_PRIMARY}/${LTOPLUGIN} ${BFDPLUGINSB}/${LTOPLUGIN}
 .endif
 .endif
 
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+# GCC expects the .so name even when the host loads a Mach-O bundle.
+PROG=		liblto_plugin.so
+BINDIR=		${TARGET_LIBDIR}
+LDFLAGS+=	-bundle
+STRIP=
+.include <bsd.prog.mk>
+.else
 .include <bsd.lib.mk>
+.endif
