@@ -16,7 +16,8 @@ The guest has no network or host disks. Load the probe modules only inside
 this disposable guest. They create synthetic devices, run tests at load
 time and rely on guest shutdown for final teardown.
 
-kms-probe.c and kms.c exercise a timer-backed display, EDID, hotplug,
+kms-probe.c and kms.c exercise a timer-backed display, GPIO DDC, DP AUX,
+link status, MST topology state and slot accounting, EDID, hotplug,
 atomic modesetting, dumb buffers, pixel checks and devfs events.
 ttm-sched.c tests memory management, migration and job scheduling.
 probe.c and vmtest.c exercise GEM mappings. prime.c and sync.c cover

@@ -2,7 +2,7 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/display/drm_dp_helper.h>
-static u8 rom[384], dpcd[512] = {0x14, 0x14, 4};
+static u8 rom[384], dpcd[768] = {0x14, 0x14, 4};
 static int present = 1, retry = 1, defer = 1, seg, off8, reads, segments;
 static void
 ckblock(u8 *x)
@@ -112,12 +112,15 @@ xfer(struct drm_dp_aux *aux, struct drm_dp_aux_msg *m)
 	return m->size;
 }
 static struct drm_dp_aux aux = {.dev = &hw, .name = "testaux", .transfer = xfer};
+#include "gpio.inc"
+#include "dp.inc"
 static int
 testedid(void)
 {
 	u8 v = 0;
 	const struct drm_edid *ed;
 	image(2);
+	OK(test_gpio());
 	bus.timeout = hz;
 	OK(i2c_add_adapter(&bus));
 	ed = drm_edid_read_ddc(&con, &bus);
@@ -132,6 +135,7 @@ testedid(void)
 	    !memcmp(drm_edid_raw(ed), rom, 384));
 	drm_edid_free(ed);
 	kprintf("EDID PASS DPCD DEFER/read/write and segmented AUX reads=%d\n", reads);
+	OK(test_dp());
 	rom[257] ^= 1;
 	ed = drm_edid_read(&con);
 	CK(ed);

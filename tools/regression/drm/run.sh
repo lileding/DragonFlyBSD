@@ -17,6 +17,14 @@ cd "$mod"
 make -j"$jobs" depend >"$out/depend.log" 2>&1
 make -j"$jobs" all >"$out/build.log" 2>&1
 cp "$out$mod/drm.ko" "$out/"
+nm -u "$out/drm.ko" | awk '{print $NF}' | sort -u >"$out/needs"
+nm -g "$boot/kernel/kernel" | awk 'NF == 3 {print $NF}' | sort -u >"$out/provides"
+comm -23 "$out/needs" "$out/provides" >"$out/unresolved"
+if [ ! -s "$out/needs" ] || [ -s "$out/unresolved" ]; then
+    echo "Kernel symbol check failed" >&2
+    cat "$out/unresolved" >&2
+    exit 1
+fi
 cp "$out/drm.ko" "$iso/boot/kernel/"
 make -f "$testdir/probes.mk" OUT="$out" TESTDIR="$testdir" probes >"$out/probes.log" 2>&1
 cd "$testdir"
