@@ -347,7 +347,7 @@ parse_format_data(evtr_event_t ev, const char *fmt, ...)
 
 	if (strcmp(fmt, ev->fmt))
 		return 0;
-	vsnprintf(buf, sizeof(buf), fmt, __DECONST(void *, ev->fmtdata));
+	evtr_event_data(ev, buf, sizeof(buf));
 	printd(MISC, "string is: %s\n", buf);
 	va_start(ap, fmt);
 	return vsscanf(buf, fmt, ap);
@@ -395,6 +395,44 @@ evtr_query_needs_parsing(evtr_query_t q)
 	return 0;
 }
 
+#ifdef __aarch64__
+static int conversion_size(const char **);
+
+/* KTR packs arguments. AAPCS64 stack arguments occupy eight-byte slots. */
+static int
+format_event(evtr_event_t ev, char *buf, size_t len)
+{
+	uint64_t slots[256] = { 0 };
+	va_list ap = { .__stack = slots };
+	const unsigned char *data = ev->fmtdata;
+	const char *f;
+	size_t n = 0;
+	int left = ev->fmtdatalen;
+
+	for (f = ev->fmt; *f; ++f) {
+		if (*f != '%' || *++f == '%')
+			continue;
+		int width = conversion_size(&f);
+		if (width < 0 || width > left || n == NELEM(slots))
+			return -1;
+		if (*f == 'f' && width == sizeof(float)) {
+			float value;
+			double promoted;
+
+			memcpy(&value, data, sizeof(value));
+			promoted = value;
+			memcpy(&slots[n], &promoted, sizeof(promoted));
+		} else {
+			memcpy(&slots[n], data, width);
+		}
+		++n;
+		data += width;
+		left -= width;
+	}
+	return vsnprintf(buf, len, ev->fmt, ap);
+}
+#endif
+
 void
 evtr_event_data(evtr_event_t ev, char *buf, size_t len)
 {
@@ -403,7 +441,12 @@ evtr_event_data(evtr_event_t ev, char *buf, size_t len)
 	 * We shouldn't.
 	 */
 	if (ev->fmtdatalen) {
+#ifdef __aarch64__
+		if (format_event(ev, buf, len) < 0 && len)
+			buf[0] = '\0';
+#else
 		vsnprintf(buf, len, ev->fmt, __DECONST(void *, ev->fmtdata));
+#endif
 	} else {
 		strlcpy(buf, ev->fmt, len);
 	}
@@ -1029,6 +1072,99 @@ evtr_dump_fmt(evtr_t evtr, uint64_t ts, const evtr_event_t ev)
 	return fmt.id;
 }
 
+/* Return the packed width and advance to the conversion character. */
+static int
+conversion_size(const char **cursor)
+{
+	const char *f = *cursor, *p;
+	size_t skipsize, intsz;
+
+	skipsize = 0;
+	for (p = f; p[0]; ++p) {
+		int again = 0;
+		/*
+		 * Eat flags. Notice this will accept duplicate
+		 * flags.
+		 */
+		switch (p[0]) {
+		case '#':
+		case '0':
+		case '-':
+		case ' ':
+		case '+':
+		case '\'':
+			again = !0;
+			break;
+		}
+		if (!again)
+			break;
+	}
+	/* Eat minimum field width, if any */
+	for (; isdigit(p[0]); ++p)
+		;
+	if (p[0] == '.')
+		++p;
+	/* Eat precision, if any */
+	for (; isdigit(p[0]); ++p)
+		;
+	intsz = 0;
+	switch (p[0]) {
+	case 'l':
+		if (p[1] == 'l') {
+			++p;
+			intsz = sizeof(long long);
+		} else {
+			intsz = sizeof(long);
+		}
+		break;
+	case 'j':
+		intsz = sizeof(intmax_t);
+		break;
+	case 't':
+		intsz = sizeof(ptrdiff_t);
+		break;
+	case 'z':
+		intsz = sizeof(size_t);
+		break;
+	default:
+		break;
+	}
+	if (intsz != 0)
+		++p;
+	else
+		intsz = sizeof(int);
+
+	switch (p[0]) {
+	case 'd':
+	case 'i':
+	case 'o':
+	case 'u':
+	case 'x':
+	case 'X':
+	case 'c':
+		skipsize = intsz;
+		break;
+	case 'p':
+		skipsize = sizeof(void *);
+		break;
+	case 'f':
+		if (p[-1] == 'l')
+			skipsize = sizeof(double);
+		else
+			skipsize = sizeof(float);
+		break;
+	case 's':
+		skipsize = sizeof(char *);
+		break;
+	default:
+		fprintf(stderr, "Unknown conversion specifier %c "
+			"in fmt starting with %s", p[0], f);
+		return -1;
+	}
+	*cursor = p;
+	return skipsize;
+}
+
 /*
  * Replace string pointers or string ids in fmtdata
  */
@@ -1037,98 +1173,22 @@ int
 mangle_string_ptrs(const char *fmt, uint8_t *fmtdata,
 		   const char *(*replace)(void *, const char *), void *ctx)
 {
-	const char *f, *p;
-	size_t skipsize, intsz;
-	int ret = 0;
+	const char *f;
+	int skipsize, ret = 0;
 
-	for (f = fmt; f[0] != '\0'; ++f) {
-		if (f[0] != '%')
+	for (f = fmt; *f; ++f) {
+		if (*f != '%' || *++f == '%')
 			continue;
-		++f;
-		skipsize = 0;
-		for (p = f; p[0]; ++p) {
-			int again = 0;
-			/*
-			 * Eat flags. Notice this will accept duplicate
-			 * flags.
-			 */
-			switch (p[0]) {
-			case '#':
-			case '0':
-			case '-':
-			case ' ':
-			case '+':
-			case '\'':
-				again = !0;
-				break;
-			}
-			if (!again)
-				break;
-		}
-		/* Eat minimum field width, if any */
-		for (; isdigit(p[0]); ++p)
-			;
-		if (p[0] == '.')
-			++p;
-		/* Eat precision, if any */
-		for (; isdigit(p[0]); ++p)
-			;
-		intsz = 0;
-		switch (p[0]) {
-		case 'l':
-			if (p[1] == 'l') {
-				++p;
-				intsz = sizeof(long long);
-			} else {
-				intsz = sizeof(long);
-			}
-			break;
-		case 'j':
-			intsz = sizeof(intmax_t);
-			break;
-		case 't':
-			intsz = sizeof(ptrdiff_t);
-			break;
-		case 'z':
-			intsz = sizeof(size_t);
-			break;
-		default:
-			break;
-		}
-		if (intsz != 0)
-			++p;
-		else
-			intsz = sizeof(int);
-
-		switch (p[0]) {
-		case 'd':
-		case 'i':
-		case 'o':
-		case 'u':
-		case 'x':
-		case 'X':
-		case 'c':
-			skipsize = intsz;
-			break;
-		case 'p':
-			skipsize = sizeof(void *);
-			break;
-		case 'f':
-			if (p[-1] == 'l')
-				skipsize = sizeof(double);
-			else
-				skipsize = sizeof(float);
-			break;
-		case 's':
-			((const char **)fmtdata)[0] =
-				replace(ctx, ((char **)fmtdata)[0]);
-			skipsize = sizeof(char *);
-			++ret;
-			break;
-		default:
-			fprintf(stderr, "Unknown conversion specifier %c "
-				"in fmt starting with %s", p[0], f - 1);
+		skipsize = conversion_size(&f);
+		if (skipsize < 0)
 			return -1;
+		if (*f == 's') {
+			const char *str;
+
+			memcpy(&str, fmtdata, sizeof(str));
+			str = replace(ctx, str);
+			memcpy(fmtdata, &str, sizeof(str));
+			++ret;
 		}
 		fmtdata += skipsize;
 	}
