@@ -132,6 +132,8 @@ struct ttm_tt {
 	bus_dma_tag_t dmat;
 	bus_dmamap_t map;
 	bus_dma_segment_t *segs;
+	/* CPU mappings and bus addresses owned by dma_alloc_coherent(). */
+	struct ttm_pool_dma *dma;
 };
 
 /**

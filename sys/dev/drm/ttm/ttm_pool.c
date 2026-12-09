@@ -39,6 +39,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/debugfs.h>
 #include <linux/highmem.h>
+#include <asm/page.h>
 #include <linux/sched/mm.h>
 
 #ifdef CONFIG_X86
@@ -52,6 +53,10 @@
 
 #include "ttm_module.h"
 
+struct ttm_pool_dma {
+	void *vaddr;
+	dma_addr_t addr;
+};
 
 /* Leave reclamation and zeroing to the native VM rather than retaining
  * a second cache of wired pages outside its page queues. */
@@ -75,11 +80,21 @@ ttm_pool_free(struct ttm_pool *pool, struct ttm_tt *tt)
 			continue;
 		if (tt->caching != ttm_cached)
 			pmap_page_set_memattr((vm_page_t)page, VM_MEMATTR_DEFAULT);
-		__free_page(page);
+		if (tt->dma)
+			dma_free_coherent(pool->dev, PAGE_SIZE,
+			    tt->dma[i].vaddr, tt->dma[i].addr);
+		else {
+			if (tt->dma_address)
+				dma_unmap_page(pool->dev, tt->dma_address[i],
+				    PAGE_SIZE, DMA_BIDIRECTIONAL);
+			__free_page(page);
+		}
 		tt->pages[i] = NULL;
 		if (tt->dma_address)
 			tt->dma_address[i] = 0;
 	}
+	kvfree(tt->dma);
+	tt->dma = NULL;
 }
 
 int
@@ -87,19 +102,48 @@ ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
     struct ttm_operation_ctx *ctx)
 {
 	gfp_t flags = GFP_KERNEL;
+	int ret = -ENOMEM;
 
-	if (!tt->pages || pool->use_dma_alloc)
+	if (!tt->pages || (tt->page_flags & TTM_TT_FLAG_EXTERNAL))
 		return -EOPNOTSUPP;
+	if (pool->use_dma_alloc) {
+		tt->dma = kvmalloc_array(tt->num_pages, sizeof(*tt->dma),
+		    GFP_KERNEL);
+		if (!tt->dma)
+			return -ENOMEM;
+	}
 	if (pool->use_dma32)
 		flags |= GFP_DMA32;
 	if (tt->page_flags & TTM_TT_FLAG_ZERO_ALLOC)
 		flags |= __GFP_ZERO;
 	for (unsigned long i = 0; i < tt->num_pages; i++) {
-		struct page *page = alloc_page(flags);
+		struct page *page;
+		dma_addr_t addr = 0;
 
-		if (!page) {
-			ttm_pool_free(pool, tt);
-			return -ENOMEM;
+		if (tt->dma) {
+			struct ttm_pool_dma *dma = &tt->dma[i];
+
+			dma->vaddr = dma_alloc_coherent(pool->dev, PAGE_SIZE,
+			    &dma->addr, flags);
+			if (!dma->vaddr)
+				goto error;
+			page = virt_to_page(dma->vaddr);
+			if (flags & __GFP_ZERO)
+				memset(dma->vaddr, 0, PAGE_SIZE);
+			addr = dma->addr;
+		} else {
+			page = alloc_page(flags);
+			if (!page)
+				goto error;
+			if (tt->dma_address) {
+				addr = dma_map_page(pool->dev, page, 0, PAGE_SIZE,
+				    DMA_BIDIRECTIONAL);
+				if (dma_mapping_error(pool->dev, addr)) {
+					__free_page(page);
+					ret = -EFAULT;
+					goto error;
+				}
+			}
 		}
 		if (tt->caching != ttm_cached)
 			pmap_page_set_memattr((vm_page_t)page,
@@ -107,9 +151,13 @@ ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 			    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_UNCACHEABLE);
 		tt->pages[i] = page;
 		if (tt->dma_address)
-			tt->dma_address[i] = VM_PAGE_TO_PHYS((vm_page_t)page);
+			tt->dma_address[i] = addr;
 	}
 	return 0;
+
+error:
+	ttm_pool_free(pool, tt);
+	return ret;
 }
 
 void
