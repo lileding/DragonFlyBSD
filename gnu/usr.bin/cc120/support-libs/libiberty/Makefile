@@ -7,4 +7,9 @@ LOCAL_CONFIG=	yes
 LIB=		iberty
 INTERNALLIB=	YES
 
+.if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
+.PATH: ${DF.SRCTOP}/tools/bootstrap/compat
+SRCS+=		setproctitle.c
+.endif
+
 .include <bsd.lib.mk>
