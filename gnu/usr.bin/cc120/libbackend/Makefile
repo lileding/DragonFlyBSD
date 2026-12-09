@@ -524,6 +524,9 @@ warn_FLAGS_FILES=	${SRCS:Mi386*.cc} \
 			tree-ssa-structalias.cc \
 			tree-vect-slp.cc tree-vect-stmts.cc \
 			${SRCS:Mrtl-ssa/*}
+.if ${MACHINE_ARCH} == "aarch64"
+warn_FLAGS_FILES+=	aarch64.cc aarch64-cc-fusion.cc
+.endif
 .if ${CCVER:Mgcc*} && ${CCVER:S/gcc//} >= 80
 warn_FLAGS=	-Wno-narrowing
 .elif ${CCVER:Mclang*}
