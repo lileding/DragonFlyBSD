@@ -244,6 +244,21 @@ typedef int pci_power_t;
 #define PCI_D3hot	3
 #define PCI_D3cold	4
 
+static inline int
+pci_set_power_state(struct pci_dev *pdev, pci_power_t state)
+{
+	device_t dev = pdev->dev.bsddev;
+
+	if (state < PCI_D0 || state > PCI_D3cold)
+		return -EINVAL;
+	/* Newbus exposes a single D3 transition through the PCI PMCSR. */
+	if (state == PCI_D3hot || state == PCI_D3cold)
+		state = PCI_POWERSTATE_D3;
+	if (pci_get_powerstate(dev) == state)
+		return 0;
+	return -pci_set_powerstate(dev, state);
+}
+
 #include <asm/pci.h>
 
 #define DEVICE_COUNT_RESOURCE	6

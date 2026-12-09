@@ -45,6 +45,13 @@ request_firmware(const struct firmware **fw, const char *name, __unused struct d
 }
 
 static inline int
+firmware_request_nowarn(const struct firmware **fw, const char *name,
+    struct device *dev)
+{
+	return request_firmware(fw, name, dev);
+}
+
+static inline int
 request_firmware_nowait(struct module *module, bool uevent,
     const char *name, struct device *device, gfp_t gfp, void *context,
     void (*cont)(const struct firmware *fw, void *context))

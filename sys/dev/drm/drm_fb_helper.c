@@ -707,7 +707,7 @@ void drm_fb_helper_set_suspend(struct drm_fb_helper *fb_helper, bool suspend)
 	if (!fb_helper || !fb_helper->info)
 		return;
 
-	if (fb_helper->funcs->fb_set_suspend)
+	if (fb_helper->funcs && fb_helper->funcs->fb_set_suspend)
 		fb_helper->funcs->fb_set_suspend(fb_helper, suspend);
 	else
 		drm_fb_helper_blank(suspend ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK,
@@ -759,6 +759,9 @@ void drm_fb_helper_set_suspend_unlocked(struct drm_fb_helper *fb_helper,
 
 	drm_fb_helper_set_suspend(fb_helper, suspend);
 	console_unlock();
+#else
+	/* DragonFly's fb_info has no fbcon state or console lock. */
+	drm_fb_helper_set_suspend(fb_helper, suspend);
 #endif
 }
 EXPORT_SYMBOL(drm_fb_helper_set_suspend_unlocked);
