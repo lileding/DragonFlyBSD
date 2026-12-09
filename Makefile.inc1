@@ -1037,6 +1037,7 @@ BSTRAPDIRS2= \
 .if ${.MAKE.OS} == "Darwin"
 _DARWIN_USRBIN=	uname chflags xargs tail grep sort
 BSTRAPDIRS2:=	${BSTRAPDIRS2:Ngnu/usr.bin/grep}
+BSTRAPDIRS2+=	usr.sbin/makefs
 .for _tool in ${_DARWIN_USRBIN}
 BSTRAPDIRS2:=	${BSTRAPDIRS2:Nusr.bin/${_tool}}
 .endfor
