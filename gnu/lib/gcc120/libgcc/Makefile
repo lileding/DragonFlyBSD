@@ -36,6 +36,23 @@ CFLAGS+=	-DHIDE_EXPORTS
 OBJS=		${LIB2OBJS} ${LIB2OBJS_ST}
 SRCS=		${LIB2ADD:T}
 
+.if ${GCC_CPU} == "aarch64"
+# Out-of-line atomics from libgcc/config/aarch64/t-lse.
+SRCS+=		lse-init.c
+.for op in cas swp ldadd ldclr ldeor ldset
+.for size in 1 2 4 8 16
+.if ${size} != 16 || ${op} == "cas"
+.for model in 1 2 3 4 5
+OBJS+=		${op}_${size}_${model}.o
+${op}_${size}_${model}.o ${op}_${size}_${model}.po: ${srcdir}/config/aarch64/lse.S
+	${CC} ${CFLAGS} -DL_${op} -DSIZE=${size} -DMODEL=${model} \
+	    -c ${.ALLSRC:M*.S} -o ${.TARGET}
+.endfor
+.endif
+.endfor
+.endfor
+.endif
+
 FLAGS_GROUPS=		sse2
 sse2_FLAGS=		-msse2
 sse2_FLAGS_FILES=	${sse2_files}
