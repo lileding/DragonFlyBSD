@@ -1425,6 +1425,7 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 	int i;
 
 	drm_sched_wqueue_stop(sched);
+	cancel_delayed_work_sync(&sched->work_tdr);
 	destroy_delayed_work_on_stack(&sched->work_tdr);
 
 	for (i = DRM_SCHED_PRIORITY_KERNEL; i < sched->num_rqs; i++) {
@@ -1460,7 +1461,6 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 
 	/* Wakeup everyone stuck in drm_sched_entity_flush for this scheduler */
 	wake_up_all(&sched->job_scheduled);
-
 
 	/* Avoid memory leaks if supported by the driver. */
 	if (sched->ops->cancel_job)
