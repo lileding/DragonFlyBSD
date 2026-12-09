@@ -631,7 +631,8 @@ resident_skip1:
 	ssize_t extra;
 
 	extra = __getstatictlsextra();
-	space = tls_last_offset + extra + sizeof(struct tls_tcb);
+	space = calculate_tls_end(tls_last_offset, tls_last_size) +
+	    extra + sizeof(struct tls_tcb);
 	space = (space + PAGE_SIZE - 1) & ~((ssize_t)PAGE_SIZE - 1);
 
 	tls_static_space = (size_t)space - sizeof(struct tls_tcb);
@@ -4447,11 +4448,12 @@ tls_get_addr_common(Elf_Addr** dtvp, int index, size_t offset)
     return ((void *)(dtv[index + 1] + offset));
 }
 
-#if defined(RTLD_STATIC_TLS_VARIANT_II)
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+static size_t tls_block_align = RTLD_STATIC_TLS_ALIGN;
+#endif
 
 /*
- * Allocate the static TLS area.  Return a pointer to the TCB.  The 
- * static area is based on negative offsets relative to the tcb.
+ * Allocate the static TLS area and return the TCB.
  *
  * The TCB contains an errno pointer for the system call layer, but because
  * we are the RTLD we really have no idea how the caller was compiled so
@@ -4472,14 +4474,22 @@ allocate_tls(Obj_Entry *objs)
     Elf_Addr *dtv;
     Elf_Addr addr;
 
-    /*
-     * Allocate the new TCB.  static TLS storage is placed just before the
-     * TCB to support the %gs:OFFSET (negative offset) model.
-     */
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+    void *allocation;
+
+    data_size = tls_static_space + TLS_TP_OFFSET + tls_block_align;
+    allocation = calloc(1, data_size);
+    if (allocation == NULL)
+	die();
+    tcb = (struct tls_tcb *)(roundup2((Elf_Addr)allocation + TLS_TP_OFFSET,
+	tls_block_align) - TLS_TP_OFFSET);
+    tcb->tcb_allocation = allocation;
+#else
     data_size = (tls_static_space + RTLD_STATIC_TLS_ALIGN_MASK) &
 		~RTLD_STATIC_TLS_ALIGN_MASK;
     tcb = malloc(data_size + sizeof(*tcb));
     tcb = (void *)((char *)tcb + data_size);	/* actual tcb location */
+#endif
 
     dtv_size = (tls_max_index + 2) * sizeof(Elf_Addr);
     dtv = malloc(dtv_size);
@@ -4496,7 +4506,11 @@ allocate_tls(Obj_Entry *objs)
 
     for (obj = objs; obj; obj = obj->next) {
 	if (obj->tlsoffset) {
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+	    addr = (Elf_Addr)tcb + TLS_TP_OFFSET + obj->tlsoffset;
+#else
 	    addr = (Elf_Addr)tcb - obj->tlsoffset;
+#endif
 	    memset((void *)(addr + obj->tlsinitsize),
 		   0, obj->tlssize - obj->tlsinitsize);
 	    if (obj->tlsinit) {
@@ -4515,15 +4529,17 @@ free_tls(struct tls_tcb *tcb)
     Elf_Addr *dtv;
     int dtv_size, i;
     Elf_Addr tls_start, tls_end;
-    size_t data_size;
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+    tls_start = (Elf_Addr)tcb + TLS_TP_OFFSET;
+    tls_end = tls_start + tls_static_space;
+#else
+    size_t data_size = roundup2(tls_static_space, RTLD_STATIC_TLS_ALIGN);
 
-    data_size = (tls_static_space + RTLD_STATIC_TLS_ALIGN_MASK) &
-		~RTLD_STATIC_TLS_ALIGN_MASK;
-
-    dtv = tcb->tcb_dtv;
-    dtv_size = dtv[1];
     tls_end = (Elf_Addr)tcb;
     tls_start = (Elf_Addr)tcb - data_size;
+#endif
+    dtv = tcb->tcb_dtv;
+    dtv_size = dtv[1];
     for (i = 0; i < dtv_size; i++) {
 	if (dtv[i+2] != 0 && (dtv[i+2] < tls_start || dtv[i+2] > tls_end)) {
 	    free((void *)dtv[i+2]);
@@ -4531,12 +4547,12 @@ free_tls(struct tls_tcb *tcb)
     }
     free(dtv);
 
-    free((void*) tls_start);
-}
-
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+    free(tcb->tcb_allocation);
 #else
-#error "Unsupported TLS layout"
+    free((void *)tls_start);
 #endif
+}
 
 /*
  * Allocate TLS block for module with given index.
@@ -4560,7 +4576,7 @@ allocate_module_tls(int index)
 #if defined(RTLD_STATIC_TLS_VARIANT_II)
         p = (char *)tls_get_tcb() - obj->tlsoffset;
 #else
-#error "Unsupported TLS layout"
+        p = (char *)tls_get_tcb() + TLS_TP_OFFSET + obj->tlsoffset;
 #endif
         return p;
     }
@@ -4592,7 +4608,14 @@ allocate_tls_offset(Obj_Entry *obj)
 	return true;
     }
 
-    if (obj->tlsindex == 1)
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+    if (obj->tlsalign > tls_block_align) {
+	if (tls_static_space)
+	    return false;
+	tls_block_align = obj->tlsalign;
+    }
+#endif
+    if (tls_last_offset == 0)
 	off = calculate_first_tls_offset(obj->tlssize, obj->tlsalign);
     else
 	off = calculate_tls_offset(tls_last_offset, tls_last_size,

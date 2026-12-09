@@ -34,7 +34,11 @@ _libthread_distribute_static_tls(size_t offset, void *src,
 
 	THREAD_LIST_LOCK(curthread);
 	TAILQ_FOREACH(td, &_thread_list, tle) {
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+		tlsbase = (char *)td->tcb + TLS_TP_OFFSET + offset;
+#else
 		tlsbase = (char *)td->tcb - offset;
+#endif
 		memcpy(tlsbase, src, len);
 		memset(tlsbase + len, 0, total_len - len);
 	}

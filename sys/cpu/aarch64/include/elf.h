@@ -81,6 +81,19 @@ __ElfType(Auxinfo);
 
 #define ELF_MACHINE_OK(x)	((x) == EM_AARCH64)
 
+/* ELF64 dynamic relocations (AAELF64). */
+#define R_AARCH64_NONE		0
+#define R_AARCH64_ABS64		257
+#define R_AARCH64_COPY		1024
+#define R_AARCH64_GLOB_DAT	1025
+#define R_AARCH64_JUMP_SLOT	1026
+#define R_AARCH64_RELATIVE	1027
+#define R_AARCH64_TLS_DTPMOD64	1028
+#define R_AARCH64_TLS_DTPREL64	1029
+#define R_AARCH64_TLS_TPREL64	1030
+#define R_AARCH64_TLSDESC	1031
+#define R_AARCH64_IRELATIVE	1032
+
 /*
  * aarch64 load base for PIE binaries (placeholder).
  */
