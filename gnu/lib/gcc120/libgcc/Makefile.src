@@ -17,7 +17,7 @@
 
 srcdir=	${GCCDIR}/libgcc
 
-.PATH: ${srcdir}/config/i386
+.PATH: ${srcdir}/config/${GCC_CPU}
 .PATH: ${srcdir}/soft-fp
 .PATH: ${srcdir}
 
@@ -33,6 +33,15 @@ LIB2ADDEH=	${srcdir}/unwind-dw2.c \
 		${srcdir}/unwind-sjlj.c \
 		${srcdir}/unwind-c.c
 
+.if ${GCC_CPU} == "aarch64"
+LIB2ADD+=	${srcdir}/config/aarch64/sfp-exceptions.c \
+		${srcdir}/config/aarch64/sync-cache.c
+softfp_float_modes=	tf
+softfp_int_modes=	si di ti
+softfp_extensions=	sftf dftf hftf
+softfp_truncations=	tfsf tfdf tfhf
+softfp_extras=		fixhfti fixunshfti floattihf floatuntihf
+.else
 # From: libgcc/config/i386/t-cpuinfo
 LIB2ADD+=	${srcdir}/config/i386/cpuinfo.c
 
@@ -74,6 +83,8 @@ sse2_files+=		extendhfsf2.c \
 			_divhc3.c \
 			_mulhc3.c
 # }}}
+
+.endif
 
 # From: libgcc/config/t-softfp
 # {{{
@@ -183,7 +194,7 @@ unwind.h: ${GCCDIR}/libgcc/unwind-generic.h
 md-unwind-support.h: ${GCCDIR}/libgcc/config/i386/dragonfly-unwind.h
 	cp ${.ALLSRC} ${.TARGET}
 
-sfp-machine.h: ${GCCDIR}/libgcc/config/i386/sfp-machine.h
+sfp-machine.h: ${GCCDIR}/libgcc/config/${GCC_CPU}/sfp-machine.h
 	cp ${.ALLSRC} ${.TARGET}
 
 CLEANFILES+=	enable-execute-stack.c gthr-default.h unwind.h \
