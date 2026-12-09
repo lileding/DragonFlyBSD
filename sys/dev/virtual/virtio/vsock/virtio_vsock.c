@@ -12,7 +12,7 @@
  *    notice, this list of conditions and the following disclaimer in the
  *    documentation and/or other materials provided with the distribution.
  *
- * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS AND
+ * THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
  * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
  * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
  * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
@@ -90,14 +90,13 @@ static MALLOC_DEFINE(M_VTVSOCK, "vtvsock", "VirtIO VSOCK driver");
 struct vtvsock_rx_slot {
 	struct virtio_vsock_hdr		hdr;
 	void				*buf;
-	struct sglist			*sg;
 	uint32_t			used_len;
 	STAILQ_ENTRY(vtvsock_rx_slot)	link;
 };
 
 struct vtvsock_ev_slot {
 	struct virtio_vsock_event	ev;
-	struct sglist			*sg;
+	uint32_t			used_len;
 	STAILQ_ENTRY(vtvsock_ev_slot)	link;
 };
 
@@ -105,18 +104,21 @@ struct vtvsock_tx_slot {
 	struct virtio_vsock_hdr		hdr;
 	struct vsock_pkt		*pkt;
 	void				*linear_buf;
-	struct sglist			*sg;
 	STAILQ_ENTRY(vtvsock_tx_slot)	link;
 };
 
 struct vtvsock_softc {
 	device_t		dev;
-	uint64_t		features;
 	uint32_t		guest_cid;
+	int			tx_max_segs;
+	int			detached;
 
 	struct virtqueue	*rx_vq;
 	struct virtqueue	*tx_vq;
 	struct virtqueue	*ev_vq;
+
+	struct sglist		*rx_sg;	/* protected by rx_mtx (rx & ev) */
+	struct sglist		*tx_sg;	/* owned by tx_thread under tx_mtx */
 
 	struct mtx		rx_mtx;
 	struct mtx		tx_mtx;
@@ -187,20 +189,8 @@ vtvsock_rx_slot_free(struct vtvsock_rx_slot *slot)
 {
 	if (slot == NULL)
 		return;
-	if (slot->sg != NULL)
-		sglist_free(slot->sg);
 	if (slot->buf != NULL)
 		kfree(slot->buf, M_VTVSOCK);
-	kfree(slot, M_VTVSOCK);
-}
-
-static void
-vtvsock_ev_slot_free(struct vtvsock_ev_slot *slot)
-{
-	if (slot == NULL)
-		return;
-	if (slot->sg != NULL)
-		sglist_free(slot->sg);
 	kfree(slot, M_VTVSOCK);
 }
 
@@ -213,47 +203,76 @@ vtvsock_tx_slot_free(struct vtvsock_tx_slot *slot)
 		vsock_pkt_free(slot->pkt);
 	if (slot->linear_buf != NULL)
 		kfree(slot->linear_buf, M_VTVSOCK);
-	if (slot->sg != NULL)
-		sglist_free(slot->sg);
 	kfree(slot, M_VTVSOCK);
 }
 
+static void
+vtvsock_hdr_to_pkt(const struct virtio_vsock_hdr *hdr, uint32_t payload_len,
+    struct vsock_pkt *pkt)
+{
+	pkt->src_cid = le64toh(hdr->src_cid);
+	pkt->dst_cid = le64toh(hdr->dst_cid);
+	pkt->src_port = le32toh(hdr->src_port);
+	pkt->dst_port = le32toh(hdr->dst_port);
+	pkt->len = payload_len;
+	pkt->type = le16toh(hdr->type);
+	pkt->op = le16toh(hdr->op);
+	pkt->flags = le32toh(hdr->flags);
+	pkt->buf_alloc = le32toh(hdr->buf_alloc);
+	pkt->fwd_cnt = le32toh(hdr->fwd_cnt);
+}
+
+static void
+vtvsock_pkt_to_hdr(const struct vsock_pkt *pkt, struct virtio_vsock_hdr *hdr)
+{
+	hdr->src_cid = htole64(pkt->src_cid);
+	hdr->dst_cid = htole64(pkt->dst_cid);
+	hdr->src_port = htole32(pkt->src_port);
+	hdr->dst_port = htole32(pkt->dst_port);
+	hdr->len = htole32(pkt->len);
+	hdr->type = htole16(pkt->type);
+	hdr->op = htole16(pkt->op);
+	hdr->flags = htole32(pkt->flags);
+	hdr->buf_alloc = htole32(pkt->buf_alloc);
+	hdr->fwd_cnt = htole32(pkt->fwd_cnt);
+}
+
+/* Caller holds rx_mtx. */
 static int
 vtvsock_rx_slot_enqueue(struct vtvsock_softc *sc, struct vtvsock_rx_slot *slot)
 {
 	int error;
 
-	sglist_reset(slot->sg);
-	error = sglist_append(slot->sg, &slot->hdr, sizeof(slot->hdr));
-	if (error != 0)
-		return (error);
-	error = sglist_append(slot->sg, slot->buf, VTVSOCK_RX_BUF_LEN);
+	sglist_reset(sc->rx_sg);
+	error = sglist_append(sc->rx_sg, &slot->hdr, sizeof(slot->hdr));
+	if (error == 0)
+		error = sglist_append(sc->rx_sg, slot->buf, VTVSOCK_RX_BUF_LEN);
 	if (error != 0)
 		return (error);
 
-	return (virtio_v1_virtqueue_enqueue(sc->rx_vq, slot, slot->sg,
-	    0, slot->sg->sg_nseg));
+	return (virtio_v1_virtqueue_enqueue(sc->rx_vq, slot, sc->rx_sg,
+	    0, sc->rx_sg->sg_nseg));
 }
 
+/* Caller holds rx_mtx. */
 static int
 vtvsock_ev_slot_enqueue(struct vtvsock_softc *sc, struct vtvsock_ev_slot *slot)
 {
 	int error;
 
-	sglist_reset(slot->sg);
-	error = sglist_append(slot->sg, &slot->ev, sizeof(slot->ev));
+	sglist_reset(sc->rx_sg);
+	error = sglist_append(sc->rx_sg, &slot->ev, sizeof(slot->ev));
 	if (error != 0)
 		return (error);
 
-	return (virtio_v1_virtqueue_enqueue(sc->ev_vq, slot, slot->sg,
-	    0, slot->sg->sg_nseg));
+	return (virtio_v1_virtqueue_enqueue(sc->ev_vq, slot, sc->rx_sg,
+	    0, sc->rx_sg->sg_nseg));
 }
 
 static int
 vtvsock_read_guest_cid(device_t dev, uint32_t *cidp)
 {
-	uint64_t raw_cid = 0;
-	uint64_t cid;
+	uint64_t raw_cid = 0, cid;
 
 	virtio_v1_read_device_config(dev,
 	    offsetof(struct virtio_vsock_config, guest_cid),
@@ -280,9 +299,8 @@ static int
 vtvsock_alloc_virtqueues(struct vtvsock_softc *sc)
 {
 	struct vq_alloc_info info[VTVSOCK_NVQS];
-	const char *name;
+	const char *name = device_get_nameunit(sc->dev);
 
-	name = device_get_nameunit(sc->dev);
 	VQ_ALLOC_INFO_INIT(&info[VTVSOCK_VQ_RX], VTVSOCK_RX_MAX_SEGS,
 	    vtvsock_rx_intr, sc, &sc->rx_vq, "%s-rx", name);
 	VQ_ALLOC_INFO_INIT(&info[VTVSOCK_VQ_TX], VTVSOCK_TX_MAX_SEGS,
@@ -296,17 +314,14 @@ vtvsock_alloc_virtqueues(struct vtvsock_softc *sc)
 static int
 vtvsock_populate_rx(struct vtvsock_softc *sc)
 {
-	struct vtvsock_rx_slot *slot;
 	int i, nslots, enqueued = 0, error;
 
-	nslots = virtio_v1_virtqueue_size(sc->rx_vq);
-	if (nslots > VTVSOCK_RX_SLOTS_MAX)
-		nslots = VTVSOCK_RX_SLOTS_MAX;
-
+	nslots = imin(virtio_v1_virtqueue_size(sc->rx_vq), VTVSOCK_RX_SLOTS_MAX);
 	for (i = 0; i < nslots; i++) {
+		struct vtvsock_rx_slot *slot;
+
 		slot = kmalloc(sizeof(*slot), M_VTVSOCK, M_WAITOK | M_ZERO);
 		slot->buf = kmalloc(VTVSOCK_RX_BUF_LEN, M_VTVSOCK, M_WAITOK);
-		slot->sg = sglist_alloc(VTVSOCK_RX_MAX_SEGS, M_WAITOK);
 
 		mtx_lock(&sc->rx_mtx);
 		error = vtvsock_rx_slot_enqueue(sc, slot);
@@ -326,22 +341,19 @@ vtvsock_populate_rx(struct vtvsock_softc *sc)
 static int
 vtvsock_populate_events(struct vtvsock_softc *sc)
 {
-	struct vtvsock_ev_slot *slot;
 	int i, nslots, enqueued = 0, error;
 
-	nslots = virtio_v1_virtqueue_size(sc->ev_vq);
-	if (nslots > VTVSOCK_EVENT_SLOTS)
-		nslots = VTVSOCK_EVENT_SLOTS;
-
+	nslots = imin(virtio_v1_virtqueue_size(sc->ev_vq), VTVSOCK_EVENT_SLOTS);
 	for (i = 0; i < nslots; i++) {
+		struct vtvsock_ev_slot *slot;
+
 		slot = kmalloc(sizeof(*slot), M_VTVSOCK, M_WAITOK | M_ZERO);
-		slot->sg = sglist_alloc(2, M_WAITOK);
 
 		mtx_lock(&sc->rx_mtx);
 		error = vtvsock_ev_slot_enqueue(sc, slot);
 		mtx_unlock(&sc->rx_mtx);
 		if (error != 0) {
-			vtvsock_ev_slot_free(slot);
+			kfree(slot, M_VTVSOCK);
 			if ((error == ENOSPC || error == EMSGSIZE) && enqueued > 0)
 				break;
 			return (error);
@@ -352,6 +364,7 @@ vtvsock_populate_events(struct vtvsock_softc *sc)
 	return (enqueued > 0 ? 0 : ENOSPC);
 }
 
+/* Called only after hardware is stopped and worker threads have exited. */
 static void
 vtvsock_drain_all(struct vtvsock_softc *sc)
 {
@@ -363,63 +376,32 @@ vtvsock_drain_all(struct vtvsock_softc *sc)
 
 	if (sc->rx_vq != NULL) {
 		last = 0;
-		mtx_lock(&sc->rx_mtx);
-		while ((rx_slot = virtio_v1_virtqueue_drain(sc->rx_vq,
-		    &last)) != NULL) {
-			mtx_unlock(&sc->rx_mtx);
+		while ((rx_slot = virtio_v1_virtqueue_drain(sc->rx_vq, &last)) != NULL)
 			vtvsock_rx_slot_free(rx_slot);
-			mtx_lock(&sc->rx_mtx);
-		}
-		mtx_unlock(&sc->rx_mtx);
 	}
-
 	if (sc->ev_vq != NULL) {
 		last = 0;
-		mtx_lock(&sc->rx_mtx);
-		while ((ev_slot = virtio_v1_virtqueue_drain(sc->ev_vq,
-		    &last)) != NULL) {
-			mtx_unlock(&sc->rx_mtx);
-			vtvsock_ev_slot_free(ev_slot);
-			mtx_lock(&sc->rx_mtx);
-		}
-		mtx_unlock(&sc->rx_mtx);
+		while ((ev_slot = virtio_v1_virtqueue_drain(sc->ev_vq, &last)) != NULL)
+			kfree(ev_slot, M_VTVSOCK);
 	}
-
 	if (sc->tx_vq != NULL) {
 		last = 0;
-		mtx_lock(&sc->tx_mtx);
-		while ((tx_slot = virtio_v1_virtqueue_drain(sc->tx_vq,
-		    &last)) != NULL) {
-			mtx_unlock(&sc->tx_mtx);
+		while ((tx_slot = virtio_v1_virtqueue_drain(sc->tx_vq, &last)) != NULL)
 			vtvsock_tx_slot_free(tx_slot);
-			mtx_lock(&sc->tx_mtx);
-		}
-		mtx_unlock(&sc->tx_mtx);
 	}
 
-	mtx_lock(&sc->rx_mtx);
 	while ((rx_slot = STAILQ_FIRST(&sc->rx_done_q)) != NULL) {
 		STAILQ_REMOVE_HEAD(&sc->rx_done_q, link);
-		mtx_unlock(&sc->rx_mtx);
 		vtvsock_rx_slot_free(rx_slot);
-		mtx_lock(&sc->rx_mtx);
 	}
 	while ((ev_slot = STAILQ_FIRST(&sc->ev_done_q)) != NULL) {
 		STAILQ_REMOVE_HEAD(&sc->ev_done_q, link);
-		mtx_unlock(&sc->rx_mtx);
-		vtvsock_ev_slot_free(ev_slot);
-		mtx_lock(&sc->rx_mtx);
+		kfree(ev_slot, M_VTVSOCK);
 	}
-	mtx_unlock(&sc->rx_mtx);
-
-	mtx_lock(&sc->tx_mtx);
 	while ((pkt = STAILQ_FIRST(&sc->tx_pending_q)) != NULL) {
 		STAILQ_REMOVE_HEAD(&sc->tx_pending_q, link);
-		mtx_unlock(&sc->tx_mtx);
 		vsock_pkt_free(pkt);
-		mtx_lock(&sc->tx_mtx);
 	}
-	mtx_unlock(&sc->tx_mtx);
 }
 
 static void
@@ -447,17 +429,36 @@ vtvsock_stop_threads(struct vtvsock_softc *sc)
 	}
 }
 
+static void
+vtvsock_stop_hw(struct vtvsock_softc *sc)
+{
+	atomic_store_rel_int(&sc->detached, 1);
+
+	mtx_lock(&sc->rx_mtx);
+	if (sc->rx_vq != NULL)
+		virtio_v1_virtqueue_disable_intr(sc->rx_vq);
+	if (sc->ev_vq != NULL)
+		virtio_v1_virtqueue_disable_intr(sc->ev_vq);
+	mtx_unlock(&sc->rx_mtx);
+
+	mtx_lock(&sc->tx_mtx);
+	if (sc->tx_vq != NULL)
+		virtio_v1_virtqueue_disable_intr(sc->tx_vq);
+	mtx_unlock(&sc->tx_mtx);
+
+	if (device_is_attached(sc->dev))
+		virtio_v1_stop(sc->dev);
+}
+
 static int
 vtvsock_attach(device_t dev)
 {
-	struct vtvsock_softc *sc;
+	struct vtvsock_softc *sc = device_get_softc(dev);
 	uint64_t want_features;
 	uint32_t cid;
-	int error;
+	int error, tx_qsz;
 
-	sc = device_get_softc(dev);
 	sc->dev = dev;
-
 	mtx_init(&sc->rx_mtx, "vtvrx");
 	mtx_init(&sc->tx_mtx, "vtvtx");
 	STAILQ_INIT(&sc->rx_done_q);
@@ -468,7 +469,7 @@ vtvsock_attach(device_t dev)
 
 	want_features = VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC |
 	    VIRTIO_RING_F_EVENT_IDX;
-	sc->features = virtio_v1_negotiate_features(dev, want_features);
+	virtio_v1_negotiate_features(dev, want_features);
 	error = virtio_v1_finalize_features(dev);
 	if (error != 0) {
 		device_printf(dev, "cannot finalize features: %d\n", error);
@@ -493,12 +494,20 @@ vtvsock_attach(device_t dev)
 		goto fail_mtx;
 	}
 
+	tx_qsz = virtio_v1_virtqueue_size(sc->tx_vq);
+	if (virtio_v1_with_feature(dev, VIRTIO_RING_F_INDIRECT_DESC))
+		sc->tx_max_segs = VTVSOCK_TX_MAX_SEGS;
+	else
+		sc->tx_max_segs = imin(VTVSOCK_TX_MAX_SEGS, imax(2, tx_qsz));
+
+	sc->rx_sg = sglist_alloc(VTVSOCK_RX_MAX_SEGS, M_WAITOK);
+	sc->tx_sg = sglist_alloc(sc->tx_max_segs, M_WAITOK);
+
 	error = vtvsock_populate_rx(sc);
 	if (error != 0) {
 		device_printf(dev, "cannot populate rx queue: %d\n", error);
 		goto fail_dev;
 	}
-
 	error = vtvsock_populate_events(sc);
 	if (error != 0) {
 		device_printf(dev, "cannot populate event queue: %d\n", error);
@@ -512,7 +521,6 @@ vtvsock_attach(device_t dev)
 		device_printf(dev, "cannot start rx thread: %d\n", error);
 		goto fail_dev;
 	}
-
 	error = kthread_create(vtvsock_tx_thread, sc, &sc->tx_td,
 	    "%s_tx", device_get_nameunit(dev));
 	if (error != 0) {
@@ -538,10 +546,19 @@ vtvsock_attach(device_t dev)
 	return (0);
 
 fail_threads:
+	vtvsock_stop_hw(sc);
 	vtvsock_stop_threads(sc);
 fail_dev:
 	virtio_v1_stop(dev);
 	vtvsock_drain_all(sc);
+	if (sc->rx_sg != NULL) {
+		sglist_free(sc->rx_sg);
+		sc->rx_sg = NULL;
+	}
+	if (sc->tx_sg != NULL) {
+		sglist_free(sc->tx_sg);
+		sc->tx_sg = NULL;
+	}
 fail_mtx:
 	mtx_uninit(&sc->tx_mtx);
 	mtx_uninit(&sc->rx_mtx);
@@ -554,19 +571,19 @@ vtvsock_attach_completed(device_t dev)
 	struct vtvsock_softc *sc = device_get_softc(dev);
 	int error;
 
+	error = vsock_transport_register(&sc->tr);
+	if (error != 0) {
+		device_printf(dev, "vsock_transport_register failed: %d\n",
+		    error);
+		return (error);
+	}
+	sc->tr_registered = true;
+
 	mtx_lock(&sc->rx_mtx);
 	virtio_v1_virtqueue_notify(sc->rx_vq);
 	virtio_v1_virtqueue_notify(sc->ev_vq);
 	mtx_unlock(&sc->rx_mtx);
 
-	error = vsock_transport_register(&sc->tr);
-	if (error != 0) {
-		device_printf(dev,
-		    "vsock_transport_register failed: %d\n", error);
-		return (error);
-	}
-
-	sc->tr_registered = true;
 	device_printf(dev, "VirtIO VSOCK attached (guest CID %u)\n",
 	    atomic_load_acq_32(&sc->guest_cid));
 	return (0);
@@ -585,15 +602,18 @@ vtvsock_detach(device_t dev)
 		sc->tr_registered = false;
 	}
 
+	vtvsock_stop_hw(sc);
 	vtvsock_stop_threads(sc);
-
-	if (device_is_attached(dev))
-		virtio_v1_stop(dev);
-
 	vtvsock_drain_all(sc);
 
-	mtx_uninit(&sc->tx_mtx);
-	mtx_uninit(&sc->rx_mtx);
+	if (sc->rx_sg != NULL) {
+		sglist_free(sc->rx_sg);
+		sc->rx_sg = NULL;
+	}
+	if (sc->tx_sg != NULL) {
+		sglist_free(sc->tx_sg);
+		sc->tx_sg = NULL;
+	}
 	return (0);
 }
 
@@ -603,10 +623,18 @@ vtvsock_rx_intr(void *arg)
 	struct vtvsock_softc *sc = arg;
 	struct vtvsock_rx_slot *slot;
 	uint32_t len;
-	int woke = 0;
+	int woke;
+
+	if (atomic_load_acq_int(&sc->detached))
+		return;
 
 again:
+	woke = 0;
 	mtx_lock(&sc->rx_mtx);
+	if (atomic_load_acq_int(&sc->detached)) {
+		mtx_unlock(&sc->rx_mtx);
+		return;
+	}
 	while ((slot = virtio_v1_virtqueue_dequeue(sc->rx_vq, &len)) != NULL) {
 		slot->used_len = len;
 		STAILQ_INSERT_TAIL(&sc->rx_done_q, slot, link);
@@ -618,7 +646,6 @@ again:
 	    virtio_v1_virtqueue_enable_intr(sc->rx_vq) != 0) {
 		virtio_v1_virtqueue_disable_intr(sc->rx_vq);
 		mtx_unlock(&sc->rx_mtx);
-		woke = 0;
 		goto again;
 	}
 	mtx_unlock(&sc->rx_mtx);
@@ -630,11 +657,20 @@ vtvsock_event_intr(void *arg)
 	struct vtvsock_softc *sc = arg;
 	struct vtvsock_ev_slot *slot;
 	uint32_t len;
-	int woke = 0;
+	int woke;
+
+	if (atomic_load_acq_int(&sc->detached))
+		return;
 
 again:
+	woke = 0;
 	mtx_lock(&sc->rx_mtx);
+	if (atomic_load_acq_int(&sc->detached)) {
+		mtx_unlock(&sc->rx_mtx);
+		return;
+	}
 	while ((slot = virtio_v1_virtqueue_dequeue(sc->ev_vq, &len)) != NULL) {
+		slot->used_len = len;
 		STAILQ_INSERT_TAIL(&sc->ev_done_q, slot, link);
 		woke = 1;
 	}
@@ -644,7 +680,6 @@ again:
 	    virtio_v1_virtqueue_enable_intr(sc->ev_vq) != 0) {
 		virtio_v1_virtqueue_disable_intr(sc->ev_vq);
 		mtx_unlock(&sc->rx_mtx);
-		woke = 0;
 		goto again;
 	}
 	mtx_unlock(&sc->rx_mtx);
@@ -657,12 +692,20 @@ vtvsock_tx_intr(void *arg)
 	struct vtvsock_tx_slot *slot;
 	STAILQ_HEAD(, vtvsock_tx_slot) done_q;
 	uint32_t len;
-	int woke = 0;
+	int woke;
+
+	if (atomic_load_acq_int(&sc->detached))
+		return;
 
 	STAILQ_INIT(&done_q);
 
 again:
+	woke = 0;
 	mtx_lock(&sc->tx_mtx);
+	if (atomic_load_acq_int(&sc->detached)) {
+		mtx_unlock(&sc->tx_mtx);
+		goto free_done;
+	}
 	while ((slot = virtio_v1_virtqueue_dequeue(sc->tx_vq, &len)) != NULL) {
 		STAILQ_INSERT_TAIL(&done_q, slot, link);
 		woke = 1;
@@ -673,11 +716,11 @@ again:
 	    virtio_v1_virtqueue_enable_intr(sc->tx_vq) != 0) {
 		virtio_v1_virtqueue_disable_intr(sc->tx_vq);
 		mtx_unlock(&sc->tx_mtx);
-		woke = 0;
 		goto again;
 	}
 	mtx_unlock(&sc->tx_mtx);
 
+free_done:
 	while ((slot = STAILQ_FIRST(&done_q)) != NULL) {
 		STAILQ_REMOVE_HEAD(&done_q, link);
 		vtvsock_tx_slot_free(slot);
@@ -696,20 +739,13 @@ vtvsock_handle_rx_slot(struct vtvsock_softc *sc, struct vtvsock_rx_slot *slot)
 		if (payload_len <= slot->used_len - sizeof(struct virtio_vsock_hdr) &&
 		    payload_len <= VTVSOCK_RX_BUF_LEN) {
 			pkt = vsock_pkt_alloc(M_WAITOK);
-			pkt->src_cid = le64toh(slot->hdr.src_cid);
-			pkt->dst_cid = le64toh(slot->hdr.dst_cid);
-			pkt->src_port = le32toh(slot->hdr.src_port);
-			pkt->dst_port = le32toh(slot->hdr.dst_port);
-			pkt->len = payload_len;
-			pkt->type = le16toh(slot->hdr.type);
-			pkt->op = le16toh(slot->hdr.op);
-			pkt->flags = le32toh(slot->hdr.flags);
-			pkt->buf_alloc = le32toh(slot->hdr.buf_alloc);
-			pkt->fwd_cnt = le32toh(slot->hdr.fwd_cnt);
+			vtvsock_hdr_to_pkt(&slot->hdr, payload_len, pkt);
 			if (payload_len > 0) {
-				pkt->data = m_devget(slot->buf, payload_len, 0,
-				    NULL);
-				if (pkt->data == NULL) {
+				pkt->data = m_getlj((int)payload_len,
+				    M_WAITOK, MT_DATA, 0, NULL);
+				error = m_copyback2(pkt->data, 0,
+				    (int)payload_len, slot->buf, M_WAITOK);
+				if (error != 0) {
 					vsock_pkt_free(pkt);
 					pkt = NULL;
 				}
@@ -722,9 +758,8 @@ vtvsock_handle_rx_slot(struct vtvsock_softc *sc, struct vtvsock_rx_slot *slot)
 	}
 
 	mtx_lock(&sc->rx_mtx);
-	if (!sc->rx_dying) {
-		error = vtvsock_rx_slot_enqueue(sc, slot);
-		if (error == 0) {
+	if (!sc->rx_dying && !atomic_load_acq_int(&sc->detached)) {
+		if (vtvsock_rx_slot_enqueue(sc, slot) == 0) {
 			virtio_v1_virtqueue_notify(sc->rx_vq);
 			slot = NULL;
 		}
@@ -747,7 +782,7 @@ vtvsock_rx_thread(void *arg)
 	struct vtvsock_rx_slot *rx_slot;
 	struct vtvsock_ev_slot *ev_slot;
 	uint32_t ev_id, cid;
-	int error;
+	bool valid_ev;
 
 	mtx_lock(&sc->rx_mtx);
 	for (;;) {
@@ -757,23 +792,19 @@ vtvsock_rx_thread(void *arg)
 		ev_slot = STAILQ_FIRST(&sc->ev_done_q);
 		if (ev_slot != NULL) {
 			STAILQ_REMOVE_HEAD(&sc->ev_done_q, link);
-			mtx_unlock(&sc->rx_mtx);
-
-			ev_id = le32toh(ev_slot->ev.id);
-
-			mtx_lock(&sc->rx_mtx);
-			if (!sc->rx_dying) {
-				error = vtvsock_ev_slot_enqueue(sc, ev_slot);
-				if (error == 0) {
-					virtio_v1_virtqueue_notify(sc->ev_vq);
-					ev_slot = NULL;
-				}
+			valid_ev = (ev_slot->used_len >= sizeof(ev_slot->ev));
+			ev_id = valid_ev ? le32toh(ev_slot->ev.id) : UINT32_MAX;
+			if (!sc->rx_dying && !atomic_load_acq_int(&sc->detached) &&
+			    vtvsock_ev_slot_enqueue(sc, ev_slot) == 0) {
+				virtio_v1_virtqueue_notify(sc->ev_vq);
+				ev_slot = NULL;
 			}
 			mtx_unlock(&sc->rx_mtx);
 			if (ev_slot != NULL)
-				vtvsock_ev_slot_free(ev_slot);
+				kfree(ev_slot, M_VTVSOCK);
 
-			if (ev_id == VIRTIO_VSOCK_EVENT_TRANSPORT_RESET) {
+			if (valid_ev &&
+			    ev_id == VIRTIO_VSOCK_EVENT_TRANSPORT_RESET) {
 				if (vtvsock_read_guest_cid(sc->dev, &cid) == 0)
 					atomic_store_rel_32(&sc->guest_cid, cid);
 				vsock_core_transport_reset();
@@ -801,6 +832,33 @@ vtvsock_rx_thread(void *arg)
 	wakeup(&sc->rx_exited);
 	mtx_unlock(&sc->rx_mtx);
 	kthread_exit();
+}
+
+/* Build sc->tx_sg for slot (called only by tx_thread, unlocked for M_WAITOK). */
+static int
+vtvsock_tx_build_sg(struct vtvsock_softc *sc, struct vtvsock_tx_slot *slot)
+{
+	struct vsock_pkt *pkt = slot->pkt;
+	int error;
+
+	sglist_reset(sc->tx_sg);
+	error = sglist_append(sc->tx_sg, &slot->hdr, sizeof(slot->hdr));
+	if (error != 0 || pkt->len == 0)
+		return (error);
+
+	error = sglist_append_mbuf(sc->tx_sg, pkt->data);
+	if (error == 0)
+		return (0);
+
+	/* Mbuf chain exceeded tx_max_segs: linearize into a contiguous buffer. */
+	slot->linear_buf = kmalloc(pkt->len, M_VTVSOCK, M_WAITOK);
+	m_copydata(pkt->data, 0, pkt->len, slot->linear_buf);
+
+	sglist_reset(sc->tx_sg);
+	error = sglist_append(sc->tx_sg, &slot->hdr, sizeof(slot->hdr));
+	if (error == 0)
+		error = sglist_append(sc->tx_sg, slot->linear_buf, pkt->len);
+	return (error);
 }
 
 static void
@@ -831,38 +889,10 @@ vtvsock_tx_thread(void *arg)
 		}
 
 		slot = kmalloc(sizeof(*slot), M_VTVSOCK, M_WAITOK | M_ZERO);
-		slot->sg = sglist_alloc(VTVSOCK_TX_MAX_SEGS, M_WAITOK);
 		slot->pkt = pkt;
+		vtvsock_pkt_to_hdr(pkt, &slot->hdr);
 
-		slot->hdr.src_cid = htole64(pkt->src_cid);
-		slot->hdr.dst_cid = htole64(pkt->dst_cid);
-		slot->hdr.src_port = htole32(pkt->src_port);
-		slot->hdr.dst_port = htole32(pkt->dst_port);
-		slot->hdr.len = htole32(pkt->len);
-		slot->hdr.type = htole16(pkt->type);
-		slot->hdr.op = htole16(pkt->op);
-		slot->hdr.flags = htole32(pkt->flags);
-		slot->hdr.buf_alloc = htole32(pkt->buf_alloc);
-		slot->hdr.fwd_cnt = htole32(pkt->fwd_cnt);
-
-		error = sglist_append(slot->sg, &slot->hdr, sizeof(slot->hdr));
-		if (error == 0 && pkt->len > 0) {
-			error = sglist_append_mbuf(slot->sg, pkt->data);
-			if (error != 0) {
-				sglist_reset(slot->sg);
-				error = sglist_append(slot->sg, &slot->hdr,
-				    sizeof(slot->hdr));
-				if (error == 0) {
-					slot->linear_buf = kmalloc(pkt->len,
-					    M_VTVSOCK, M_WAITOK);
-					m_copydata(pkt->data, 0, pkt->len,
-					    slot->linear_buf);
-					error = sglist_append(slot->sg,
-					    slot->linear_buf, pkt->len);
-				}
-			}
-		}
-
+		error = vtvsock_tx_build_sg(sc, slot);
 		if (error != 0) {
 			vtvsock_tx_slot_free(slot);
 			mtx_lock(&sc->tx_mtx);
@@ -871,12 +901,12 @@ vtvsock_tx_thread(void *arg)
 
 		mtx_lock(&sc->tx_mtx);
 		for (;;) {
-			if (sc->tx_dying) {
+			if (sc->tx_dying || atomic_load_acq_int(&sc->detached)) {
 				error = ENODEV;
 				break;
 			}
 			error = virtio_v1_virtqueue_enqueue(sc->tx_vq, slot,
-			    slot->sg, slot->sg->sg_nseg, 0);
+			    sc->tx_sg, sc->tx_sg->sg_nseg, 0);
 			if (error == 0) {
 				virtio_v1_virtqueue_notify(sc->tx_vq);
 				break;
@@ -920,7 +950,7 @@ vtvsock_send_pkt(void *priv, struct vsock_pkt *pkt)
 		return (EINVAL);
 
 	mtx_lock(&sc->tx_mtx);
-	if (sc->tx_dying) {
+	if (sc->tx_dying || atomic_load_acq_int(&sc->detached)) {
 		mtx_unlock(&sc->tx_mtx);
 		vsock_pkt_free(pkt);
 		return (ENODEV);
