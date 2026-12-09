@@ -57,8 +57,8 @@
 
 #define	MAXSLP		20
 
-#define VM_MIN_USER_ADDRESS	((vm_offset_t)0)
-#define VM_MAX_USER_ADDRESS	((vm_offset_t)0x0000ffffffffffffUL)
+#define VM_MIN_USER_ADDRESS	((unsigned long)0)
+#define VM_MAX_USER_ADDRESS	((unsigned long)0x0000ffffffffffffUL)
 
 #define USRSTACK		VM_MAX_USER_ADDRESS
 

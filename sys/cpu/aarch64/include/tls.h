@@ -41,17 +41,16 @@
 #include <sys/tls.h>
 #endif
 
-/*
- * NOTE: the tcb_{self,dtv,pthread,errno) fields must be declared
- * in the structure in the specified order.
- */
+/* TPIDR_EL0 points at the two-word ABI header preceding static TLS. */
 struct tls_tcb {
 	struct tls_tcb *tcb_self;
-	void *tcb_dtv;
 	void *tcb_pthread;
 	int *tcb_errno_p;
 	void *tcb_segstack;
-	void *tcb_unused[3];
+	void *tcb_allocation;
+	void *tcb_unused;
+	void *tcb_dtv;
+	void *tcb_reserved;
 };
 
 struct tls_dtv {
@@ -66,7 +65,7 @@ struct tls_dtv {
 #define RTLD_STATIC_TLS_EXTRA_MIN	2048
 #define RTLD_STATIC_TLS_EXTRA_MAX	(1ULL * 1024 * 1024 * 1024)
 #define RTLD_STATIC_TLS_EXTRA_DEFAULT	6144
-#define RTLD_STATIC_TLS_VARIANT_II
+#define RTLD_STATIC_TLS_VARIANT_I
 
 /*
  * ARM64 TLS save structure for vkernel support (stub).
@@ -75,5 +74,36 @@ struct tls_dtv {
 struct savetls {
 	void	*tls_base;	/* TLS base pointer (from TPIDR_EL0) */
 };
+
+#ifndef _KERNEL
+#define TLS_TP_OFFSET	__builtin_offsetof(struct tls_tcb, tcb_dtv)
+
+static __inline struct tls_tcb *
+tls_get_tcb(void)
+{
+	return (struct tls_tcb *)((char *)__builtin_thread_pointer() -
+	    TLS_TP_OFFSET);
+}
+
+static __inline void *
+tls_get_curthread(void)
+{
+	return tls_get_tcb()->tcb_pthread;
+}
+
+static __inline void
+tls_set_tcb(struct tls_tcb *tcb)
+{
+	__asm __volatile("msr tpidr_el0, %0" : : "r" (&tcb->tcb_dtv) : "memory");
+}
+
+struct tls_tcb *_rtld_allocate_tls(void);
+struct tls_tcb *_libc_allocate_tls(void);
+struct tls_tcb *_libc_init_tls(void);
+struct tls_tcb *_init_tls(void);
+void _rtld_free_tls(struct tls_tcb *);
+void _libc_free_tls(struct tls_tcb *);
+void _rtld_call_init(void);
+#endif
 
 #endif /* !_CPU_TLS_H_ */

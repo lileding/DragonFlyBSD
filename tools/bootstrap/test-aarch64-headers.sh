@@ -8,6 +8,8 @@ cc -nostdinc -isystem "$world/usr/include" -Werror -fsyntax-only -x c - <<'C'
 #include <sys/param.h>
 #include <sys/stat.h>
 #include <stdint.h>
+#include <float.h>
+_Static_assert(LDBL_MANT_DIG == 113, "expected binary128 long double");
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>

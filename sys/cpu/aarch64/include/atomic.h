@@ -186,6 +186,7 @@ atomic_subtract_long(volatile u_long *p, u_long v)
 #define	atomic_fetchadd_64		atomic_fetchadd_long
 #define	atomic_add_64			atomic_add_long
 #define	atomic_subtract_64		atomic_subtract_long
+#define atomic_cmpset_acq_int	atomic_cmpset_int
 #define	atomic_cmpset_64		atomic_cmpset_long
 #define	atomic_fcmpset_64		atomic_fcmpset_long
 #define	atomic_set_64			atomic_set_long

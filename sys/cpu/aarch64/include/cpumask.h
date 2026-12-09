@@ -180,4 +180,10 @@ typedef __cpumask_t cpumask_t;
 					(mask).ary[3] ^= -1L; \
 					} while (0)
 
+#define __CPU_CLR(cpu, set)	CPUMASK_NANDBIT(*set, cpu)
+#define __CPU_EQUAL(a, b)	CPUMASK_CMPMASKEQ(*a, *b)
+#define __CPU_ISSET(cpu, set)	CPUMASK_TESTBIT(*set, cpu)
+#define __CPU_SET(cpu, set)	CPUMASK_ORBIT(*set, cpu)
+#define __CPU_ZERO(set)		CPUMASK_ASSZERO(*set)
+
 #endif /* !_CPU_CPUMASK_H_ */

@@ -1,0 +1,12 @@
+SRCS=		crt1.c crti.S crtn.S
+OBJS+=		Scrt1.o gcrt1.o
+INSTALLOBJS+=	crt1.o crti.o crtn.o Scrt1.o gcrt1.o
+CFLAGS+=	-I${CSUDIR}/../common -I${CSUDIR}/../../libc/include
+CFLAGS+=	-fno-stack-protector -fno-lto
+.PATH:		${CSUDIR}
+
+Scrt1.o: crt1.c
+	${CC} ${CFLAGS} -fPIC -DPIC -c -o ${.TARGET} ${.ALLSRC:M*.c}
+
+gcrt1.o: crt1.c
+	${CC} ${CFLAGS} -DGCRT -c -o ${.TARGET} ${.ALLSRC:M*.c}
