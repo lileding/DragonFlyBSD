@@ -34,7 +34,9 @@
 //#include <sys/sysctl.h>
 #include <sys/time.h>
 
+#ifdef __x86_64__
 #include <machine/ioctl_fd.h>
+#endif
 
 #include <assert.h>
 #include <ctype.h>
@@ -916,7 +918,9 @@ getdiskinfo(int fd, const char *fname, const char *dtype, __unused int oflag,
     off_t hs = 0;
 #ifndef MAKEFS
     off_t ms;
+#ifdef FD_GTYPE
     struct fd_type type;
+#endif
     struct partinfo pi;
 
     lp = NULL;
@@ -932,6 +936,7 @@ getdiskinfo(int fd, const char *fname, const char *dtype, __unused int oflag,
 	    /* create a fake geometry for a file image */
 	    compute_geometry_from_file(fd, fname, &dlp);
 	    lp = &dlp;
+#ifdef FD_GTYPE
 	} else if (ioctl(fd, FD_GTYPE, &type) != -1) {
 	    ms = pi.media_size;
 	    dlp.d_secsize = 128 << type.secsize;
@@ -939,6 +944,7 @@ getdiskinfo(int fd, const char *fname, const char *dtype, __unused int oflag,
 	    dlp.d_ntracks = type.heads;
 	    dlp.d_secperunit = ms / dlp.d_secsize;
 	    lp = &dlp;
+#endif
 	} else {
 	    ms = pi.media_size;
 	}

@@ -98,7 +98,7 @@ read_rflags(void)
 }
 
 static __inline void
-write_rflags(u_long rf)
+write_rflags(u_long rf __unused)
 {
 }
 

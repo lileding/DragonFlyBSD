@@ -8,6 +8,9 @@ cc -nostdinc -isystem "$world/usr/include" -Werror -fsyntax-only -x c - <<'C'
 #include <cpu/param.h>
 _Static_assert(DEV_BSIZE == 512, "wrong disk block size");
 #include <sys/param.h>
+#include <machine/cpu.h>
+_Static_assert(CPU_ADJKERNTZ == 2 && CPU_DISRTCSET == 3 && CPU_WALLCLOCK == 5, "RTC sysctl IDs");
+_Static_assert(sizeof(off_t) == 8, "expected 64-bit file offsets");
 #include <sys/stat.h>
 #include <sys/disklabel32.h>
 #include <sched.h>
