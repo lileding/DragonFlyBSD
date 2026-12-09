@@ -135,7 +135,7 @@ wrtext(const char *const *txt)
 			writel(a);
 			writec('\n');
 		} else {
-			fixtty(&raw);
+			fixtty(&raw_tty);
 			writel(prompt);
 			for (;;) {
 				if ((b = readc()) == '?') {
@@ -179,6 +179,6 @@ wrtext(const char *const *txt)
 				curmove(curr, 0);
 		}
 	}
-	fixtty(&raw);
+	fixtty(&raw_tty);
 	return (0);
 }

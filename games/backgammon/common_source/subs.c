@@ -30,6 +30,7 @@
  * SUCH DAMAGE.
  */
 
+#include <err.h>
 #include "back.h"
 
 int     buffnum;
@@ -408,7 +409,7 @@ fixtty(struct termios *t)
 		newpos();
 	buflush();
 	if (tcsetattr(0, TCSADRAIN, t) < 0)
-		errexit("fixtty");
+		err(1, "tcsetattr");
 }
 
 void

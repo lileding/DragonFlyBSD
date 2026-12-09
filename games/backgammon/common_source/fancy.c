@@ -37,15 +37,6 @@ static void fixpos(int, int, int, int, int);
 static void fixcol(int, int, int, int, int);
 static void newline(void);
 
-/*
- * These need to be declared so they come out as commons, because
- * termcap might or might not define some of them. Our termcap defines
- * PC, BC, and UP only. This is gross.
- *
- * XXX: rewrite this crap using curses.
- */
-char    PC;			/* padding character */
-char   *BC;			/* backspace sequence */
 char   *CD;			/* clear to end of screen sequence */
 char   *CE;			/* clear to end of line sequence */
 char   *CL;			/* clear screen sequence */
@@ -54,7 +45,6 @@ char   *HO;			/* home cursor sequence */
 char   *MC;			/* column cursor movement map */
 char   *ML;			/* row cursor movement map */
 char   *ND;			/* forward cursor sequence */
-char   *UP;			/* up cursor sequence */
 
 static int lHO;			/* length of HO */
 static int lBC;			/* length of BC */

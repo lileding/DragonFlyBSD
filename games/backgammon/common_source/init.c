@@ -84,7 +84,7 @@ int	off[2];
 int	rscore;
 int	table[6][6];
 int	wscore;
-struct termios	old, noech, raw;
+struct termios	old, noech, raw_tty;
 
 void
 move_init(struct move *mm)

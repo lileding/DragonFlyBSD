@@ -151,7 +151,7 @@ lastline:
 		writec('\n');
 		writec('\n');
 	}
-	fixtty(&raw);
+	fixtty(&raw_tty);
 }
 
 static void

@@ -48,6 +48,8 @@ SRCS=	main.c object.c create.c tok.c display.c global.c data.c io.c \
 VARGAMES=
 GAMESCURSES=
 
+# Dungeon levels and sphere lifetimes use negative char values.
+CFLAGS+=	-fsigned-char
 CFLAGS+=	-DVER=12 -DSUBVER=0 -DNONAP -DUIDSCORE
 
 .if !defined(NO_SHARE)

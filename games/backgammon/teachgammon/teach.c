@@ -30,6 +30,7 @@
  * SUCH DAMAGE.
  */
 
+#include <err.h>
 #include "back.h"
 #include "tutor.h"
 
@@ -49,11 +50,11 @@ main(int argc __unused, char *argv[])
 
 	signal(SIGINT, getout);
 	if (tcgetattr(0, &old) == -1)	/* get old tty mode */
-		errexit("teachgammon(gtty)");
+		err(1, "tcgetattr");
 	noech = old;
 	noech.c_lflag &= ~ECHO;
-	raw = noech;
-	raw.c_lflag &= ~ICANON;	/* set up modes */
+	raw_tty = noech;
+	raw_tty.c_lflag &= ~ICANON;	/* set up modes */
 	ospeed = cfgetospeed(&old);	/* for termlib */
 	tflag = getcaps(getenv("TERM"));
 
@@ -64,7 +65,7 @@ main(int argc __unused, char *argv[])
 		getarg(mm, &argv);
 	if (tflag) {
 		noech.c_oflag &= ~(ONLCR | OXTABS);
-		raw.c_oflag &= ~(ONLCR | OXTABS);
+		raw_tty.c_oflag &= ~(ONLCR | OXTABS);
 		clear();
 	}
 	wrtext(hello);

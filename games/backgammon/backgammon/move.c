@@ -139,7 +139,7 @@ move(struct move *mm, int okay)
 	if (mm->mvlim == 0) {
 		writel(" but cannot use it.\n");
 		nexturn();
-		fixtty(&raw);
+		fixtty(&raw_tty);
 		return;
 	}
 	/* initialize */
@@ -184,7 +184,7 @@ move(struct move *mm, int okay)
 		buflush();
 		sleep(3);
 	}
-	fixtty(&raw);		/* no more tty interrupt */
+	fixtty(&raw_tty);		/* no more tty interrupt */
 }
 
 /* 	mvnum   == number of move (rel zero) */

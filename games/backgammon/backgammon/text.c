@@ -114,13 +114,13 @@ wrtext(const char  *const *t)
 			writec('\n');
 		} else {
 			writel("-->");
-			fixtty(&raw);
+			fixtty(&raw_tty);
 			while ((i = readc()) != ' ' && i != '\n');
 			fixtty(&noech);
 			clear();
 		}
 		t++;
 	}
-	fixtty(&raw);
+	fixtty(&raw_tty);
 	return (0);
 }
