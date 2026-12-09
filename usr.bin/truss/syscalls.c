@@ -311,11 +311,11 @@ print_syscall(struct trussinfo *trussinfo, const char *name, int nargs, char **s
 }
 
 void
-print_syscall_ret(struct trussinfo *trussinfo, const char *name, int nargs, char **s_args, int errorp, int retval) {
+print_syscall_ret(struct trussinfo *trussinfo, const char *name, int nargs, char **s_args, int errorp, long retval) {
   print_syscall(trussinfo, name, nargs, s_args);
   if (errorp) {
-    fprintf(trussinfo->outfile, " ERR#%d '%s'\n", retval, strerror(retval));
+    fprintf(trussinfo->outfile, " ERR#%ld '%s'\n", retval, strerror(retval));
   } else {
-    fprintf(trussinfo->outfile, " = %d (0x%x)\n", retval, retval);
+    fprintf(trussinfo->outfile, " = %ld (0x%lx)\n", retval, (unsigned long)retval);
   }
 }

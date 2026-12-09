@@ -79,9 +79,11 @@ struct ex_types {
   void (*enter_syscall)(struct trussinfo *, int);
   int (*exit_syscall)(struct trussinfo *, int);
 } ex_types[] = {
+#if defined(__x86_64__) || defined(__aarch64__)
+  { "DragonFly ELF64", native_syscall_entry, native_syscall_exit },
 #ifdef __x86_64__
-  { "DragonFly ELF64", x86_64_syscall_entry, x86_64_syscall_exit },
-  { "FreeBSD ELF64", x86_64_syscall_entry, x86_64_syscall_exit },
+  { "FreeBSD ELF64", native_syscall_entry, native_syscall_exit },
+#endif
 #endif
   { 0, 0, 0 },
 };

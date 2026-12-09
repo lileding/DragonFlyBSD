@@ -17,7 +17,7 @@ test: all
 .endif
 
 ioctl.c!
-	sh ${.CURDIR}/mkioctls ${SFLAG} ${DESTDIR}/usr/include ${.CURDIR} > ${.TARGET}
+	sh ${.CURDIR}/mkioctls ${SFLAG} ${DESTDIR}/usr/include ${.CURDIR} ${MACHINE_ARCH} > ${.TARGET}
 
 kdump_subr.c!
 	sh ${.CURDIR}/mksubr ${DESTDIR}/usr/include > ${.TARGET}
