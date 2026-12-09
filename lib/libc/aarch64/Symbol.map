@@ -1,4 +1,10 @@
 DF404.0 {
+	fpgetmask;
+	fpgetround;
+	fpgetsticky;
+	fpsetmask;
+	fpsetround;
+	fpsetsticky;
 	_setjmp;
 	_longjmp;
 	setjmp;
@@ -7,6 +13,13 @@ DF404.0 {
 	siglongjmp;
 };
 DFprivate_1.0 {
+	__flt_rounds;
+	__infinity;
+	__isfinitel;
+	__isnanl;
+	__isnormall;
+	__nan;
+	__signbitl;
 	___longjmp;
 	__longjmp;
 	__siglongjmp;

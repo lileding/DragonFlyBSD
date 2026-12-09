@@ -8,13 +8,14 @@ export OBJFORMAT_PATH="$tools" PATH="$tools/usr/bin:$PATH"
 export CCVER=gcc120 LDVER=ld.bfd BINUTILSVER=binutils234
 mkdir -p "$out"
 obj=$world$PWD
-cp "$obj/lib/libc/libc.so.8" "$out/"
+cp "$obj/lib/libm/libm.so.4" "$obj/lib/libc/libc.so.8" "$out/"
 cp "$obj/libexec/rtld-elf/ld-elf.so.2" "$out/"
 set -- -nostdinc -isystem "$world/usr/include" -B"$world/usr/lib/" \
     -B"$world/usr/lib/gcc120/" -L"$obj/lib/libc" -L"$world/usr/lib" -O2
-cc "$@" -fPIC -shared -o "$out/plugin.so" -x c - <<'C'
+cc "$@" -fPIC -shared -fno-builtin -L"$obj/lib/libm" -o "$out/plugin.so" -x c - -lm <<'C'
+#include <math.h>
 static __thread int counter = 40;
-int next(void) { return ++counter; }
+int next(void) { return ++counter + (int)sqrt(81.0) - 9; }
 C
 cc "$@" -Wl,--dynamic-linker=/mnt/dyn/ld-elf.so.2 -o "$out/hello" -x c - <<'C'
 #include <dlfcn.h>
@@ -42,6 +43,8 @@ readelf -d "$out/hello" | grep -q 'NEEDED.*libc.so.8'
 readelf -Wr "$out/plugin.so" | grep -q R_AARCH64_TLSDESC
 readelf -Wl "$out/hello" | grep -q " TLS "
 readelf -Wr "$out/libc.so.8" | grep -q R_AARCH64_TLS_TPREL64
-for symbol in _setjmp _longjmp setjmp longjmp sigsetjmp siglongjmp; do
+for symbol in fpgetround fpsetround fpgetmask fpsetmask fpgetsticky fpsetsticky \
+    _setjmp _longjmp setjmp longjmp sigsetjmp siglongjmp; do
     readelf -W --dyn-syms "$out/libc.so.8" | grep -q " $symbol@@DF404.0"
 done
+readelf -d "$out/plugin.so" | grep -q 'NEEDED.*libm.so.4'
