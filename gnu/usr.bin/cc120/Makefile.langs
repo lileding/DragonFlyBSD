@@ -100,10 +100,17 @@ GTFILES = $(CPPLIB_H) $(srcdir)/input.h $(srcdir)/coretypes.h \
   $(srcdir)/omp-general.h
 
 # Arch specific
+.if ${GCC_CPU} == "aarch64"
+GTFILES_ARCH=	$(srcdir)/config/aarch64/aarch64-builtins.cc \
+		$(srcdir)/config/aarch64/aarch64-sve-builtins.h \
+		$(srcdir)/config/aarch64/aarch64-sve-builtins.cc
+.else
 GTFILES_ARCH= \
   $(srcdir)/config/i386/i386-builtins.cc \
   $(srcdir)/config/i386/i386-expand.cc \
   $(srcdir)/config/i386/i386-options.cc
+
+.endif
 
 GTFILES_C= \
   [c] \
@@ -183,9 +190,13 @@ lang_opt_files=		${GCCDIR}/gcc/lto/lang.opt \
 			${GCCDIR}/gcc/common.opt \
 			${GCCDIR}/gcc/params.opt \
 			${GCCDIR}/gcc/analyzer/analyzer.opt
+.if ${GCC_CPU} == "aarch64"
+extra_opt_files=	$(srcdir)/config/aarch64/aarch64.opt
+.else
 extra_opt_files=	$(srcdir)/config/fused-madd.opt \
-			$(srcdir)/config/i386/i386.opt \
-			$(srcdir)/config/rpath.opt \
+			$(srcdir)/config/i386/i386.opt
+.endif
+extra_opt_files+=	$(srcdir)/config/rpath.opt \
 			$(srcdir)/config/dragonfly.opt
 
 # verbatim from gcc-build/gcc/Makefile
@@ -196,7 +207,20 @@ GCC_OBJS = gcc.o gcc-main.o ggc-none.o
 
 # List of extra object files that should be compiled and linked with
 # the gcc driver.
-# Local CPU detection for -march=native requires an x86 host.
+.if ${GCC_CPU} == "aarch64"
+.if ${MACHINE_ARCH} == "aarch64"
+EXTRA_GCC_OBJS=	driver-aarch64.o
+# GCC uses -1 for the unsigned CPU variant wildcard.
+FLAGS.driver-aarch64.o= -Wno-narrowing
+.endif
+EXTRA_OBJS=	aarch64-builtins.o aarch-common.o aarch64-sve-builtins.o \
+		aarch64-sve-builtins-shapes.o aarch64-sve-builtins-base.o \
+		aarch64-sve-builtins-sve2.o cortex-a57-fma-steering.o \
+		aarch64-speculation.o falkor-tag-collision-avoidance.o \
+		aarch64-bti-insert.o aarch64-cc-fusion.o
+C_TARGET_OBJS=	aarch64-c.o default-c.o
+CXX_TARGET_OBJS=	aarch64-c.o default-c.o
+.else
 .if ${MACHINE_ARCH} == "x86_64" || ${MACHINE_ARCH} == "i386"
 EXTRA_GCC_OBJS = driver-i386.o
 .endif
@@ -205,14 +229,16 @@ EXTRA_GCC_OBJS = driver-i386.o
 # compiler proper (cc1, cc1obj, cc1plus).
 EXTRA_OBJS =  x86-tune-sched.o x86-tune-sched-bd.o x86-tune-sched-atom.o x86-tune-sched-core.o i386-options.o i386-builtins.o i386-expand.o i386-features.o
 
-# All option source files
-ALL_OPT_FILES=$(lang_opt_files) $(extra_opt_files)
-
 # Target specific, C specific object file
 C_TARGET_OBJS=i386-c.o default-c.o
 
 # Target specific, C++ specific object file
 CXX_TARGET_OBJS=i386-c.o default-c.o
+
+.endif
+
+# All option source files
+ALL_OPT_FILES=$(lang_opt_files) $(extra_opt_files)
 
 # Language-specific object files shared by all C-family front ends.
 C_COMMON_OBJS = c-family/c-common.o c-family/c-cppbuiltin.o c-family/c-dump.o \

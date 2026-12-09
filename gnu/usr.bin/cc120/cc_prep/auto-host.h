@@ -331,7 +331,11 @@
 /* Define to the name of a file containing a list of extra machine modes for
    this architecture. */
 #ifndef USED_FOR_TARGET
+#ifdef DFLY_GCC_AARCH64
+#define EXTRA_MODES_FILE "config/aarch64/aarch64-modes.def"
+#else
 #define EXTRA_MODES_FILE "config/i386/i386-modes.def"
+#endif
 #endif
 
 

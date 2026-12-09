@@ -2,7 +2,9 @@ GCC_NO_LIBS=	yes
 LOCAL_CONFIG=	yes
 .include "../Makefile.inc"
 .include "../Makefile.langs"
-.PATH: ${GCCDIR}/gcc/config/i386
+.if ${GCC_CPU} == "aarch64"
+.PATH: ${GCCDIR}/gcc/config/arm
+.endif
 
 # needed to compile hsa/brig bits
 CXXFLAGS+=	${NOEXCEPTION_FLAGS}
@@ -517,8 +519,7 @@ tname_FLAGS=		-DTARGET_NAME=\"${target_machine}\"
 tmachine_FLAGS_FILES=	lto-streamer-in.cc
 tmachine_FLAGS=		-DTARGET_MACHINE=\"${target_machine}\"
 
-warn_FLAGS_FILES=	i386.cc i386-options.cc i386-builtins.cc \
-			i386-expand.cc i386-features.cc \
+warn_FLAGS_FILES=	${SRCS:Mi386*.cc} \
 			fwprop.cc ipa-modref.cc \
 			tree-ssa-structalias.cc \
 			tree-vect-slp.cc tree-vect-stmts.cc \
