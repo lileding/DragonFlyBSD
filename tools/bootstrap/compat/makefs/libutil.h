@@ -3,6 +3,10 @@
 #include <stdint.h>
 #include <sys/time.h>
 #include <util.h>
+
+/* DragonFly sys/stat.h flag used by the distribution directory tree. */
+#define UF_XLINK 0x00000100
+
 void *emalloc(size_t);
 void *ecalloc(size_t, size_t);
 void *erealloc(void *, size_t);
