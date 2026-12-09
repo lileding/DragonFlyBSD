@@ -443,18 +443,23 @@ drm_read_native(struct dev_read_args *ap)
 }
 
 static int
-drm_read_ready(struct knote *kn, long hint)
+drm_event_ready(struct knote *kn, long hint)
 {
 	struct drm_file *priv = (void *)kn->kn_hook;
 
-	kn->kn_data = READ_ONCE(priv->event_bytes);
 	if (READ_ONCE(priv->minor->dev->unplugged))
 		kn->kn_flags |= EV_EOF;
+	/* DRM descriptors are always write-ready, independent of queued events. */
+	if (kn->kn_filter == EVFILT_WRITE) {
+		kn->kn_data = READ_ONCE(priv->event_space);
+		return 1;
+	}
+	kn->kn_data = READ_ONCE(priv->event_bytes);
 	return kn->kn_data || (kn->kn_flags & EV_EOF);
 }
 
 static void
-drm_read_detach(struct knote *kn)
+drm_event_detach(struct knote *kn)
 {
 	struct drm_file *priv = (void *)kn->kn_hook;
 
@@ -465,12 +470,12 @@ static int
 drm_kqfilter_native(struct dev_kqfilter_args *ap)
 {
 	static struct filterops ops = {
-		FILTEROP_MPSAFE | FILTEROP_ISFD, NULL, drm_read_detach, drm_read_ready
+		FILTEROP_MPSAFE | FILTEROP_ISFD, NULL, drm_event_detach, drm_event_ready
 	};
 	struct drm_file *priv = ap->a_fp->private_data;
 	struct knote *kn = ap->a_kn;
 
-	if (kn->kn_filter != EVFILT_READ) {
+	if (kn->kn_filter != EVFILT_READ && kn->kn_filter != EVFILT_WRITE) {
 		ap->a_result = EOPNOTSUPP;
 		return 0;
 	}
