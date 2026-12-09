@@ -115,7 +115,7 @@ cumain(int argc, char *argv[])
 	boolean(value(VERBOSE)) = 0;
 	if (HW)
 		ttysetup(speed(BR));
-	if (connect()) {
+	if (tip_connect()) {
 		printf("Connect failed\n");
 		daemon_uid();
 		(void)uu_unlock(uucplock);

@@ -56,7 +56,7 @@ static jmp_buf jmpbuf;
  *   found in the file).
  */
 char *
-connect(void)
+tip_connect(void)
 {
 	char *cp = PN;
 	char *phnum, string[256];

@@ -39,9 +39,6 @@
 #include "ww.h"
 #include "tt.h"
 
-char PC, *BC, *UP;
-short ospeed;
-
 	/* normal frame */
 short gen_frame[16] = {
 	' ', '|', '-', '+',

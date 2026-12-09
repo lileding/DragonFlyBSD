@@ -282,7 +282,7 @@ extern	int disc;			/* current tty discpline */
 
 char	*ctrl(char);
 char	*vinterp(char *, char);
-char	*connect(void);
+char	*tip_connect(void);
 int	size(char *);
 int	any(char, char *);
 void	setscript(void);
