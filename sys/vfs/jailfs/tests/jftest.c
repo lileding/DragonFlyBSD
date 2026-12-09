@@ -4,14 +4,19 @@
  * jftest: helper for jailfs regression tests.
  */
 #include <sys/types.h>
+#include <sys/caps.h>
 #include <sys/event.h>
+#include <sys/lwp.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +37,10 @@ usage(void)
 	    "  jftest socket inet|local\n"
 	    "  jftest rename <src> <dst>\n"
 	    "  jftest link <src> <dst>\n"
-	    "  jftest enter <pids_file> <cmd> [args...]\n");
+	    "  jftest enter <pids_file> <cmd> [args...]\n"
+	    "  jftest enter-as <uid> <gid> <pids_file> <cmd> [args...]\n"
+	    "  jftest probe-worker <nthreads> <self_cap>\n"
+	    "  jftest rfork-hold\n");
 	exit(2);
 }
 
@@ -328,6 +336,391 @@ cmd_enter(const char *pids_path, char **argv)
 	err(1, "execv %s", argv[0]);
 }
 
+static unsigned long
+parse_ulong(const char *s, const char *what)
+{
+	char *end;
+	unsigned long val;
+
+	if (*s == '\0')
+		errx(2, "invalid %s: %s", what, s);
+	errno = 0;
+	val = strtoul(s, &end, 10);
+	if (errno != 0 || *end != '\0')
+		errx(2, "invalid %s: %s", what, s);
+	return (val);
+}
+
+static int
+cmd_enter_as(const char *uidstr, const char *gidstr, const char *pids_path,
+    char **argv)
+{
+	uid_t uid;
+	gid_t gid;
+	int fd;
+
+	uid = (uid_t)parse_ulong(uidstr, "uid");
+	gid = (gid_t)parse_ulong(gidstr, "gid");
+	fd = open(pids_path, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", pids_path);
+	if (write_all(fd, "0\n", 2) < 0)
+		err(1, "write %s", pids_path);
+	if (close(fd) < 0)
+		err(1, "close %s", pids_path);
+	if (setgroups(1, &gid) < 0)
+		err(1, "setgroups");
+	if (setgid(gid) < 0)
+		err(1, "setgid");
+	if (setuid(uid) < 0)
+		err(1, "setuid");
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
+struct worker_ctx {
+	int req_fd;
+	int rep_fd;
+};
+
+static int
+read_line_fd(int fd, char *buf, size_t cap)
+{
+	size_t len = 0;
+	ssize_t n = 0;
+	char ch;
+
+	if (cap == 0)
+		return (-1);
+	while (len + 1 < cap) {
+		n = read(fd, &ch, 1);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return (-1);
+		}
+		if (n == 0)
+			break;
+		if (ch == '\n')
+			break;
+		if (ch != '\r')
+			buf[len++] = ch;
+	}
+	buf[len] = '\0';
+	return (len == 0 && n == 0 ? 0 : 1);
+}
+
+static size_t
+format_uint(char *buf, size_t cap, unsigned long val)
+{
+	char rev[32];
+	size_t i = 0, j = 0;
+
+	do {
+		rev[j++] = (char)('0' + (val % 10));
+		val /= 10;
+	} while (val > 0 && j < sizeof(rev));
+	while (j > 0 && i + 1 < cap)
+		buf[i++] = rev[--j];
+	buf[i] = '\0';
+	return (i);
+}
+
+static void
+format_reply(char *buf, size_t cap, int errnum)
+{
+	size_t n;
+
+	if (errnum == 0) {
+		if (cap >= 4)
+			memcpy(buf, "ok\n", 4);
+		return;
+	}
+	if (cap < 8)
+		return;
+	memcpy(buf, "err ", 4);
+	n = format_uint(buf + 4, cap - 5,
+	    (unsigned long)(errnum > 0 ? errnum : EIO));
+	buf[4 + n] = '\n';
+	buf[5 + n] = '\0';
+}
+
+static int
+probe_socket(int domain)
+{
+	int fd;
+
+	fd = socket(domain, SOCK_STREAM, 0);
+	if (fd < 0)
+		return (errno);
+	close(fd);
+	return (0);
+}
+
+static int
+probe_read_file(const char *path)
+{
+	char ch;
+	ssize_t n;
+	int fd, saved;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		return (errno);
+	n = read(fd, &ch, 1);
+	saved = (n < 0) ? errno : 0;
+	close(fd);
+	return (saved);
+}
+
+static int
+probe_fork_inet(void)
+{
+	pid_t pid;
+	int fd, status;
+
+	pid = fork();
+	if (pid < 0)
+		return (errno);
+	if (pid == 0) {
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0)
+			_exit(errno);
+		close(fd);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) < 0)
+		return (errno);
+	if (WIFEXITED(status))
+		return (WEXITSTATUS(status));
+	return (EIO);
+}
+
+static int
+probe_fork_exec(void)
+{
+	pid_t pid;
+	int status;
+
+	pid = fork();
+	if (pid < 0)
+		return (errno);
+	if (pid == 0) {
+		execl("/usr/bin/true", "true", (char *)NULL);
+		_exit(errno);
+	}
+	if (waitpid(pid, &status, 0) < 0)
+		return (errno);
+	if (WIFEXITED(status))
+		return (WEXITSTATUS(status));
+	return (EIO);
+}
+
+static int
+probe_fork_child(const char *pidfile)
+{
+	char buf[32], ch;
+	size_t n;
+	pid_t pid;
+	int pfd[2], fd;
+
+	if (pipe(pfd) < 0)
+		return (errno);
+	pid = fork();
+	if (pid < 0) {
+		int saved = errno;
+		close(pfd[0]);
+		close(pfd[1]);
+		return (saved);
+	}
+	if (pid == 0) {
+		close(pfd[0]);
+		fd = open(pidfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			n = format_uint(buf, sizeof(buf) - 1,
+			    (unsigned long)getpid());
+			buf[n++] = '\n';
+			(void)write_all(fd, buf, n);
+			close(fd);
+		}
+		close(pfd[1]);
+		for (;;)
+			sleep(60);
+		_exit(0);
+	}
+	close(pfd[1]);
+	while (read(pfd[0], &ch, 1) > 0)
+		continue;
+	close(pfd[0]);
+	return (0);
+}
+
+static void
+worker_lwp_entry(void *arg)
+{
+	struct worker_ctx *ctx = (struct worker_ctx *)arg;
+	char line[1024], reply[64];
+	int errnum = 0;
+
+	if (write_all(ctx->rep_fd, "ready\n", 6) < 0)
+		extexit(EXTEXIT_LWP, 1, NULL);
+	while (read_line_fd(ctx->req_fd, line, sizeof(line)) > 0) {
+		if (strcmp(line, "quit") == 0) {
+			(void)write_all(ctx->rep_fd, "ok\n", 3);
+			extexit(EXTEXIT_LWP, 0, NULL);
+			break;
+		} else if (strcmp(line, "inet") == 0) {
+			errnum = probe_socket(AF_INET);
+		} else if (strcmp(line, "local") == 0) {
+			errnum = probe_socket(AF_LOCAL);
+		} else if (strncmp(line, "read ", 5) == 0) {
+			errnum = probe_read_file(line + 5);
+		} else if (strcmp(line, "fork-inet") == 0) {
+			errnum = probe_fork_inet();
+		} else {
+			errnum = EINVAL;
+		}
+		format_reply(reply, sizeof(reply), errnum);
+		if (write_all(ctx->rep_fd, reply, strlen(reply)) < 0)
+			break;
+	}
+	extexit(EXTEXIT_LWP, 0, NULL);
+}
+
+static int
+cmd_probe_worker(const char *nthrstr, const char *self_cap)
+{
+	struct lwp_params params;
+	struct worker_ctx wctx;
+	char line[1024], reply[64];
+	void *stack = NULL;
+	size_t stacksz = 65536;
+	unsigned long nthreads;
+	lwpid_t wtid = 0;
+	int req_pipe[2] = { -1, -1 };
+	int rep_pipe[2] = { -1, -1 };
+	int errnum = 0;
+
+	nthreads = parse_ulong(nthrstr, "nthreads");
+	if (nthreads != 1 && nthreads != 2)
+		errx(2, "nthreads must be 1 or 2");
+	if (strcmp(self_cap, "nonet") == 0) {
+		if (syscap_set(SYSCAP_NONET, __SYSCAP_ALL, NULL, 0) < 0)
+			err(1, "syscap_set");
+	} else if (strcmp(self_cap, "none") != 0) {
+		errx(2, "unknown self_cap: %s", self_cap);
+	}
+
+	if (nthreads > 1) {
+		if (pipe(req_pipe) < 0 || pipe(rep_pipe) < 0)
+			err(1, "pipe");
+		stack = mmap(NULL, stacksz, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (stack == MAP_FAILED)
+			err(1, "mmap");
+		wctx.req_fd = req_pipe[0];
+		wctx.rep_fd = rep_pipe[1];
+		memset(&params, 0, sizeof(params));
+		params.lwp_func = worker_lwp_entry;
+		params.lwp_arg = &wctx;
+		params.lwp_stack = (char *)stack + stacksz;
+		params.lwp_tid1 = &wtid;
+		if (lwp_create(&params) < 0)
+			err(1, "lwp_create");
+		if (read_line_fd(rep_pipe[0], reply, sizeof(reply)) <= 0 ||
+		    strcmp(reply, "ready") != 0)
+			errx(1, "worker LWP failed to start");
+	}
+
+	fprintf(stderr, "ready\n");
+	fflush(stderr);
+
+	while (fgets(line, sizeof(line), stdin) != NULL) {
+		size_t len = strlen(line);
+
+		while (len > 0 && (line[len - 1] == '\n' ||
+		    line[len - 1] == '\r'))
+			line[--len] = '\0';
+		if (strcmp(line, "quit") == 0) {
+			if (nthreads > 1) {
+				if (write_all(req_pipe[1], "quit\n", 5) == 0)
+					(void)read_line_fd(rep_pipe[0], reply,
+					    sizeof(reply));
+			}
+			printf("ok\n");
+			fflush(stdout);
+			break;
+		} else if (strncmp(line, "w-", 2) == 0) {
+			if (nthreads <= 1) {
+				format_reply(reply, sizeof(reply), EINVAL);
+			} else {
+				const char *sub = line + 2;
+				size_t slen = strlen(sub);
+
+				if (write_all(req_pipe[1], sub, slen) < 0 ||
+				    write_all(req_pipe[1], "\n", 1) < 0 ||
+				    read_line_fd(rep_pipe[0], reply,
+				    sizeof(reply) - 1) <= 0)
+					err(1, "worker ipc");
+				strcat(reply, "\n");
+			}
+			printf("%s", reply);
+			fflush(stdout);
+			continue;
+		} else if (strcmp(line, "inet") == 0) {
+			errnum = probe_socket(AF_INET);
+		} else if (strcmp(line, "local") == 0) {
+			errnum = probe_socket(AF_LOCAL);
+		} else if (strncmp(line, "read ", 5) == 0) {
+			errnum = probe_read_file(line + 5);
+		} else if (strcmp(line, "fork-exec") == 0) {
+			errnum = probe_fork_exec();
+		} else if (strncmp(line, "fork-child ", 11) == 0) {
+			errnum = probe_fork_child(line + 11);
+		} else {
+			errnum = EINVAL;
+		}
+		format_reply(reply, sizeof(reply), errnum);
+		printf("%s", reply);
+		fflush(stdout);
+	}
+
+	if (nthreads > 1) {
+		close(req_pipe[1]);
+		while (wtid > 0 && lwp_kill(-1, wtid, 0) == 0)
+			usleep(1000);
+		close(req_pipe[0]);
+		close(rep_pipe[0]);
+		close(rep_pipe[1]);
+		munmap(stack, stacksz);
+	}
+	return (0);
+}
+
+static int
+cmd_rfork_hold(void)
+{
+	pid_t pid;
+	char ch;
+	int status;
+
+	pid = rfork(RFPROC);
+	if (pid < 0)
+		err(1, "rfork");
+	if (pid == 0) {
+		for (;;)
+			sleep(60);
+		_exit(0);
+	}
+	fprintf(stderr, "ready %d\n", (int)pid);
+	fflush(stderr);
+	while (read(STDIN_FILENO, &ch, 1) > 0)
+		continue;
+	kill(pid, SIGKILL);
+	waitpid(pid, &status, 0);
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -355,5 +748,11 @@ main(int argc, char **argv)
 		return (cmd_link(argv[2], argv[3]));
 	if (strcmp(argv[1], "enter") == 0 && argc >= 4)
 		return (cmd_enter(argv[2], &argv[3]));
+	if (strcmp(argv[1], "enter-as") == 0 && argc >= 6)
+		return (cmd_enter_as(argv[2], argv[3], argv[4], &argv[5]));
+	if (strcmp(argv[1], "probe-worker") == 0 && argc == 4)
+		return (cmd_probe_worker(argv[2], argv[3]));
+	if (strcmp(argv[1], "rfork-hold") == 0 && argc == 2)
+		return (cmd_rfork_hold());
 	usage();
 }
