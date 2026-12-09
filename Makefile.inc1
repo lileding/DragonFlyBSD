@@ -122,6 +122,8 @@ BUILD_ARCH!=	sysctl -n hw.machine_arch
 .if !defined(TARGET_PLATFORM)
 .if ${TARGET_ARCH} == "x86_64"
 TARGET_PLATFORM= pc64
+.elif ${TARGET_ARCH} == "aarch64"
+TARGET_PLATFORM= arm64
 .else
 .error Unknown target architecture.
 .endif

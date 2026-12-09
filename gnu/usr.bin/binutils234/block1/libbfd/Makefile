@@ -21,6 +21,17 @@ SRCS=	archive.c archures.c bfd.c bfdio.c cache.c \
 # only when USE_MMAP (--with-mmap)
 #SRCS+= bfdwin.c
 
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "aarch64"
+SRCS+=	cpu-aarch64.c elf64-aarch64.c elfxx-aarch64.c elf-ifunc.c \
+	elf64.c elf.c elflink.c elf-attrs.c elf-strtab.c elf-eh-frame.c \
+	dwarf1.c dwarf2.c elf64-gen.c archive64.c
+DEFAULT_VECTOR=	aarch64_elf64_le_vec
+VECTORS=	${DEFAULT_VECTOR} aarch64_elf64_be_vec elf64_le_vec elf64_be_vec
+ARCHITECTURES=	bfd_aarch64_arch
+elf64-aarch64.c: elfnn-aarch64.c elf64-target.h
+	sed -e s/NN/64/g < ${CONTRIBDIR}/elfnn-aarch64.c > ${.TARGET}
+CLEANFILES+=	elf64-aarch64.c
+.else
 # from Makefile, BFD_BACKENDS  (x86-64 specific)
 SRCS+=	elf64-x86-64.co elfxx-x86.c elf-ifunc.c elf-nacl.c elf-vxworks.c \
 	elf64.c elf.c elflink.c elf-attrs.c elf-strtab.c elf-eh-frame.c \
@@ -45,6 +56,11 @@ VECTORS=	x86_64_elf64_vec \
 		elf32_le_vec \
 		elf32_be_vec
 
+DEFAULT_VECTOR=	x86_64_elf64_vec
+ARCHITECTURES=	bfd_i386_arch bfd_iamcu_arch bfd_l1om_arch bfd_k1om_arch
+
+.endif
+
 # plugin support mainly for LTO ar, nm, ranlib
 SRCS+=		plugin.c
 VECTORS+=	plugin_vec
@@ -52,9 +68,6 @@ VECTORS+=	plugin_vec
 plugins_FLAGS+=	-DBINDIR=\"${TOOLS_PREFIX}${BINDIR}\" -DPLUGINLIBDIR=\"/usr/lib\"
 plugins_FLAGS+=	-DRELPLUGINDIR=\"/../bfd-plugins\" # standard one uses lib/bfd-plugins
 plugins_FLAGS_FILES=	plugin.c
-
-DEFAULT_VECTOR=	x86_64_elf64_vec
-ARCHITECTURES=	bfd_i386_arch bfd_iamcu_arch bfd_l1om_arch bfd_k1om_arch
 
 _selvec=
 .for _v in ${VECTORS}
@@ -85,6 +98,6 @@ elf64-target.h: elfxx-target.h
 pex64igen.c: peXXigen.c
 	sed -e s/XX/pex64/g < ${CONTRIBDIR}/peXXigen.c > ${.TARGET}
 
-CLEANFILES=	bfd.h elf64-target.h elf32-target.h targmatch.h pex64igen.c
+CLEANFILES+=	bfd.h elf64-target.h elf32-target.h targmatch.h pex64igen.c
 
 .include <bsd.lib.mk>
