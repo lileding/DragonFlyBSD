@@ -1,5 +1,6 @@
 /* Guest-only test driver for QEMU's educational PCI device (specs/edu). */
 #include <linux/pci.h>
+#include <linux/firmware.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <drm/drm_device.h>
@@ -86,6 +87,10 @@ static int
 edu_attach(device_t dev)
 {
 	struct edu_softc *sc = device_get_softc(dev);
+	static const char image[] = "drm-test/test.bin";
+	static const char registered[] = "drm-test/registered.bin";
+	static const u8 bytes[] = "DRM\0firmware\377";
+	const struct firmware *fw, *second;
 	struct pci_dev *pdev;
 	dma_addr_t addr;
 	u8 *buf;
@@ -94,6 +99,29 @@ edu_attach(device_t dev)
 	drm_init_pdev(dev, &sc->drm.pdev);
 	pdev = sc->drm.pdev;
 	sc->drm.dev = &pdev->dev;
+	CHECK(request_firmware(&fw, image, &pdev->dev) == 0);
+	CHECK(fw->datasize == sizeof(bytes) - 1);
+	CHECK(memcmp(fw->data, bytes, fw->datasize) == 0);
+	CHECK(request_firmware_direct(&second, image, &pdev->dev) == 0);
+	CHECK(fw == second);
+	release_firmware(fw);
+	CHECK(memcmp(second->data, bytes, sizeof(bytes) - 1) == 0);
+	release_firmware(second);
+	CHECK(firmware_register(registered, bytes, sizeof(bytes) - 1, 1, NULL));
+	CHECK(firmware_request_nowarn(&fw, registered, &pdev->dev) == 0);
+	CHECK(firmware_unregister(registered) == EBUSY);
+	release_firmware(fw);
+	CHECK(firmware_unregister(registered) == 0);
+	CHECK(request_firmware(&fw, "drm-test/missing.bin", &pdev->dev) == -ENOENT);
+	CHECK(fw == NULL);
+	release_firmware(fw);
+	kprintf("FIRMWARE PASS file data, shared references and missing image\n");
+
+	CHECK(pci_set_power_state(pdev, PCI_D0) == 0);
+	CHECK(pci_set_power_state(pdev, PCI_D3hot) == -EOPNOTSUPP);
+	CHECK(pci_set_power_state(pdev, PCI_D3cold + 1) == -EINVAL);
+	CHECK(pci_get_powerstate(dev) == PCI_POWERSTATE_D0);
+	kprintf("POWER PASS D0 and unsupported PCI power transitions\n");
 	CHECK(pci_enable_device(pdev) == 0);
 	pci_set_master(pdev);
 	CHECK(pci_resource_start(pdev, 0) != 0);

@@ -59,8 +59,13 @@
 static struct device hw;
 static struct drm_device *d;
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_modeset_helper.h>
+#include <drm/drm_fb_helper.h>
+#include <drm/drm_fbdev_ttm.h>
+#include <drm/clients/drm_client_setup.h>
 static struct drm_driver drv = {.dumb_create = drm_gem_dma_dumb_create,
     .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
+    DRM_FBDEV_TTM_DRIVER_OPS,
     .name = "kmstest",
     .desc = "test"};
 static struct drm_plane p;
@@ -134,7 +139,8 @@ update(struct drm_plane *pl, struct drm_atomic_state *s)
 {
 	struct drm_framebuffer *active = pl->state->fb;
 	updates++;
-	if (!active || active == fb || active == fb + 1)
+	if (!active || active == fb || active == fb + 1 ||
+	    (d->fb_helper && active == d->fb_helper->fb))
 		return;
 	struct drm_gem_dma_object *obj = to_drm_gem_dma_obj(active->obj[0]);
 	unsigned *pixels = (unsigned *)obj->vaddr;
@@ -367,6 +373,38 @@ test(void)
 	return 0;
 }
 static int
+console_test(void)
+{
+	struct drm_fb_helper *helper;
+	struct fb_info *info;
+
+	drm_client_setup(d, NULL);
+	helper = d->fb_helper;
+	CK(helper && helper->info && helper->fb);
+	info = helper->info;
+	CK(info->device == hw.bsddev && info->par == helper);
+	CK(info->width == 640 && info->height == 480 && info->depth == 32);
+	CK(info->stride == helper->fb->pitches[0] && info->vaddr);
+	CK(c.state->active && p.state->fb == helper->fb);
+	kprintf("SYSCONS PASS fbdev client, mapped console and initial modeset\n");
+
+	drm_fb_helper_set_suspend_unlocked(helper, true);
+	CK(!c.state->active);
+	drm_fb_helper_set_suspend_unlocked(helper, false);
+	CK(c.state->active && p.state->fb == helper->fb);
+	for (int i = 0; i < 2; i++) {
+		OK(drm_mode_config_helper_suspend(d));
+		CK(d->mode_config.suspend_state && helper->client.suspended);
+		CK(!c.state->active);
+		OK(drm_mode_config_helper_resume(d));
+		CK(!d->mode_config.suspend_state && !helper->client.suspended);
+		CK(c.state->active && p.state->fb == helper->fb);
+	}
+	kprintf("DISPLAYPM PASS two atomic suspend/resume cycles\n");
+	return 0;
+}
+
+static int
 finish(void)
 {
 	kprintf("DUMB scanout frames=%d mismatch=%d\n", scans, errors);
@@ -379,10 +417,13 @@ finish(void)
 	drm_framebuffer_put(&fb[0]);
 	drm_framebuffer_put(&fb[1]);
 	CK(dropped == 2);
-	for (int i = 0; i < 2; i++)
-		drm_atomic_private_obj_fini(&priv[i]);
+	OK(console_test());
 	drm_kms_helper_poll_fini(d);
 	drm_dev_unregister(d);
+	drm_atomic_helper_shutdown(d);
+	CK(!d->fb_helper && !c.state->active && !p.state->fb && !con.state->crtc);
+	for (int i = 0; i < 2; i++)
+		drm_atomic_private_obj_fini(&priv[i]);
 	drm_dp_aux_unregister(&aux);
 	drm_dev_put(d);
 	kprintf("KMS PASS bad source, test-only, modeset, nonblocking flip, disable, "

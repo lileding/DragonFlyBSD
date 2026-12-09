@@ -18,9 +18,13 @@ time and rely on guest shutdown for final teardown.
 
 pci.c drives QEMU EDU to check BAR mapping, MMIO, legacy interrupts,
 MSI, handler re-registration and coherent DMA in both directions.
+It also checks D0 on a device without PCI power management, firmware
+file loading from the ISO, reference lifetimes and a missing image.
 kms-probe.c and kms.c exercise a timer-backed display, GPIO DDC, DP AUX,
 link status, MST topology state and slot accounting, EDID, hotplug,
-atomic modesetting, dumb buffers, pixel checks and devfs events.
+atomic modesetting, dumb buffers, pixel checks and devfs events. The
+fbdev client registers a 640x480 syscons framebuffer before testing
+blanking and two atomic display suspend/resume cycles.
 ttm-sched.c tests memory management, migration and job scheduling.
 probe.c and vmtest.c exercise GEM mappings. prime.c and sync.c cover
 DMA-BUF sharing and synchronization. The guest deliberately submits a

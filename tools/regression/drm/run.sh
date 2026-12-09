@@ -32,6 +32,8 @@ cc -static -O2 -I/usr/local/include/libdrm -o "$iso/bin/kmstest" kms.c
 cc -static -O2 -o "$iso/bin/vmtest" vmtest.c
 cc -static -O2 -DDEBUGSHELL -DSECURE -DLOGIN_CAP -DCOMPAT_SYSV_INIT \
     -o "$iso/sbin/init" "$root/sbin/init/init.c" -lutil -lcrypt
+mkdir -p "$iso/usr/lib/firmware/drm-test"
+printf 'DRM\000firmware\377' >"$iso/usr/lib/firmware/drm-test/test.bin"
 cp rc "$iso/etc/"
 cp loader.conf "$boot/cdboot" "$boot/loader" "$boot/dloader.rc" "$iso/boot/"
 cp "$boot/defaults/"* "$iso/boot/defaults/"
