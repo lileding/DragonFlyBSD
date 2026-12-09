@@ -103,20 +103,149 @@ i2c_transfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int num)
 	return ret;
 }
 
+/* GPIO DDC uses open-drain lines. A high output releases the line. */
 static int
-bit_xfer(struct i2c_adapter *i2c_adap, struct i2c_msg msgs[], int num)
+bit_scl_high(struct i2c_algo_bit_data *bit)
 {
-	/* XXX Linux really does try to transfer some data here */
+	unsigned int start = ticks;
+
+	bit->setscl(bit->data, 1);
+	if (bit->getscl) {
+		while (!bit->getscl(bit->data)) {
+			if ((unsigned int)ticks - start >= (unsigned int)bit->timeout)
+				return -ETIMEDOUT;
+			DELAY(1);
+		}
+	}
+	DELAY(bit->udelay);
 	return 0;
+}
+
+static int
+bit_start(struct i2c_algo_bit_data *bit)
+{
+	bit->setsda(bit->data, 1);
+	DELAY(bit->udelay);
+	if (bit_scl_high(bit))
+		return -ETIMEDOUT;
+	bit->setsda(bit->data, 0);
+	DELAY(bit->udelay);
+	bit->setscl(bit->data, 0);
+	return 0;
+}
+
+static int
+bit_stop(struct i2c_algo_bit_data *bit)
+{
+	int ret;
+
+	bit->setsda(bit->data, 0);
+	DELAY(bit->udelay);
+	ret = bit_scl_high(bit);
+	bit->setsda(bit->data, 1);
+	DELAY(bit->udelay);
+	return ret;
+}
+
+static int
+bit_clock(struct i2c_algo_bit_data *bit, int out, bool sample)
+{
+	int value;
+
+	bit->setsda(bit->data, out);
+	DELAY(bit->udelay);
+	if (bit_scl_high(bit))
+		return -ETIMEDOUT;
+	value = sample ? !!bit->getsda(bit->data) : 0;
+	bit->setscl(bit->data, 0);
+	return value;
+}
+
+static int
+bit_write_byte(struct i2c_algo_bit_data *bit, u8 byte)
+{
+	int ret;
+
+	for (int i = 7; i >= 0; i--) {
+		ret = bit_clock(bit, (byte >> i) & 1, false);
+		if (ret < 0)
+			return ret;
+	}
+	ret = bit_clock(bit, 1, true);
+	return ret > 0 ? -ENXIO : ret;
+}
+
+static int
+bit_read_byte(struct i2c_algo_bit_data *bit, u8 *byte, bool last)
+{
+	u8 value = 0;
+	int ret;
+
+	for (int i = 0; i < 8; i++) {
+		ret = bit_clock(bit, 1, true);
+		if (ret < 0)
+			return ret;
+		value = (value << 1) | ret;
+	}
+	*byte = value;
+	return bit_clock(bit, last, false);
+}
+
+static int
+bit_xfer(struct i2c_adapter *adapter, struct i2c_msg msgs[], int num)
+{
+	struct i2c_algo_bit_data *bit = adapter->algo_data;
+	int ret = 0;
+
+	if (!bit || !bit->setsda || !bit->setscl || !bit->getsda)
+		return -EOPNOTSUPP;
+	for (int i = 0; i < num; i++) {
+		if (msgs[i].addr > 0x7f ||
+		    (msgs[i].flags & ~(I2C_M_RD | I2C_M_NOSTART | I2C_M_STOP)))
+			return -EOPNOTSUPP;
+	}
+
+	if (bit->pre_xfer) {
+		ret = bit->pre_xfer(adapter);
+		if (ret)
+			return ret;
+	}
+
+	for (int i = 0; i < num; i++) {
+		struct i2c_msg *msg = &msgs[i];
+		bool read = msg->flags & I2C_M_RD;
+		bool stop = i == num - 1 || (msg->flags & I2C_M_STOP);
+		bool more = !stop && (msgs[i + 1].flags & I2C_M_NOSTART);
+
+		if (!(msg->flags & I2C_M_NOSTART)) {
+			ret = bit_start(bit);
+			if (!ret)
+				ret = bit_write_byte(bit, (msg->addr << 1) | read);
+		}
+		for (int j = 0; !ret && j < msg->len; j++) {
+			if (read)
+				ret = bit_read_byte(bit, &msg->buf[j],
+				    j == msg->len - 1 && !more);
+			else
+				ret = bit_write_byte(bit, msg->buf[j]);
+		}
+		if (ret || stop) {
+			int error = bit_stop(bit);
+			if (!ret)
+				ret = error;
+			if (ret)
+				break;
+		}
+	}
+	if (bit->post_xfer)
+		bit->post_xfer(adapter);
+	return ret ? ret : num;
 }
 
 static uint32_t
 bit_func(struct i2c_adapter *adap)
 {
-	return (I2C_FUNC_I2C | I2C_FUNC_NOSTART | I2C_FUNC_SMBUS_EMUL |
-		I2C_FUNC_SMBUS_READ_BLOCK_DATA |
-		I2C_FUNC_SMBUS_BLOCK_PROC_CALL |
-		I2C_FUNC_10BIT_ADDR | I2C_FUNC_PROTOCOL_MANGLING);
+	return I2C_FUNC_I2C | I2C_FUNC_NOSTART | I2C_FUNC_SMBUS_EMUL;
 }
 
 const struct i2c_algorithm i2c_bit_algo = {
@@ -130,7 +259,7 @@ i2c_bit_add_bus(struct i2c_adapter *adapter)
 	adapter->algo = &i2c_bit_algo;
 	adapter->retries = 2;
 
-	return 0;
+	return i2c_add_adapter(adapter);
 }
 
 struct i2c_client *

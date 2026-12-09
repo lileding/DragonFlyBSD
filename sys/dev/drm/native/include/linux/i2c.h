@@ -38,7 +38,7 @@
 
 #define I2C_M_RD	IIC_M_RD
 #define I2C_M_NOSTART	IIC_M_NOSTART
-#define I2C_M_STOP I2CSTOP
+#define I2C_M_STOP	0x8000	/* message flag, not the I2CSTOP ioctl */
 
 struct i2c_lock_operations;
 
