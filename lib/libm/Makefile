@@ -127,6 +127,12 @@ LDFLAGS+=	-flto
 CFLAGS+=	-I${OPENSRC}/src -I${OPENSRC}/src/ld80
 SRCS+=		${LONG_SRCS}
 PAST_SRCS+=	isfinitel.c isnanl.c isnormall.c signbitl.c
+.elif ${MACHINE_ARCH} == "aarch64"
+.PATH:		${OPENSRC}/arch/aarch64 ${OPENSRC}/src/ld128
+CFLAGS+=	-I${OPENSRC}/src -I${OPENSRC}/src/ld128
+# The portable fdlibm sources use signed word masks and nested ifs.
+CFLAGS+=	-Wno-sign-compare -Wno-dangling-else
+SRCS+=		${LONG_SRCS}
 .endif
 
 # Substitute common sources with any arch specific sources
