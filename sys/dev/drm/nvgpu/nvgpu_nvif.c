@@ -14,6 +14,7 @@
 
 #include <sys/errno.h>
 #include <sys/systm.h>
+#include <sys/pciio.h>
 #include <bus/pci/pcivar.h>
 
 #define NVGPU_NVIF_DEVICE_FAMILY_TURING	0x0au

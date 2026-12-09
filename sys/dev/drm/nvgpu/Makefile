@@ -15,10 +15,14 @@ SRCS+=	nvgsp_channel.c nvgsp_disp.c
 SRCS+=	device_if.h bus_if.h pci_if.h opt_ddb.h opt_acpi.h opt_drm.h
 SRCS+=	opt_ktr.h
 
+KCFLAGS+= -I${SYSDIR}/dev/drm/native/include
 KCFLAGS+= -I${SYSDIR}/dev/drm/include
 KCFLAGS+= -I${SYSDIR}/dev/drm/include/drm
 KCFLAGS+= -I${SYSDIR}/dev/drm/include/uapi
 KCFLAGS+= -I${SYSDIR}/dev/drm/include/uapi/drm
+KCFLAGS+= -include ${SYSDIR}/dev/drm/kconfig.h
+MKDEP+= -include ${SYSDIR}/dev/drm/kconfig.h
+KCFLAGS+= -DKBUILD_MODNAME=\"${KMOD}\"
 KCFLAGS+= -DKTR_NVGPU
 CWARNFLAGS+= -Wno-error=cast-qual
 

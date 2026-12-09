@@ -18,7 +18,7 @@
 #include "nvgpu_vm.h"
 #include "nvgsp_channel.h"
 
-#include <linux/reservation.h>
+#include <linux/dma-resv.h>
 #include <machine/atomic.h>
 #include <sys/errno.h>
 #include <sys/kernel.h>
@@ -62,7 +62,7 @@ struct nvgpu_proc {
 	volatile u_int refs;
 	struct nvgpu_channel_list channels;
 	struct nvgpu_proc_exec_list execs;
-	struct reservation_object vm_resv;
+	struct dma_resv vm_resv;
 	struct nvgpu_vm *vm;
 };
 
@@ -101,7 +101,7 @@ nvgpu_proc_create(struct nvgpu_device *device, struct nvgpu_proc **result)
 	lwkt_token_init(&proc->token, "nvgprc");
 	TAILQ_INIT(&proc->channels);
 	TAILQ_INIT(&proc->execs);
-	reservation_object_init(&proc->vm_resv);
+	dma_resv_init(&proc->vm_resv);
 	*result = proc;
 	nvgpu_log(NVGPU_LOG_DEBUG, "proc created proc=%p\n", proc);
 	return (0);
@@ -373,6 +373,14 @@ nvgpu_proc_spawn(struct nvgpu_proc *proc, struct nvgpu_proc_exec *args)
 	nvgpu_proc_addref(proc);
 	nvgpu_fence_addref(exec->done);
 
+	error = -dma_resv_lock(&proc->vm_resv, NULL);
+	if (error)
+		goto fail;
+	error = -dma_resv_reserve_fences(&proc->vm_resv, 1);
+	if (error) {
+		dma_resv_unlock(&proc->vm_resv);
+		goto fail;
+	}
 	lwkt_gettoken(&proc->token);
 	TAILQ_FOREACH(exec->channel, &proc->channels, link) {
 		if (exec->channel->id == args->channel_id)
@@ -380,6 +388,7 @@ nvgpu_proc_spawn(struct nvgpu_proc *proc, struct nvgpu_proc_exec *args)
 	}
 	if (exec->channel == NULL) {
 		lwkt_reltoken(&proc->token);
+		dma_resv_unlock(&proc->vm_resv);
 		error = ENOENT;
 		goto fail;
 	}
@@ -406,13 +415,12 @@ nvgpu_proc_spawn(struct nvgpu_proc *proc, struct nvgpu_proc_exec *args)
 	if (waits != NULL)
 		_kfree(waits, M_NVGPU_EXEC);
 	waits = NULL;
-	if (error == 0) {
-		reservation_object_lock(&proc->vm_resv, NULL);
-		reservation_object_add_excl_fence(&proc->vm_resv,
-		    &args->done->dma);
-		reservation_object_unlock(&proc->vm_resv);
+	if (error == 0)
+		dma_resv_add_fence(&proc->vm_resv, &args->done->dma,
+		    DMA_RESV_USAGE_WRITE);
+	dma_resv_unlock(&proc->vm_resv);
+	if (error == 0)
 		return (0);
-	}
 
 fail:
 	(void)nvgpu_fence_signal(exec->submitted, error);
@@ -489,7 +497,7 @@ nvgpu_proc_finalize(struct nvgpu_proc *proc)
 	}
 	nvgpu_vm_destroy(proc->vm);
 	proc->vm = NULL;
-	reservation_object_fini(&proc->vm_resv);
+	dma_resv_fini(&proc->vm_resv);
 	nvgpu_unload_release_by_drm(proc->device);
 	nvgpu_log(NVGPU_LOG_DEBUG, "proc finalized proc=%p\n", proc);
 	lwkt_token_uninit(&proc->token);

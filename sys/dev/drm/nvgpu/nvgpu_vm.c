@@ -73,7 +73,7 @@ enum nvgpu_vm_bind_domain_bucket {
 	NVGPU_VM_BIND_DOMAIN_HOST,
 };
 
-struct ttm_mem_reg;
+struct ttm_resource;
 
 struct nvgpu_vm_binding {
 	LIST_ENTRY(nvgpu_vm_binding) link;
@@ -933,7 +933,7 @@ nvgpu_vm_bind_segment_add_sysmem(
  * Lifetime:
  *   mem must remain valid for the prepare call.  The copied paddr array lives
  *   in plan until nvgpu_vm_bind_segment_plan_fini().  This lets TTM move
- *   code prepare PTEs for new_mem before bo->tbo.mem is published.
+ *   code prepare PTEs for new_mem before bo->tbo.resource is published.
  *
  * Threading:
  *   Pure prepare helper.  It does not sleep except for allocation, does not
@@ -942,7 +942,7 @@ nvgpu_vm_bind_segment_add_sysmem(
 static int
 nvgpu_vm_bind_segment_add_sysmem_mem(
     struct nvgpu_vm_bind_segment_plan *plan, const struct nvgpu_bo *bo,
-    const struct ttm_mem_reg *mem, uint64_t addr, uint64_t size,
+    const struct ttm_resource *mem, uint64_t addr, uint64_t size,
     uint64_t bo_offset, uint8_t page_shift)
 {
 	return (EOPNOTSUPP);

@@ -14,6 +14,7 @@
 
 #include <sys/errno.h>
 #include <sys/rman.h>
+#include <sys/pciio.h>
 #include <bus/pci/pcivar.h>
 
 /* Fill one nouveau GETPARAM value for a live process.  proc is borrowed. */

@@ -8,7 +8,9 @@
 #include "nvdrm_nouveau_abi.h"
 #include "nvgpu_fence.h"
 
-#include <drm/drmP.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_device.h>
 #include <drm/drm_syncobj.h>
 #include <linux/dma-fence-chain.h>
 #include <sys/errno.h>
@@ -66,7 +68,7 @@ nvdrm_sync_collect_wait_fences(struct drm_file *file, uint32_t count,
 		}
 		error = -drm_syncobj_find_fence(file, waits[i].handle,
 		    type == DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ ?
-		    waits[i].timeline_value : 0, &dma);
+		    waits[i].timeline_value : 0, 0, &dma);
 		if (error != 0)
 			break;
 		if (dma_fence_is_signaled(dma)) {
@@ -192,10 +194,10 @@ nvdrm_sync_publish_signals(struct nvdrm_sync_signal_set *set)
 			continue;
 		if (signal->type == DRM_NOUVEAU_SYNC_TIMELINE_SYNCOBJ) {
 			drm_syncobj_add_point(signal->syncobj, signal->chain,
-			    dma_fence_get(signal->fence), signal->timeline_value);
+			    signal->fence, signal->timeline_value);
 			signal->chain = NULL;
 		} else {
-			drm_syncobj_replace_fence(signal->syncobj, 0,
+			drm_syncobj_replace_fence(signal->syncobj,
 			    signal->fence);
 		}
 		drm_syncobj_put(signal->syncobj);

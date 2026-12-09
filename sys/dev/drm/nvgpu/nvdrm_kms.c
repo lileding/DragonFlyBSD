@@ -14,20 +14,29 @@
 #include "nvgpu_intr.h"
 #include "nvgpu_proc.h"
 
-#include <drm/drmP.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_managed.h>
+#include <drm/drm_file.h>
+#include <drm/drm_device.h>
 #include <drm/drm_atomic.h>
+#include <drm/drm_framebuffer.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_probe_helper.h>
+#include <drm/drm_gem_atomic_helper.h>
+#include "../drm_crtc_internal.h"
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_atomic_uapi.h>
 #include <drm/drm_blend.h>
 #include <drm/drm_crtc_helper.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_edid.h>
+#include <drm/drm_eld.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane_helper.h>
 #include <linux/err.h>
-#include <linux/reservation.h>
+#include <linux/dma-resv.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
 #include <machine/framebuffer.h>
@@ -117,6 +126,7 @@ struct nvdrm_kms {
 	struct drm_property *underscan_hborder_property;
 	struct drm_property *underscan_vborder_property;
 	uint32_t head_count;
+	bool modeset_ready;
 	bool polling;
 	bool console_registered;
 	bool shutting_down;
@@ -182,7 +192,8 @@ struct nvdrm_internal_fb {
 	container_of(state, struct nvdrm_atomic_state, base)
 
 static struct drm_framebuffer *nvdrm_kms_create_fb(struct drm_device *ddev,
-	struct drm_file *file, const struct drm_mode_fb_cmd2 *cmd);
+	struct drm_file *file, const struct drm_format_info *info,
+	const struct drm_mode_fb_cmd2 *cmd);
 static int nvdrm_kms_check_atomic(struct drm_device *ddev,
 	struct drm_atomic_state *state);
 static int nvdrm_kms_commit_atomic(struct drm_device *ddev,
@@ -325,7 +336,7 @@ nvdrm_kms_create_dumb(struct drm_file *file, struct drm_device *ddev,
 
 int
 nvdrm_kms_get_dumb_map_offset(struct drm_file *file,
-    struct drm_device *ddev, uint32_t handle, uint64_t *offset)
+    struct drm_device *ddev, uint32_t handle, u64 *offset)
 {
 	struct drm_gem_object *obj;
 	struct nvgpu_bo *bo;
@@ -353,15 +364,8 @@ nvdrm_kms_get_dumb_map_offset(struct drm_file *file,
 	}
 
 done:
-	drm_gem_object_put_unlocked(obj);
+	drm_gem_object_put(obj);
 	return (error);
-}
-
-int
-nvdrm_kms_destroy_dumb(struct drm_file *file, struct drm_device *ddev,
-    uint32_t handle)
-{
-	return (drm_gem_dumb_destroy(file, ddev, handle));
 }
 
 /* Create all DRM objects without changing scanout state. */
@@ -380,7 +384,7 @@ nvdrm_kms_init(struct nvgpu_device *gpu)
 		return (ENODEV);
 	if (nvgpu_device_get_kms(gpu) != NULL)
 		return (0);
-	kms = kzalloc(sizeof(*kms), GFP_KERNEL);
+	kms = drmm_kzalloc(ddev, sizeof(*kms), GFP_KERNEL);
 	if (kms == NULL)
 		return (ENOMEM);
 	kms->gpu = gpu;
@@ -394,7 +398,9 @@ nvdrm_kms_init(struct nvgpu_device *gpu)
 	    NVDRM_KMS_MAX_HEADS);
 	nvgpu_device_set_kms(gpu, kms);
 
-	drm_mode_config_init(ddev);
+	error = drmm_mode_config_init(ddev);
+	if (error != 0)
+		goto fail;
 	ddev->mode_config.min_width = 1;
 	ddev->mode_config.min_height = 1;
 	ddev->mode_config.max_width = 16384;
@@ -405,7 +411,6 @@ nvdrm_kms_init(struct nvgpu_device *gpu)
 	ddev->mode_config.prefer_shadow = 1;
 	ddev->mode_config.quirk_addfb_prefer_xbgr_30bpp = true;
 	ddev->mode_config.normalize_zpos = true;
-	ddev->mode_config.allow_fb_modifiers = true;
 	ddev->mode_config.funcs = &nvdrm_kms_mode_config_funcs;
 	ddev->mode_config.helper_private = &nvdrm_kms_helper_funcs;
 	kms->dither_mode_property = drm_property_create_enum(ddev, 0,
@@ -673,9 +678,9 @@ nvdrm_kms_init(struct nvgpu_device *gpu)
 		if (error != 0)
 			goto fail;
 		ddev->vblank_disable_immediate = true;
-		ddev->irq_enabled = true;
 	}
 	drm_mode_config_reset(ddev);
+	kms->modeset_ready = true;
 	if (output_mask != 0) {
 		drm_kms_helper_poll_init(ddev);
 		kms->polling = true;
@@ -691,7 +696,7 @@ fail:
 	return (error < 0 ? -error : error);
 }
 
-/* Stop KMS producers, disable active heads, then destroy DRM objects. */
+/* Stop KMS producers, disable active heads, then leave object cleanup to drmm. */
 void
 nvdrm_kms_fini(struct nvgpu_device *gpu)
 {
@@ -710,7 +715,7 @@ nvdrm_kms_fini(struct nvgpu_device *gpu)
 	kms->shutting_down = true;
 	lwkt_reltoken(&kms->console_token);
 	cancel_work_sync(&kms->console_work);
-	if (kms->ddev->mode_config.funcs == &nvdrm_kms_mode_config_funcs)
+	if (kms->modeset_ready)
 		drm_atomic_helper_shutdown(kms->ddev);
 	nvgpu_intr_disable_display_dispatch(gpu);
 	/*
@@ -720,24 +725,21 @@ nvdrm_kms_fini(struct nvgpu_device *gpu)
 	nvgpu_display_set_event_ops(gpu, NULL, NULL);
 	if (kms->polling)
 		drm_kms_helper_poll_fini(kms->ddev);
-	kms->ddev->irq_enabled = false;
 	if (kms->console_registered) {
 		unregister_framebuffer(&kms->console_fb);
 		kms->console_registered = false;
 	}
 	nvgpu_display_release_console(gpu);
-	drm_mode_config_cleanup(kms->ddev);
 	nvgpu_device_set_kms(gpu, NULL);
 	spin_uninit(&kms->hotplug_lock);
 	lwkt_token_uninit(&kms->console_token);
-	kfree(kms);
 }
 
 static void
 nvdrm_kms_destroy_fb(struct drm_framebuffer *fb)
 {
 	if (fb->obj[0] != NULL)
-		drm_gem_object_put_unlocked(fb->obj[0]);
+		drm_gem_object_put(fb->obj[0]);
 	drm_framebuffer_cleanup(fb);
 	kfree(fb);
 }
@@ -918,7 +920,7 @@ nvdrm_kms_restore_console(struct nvgpu_device *gpu)
 	fb_cmd.pixel_format = DRM_FORMAT_XRGB8888;
 	fb_cmd.pitches[0] = kms->console.pitch;
 	fb_cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
-	drm_helper_mode_fill_fb_struct(kms->ddev, &internal->base, &fb_cmd);
+	drm_helper_mode_fill_fb_struct(kms->ddev, &internal->base, drm_format_info(fb_cmd.pixel_format), &fb_cmd);
 	error = drm_framebuffer_init(kms->ddev, &internal->base,
 	    &nvdrm_kms_internal_fb_funcs);
 	if (error != 0) {
@@ -1149,7 +1151,7 @@ nvdrm_kms_run_hotplug_work(struct work_struct *work)
 
 static bool
 nvdrm_kms_plane_supports_modifier(struct drm_plane *plane, uint32_t format,
-    uint64_t modifier)
+    u64 modifier)
 {
 	const struct drm_format_info *info;
 	uint8_t sector_layout;
@@ -1197,9 +1199,8 @@ nvdrm_kms_plane_supports_modifier(struct drm_plane *plane, uint32_t format,
 
 static struct drm_framebuffer *
 nvdrm_kms_create_fb(struct drm_device *ddev, struct drm_file *file,
-    const struct drm_mode_fb_cmd2 *cmd)
+    const struct drm_format_info *info, const struct drm_mode_fb_cmd2 *cmd)
 {
-	const struct drm_format_info *info;
 	struct drm_gem_object *object;
 	struct drm_framebuffer *fb;
 	struct nvgpu_bo *bo;
@@ -1212,7 +1213,6 @@ nvdrm_kms_create_fb(struct drm_device *ddev, struct drm_file *file,
 
 	if (cmd->width == 0 || cmd->height == 0)
 		return (ERR_PTR(-EINVAL));
-	info = drm_get_format_info(ddev, cmd);
 	if (info == NULL || info->num_planes != 1 ||
 	    !nvdrm_kms_plane_supports_modifier(NULL, cmd->pixel_format,
 	    cmd->modifier[0]))
@@ -1226,12 +1226,12 @@ nvdrm_kms_create_fb(struct drm_device *ddev, struct drm_file *file,
 	if (object == NULL)
 		return (ERR_PTR(-ENOENT));
 	if (object->size < min_size) {
-		drm_gem_object_put_unlocked(object);
+		drm_gem_object_put(object);
 		return (ERR_PTR(-EINVAL));
 	}
 	bo = nvgpu_bo_from_gem(object);
 	if (!nvgpu_bo_is_vram(bo) || bo->paddr == 0) {
-		drm_gem_object_put_unlocked(object);
+		drm_gem_object_put(object);
 		return (ERR_PTR(-EINVAL));
 	}
 	modifier = cmd->modifier[0];
@@ -1240,29 +1240,32 @@ nvdrm_kms_create_fb(struct drm_device *ddev, struct drm_file *file,
 	kind = (modifier >> 12) & 0xffu;
 	if ((block_linear && (!bo->vm_bound_tiled || bo->vm_bound_mixed_kind ||
 	    bo->vm_bound_kind != kind)) || (!block_linear && bo->vm_bound_tiled)) {
-		drm_gem_object_put_unlocked(object);
+		drm_gem_object_put(object);
 		return (ERR_PTR(-EINVAL));
 	}
 	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
 	if (fb == NULL) {
-		drm_gem_object_put_unlocked(object);
+		drm_gem_object_put(object);
 		return (ERR_PTR(-ENOMEM));
 	}
-	drm_helper_mode_fill_fb_struct(ddev, fb, cmd);
+	drm_helper_mode_fill_fb_struct(ddev, fb, info, cmd);
 	fb->obj[0] = object;
 	error = drm_framebuffer_init(ddev, fb, &nvdrm_kms_fb_funcs);
 	if (error != 0) {
 		fb->obj[0] = NULL;
 		kfree(fb);
-		drm_gem_object_put_unlocked(object);
+		drm_gem_object_put(object);
 		return (ERR_PTR(error));
 	}
 	return (fb);
 }
 
 static int
-nvdrm_kms_check_plane(struct drm_plane *plane, struct drm_plane_state *state)
+nvdrm_kms_check_plane(struct drm_plane *plane,
+    struct drm_atomic_state *transaction)
 {
+	struct drm_plane_state *state =
+	    drm_atomic_get_new_plane_state(transaction, plane);
 	struct drm_crtc_state *crtc_state;
 	struct drm_framebuffer *fb;
 	struct drm_gem_object *object;
@@ -1281,7 +1284,7 @@ nvdrm_kms_check_plane(struct drm_plane *plane, struct drm_plane_state *state)
 			    plane->type, state->fb);
 		return (state->fb == NULL ? 0 : -EINVAL);
 	}
-	crtc_state = drm_atomic_get_new_crtc_state(state->state, state->crtc);
+	crtc_state = drm_atomic_get_new_crtc_state(transaction, state->crtc);
 	if (crtc_state == NULL) {
 		nvgpu_log(NVGPU_LOG_DEBUG,
 		    "plane check fail type=%u no crtc_state crtc=%p\n",
@@ -1289,7 +1292,7 @@ nvdrm_kms_check_plane(struct drm_plane *plane, struct drm_plane_state *state)
 		return (-EINVAL);
 	}
 	error = drm_atomic_helper_check_plane_state(state, crtc_state,
-	    DRM_PLANE_HELPER_NO_SCALING, DRM_PLANE_HELPER_NO_SCALING, true,
+	    DRM_PLANE_NO_SCALING, DRM_PLANE_NO_SCALING, true,
 	    plane->type == DRM_PLANE_TYPE_CURSOR);
 	if (error != 0 || !state->visible) {
 		if (error != 0)
@@ -1423,7 +1426,7 @@ nvdrm_kms_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state)
 	if (object == NULL)
 		return (-EINVAL);
 	bo = nvgpu_bo_from_gem(object);
-	error = drm_gem_fb_prepare_fb(plane, state);
+	error = drm_gem_plane_helper_prepare_fb(plane, state);
 	if (error != 0)
 		return (error);
 	/*
@@ -1431,8 +1434,11 @@ nvdrm_kms_prepare_fb(struct drm_plane *plane, struct drm_plane_state *state)
 	 * atomic helper waits for state->fence in the commit stage.
 	 */
 	if (state->fence == NULL) {
-		fence = reservation_object_get_excl_rcu(nvgpu_bo_get_resv(bo));
-		drm_atomic_set_fence_for_plane(state, fence);
+		error = dma_resv_get_singleton(nvgpu_bo_get_resv(bo),
+		    DMA_RESV_USAGE_WRITE, &fence);
+		if (error)
+			return (error);
+		state->fence = fence;
 	}
 	error = nvgpu_bo_scanout_pin(bo);
 	return (error == 0 ? 0 : error < 0 ? error : -error);
@@ -1456,7 +1462,7 @@ nvdrm_kms_cleanup_fb(struct drm_plane *plane,
 
 static void
 nvdrm_kms_update_plane(struct drm_plane *plane,
-    struct drm_plane_state *old_state)
+    struct drm_atomic_state *transaction)
 {
 	struct drm_plane_state *state = plane->state;
 	struct nvdrm_crtc *nvcrtc;
@@ -1497,8 +1503,7 @@ nvdrm_kms_update_plane(struct drm_plane *plane,
 		return;
 	}
 	bo = internal ? NULL : nvgpu_bo_from_gem(object);
-	legacy_update = old_state != NULL && old_state->state != NULL &&
-	    old_state->state->legacy_cursor_update;
+	legacy_update = transaction->legacy_cursor_update;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR) {
 		struct nvgpu_display_cursor cursor;
 
@@ -1616,8 +1621,10 @@ nvdrm_kms_update_plane(struct drm_plane *plane,
 
 static void
 nvdrm_kms_disable_plane(struct drm_plane *plane,
-    struct drm_plane_state *old_state)
+    struct drm_atomic_state *transaction)
 {
+	struct drm_plane_state *old_state =
+	    drm_atomic_get_old_plane_state(transaction, plane);
 	struct nvdrm_crtc *nvcrtc;
 	bool legacy_update;
 	int error;
@@ -1625,8 +1632,7 @@ nvdrm_kms_disable_plane(struct drm_plane *plane,
 	if (old_state == NULL || old_state->crtc == NULL)
 		return;
 	nvcrtc = to_nvdrm_crtc(old_state->crtc);
-	legacy_update = old_state->state != NULL &&
-	    old_state->state->legacy_cursor_update;
+	legacy_update = transaction->legacy_cursor_update;
 	if (plane->type == DRM_PLANE_TYPE_CURSOR)
 		error = nvgpu_display_disable_cursor(nvcrtc->kms->gpu,
 		    nvcrtc->head, legacy_update);
@@ -1640,8 +1646,10 @@ nvdrm_kms_disable_plane(struct drm_plane *plane,
 
 static int
 nvdrm_kms_check_async_plane(struct drm_plane *plane,
-    struct drm_plane_state *state)
+    struct drm_atomic_state *transaction, bool flip __unused)
 {
+	struct drm_plane_state *state =
+	    drm_atomic_get_new_plane_state(transaction, plane);
 	struct drm_plane_state *old_state;
 
 	if (plane->type != DRM_PLANE_TYPE_CURSOR || state == NULL)
@@ -1654,13 +1662,15 @@ nvdrm_kms_check_async_plane(struct drm_plane *plane,
 	    old_state->crtc_w != state->crtc_w ||
 	    old_state->crtc_h != state->crtc_h)
 		return (-EINVAL);
-	return (nvdrm_kms_check_plane(plane, state));
+	return (nvdrm_kms_check_plane(plane, transaction));
 }
 
 static void
 nvdrm_kms_update_async_plane(struct drm_plane *plane,
-    struct drm_plane_state *new_state)
+    struct drm_atomic_state *transaction)
 {
+	struct drm_plane_state *new_state =
+	    drm_atomic_get_new_plane_state(transaction, plane);
 	struct drm_plane_state *state = plane->state;
 	struct nvdrm_crtc *nvcrtc;
 
@@ -1729,8 +1739,11 @@ nvdrm_kms_validate_mode(struct drm_crtc *crtc,
 }
 
 static int
-nvdrm_kms_check_crtc(struct drm_crtc *crtc, struct drm_crtc_state *state)
+nvdrm_kms_check_crtc(struct drm_crtc *crtc,
+    struct drm_atomic_state *transaction)
 {
+	struct drm_crtc_state *state =
+	    drm_atomic_get_new_crtc_state(transaction, crtc);
 	uint32_t size;
 
 	if (state->color_mgmt_changed) {
@@ -1752,16 +1765,8 @@ nvdrm_kms_check_crtc(struct drm_crtc *crtc, struct drm_crtc_state *state)
 }
 
 static void
-nvdrm_kms_flush_crtc(struct drm_crtc *crtc,
-    struct drm_crtc_state *old_state)
-{
-	(void)crtc;
-	(void)old_state;
-}
-
-static void
 nvdrm_kms_enable_crtc(struct drm_crtc *crtc,
-    struct drm_crtc_state *old_state)
+    struct drm_atomic_state *transaction)
 {
 	struct nvdrm_crtc *nvcrtc = to_nvdrm_crtc(crtc);
 	struct nvdrm_atomic_state *atomic;
@@ -1774,21 +1779,19 @@ nvdrm_kms_enable_crtc(struct drm_crtc *crtc,
 	uint64_t modifier;
 	int error;
 
-	if (old_state == NULL || old_state->state == NULL ||
-	    crtc->state == NULL || crtc->primary == NULL ||
+	if (crtc->state == NULL || crtc->primary == NULL ||
 	    crtc->primary->state == NULL || crtc->primary->state->fb == NULL) {
 		nvgpu_log(NVGPU_LOG_DEBUG,
-		    "kms enable skip head=%u old=%p old_atomic=%p crtc_state=%p "
+		    "kms enable skip head=%u atomic=%p crtc_state=%p "
 		    "primary=%p primary_state=%p fb=%p\n",
-		    nvcrtc->head, old_state,
-		    old_state != NULL ? old_state->state : NULL,
+		    nvcrtc->head, transaction,
 		    crtc->state, crtc->primary,
 		    crtc->primary != NULL ? crtc->primary->state : NULL,
 		    crtc->primary != NULL && crtc->primary->state != NULL ?
 		    crtc->primary->state->fb : NULL);
 		return;
 	}
-	atomic = to_nvdrm_atomic_state(old_state->state);
+	atomic = to_nvdrm_atomic_state(transaction);
 	prepared = atomic->prepared[nvcrtc->head];
 	if (prepared == NULL) {
 		nvgpu_log(NVGPU_LOG_DEBUG,
@@ -1908,12 +1911,12 @@ nvdrm_kms_enable_crtc(struct drm_crtc *crtc,
 
 static void
 nvdrm_kms_disable_crtc(struct drm_crtc *crtc,
-    struct drm_crtc_state *old_state)
+    struct drm_atomic_state *transaction)
 {
 	struct nvdrm_crtc *nvcrtc = to_nvdrm_crtc(crtc);
 	int error;
 
-	(void)old_state;
+	(void)transaction;
 	nvcrtc->current_head_config_valid = false;
 	error = nvgpu_display_disable(nvcrtc->kms->gpu, nvcrtc->head,
 	    nvcrtc->window);
@@ -1958,20 +1961,70 @@ nvdrm_kms_disable_crtc_vblank(struct drm_crtc *crtc)
 	nvgpu_display_disable_vblank(nvcrtc->kms->gpu, nvcrtc->head);
 }
 
+/*
+ * Read TU102 head and raster state for precise DRM vblank timestamps.  This
+ * callback runs in vblank accounting and only performs BAR0 reads; it must not
+ * sleep or acquire an LWKT token.
+ */
+static bool
+nvdrm_drv_get_scanout_position(struct drm_crtc *crtc,
+    bool in_vblank_irq, int *vpos, int *hpos, ktime_t *stime, ktime_t *etime,
+    const struct drm_display_mode *mode)
+{
+	struct nvgpu_device *gpu = crtc->dev->dev_private;
+	unsigned int pipe = drm_crtc_index(crtc);
+	uint32_t raster = pipe * 0x800u;
+	uint32_t head = 0x8000u + pipe * 0x400u;
+	int vtotal;
+	int vblank_start;
+	int vblank_end;
+	int line;
+
+	(void)in_vblank_irq;
+	(void)mode;
+	if (gpu == NULL)
+		return (false);
+
+	vtotal = (nvgpu_device_rd32(gpu, 0x682064u + head) >> 16) & 0xffff;
+	vblank_end = (nvgpu_device_rd32(gpu, 0x68206cu + head) >> 16) & 0xffff;
+	vblank_start = (nvgpu_device_rd32(gpu, 0x682070u + head) >> 16) & 0xffff;
+	if (vtotal == 0)
+		return (false);
+
+	if (stime != NULL)
+		*stime = ktime_get();
+	/* Reading vline latches the matching hline register. */
+	line = nvgpu_device_rd32(gpu, 0x616330u + raster) & 0xffff;
+	*hpos = nvgpu_device_rd32(gpu, 0x616334u + raster) & 0xffff;
+	if (etime != NULL)
+		*etime = ktime_get();
+
+	if (vblank_end >= vblank_start) {
+		if (line >= vblank_start)
+			line -= vtotal;
+	} else {
+		if (line >= vblank_start)
+			line -= vtotal;
+		line -= vblank_end + 1;
+	}
+	*vpos = line;
+	return (true);
+}
+
 static const struct drm_crtc_helper_funcs nvdrm_kms_crtc_helper_funcs = {
+	.get_scanout_position = nvdrm_drv_get_scanout_position,
 	.mode_valid = nvdrm_kms_validate_mode,
 	.atomic_check = nvdrm_kms_check_crtc,
-	.atomic_flush = nvdrm_kms_flush_crtc,
 	.atomic_enable = nvdrm_kms_enable_crtc,
 	.atomic_disable = nvdrm_kms_disable_crtc,
 };
 
 static const struct drm_crtc_funcs nvdrm_kms_crtc_funcs = {
+	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
 	.enable_vblank = nvdrm_kms_enable_crtc_vblank,
 	.disable_vblank = nvdrm_kms_disable_crtc_vblank,
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = nvdrm_kms_page_flip,
-	.gamma_set = drm_atomic_helper_legacy_gamma_set,
 	.destroy = nvdrm_kms_destroy_crtc,
 	.reset = drm_atomic_helper_crtc_reset,
 	.atomic_duplicate_state = drm_atomic_helper_crtc_duplicate_state,
@@ -2027,7 +2080,7 @@ nvdrm_kms_get_connector_modes(struct drm_connector *connector)
 
 static enum drm_mode_status
 nvdrm_kms_validate_connector_mode(struct drm_connector *connector,
-    struct drm_display_mode *mode)
+    const struct drm_display_mode *mode)
 {
 	struct nvdrm_connector *nvconnector = to_nvdrm_connector(connector);
 	struct nvgpu_display_output_info info;
@@ -2083,8 +2136,10 @@ nvdrm_kms_destroy_connector(struct drm_connector *connector)
 
 static int
 nvdrm_kms_check_connector(struct drm_connector *connector,
-    struct drm_connector_state *state)
+    struct drm_atomic_state *transaction)
 {
+	struct drm_connector_state *state =
+	    drm_atomic_get_new_connector_state(transaction, connector);
 	struct nvdrm_connector *nvconnector = to_nvdrm_connector(connector);
 	struct nvdrm_connector_state *nvstate = to_nvdrm_connector_state(state);
 	struct drm_crtc_state *crtc_state;
@@ -2094,7 +2149,7 @@ nvdrm_kms_check_connector(struct drm_connector *connector,
 		return (-EINVAL);
 	if (state->crtc == NULL)
 		return (0);
-	crtc_state = drm_atomic_get_crtc_state(state->state, state->crtc);
+	crtc_state = drm_atomic_get_crtc_state(transaction, state->crtc);
 	if (IS_ERR(crtc_state))
 		return (PTR_ERR(crtc_state));
 	if (!crtc_state->enable)
@@ -2327,7 +2382,7 @@ nvdrm_kms_check_atomic(struct drm_device *ddev,
 	 * primary plane update against the previous CRTC mode.
 	 */
 	for_each_new_connector_in_state(state, connector, connector_state, index) {
-		error = nvdrm_kms_check_connector(connector, connector_state);
+		error = nvdrm_kms_check_connector(connector, state);
 		if (error != 0)
 			goto out;
 	}

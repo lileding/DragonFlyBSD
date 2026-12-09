@@ -16,6 +16,7 @@
 #include "nvgsp_state.h"
 
 #include <bus/pci/pcireg.h>
+#include <sys/pciio.h>
 #include <bus/pci/pcivar.h>
 #include <machine/atomic.h>
 #include <machine/cpufunc.h>
@@ -279,7 +280,7 @@ nvgpu_intr_init(struct nvgpu_device *gpu)
 		if (intr->irq_msi)
 			pci_release_msi(dev);
 		spin_uninit(&intr->parked_spin);
-		kfree(intr, M_NVGPU_INTR);
+		_kfree(intr, M_NVGPU_INTR);
 		return (ENXIO);
 	}
 
@@ -290,7 +291,7 @@ nvgpu_intr_init(struct nvgpu_device *gpu)
 		if (intr->irq_msi)
 			pci_release_msi(dev);
 		spin_uninit(&intr->parked_spin);
-		kfree(intr, M_NVGPU_INTR);
+		_kfree(intr, M_NVGPU_INTR);
 		return (ENXIO);
 	}
 	nvgpu_device_set_intr(gpu, intr);
@@ -373,7 +374,7 @@ nvgpu_intr_fini(struct nvgpu_device *gpu)
 	spin_unlock(&intr->parked_spin);
 	spin_uninit(&intr->parked_spin);
 	nvgpu_device_set_intr(gpu, NULL);
-	kfree(intr, M_NVGPU_INTR);
+	_kfree(intr, M_NVGPU_INTR);
 }
 
 void

@@ -7,6 +7,8 @@
 #ifndef _NVDRM_KMS_H_
 #define _NVDRM_KMS_H_
 
+#include <linux/types.h>
+
 #include <sys/stdint.h>
 
 struct drm_device;
@@ -23,9 +25,7 @@ struct nvgpu_device;
 int nvdrm_kms_create_dumb(struct drm_file *file, struct drm_device *ddev,
     struct drm_mode_create_dumb *args);
 int nvdrm_kms_get_dumb_map_offset(struct drm_file *file,
-    struct drm_device *ddev, uint32_t handle, uint64_t *offset);
-int nvdrm_kms_destroy_dumb(struct drm_file *file, struct drm_device *ddev,
-    uint32_t handle);
+    struct drm_device *ddev, uint32_t handle, u64 *offset);
 
 /* Initialize and publish all KMS objects after the display backend is ready. */
 int nvdrm_kms_init(struct nvgpu_device *gpu);

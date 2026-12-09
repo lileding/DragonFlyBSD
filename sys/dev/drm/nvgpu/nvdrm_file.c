@@ -14,7 +14,9 @@
 #include "nvgpu_proc.h"
 #include "nvgpu_unload.h"
 
-#include <drm/drmP.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_device.h>
 
 #include <sys/malloc.h>
 
@@ -84,7 +86,7 @@ nvdrm_file_open(struct drm_device *ddev, struct drm_file *file_priv)
 
 /* DRM postclose callback.  Disconnect the file and release its proc owner. */
 void
-nvdrm_file_postclose(struct drm_device *ddev __unused, struct drm_file *file_priv)
+nvdrm_file_postclose(struct drm_device *ddev, struct drm_file *file_priv)
 {
 	struct nvdrm_file *file;
 	struct nvgpu_proc *proc;
@@ -99,6 +101,8 @@ nvdrm_file_postclose(struct drm_device *ddev __unused, struct drm_file *file_pri
 	nvgpu_log(NVGPU_LOG_DEBUG, "DRM file postclose gpu=%p proc=%p\n", file->gpu, proc);
 	nvgpu_proc_release(proc);
 	_kfree(file, M_NVDRM_FILE);
+	if (atomic_read(&ddev->open_count) == 1 && !ddev->unplugged)
+		nvdrm_file_lastclose(ddev);
 }
 
 /* DRM lastclose callback.  Restore the internal console before returning. */

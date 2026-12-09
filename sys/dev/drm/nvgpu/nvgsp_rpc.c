@@ -36,6 +36,7 @@
 #include <sys/libkern.h>
 #include <sys/time.h>
 #include <bus/pci/pcireg.h>
+#include <sys/pciio.h>
 #include <bus/pci/pcivar.h>
 
 #define NVGSP_PAGE_SIZE	4096u
@@ -328,7 +329,7 @@ nvgsp_rpc_push_cmdq(struct nvgsp_state *sc, void *params)
 	int retries;
 
 	if (sc->gsp_shm.kva == NULL) {
-		kfree(msg, M_TEMP);
+		_kfree(msg, M_TEMP);
 		return (ENXIO);
 	}
 
@@ -338,13 +339,13 @@ nvgsp_rpc_push_cmdq(struct nvgsp_state *sc, void *params)
 	if (padded / NVGSP_PAGE_SIZE > NVGSP_MAX_MSG_PAGES) {
 		nvgpu_log(NVGPU_LOG_DEBUG, "cmdq_push: fn=%u len=%u exceeds %u pages\n",
 		    rpc->function, rpc_len, NVGSP_MAX_MSG_PAGES);
-		kfree(msg, M_TEMP);
+		_kfree(msg, M_TEMP);
 		return (EINVAL);
 	}
 	if (padded / NVGSP_PAGE_SIZE >= NVGSP_MSGCOUNT) {
 		nvgpu_log(NVGPU_LOG_DEBUG, "cmdq_push: fn=%u len=%u too large for ring\n",
 		    rpc->function, rpc_len);
-		kfree(msg, M_TEMP);
+		_kfree(msg, M_TEMP);
 		return (EINVAL);
 	}
 
@@ -376,7 +377,7 @@ nvgsp_rpc_push_cmdq(struct nvgsp_state *sc, void *params)
 	}
 	if (retries == 0) {
 		nvgpu_log(NVGPU_LOG_DEBUG, "cmdq_push: timeout waiting for slot\n");
-		kfree(msg, M_TEMP);
+		_kfree(msg, M_TEMP);
 		return (ETIMEDOUT);
 	}
 
@@ -413,7 +414,7 @@ nvgsp_rpc_push_cmdq(struct nvgsp_state *sc, void *params)
 	nvgpu_log(NVGPU_LOG_DEBUG, "cmdq_push: fn=%u len=%u wptr=%u seq=%u ring=%d\n",
 	    rpc->function, rpc_len, wptr, msg->sequence, sc->gsp_running);
 #endif
-	kfree(msg, M_TEMP);
+	_kfree(msg, M_TEMP);
 	return (0);
 }
 
@@ -606,7 +607,7 @@ nvgsp_rpc_drain_msgq_locked(struct nvgsp_state *sc)
 				    fn, r->sequence, len, 0, 0);
 				nvgpu_log(NVGPU_LOG_DEBUG, "gsp_rpc: stale reply fn=%u seq=%u (dropped)\n",
 				    fn, r->sequence);
-				kfree(buf, M_TEMP);
+				_kfree(buf, M_TEMP);
 			}
 			continue;
 		}
@@ -620,7 +621,7 @@ nvgsp_rpc_drain_msgq_locked(struct nvgsp_state *sc)
 			    plen, 0, 0);
 			(void)nvgsp_rpc_handle_msg(sc, fn, params, plen);
 		}
-		kfree(buf, M_TEMP);
+		_kfree(buf, M_TEMP);
 	}
 }
 
@@ -822,7 +823,7 @@ nvgsp_rpc_complete(struct nvgsp_state *sc, void *params)
 		return;
 	/* Reply buffer was kmalloc'd in msgq_recv_one_elem and given to
 	 * caller offset by NVGSP_RPC_HDR_SIZE. Walk back to base. */
-	kfree((uint8_t *)params - NVGSP_RPC_HDR_SIZE, M_TEMP);
+	_kfree((uint8_t *)params - NVGSP_RPC_HDR_SIZE, M_TEMP);
 }
 
 /* ===================================================================

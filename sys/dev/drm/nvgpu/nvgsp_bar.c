@@ -445,7 +445,7 @@ nvgsp_bar_stop_bar2(struct nvgsp_state *sc)
 	sc->bar2.ready = false;
 	while ((pt = LIST_FIRST(&sc->bar2.pt_pages)) != NULL) {
 		LIST_REMOVE(pt, link);
-		kfree(pt, M_NVGSP_BAR2_PT);
+		_kfree(pt, M_NVGSP_BAR2_PT);
 	}
 	/* Root/PT/flush/test pages live only in the VRAM allocator records
 	 * charged to &sc->bar2; release them the same way as BAR1. */

@@ -13,7 +13,7 @@ struct dma_buf;
 struct drm_device;
 struct drm_file;
 struct drm_gem_object;
-struct reservation_object;
+struct dma_resv;
 
 /* Export one shareable nvgpu GEM handle as a dma-buf fd. */
 int nvdrm_prime_handle_to_fd(struct drm_device *dev, struct drm_file *file,
@@ -24,10 +24,6 @@ int nvdrm_prime_fd_to_handle(struct drm_device *dev, struct drm_file *file,
     int prime_fd, uint32_t *handle);
 
 /* Export obj unless its no-share creation flag forbids dma-buf publication. */
-struct dma_buf *nvdrm_prime_export(struct drm_device *dev,
-    struct drm_gem_object *obj, int flags);
-
-/* Return obj's borrowed reservation object for the dma-buf core. */
-struct reservation_object *nvdrm_prime_get_resv(struct drm_gem_object *obj);
+struct dma_buf *nvdrm_prime_export(struct drm_gem_object *obj, int flags);
 
 #endif /* _NVDRM_PRIME_H_ */

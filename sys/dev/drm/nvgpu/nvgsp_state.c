@@ -101,7 +101,7 @@ nvgsp_state_fini(struct nvgpu_device *gpu)
 		    "gsp state still owns resources at state_fini; shutdown path incomplete\n");
 	}
 	nvgpu_device_set_gsp(gpu, NULL);
-	kfree(gsp, M_NVGSP_STATE);
+	_kfree(gsp, M_NVGSP_STATE);
 }
 
 /* Query static GPU information from GSP. */

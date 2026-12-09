@@ -1324,7 +1324,7 @@ nvgsp_channel_destroy_bootstrap(struct nvgpu_device *gpu)
 	nvgsp_vram_free_kind(gsp, chan->inst_vram, NVGSP_VRAM_CHANNEL_INST, chan);
 	nvgsp_vram_free_kind(gsp, chan->userd_vram, NVGSP_VRAM_CHANNEL_USERD, chan);
 	nvgsp_channel_free_chid(gsp, chan->chid);
-	kfree(chan, M_NVGSP_CHANNEL);
+	_kfree(chan, M_NVGSP_CHANNEL);
 	gsp->bootstrap_channel = NULL;
 }
 
@@ -1484,7 +1484,7 @@ nvgsp_channel_destroy_user(struct nvgsp_channel *chan)
 		nvgsp_channel_free_chid(gsp, chan->chid);
 		lwkt_reltoken(&gsp->gsp_tok);
 	}
-	kfree(chan, M_NVGSP_CHANNEL);
+	_kfree(chan, M_NVGSP_CHANNEL);
 }
 
 /* Promote GR context buffers for a user channel before GR-class object allocation. */
@@ -1565,7 +1565,7 @@ nvgsp_channel_alloc_object(struct nvgsp_channel *chan, uint32_t handle,
 	lwkt_reltoken(&gsp->gsp_tok);
 
 	if (error != 0) {
-		kfree(obj, M_NVGSP_CHANNEL);
+		_kfree(obj, M_NVGSP_CHANNEL);
 		return (error);
 	}
 	*out = obj;
@@ -1586,7 +1586,7 @@ nvgsp_channel_free_object(struct nvgsp_channel_object *obj)
 	(void)nvgsp_rm_free(&obj->object);
 	if (gsp != NULL)
 		lwkt_reltoken(&gsp->gsp_tok);
-	kfree(obj, M_NVGSP_CHANNEL);
+	_kfree(obj, M_NVGSP_CHANNEL);
 }
 
 int
@@ -1669,7 +1669,7 @@ nvgsp_channel_destroy_golden(struct nvgpu_device *gpu)
 		nvgsp_channel_free_gr_ctxbufs(gsp, chan);
 		nvgsp_vram_free_kind(gsp, chan->inst_vram,
 		    NVGSP_VRAM_CHANNEL_GOLDEN, chan);
-		kfree(chan, M_NVGSP_CHANNEL);
+		_kfree(chan, M_NVGSP_CHANNEL);
 		gsp->golden_channel = NULL;
 	}
 	if (gsp != NULL)

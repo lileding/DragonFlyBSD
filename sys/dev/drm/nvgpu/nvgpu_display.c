@@ -700,7 +700,7 @@ nvgpu_display_fini(struct nvgpu_device *gpu)
 	}
 	spin_uninit(&display->event_lock);
 	lwkt_token_uninit(&display->token);
-	kfree(display, M_DEVBUF);
+	_kfree(display, M_DEVBUF);
 }
 
 uint32_t
@@ -800,7 +800,7 @@ nvgpu_display_prepare_output(struct nvgpu_device *gpu, uint32_t head,
 	error = nvgsp_disp_acquire_output(gpu, display_id,
 	    next->config.audio_enabled, &next->route);
 	if (error != 0) {
-		kfree(next, M_DEVBUF);
+		_kfree(next, M_DEVBUF);
 		return (error);
 	}
 
@@ -816,7 +816,7 @@ nvgpu_display_prepare_output(struct nvgpu_device *gpu, uint32_t head,
 	}
 	if (output.protocol != NVGSP_DISPLAY_PROTOCOL_DP) {
 		nvgsp_disp_release_output(gpu, &next->route);
-		kfree(next, M_DEVBUF);
+		_kfree(next, M_DEVBUF);
 		return (ENOTSUP);
 	}
 
@@ -993,7 +993,7 @@ nvgpu_display_prepare_output(struct nvgpu_device *gpu, uint32_t head,
 	}
 fail:
 	nvgsp_disp_release_output(gpu, &next->route);
-	kfree(next, M_DEVBUF);
+	_kfree(next, M_DEVBUF);
 	return (error != 0 ? error : EIO);
 
 prepared_dp:
@@ -1009,7 +1009,7 @@ nvgpu_display_abort_output(struct nvgpu_device *gpu,
 		return;
 	if (prepared->valid)
 		nvgsp_disp_release_output(gpu, &prepared->route);
-	kfree(prepared, M_DEVBUF);
+	_kfree(prepared, M_DEVBUF);
 }
 
 int

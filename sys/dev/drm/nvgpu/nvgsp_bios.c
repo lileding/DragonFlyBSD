@@ -333,7 +333,7 @@ nvgsp_bios_init(struct nvgsp_state *sc)
 		    sig != NVGSP_ROM_SIG_NV2) {
 			nvgpu_log(NVGPU_LOG_DEBUG, "VBIOS: no valid ROM signature at offset 0 (got 0x%04x)\n",
 			    sig);
-			kfree(sc->vbios, M_NVGSP_VBIOS);
+			_kfree(sc->vbios, M_NVGSP_VBIOS);
 			sc->vbios = NULL;
 			sc->vbios_size = 0;
 			return (EIO);
@@ -397,7 +397,7 @@ void
 nvgsp_bios_fini(struct nvgsp_state *sc)
 {
 	if (sc->vbios != NULL) {
-		kfree(sc->vbios, M_NVGSP_VBIOS);
+		_kfree(sc->vbios, M_NVGSP_VBIOS);
 		sc->vbios = NULL;
 		sc->vbios_size = 0;
 	}

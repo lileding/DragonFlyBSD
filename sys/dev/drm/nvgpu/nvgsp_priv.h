@@ -26,6 +26,7 @@
 #include <sys/thread2.h>
 #include <machine/atomic.h>
 #include <bus/pci/pcireg.h>
+#include <sys/pciio.h>
 #include <bus/pci/pcivar.h>
 #include <drm/drm_mm.h>
 #include <vm/vm.h>

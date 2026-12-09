@@ -8,7 +8,9 @@
 #include "nvgpu_device.h"
 #include "nvgpu_debug.h"
 
-#include <drm/drmP.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_device.h>
 
 #include <sys/kernel.h>
 #include <sys/malloc.h>
@@ -172,10 +174,10 @@ nvgpu_unload_try_begin(struct nvgpu_device *gpu)
 
 	lwkt_gettoken(&state->token);
 	mmap_count = state->mmap_refs;
-	if (ddev->open_count != 0 || file_count != 0 || mmap_count != 0 ||
+	if (atomic_read(&ddev->open_count) != 0 || file_count != 0 || mmap_count != 0 ||
 	    state->drm_refs != 0) {
 		state->busy_count++;
-		state->last_open_count = ddev->open_count;
+		state->last_open_count = atomic_read(&ddev->open_count);
 		state->last_file_count = file_count;
 		state->last_mmap_count = mmap_count;
 		state->last_drm_ref_count = state->drm_refs;
@@ -188,7 +190,7 @@ nvgpu_unload_try_begin(struct nvgpu_device *gpu)
 
 	nvgpu_log(NVGPU_LOG_DEBUG,
 	    "unload gate observed: gpu=%p state=%p open=%u files=%u mmap=%u drm_refs=%u\n",
-	    gpu, state, ddev->open_count, file_count, mmap_count,
+	    gpu, state, atomic_read(&ddev->open_count), file_count, mmap_count,
 	    state->drm_refs);
 
 	if (error != 0) {

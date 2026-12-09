@@ -268,11 +268,11 @@ void
 nvgsp_falcon_fini_state(struct nvgsp_state *gsp)
 {
 	if (gsp->gsp != NULL) {
-		kfree(gsp->gsp, M_NVGSP_FALCON);
+		_kfree(gsp->gsp, M_NVGSP_FALCON);
 		gsp->gsp = NULL;
 	}
 	if (gsp->sec2 != NULL) {
-		kfree(gsp->sec2, M_NVGSP_FALCON);
+		_kfree(gsp->sec2, M_NVGSP_FALCON);
 		gsp->sec2 = NULL;
 	}
 }

@@ -12,8 +12,8 @@
 #include <sys/thread.h>
 
 #include <drm/drm_gem.h>
-#include <drm/ttm/ttm_bo_api.h>
-#include <linux/reservation.h>
+#include <drm/ttm/ttm_bo.h>
+#include <linux/dma-resv.h>
 #include <vm/vm_param.h>
 
 struct drm_file;
@@ -21,8 +21,8 @@ struct nvgpu_fence;
 struct nvgpu_vm_binding;
 struct nvgpu_device;
 struct nvgsp_vram_alloc;
-struct reservation_object;
-struct ttm_mem_reg;
+struct dma_resv;
+struct ttm_resource;
 
 struct nvgpu_bo_create_args {
 	uint64_t size;
@@ -46,12 +46,11 @@ LIST_HEAD(nvgpu_bo_vm_mapping_list, nvgpu_vm_binding);
 
 /* Internal BO representation shared by the BO and TTM modules. */
 struct nvgpu_bo {
-	struct drm_gem_object base;
 	struct ttm_buffer_object tbo;
-	/* Logical owners are GEM, one active mmap pager, and each VM mapping. */
+	/* Logical owners are GEM (including mmap) and each GPU VM mapping. */
 	volatile u_int refs;
-	struct reservation_object resv;
-	struct reservation_object *vm_resv;
+	struct dma_resv resv;
+	struct dma_resv *vm_resv;
 	struct nvgsp_vram_alloc *vram_alloc;
 	uint64_t paddr;
 	uint32_t domain;
@@ -60,7 +59,6 @@ struct nvgpu_bo {
 	uint32_t tile_flags;
 	bool no_share;
 	bool ttm_backed;
-	bool ttm_permanent_no_evict;
 	bool vm_bound_tiled;
 	bool vm_bound_mixed_kind;
 	uint8_t vm_bound_kind;
@@ -69,7 +67,6 @@ struct nvgpu_bo {
 	uint32_t vm_bind_no_evict_pin_count;
 	uint32_t scanout_pin_count;
 	uint32_t scanout_no_evict_pin_count;
-	u_int mmap_pager_active;
 	struct lwkt_token vm_mapping_token;
 	struct nvgpu_bo_vm_mapping_list vm_mappings;
 	uint32_t vm_mapping_count;
@@ -78,7 +75,7 @@ struct nvgpu_bo {
 static __inline struct nvgpu_bo *
 nvgpu_bo_from_gem(struct drm_gem_object *obj)
 {
-	return ((struct nvgpu_bo *)obj);
+	return (container_of(obj, struct nvgpu_bo, tbo.base));
 }
 
 static __inline struct nvgpu_bo *
@@ -89,7 +86,7 @@ nvgpu_bo_from_ttm(struct ttm_buffer_object *tbo)
 
 /* Create, describe, or look up one GEM-backed BO for a borrowed DRM file. */
 int nvgpu_bo_create_handle(struct nvgpu_device *device,
-	struct reservation_object *vm_resv, struct drm_file *file,
+	struct dma_resv *vm_resv, struct drm_file *file,
     const struct nvgpu_bo_create_args *args, struct nvgpu_bo_info *info);
 int nvgpu_bo_get_info(struct drm_file *file, uint32_t handle,
     struct nvgpu_bo_info *info);
@@ -117,9 +114,9 @@ int nvgpu_bo_get_paddr_at(const struct nvgpu_bo *bo, uint64_t offset,
 int nvgpu_bo_get_paddr_run_at(const struct nvgpu_bo *bo, uint64_t offset,
     uint64_t max_size, vm_paddr_t *paddr, uint64_t *run_size);
 int nvgpu_bo_get_paddr_at_mem(const struct nvgpu_bo *bo,
-    const struct ttm_mem_reg *mem, uint64_t offset, vm_paddr_t *paddr);
+    const struct ttm_resource *mem, uint64_t offset, vm_paddr_t *paddr);
 int nvgpu_bo_get_paddr_run_at_mem(const struct nvgpu_bo *bo,
-    const struct ttm_mem_reg *mem, uint64_t offset, uint64_t max_size,
+    const struct ttm_resource *mem, uint64_t offset, uint64_t max_size,
     vm_paddr_t *paddr, uint64_t *run_size);
 
 /* Read one BO dword through the active CPU/BAR mapping. */
@@ -132,7 +129,7 @@ int nvgpu_bo_scanout_pin(struct nvgpu_bo *bo);
 int nvgpu_bo_scanout_unpin(struct nvgpu_bo *bo);
 
 /* Borrow the reservation object or add/wait for native bookkeeping fences. */
-struct reservation_object *nvgpu_bo_get_resv(struct nvgpu_bo *bo);
+struct dma_resv *nvgpu_bo_get_resv(struct nvgpu_bo *bo);
 int nvgpu_bo_add_bookkeeping_fence(struct nvgpu_bo *bo,
     struct nvgpu_fence *fence);
 int nvgpu_bo_resv_wait(struct nvgpu_bo *bo, bool intr, bool write,

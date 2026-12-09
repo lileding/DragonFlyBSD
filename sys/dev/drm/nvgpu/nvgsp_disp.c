@@ -447,7 +447,7 @@ fail_inst:
 	nvgsp_vram_free_kind(gsp, display->inst_paddr, NVGSP_VRAM_DISPLAY_INST,
 	    display);
 fail_display:
-	kfree(display, M_DEVBUF);
+	_kfree(display, M_DEVBUF);
 	return (error);
 }
 
@@ -471,7 +471,7 @@ nvgsp_disp_fini(struct nvgpu_device *gpu)
 	nvgsp_bar_unmap_bar1_existing_range(gsp, display->inst_gva, 0x10000);
 	nvgsp_vram_free_kind(gsp, display->inst_paddr, NVGSP_VRAM_DISPLAY_INST,
 	    display);
-	kfree(display, M_DEVBUF);
+	_kfree(display, M_DEVBUF);
 }
 
 void
@@ -1135,7 +1135,7 @@ nvgsp_disp_create_dma_channel(struct nvgpu_device *gpu, uint32_t oclass,
 fail_push:
 	nvgsp_dma_free_dmamem(gsp, &created->push);
 fail_channel:
-	kfree(created, M_DEVBUF);
+	_kfree(created, M_DEVBUF);
 	return (error);
 }
 
@@ -1200,7 +1200,7 @@ nvgsp_disp_create_pio_channel(struct nvgpu_device *gpu, uint32_t oclass,
 	return (0);
 
 fail_channel:
-	kfree(created, M_DEVBUF);
+	_kfree(created, M_DEVBUF);
 	return (error);
 }
 
@@ -1211,7 +1211,7 @@ nvgsp_disp_destroy_channel(struct nvgsp_display_channel *channel)
 		return;
 	(void)nvgsp_rm_free(&channel->object);
 	nvgsp_dma_free_dmamem(channel->display->gsp, &channel->push);
-	kfree(channel, M_DEVBUF);
+	_kfree(channel, M_DEVBUF);
 }
 
 uint32_t *

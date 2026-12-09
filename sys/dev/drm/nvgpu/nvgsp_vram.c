@@ -44,7 +44,7 @@ nvgsp_vram_alloc_with_kind(struct nvgsp_state *gsp, uint64_t size,
 	    DRM_MM_INSERT_HIGH);
 	if (error != 0) {
 		lockmgr(&gsp->vram_lock, LK_RELEASE);
-		kfree(alloc, M_NVGSP_VRAM);
+		_kfree(alloc, M_NVGSP_VRAM);
 		return (NULL);
 	}
 	alloc->paddr = alloc->node.start;
@@ -83,10 +83,10 @@ nvgsp_vram_free_alloc(struct nvgsp_state *gsp, struct nvgsp_vram_alloc *alloc)
 	if (alloc->bar1_page_gva != NULL) {
 		nvgsp_bar_unmap_bar1_existing_scatter(gsp, alloc->bar1_page_gva,
 		    alloc->bar1_page_count);
-		kfree(alloc->bar1_page_gva, M_NVGSP_VRAM);
+		_kfree(alloc->bar1_page_gva, M_NVGSP_VRAM);
 		alloc->bar1_page_gva = NULL;
 	}
-	kfree(alloc, M_NVGSP_VRAM);
+	_kfree(alloc, M_NVGSP_VRAM);
 }
 
 int
@@ -134,8 +134,8 @@ nvgsp_vram_fini(struct nvgpu_device *gpu)
 		if (drm_mm_node_allocated(&alloc->node))
 			drm_mm_remove_node(&alloc->node);
 		if (alloc->bar1_page_gva != NULL)
-			kfree(alloc->bar1_page_gva, M_NVGSP_VRAM);
-		kfree(alloc, M_NVGSP_VRAM);
+			_kfree(alloc->bar1_page_gva, M_NVGSP_VRAM);
+		_kfree(alloc, M_NVGSP_VRAM);
 	}
 	lockmgr(&gsp->vram_lock, LK_RELEASE);
 	drm_mm_takedown(&gsp->vram_mm);
@@ -224,7 +224,7 @@ nvgsp_vram_alloc_map_bar1_scatter(struct nvgpu_device *gpu,
 	error = nvgsp_bar_map_bar1_existing_scatter(gsp, alloc->paddr, size,
 	    gvas, pages);
 	if (error != 0) {
-		kfree(gvas, M_NVGSP_VRAM);
+		_kfree(gvas, M_NVGSP_VRAM);
 		return (error == ENOSPC ? EAGAIN : error);
 	}
 	alloc->bar1_page_gva = gvas;
@@ -243,7 +243,7 @@ nvgsp_vram_alloc_unmap_bar1_scatter(struct nvgpu_device *gpu,
 		return;
 	nvgsp_bar_unmap_bar1_existing_scatter(gsp, alloc->bar1_page_gva,
 	    alloc->bar1_page_count);
-	kfree(alloc->bar1_page_gva, M_NVGSP_VRAM);
+	_kfree(alloc->bar1_page_gva, M_NVGSP_VRAM);
 	alloc->bar1_page_gva = NULL;
 	alloc->bar1_page_count = 0;
 	alloc->bar1_size = 0;

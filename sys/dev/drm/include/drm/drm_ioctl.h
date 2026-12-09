@@ -132,6 +132,7 @@ enum drm_ioctl_flags {
  * @flags: a bitmask of &enum drm_ioctl_flags
  * @func: handler for this ioctl
  * @name: user-readable name for debug output
+ * @func_ext: optional handler for a variable-length driver payload
  *
  * For convenience it's easier to create these using the DRM_IOCTL_DEF_DRV()
  * macro.
@@ -141,6 +142,7 @@ struct drm_ioctl_desc {
 	enum drm_ioctl_flags flags;
 	drm_ioctl_t *func;
 	const char *name;
+	int (*func_ext)(struct drm_device *, void *, struct drm_file *, size_t);
 };
 
 /**
