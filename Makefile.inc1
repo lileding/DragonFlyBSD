@@ -38,7 +38,10 @@ SUBDIR+= sbin
 .if !defined(NO_SHARE)
 SUBDIR+= share
 .endif
+# No ARM64 loader is available yet.
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} != "aarch64"
 SUBDIR+= stand
+.endif
 SUBDIR+= sys
 SUBDIR+= usr.bin
 SUBDIR+= usr.sbin

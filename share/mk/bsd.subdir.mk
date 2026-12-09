@@ -74,11 +74,11 @@ _SUBDIR_${__target}_${entry}:
 	@(if test -d ${.CURDIR}/${entry}.${MACHINE_ARCH}; then \
 		${ECHODIR} "===> ${DIRPRFX}${entry}.${MACHINE_ARCH}"; \
 		edir=${entry}.${MACHINE_ARCH}; \
-		cd ${.CURDIR}/$${edir}; \
+		cd ${.CURDIR}/$${edir} || exit 1; \
 	else \
 		${ECHODIR} "===> ${DIRPRFX}${entry}"; \
 		edir=${entry}; \
-		cd ${.CURDIR}/$${edir}; \
+		cd ${.CURDIR}/$${edir} || exit 1; \
 	fi; \
 	${MAKE} ${__target:realinstall=install} \
 		DIRPRFX=${DIRPRFX}$$edir/;)
@@ -96,9 +96,9 @@ _SUBDIR_${__target}: .USE
 
 ${SUBDIR}: .PHONY
 	@if test -d ${.TARGET}.${MACHINE_ARCH}; then \
-		cd ${.CURDIR}/${.TARGET}.${MACHINE_ARCH}; \
+		cd ${.CURDIR}/${.TARGET}.${MACHINE_ARCH} || exit 1; \
 	else \
-		cd ${.CURDIR}/${.TARGET}; \
+		cd ${.CURDIR}/${.TARGET} || exit 1; \
 	fi; \
 	${MAKE} all
 
