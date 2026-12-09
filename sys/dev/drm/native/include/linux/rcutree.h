@@ -27,6 +27,8 @@
 #ifndef	_LINUX_RCUTREE_H_
 #define	_LINUX_RCUTREE_H_
 
+extern void __kfree_rcu(void *ptr);
+
 static inline void rcu_barrier(void) {}
 
 static inline void

@@ -37,6 +37,8 @@ typedef struct wait_queue_entry wait_queue_entry_t;
 
 typedef int (*wait_queue_func_t)(wait_queue_entry_t *wait, unsigned mode, int flags, void *key);
 
+#define WQ_FLAG_WOKEN (1U << 1)
+int woken_wake_function(wait_queue_entry_t *, unsigned int, int, void *);
 int default_wake_function(wait_queue_entry_t *wait, unsigned mode, int flags, void *key);
 int autoremove_wake_function(wait_queue_entry_t *wait, unsigned mode, int sync, void *key);
 
@@ -83,6 +85,14 @@ wake_up_all(wait_queue_head_t *q)
 }
 
 void wake_up_bit(void *, int);
+
+static inline void
+clear_and_wake_up_bit(int bit, unsigned long *word)
+{
+	clear_bit(bit, word);
+	cpu_mfence();
+	wakeup(word);
+}
 
 #define wake_up_all_locked(eq)		__wake_up_core(eq, 0)
 

@@ -32,6 +32,8 @@
 #include <vm/pmap.h>
 #include <vm/vm_page.h>
 
+struct page;
+
 static inline int
 set_memory_uc(unsigned long addr, int numpages)
 {

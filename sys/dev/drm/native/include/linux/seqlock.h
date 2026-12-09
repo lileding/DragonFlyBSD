@@ -104,6 +104,11 @@ typedef struct seqcount {
 	unsigned sequence;
 } seqcount_t;
 
+typedef seqcount_t seqcount_mutex_t;
+#define seqprop_sequence(s) READ_ONCE((s)->sequence)
+#define seqcount_init(s) __seqcount_init(s, NULL, NULL)
+#define seqcount_mutex_init(s, lock) __seqcount_init(s, NULL, NULL)
+
 static inline void
 __seqcount_init(seqcount_t *s, const char *name, struct lock_class_key *key)
 {

@@ -50,4 +50,10 @@ irq_work_queue(struct irq_work *work)
 	return true;
 }
 
+static inline void
+irq_work_sync(struct irq_work *work)
+{
+	flush_work(&work->ws);
+}
+
 #endif	/* _LINUX_IRQ_WORK_H_ */

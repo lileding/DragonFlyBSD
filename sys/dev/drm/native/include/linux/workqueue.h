@@ -139,6 +139,7 @@ static inline bool schedule_delayed_work(struct delayed_work *dwork,
         return queue_delayed_work(system_wq, dwork, delay);
 }
 
+bool cancel_work(struct work_struct *work);
 bool cancel_work_sync(struct work_struct *work);
 bool cancel_delayed_work(struct delayed_work *dwork);
 bool cancel_delayed_work_sync(struct delayed_work *dwork);

@@ -91,4 +91,16 @@ mul_u64_u32_div(u64 x, u32 y, u32 div)
         return (x * y) / div;
 }
 
+static inline u64
+DIV64_U64_ROUND_UP(u64 n, u64 d)
+{
+	return n / d + (n % d != 0);
+}
+
+static inline u64
+DIV64_U64_ROUND_CLOSEST(u64 n, u64 d)
+{
+	return n / d + (n % d >= d - d / 2);
+}
+
 #endif	/* _LINUX_MATH64_H */

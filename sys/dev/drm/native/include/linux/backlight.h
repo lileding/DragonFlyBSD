@@ -27,6 +27,9 @@
 #ifndef _LINUX_BACKLIGHT_H_
 #define _LINUX_BACKLIGHT_H_
 
+#define BACKLIGHT_POWER_ON	0
+#define BACKLIGHT_POWER_OFF	1
+
 #include <linux/device.h>
 #include <linux/fb.h>
 #include <linux/mutex.h>

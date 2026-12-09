@@ -27,6 +27,7 @@
 #ifndef _LINUX_POISON_H_
 #define _LINUX_POISON_H_
 
+#define POISON_FREE	0xdf
 #define POISON_INUSE	0x5
 
 #endif	/* _LINUX_POISON_H_ */

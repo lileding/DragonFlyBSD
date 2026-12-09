@@ -73,6 +73,10 @@ mutex_destroy(struct lock *mutex)
 	lockuninit(mutex);
 }
 
+#define mutex_lock_interruptible_nested(lock, subclass) \
+	mutex_lock_interruptible(lock)
+
+#define mutex_lock_nest_lock(lock, nest) mutex_lock(lock)
 #define mutex_lock_nested(lock, unused)	mutex_lock(lock)
 
 enum mutex_trylock_recursive_enum {

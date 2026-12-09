@@ -72,10 +72,30 @@ static inline void spin_unlock_irq(spinlock_t *lock)
 	local_irq_enable();
 }
 
+#define spin_trylock_irqsave(lock, flags) ({		\
+	bool __locked;					\
+	local_irq_save(flags);				\
+	__locked = lockmgr_try((lock), LK_EXCLUSIVE);	\
+	if (!__locked)					\
+		local_irq_restore(flags);		\
+	__locked;					\
+})
+
 #define spin_lock_irqsave(lock, flags)  \
 ({                                      \
         local_irq_save(flags);          \
         lockmgr(lock, LK_EXCLUSIVE);    \
+})
+
+#define atomic_dec_and_lock_irqsave(v, lock, flags) ({ \
+	bool __last = false; \
+	if (!atomic_add_unless((v), -1, 1)) { \
+		spin_lock_irqsave((lock), (flags)); \
+		__last = atomic_dec_and_test(v); \
+		if (!__last) \
+			spin_unlock_irqrestore((lock), (flags)); \
+	} \
+	__last; \
 })
 
 static inline void

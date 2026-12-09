@@ -227,4 +227,28 @@ int dma_fence_signal_timestamp(struct dma_fence *, ktime_t);
 int dma_fence_signal_timestamp_locked(struct dma_fence *, ktime_t);
 void dma_fence_free(struct dma_fence *fence);
 
+/* OpenBSD compatibility helpers. Signalling annotations are for lockdep. */
+static inline bool
+dma_fence_begin_signalling(void)
+{
+	return true;
+}
+
+static inline void
+dma_fence_end_signalling(bool x)
+{
+}
+
+static inline const char *
+dma_fence_driver_name(struct dma_fence *fence)
+{
+	return fence->ops->get_driver_name(fence);
+}
+
+static inline const char *
+dma_fence_timeline_name(struct dma_fence *fence)
+{
+	return fence->ops->get_timeline_name(fence);
+}
+
 #endif	/* _LINUX_DMA_FENCE_H_ */

@@ -3,7 +3,9 @@
 #ifndef _LINUX_MATH_H
 #define _LINUX_MATH_H
 
+#ifndef __DragonFly__
 #define mult_frac(x, n, d) (((x) * (n)) / (d))
+#endif
 
 #include <linux/kernel.h>
 #define DIV_ROUND_DOWN(x, y) ((x) / (y))

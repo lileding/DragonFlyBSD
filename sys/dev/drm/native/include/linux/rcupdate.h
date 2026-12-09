@@ -85,8 +85,6 @@ do {					\
 	p = v;				\
 } while (0)
 
-extern void __kfree_rcu(void *ptr);
-
 #define kfree_rcu(ptr, rcu_head)	\
 do {					\
 	__kfree_rcu(ptr);		\

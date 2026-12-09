@@ -14,6 +14,9 @@
 #define FIELD_MAX(_m) \
     ((typeof(_m))((_m) >> __bf_shf(_m)))
 
+#define FIELD_FIT(_m, _v) \
+    (((_v) & ~(unsigned long long)FIELD_MAX(_m)) == 0)
+
 #define FIELD_PREP(_m, _v) \
     (((typeof(_m))(_v) << __bf_shf(_m)) & (_m))
 

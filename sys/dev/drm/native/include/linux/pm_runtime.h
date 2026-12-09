@@ -34,6 +34,13 @@
 
 extern void pm_runtime_enable(struct device *dev);
 
+/* DragonFly keeps the device active while runtime PM is disabled. */
+static inline bool
+pm_runtime_suspended(struct device *dev)
+{
+	return false;
+}
+
 static inline void
 pm_runtime_disable(struct device *dev)
 {

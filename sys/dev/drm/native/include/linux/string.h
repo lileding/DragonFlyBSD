@@ -88,6 +88,14 @@ mem_is_zero(const void *buf, size_t len)
 
 void *kmemdup(const void *src, size_t len, gfp_t gfp);
 
+static inline void *
+kmemdup_array(const void *src, size_t count, size_t size, gfp_t flags)
+{
+	if (size && count > SIZE_MAX / size)
+		return NULL;
+	return kmemdup(src, count * size, flags);
+}
+
 #include <asm/string_64.h>	/* for memset64() */
 
 #endif	/* _LINUX_STRING_H_ */

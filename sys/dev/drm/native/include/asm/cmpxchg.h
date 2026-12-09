@@ -29,9 +29,9 @@
 
 #define xchg(ptr, value)				\
 ({							\
-	__typeof(value) __ret = (value);		\
+	__typeof(*(ptr)) __ret = (value);		\
 							\
-	switch (sizeof(value)) {			\
+	switch (sizeof(*(ptr))) {			\
 	case 8:						\
 		__asm __volatile("xchgq %0, %1"		\
 		    : "+r" (__ret), "+m" (*(ptr))	\
@@ -53,7 +53,7 @@
 		    : : "memory");			\
 		break;					\
 	default:					\
-		panic("xchg(): invalid size %ld\n", sizeof(value)); \
+		panic("xchg(): invalid size %ld\n", sizeof(*(ptr))); \
 	}						\
 							\
 	__ret;						\

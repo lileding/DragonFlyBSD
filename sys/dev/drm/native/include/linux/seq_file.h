@@ -35,6 +35,7 @@
 #include <linux/cpumask.h>
 
 struct seq_file {
+	void	*private;
 	char	*buf;
 	size_t	size;
 };
@@ -53,6 +54,10 @@ seq_write(struct seq_file *m, const void *buf, size_t len)
 void seq_vprintf(struct seq_file *, const char *, __va_list);
 void seq_printf(struct seq_file *m, const char *f, ...);
 
+#define DEFINE_SHOW_ATTRIBUTE(name) \
+	static __typeof__(name##_show) * const name##_fops __unused = name##_show
+
+#define seq_putc(m, ch) seq_printf((m), "%c", (ch))
 #define seq_puts(m, str) seq_printf((m), "%s", (str))
 
 #endif	/* _LINUX_SEQ_FILE_H_ */

@@ -28,11 +28,13 @@
 #define _LINUX_SLAB_H_
 
 #include <linux/gfp.h>
+#include <linux/rcutree.h>
 #include <linux/types.h>
 
 MALLOC_DECLARE(M_DRM);
 
 #define ARCH_KMALLOC_MINALIGN __alignof__(long long)
+#define ZERO_SIZE_PTR ((void *)16)
 #define kzalloc(size, flags)	kmalloc(size, M_DRM, flags | M_ZERO)
 #define kvzalloc(size, flags)	kmalloc(size, M_DRM, (flags) | M_ZERO)
 
@@ -53,7 +55,9 @@ kmalloc_array(size_t n, size_t size, gfp_t flags)
 #include <linux/kasan.h>
 
 struct kmem_cache {
-	unsigned int size;
+	size_t size;
+	bool typesafe_by_rcu;
+	void (*ctor)(void *);
 };
 
 #define SLAB_HWCACHE_ALIGN	0x01UL
@@ -70,8 +74,13 @@ kmem_cache_create(const char *name, size_t size, size_t align,
 {
 	struct kmem_cache *kc;
 
-	kc = kzalloc(sizeof(struct kmem_cache), flags);
+	/* SLAB_* cache attributes are not allocation flags. */
+	kc = kzalloc(sizeof(*kc), GFP_KERNEL);
+	if (kc == NULL)
+		return NULL;
 	kc->size = size;
+	kc->ctor = ctor;
+	kc->typesafe_by_rcu = (flags & SLAB_TYPESAFE_BY_RCU) != 0;
 
 	return kc;
 }
@@ -85,19 +94,27 @@ kmem_cache_destroy(struct kmem_cache *kc)
 static inline void *
 kmem_cache_alloc(struct kmem_cache *kc, gfp_t flags)
 {
-	return kmalloc(kc->size, M_DRM, flags);
+	void *ptr = kmalloc(kc->size, M_DRM, flags);
+
+	if (ptr != NULL && kc->ctor != NULL)
+		kc->ctor(ptr);
+	return ptr;
 }
 
 static inline void *
 kmem_cache_zalloc(struct kmem_cache *kc, gfp_t flags)
 {
-	return kzalloc(kc->size, flags);
+	return kmem_cache_alloc(kc, flags | __GFP_ZERO);
 }
 
 static inline void
 kmem_cache_free(struct kmem_cache *kc, void *ptr)
 {
-	kfree(ptr);
+	/* kmalloc has no per-type slabs. Defer reuse by unrelated types. */
+	if (kc->typesafe_by_rcu)
+		__kfree_rcu(ptr);
+	else
+		kfree(ptr);
 }
 
 static inline int

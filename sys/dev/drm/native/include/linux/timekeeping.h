@@ -36,6 +36,17 @@ static inline u64 ktime_get_raw_ns(void)
 	return (ts.tv_sec * NSEC_PER_SEC) + ts.tv_nsec;
 }
 
+static inline u64
+ktime_get_boottime_ns(void)
+{
+	return ktime_get_raw_ns();
+}
+
+static inline u64 ktime_get_raw_fast_ns(void)
+{
+	return ktime_get_raw_ns();
+}
+
 static inline ktime_t ktime_mono_to_real(ktime_t mono)
 {
 	return mono;

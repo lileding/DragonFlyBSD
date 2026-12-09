@@ -28,6 +28,8 @@
 #define _LINUX_PM_QOS_H_
 
 struct pm_qos_request {
+	int active;
+	int inhibited;
 };
 
 #define PM_QOS_DEFAULT_VALUE 1
@@ -36,5 +38,34 @@ struct pm_qos_request {
 #define pm_qos_remove_request(a)
 
 void pm_qos_update_request(struct pm_qos_request *handle, int target_value);
+
+static inline void
+cpu_latency_qos_update_request(struct pm_qos_request *req, int value)
+{
+	int inhibit = value == 0;
+
+	if (__atomic_exchange_n(&req->inhibited, inhibit, __ATOMIC_SEQ_CST) != inhibit)
+		pm_qos_update_request(req, value);
+}
+
+static inline void
+cpu_latency_qos_add_request(struct pm_qos_request *req, int value)
+{
+	req->active = 1;
+	cpu_latency_qos_update_request(req, value);
+}
+
+static inline int
+cpu_latency_qos_request_active(struct pm_qos_request *req)
+{
+	return req->active;
+}
+
+static inline void
+cpu_latency_qos_remove_request(struct pm_qos_request *req)
+{
+	cpu_latency_qos_update_request(req, PM_QOS_DEFAULT_VALUE);
+	req->active = 0;
+}
 
 #endif	/* _LINUX_PM_QOS_H_ */

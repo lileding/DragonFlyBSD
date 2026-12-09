@@ -4,6 +4,7 @@
 #define _LINUX_DMA_FENCE_CHAIN_H
 
 #include <linux/dma-fence.h>
+#include <linux/slab.h>
 #include <linux/workqueue.h>
 
 struct dma_fence_chain {

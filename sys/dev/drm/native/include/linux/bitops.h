@@ -92,7 +92,7 @@ static inline int get_count_order(unsigned int count)
 }
 
 static inline unsigned long
-find_first_bit(unsigned long *addr, unsigned long size)
+find_first_bit(const unsigned long *addr, unsigned long size)
 {
 	long mask;
 	int bit;
@@ -114,7 +114,7 @@ find_first_bit(unsigned long *addr, unsigned long size)
 }
 
 static inline unsigned long
-find_first_zero_bit(unsigned long *addr, unsigned long size)
+find_first_zero_bit(const unsigned long *addr, unsigned long size)
 {
 	long mask;
 	int bit;
@@ -162,7 +162,7 @@ find_last_bit(unsigned long *addr, unsigned long size)
 }
 
 static inline unsigned long
-find_next_bit(unsigned long *addr, unsigned long size, unsigned long offset)
+find_next_bit(const unsigned long *addr, unsigned long size, unsigned long offset)
 {
 	long mask;
 	int offs;
@@ -199,7 +199,7 @@ find_next_bit(unsigned long *addr, unsigned long size, unsigned long offset)
 }
 
 static inline unsigned long
-find_next_zero_bit(unsigned long *addr, unsigned long size,
+find_next_zero_bit(const unsigned long *addr, unsigned long size,
     unsigned long offset)
 {
 	long mask;
@@ -307,6 +307,15 @@ bitmap_empty(unsigned long *addr, int size)
 
 #define	clear_bit(i, a)							\
     atomic_clear_long(&((volatile long *)(a))[(i)/NBLONG], 1LU << ((i) % NBLONG))
+
+static inline void
+__assign_bit(unsigned int bit, volatile unsigned long *addr, bool value)
+{
+	if (value)
+		set_bit(bit, addr);
+	else
+		clear_bit(bit, addr);
+}
 
 #define clear_bit_unlock(i, a) do { \
 	cpu_sfence(); \

@@ -32,6 +32,9 @@
 #define	_LINUX_COMPILER_H_
 
 #include <sys/cdefs.h>
+#ifndef __counted_by
+#define __counted_by(x)
+#endif
 #ifndef __cleanup
 #define __cleanup(fn) __attribute__((__cleanup__(fn)))
 #endif
@@ -115,5 +118,11 @@ do {					\
 	__builtin_unreachable();	\
 } while (0)
 #endif
+
+#define __diag_push()	_Pragma("GCC diagnostic push")
+#define __diag_pop()	_Pragma("GCC diagnostic pop")
+#define __diag_pragma(x)	_Pragma(#x)
+#define __diag_ignore_all(warning, reason) \
+	__diag_pragma(GCC diagnostic ignored warning)
 
 #endif	/* _LINUX_COMPILER_H_ */

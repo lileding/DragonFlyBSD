@@ -6,6 +6,7 @@
 #include <sys/types.h>
 #include <linux/errno.h>
 #include <linux/types.h>
+#include <linux/device.h>
 
 struct mipi_dsi_host;
 struct mipi_dsi_device;

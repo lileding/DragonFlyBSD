@@ -61,11 +61,27 @@ __xa_erase(struct xarray *xa, unsigned long index)
 	return old;
 }
 
+/* The caller holds xa_lock and has already found an unused index. */
+static int
+xa_insert_entry(struct xarray *xa, unsigned long index, void *entry, gfp_t flags)
+{
+	struct xarray_entry *e;
+
+	e = kmalloc(sizeof(*e), M_DRM, flags | M_NULLOK);
+	if (!e)
+		return -ENOMEM;
+	e->id = index;
+	e->ptr = entry;
+	SPLAY_INSERT(xarray_tree, &xa->xa_tree, e);
+	return 0;
+}
+
 void *
 __xa_store(struct xarray *xa, unsigned long index, void *entry, gfp_t flags)
 {
 	struct xarray_entry *e;
 	void *old;
+	int error;
 
 	if (!entry)
 		return __xa_erase(xa, index);
@@ -75,13 +91,8 @@ __xa_store(struct xarray *xa, unsigned long index, void *entry, gfp_t flags)
 		e->ptr = entry;
 		return old;
 	}
-	e = kmalloc(sizeof(*e), M_DRM, flags | M_NULLOK);
-	if (!e)
-		return XA_ERROR(-ENOMEM);
-	e->id = index;
-	e->ptr = entry;
-	SPLAY_INSERT(xarray_tree, &xa->xa_tree, e);
-	return NULL;
+	error = xa_insert_entry(xa, index, entry, flags);
+	return error ? XA_ERROR(error) : NULL;
 }
 
 /* Iterate by key. The caller may erase the returned entry before advancing. */
@@ -90,8 +101,10 @@ xa_get_next(struct xarray *xa, unsigned long *index)
 {
 	struct xarray_entry *e, *best = NULL;
 	void *result = NULL;
+	bool locked = lockstatus(&xa->xa_lock, curthread) == LK_EXCLUSIVE;
 
-	lockmgr(&xa->xa_lock, LK_EXCLUSIVE);
+	if (!locked)
+		lockmgr(&xa->xa_lock, LK_EXCLUSIVE);
 	e = SPLAY_ROOT(&xa->xa_tree);
 	while (e) {
 		if (e->id < *index) {
@@ -101,11 +114,15 @@ xa_get_next(struct xarray *xa, unsigned long *index)
 			e = SPLAY_LEFT(e, entry);
 		}
 	}
+	/* A reserved ID must not hide later populated entries. */
+	while (best && !best->ptr)
+		best = SPLAY_NEXT(xarray_tree, &xa->xa_tree, best);
 	if (best) {
 		*index = best->id;
 		result = best->ptr;
 	}
-	lockmgr(&xa->xa_lock, LK_RELEASE);
+	if (!locked)
+		lockmgr(&xa->xa_lock, LK_RELEASE);
 	return result;
 }
 
@@ -119,14 +136,13 @@ __xa_alloc_cyclic(struct xarray *xa, u32 *id, void *entry, int limit,
 	u32 candidate = start;
 	int error;
 
-	if (!entry)
-		return -EINVAL;
 	while (xa_find_entry(xa, candidate)) {
 		candidate = candidate == last ? first : candidate + 1;
 		if (candidate == start)
 			return -EBUSY;
 	}
-	error = xa_err(__xa_store(xa, candidate, entry, flags));
+	/* xa_alloc(NULL) reserves an ID, whereas xa_store(NULL) erases it. */
+	error = xa_insert_entry(xa, candidate, entry, flags);
 	if (error)
 		return error;
 	*id = candidate;

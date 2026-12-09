@@ -31,6 +31,7 @@
 #include <sys/bus.h>
 #include <sys/firmware.h>
 #include <linux/types.h>
+#include <linux/module.h>
 #include <linux/compiler.h>
 #include <linux/gfp.h>
 #include <linux/device.h>

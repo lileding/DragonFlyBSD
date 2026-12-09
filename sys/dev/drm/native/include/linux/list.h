@@ -62,6 +62,17 @@ list_first(const struct list_head *head)
 	return head->next;
 }
 
+static inline size_t
+list_count_nodes(const struct list_head *head)
+{
+	const struct list_head *node;
+	size_t count = 0;
+
+	for (node = head->next; node != head; node = node->next)
+		count++;
+	return count;
+}
+
 static inline struct list_head *
 list_last(const struct list_head *head)
 {

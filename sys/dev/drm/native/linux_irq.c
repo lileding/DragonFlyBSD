@@ -178,6 +178,22 @@ free_irq(unsigned int irq, void *dev_id)
 	lockmgr(&irqdata_lock, LK_RELEASE);
 }
 
+/* Wait out active handlers without masking the line or changing its depth. */
+void
+synchronize_irq(unsigned int irq)
+{
+	struct irq_data *entry;
+
+	lockmgr(&irqdata_lock, LK_EXCLUSIVE);
+	SLIST_FOREACH(entry, &irq_list, id_irq_entries) {
+		if (entry->irq != irq || entry->handler == NULL)
+			continue;
+		lwkt_serialize_enter(&entry->irq_lock);
+		lwkt_serialize_exit(&entry->irq_lock);
+	}
+	lockmgr(&irqdata_lock, LK_RELEASE);
+}
+
 void
 disable_irq(unsigned int irq)
 {

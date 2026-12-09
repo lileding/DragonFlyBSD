@@ -32,5 +32,17 @@
 
 #include <linux/types.h>
 #include <linux/compiler.h>
+#include <linux/err.h>
+
+/* DragonFly has no debugfs filesystem. */
+#define debugfs_create_file(name, mode, parent, data, fops) \
+	((void)sizeof(parent), ERR_PTR(-ENOSYS))
+#define debugfs_create_file_unsafe debugfs_create_file
+#define DEFINE_SIMPLE_ATTRIBUTE DEFINE_DEBUGFS_ATTRIBUTE
+#define DEFINE_DEBUGFS_ATTRIBUTE(name, getfn, setfn, fmt) \
+	static const struct { \
+		int (*get)(void *, u64 *); \
+		int (*set)(void *, u64); \
+	} name __unused = { getfn, setfn }
 
 #endif	/* _LINUX_DEBUGFS_H_ */

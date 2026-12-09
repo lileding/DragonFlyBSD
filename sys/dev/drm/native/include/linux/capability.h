@@ -43,6 +43,7 @@
 
 struct task_struct;
 
+#define CAP_SYS_NICE		SYSCAP_NOSCHED
 #define CAP_SYS_ADMIN		SYSCAP_RESTRICTEDROOT
 
 static inline bool

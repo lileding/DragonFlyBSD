@@ -27,6 +27,10 @@
 #ifndef _LINUX_GPIO_CONSUMER_H_
 #define _LINUX_GPIO_CONSUMER_H_
 
+#include <linux/err.h>
+
+struct device;
+
 #define GPIOD_FLAGS_BIT_DIR_SET		1
 #define GPIOD_FLAGS_BIT_DIR_OUT		2
 #define GPIOD_FLAGS_BIT_DIR_VAL		4

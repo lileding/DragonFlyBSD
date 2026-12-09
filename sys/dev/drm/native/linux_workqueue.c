@@ -607,6 +607,12 @@ _cancel_work(struct work_struct *work, bool sync_wait)
 	return ret;
 }
 
+bool
+cancel_work(struct work_struct *work)
+{
+	return _cancel_work(work, false);
+}
+
 /*
  * If work was queued, remove it from the queue and return true.
  * If work was not queued, return false.

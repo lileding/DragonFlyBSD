@@ -191,6 +191,12 @@ atomic_andnot(int i, atomic_t *v)
 	__ret;								\
 })
 
+#define try_cmpxchg(ptr, oldp, newval) \
+	__atomic_compare_exchange_n((ptr), (oldp), (newval), false, \
+	    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#define atomic_try_cmpxchg(v, oldp, newval) \
+	try_cmpxchg(&(v)->counter, (oldp), (newval))
+
 #define cmpxchg_relaxed(...)	cmpxchg(__VA_ARGS__)
 
 #define atomic64_inc_return(p)	__sync_add_and_fetch_8(p, 1)

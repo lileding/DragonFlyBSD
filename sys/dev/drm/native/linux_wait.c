@@ -28,10 +28,21 @@
 #include <linux/wait_bit.h>
 #include <linux/sched.h>
 
+DECLARE_WAIT_QUEUE_HEAD(linux_var_waitq);
+
 int
 default_wake_function(wait_queue_entry_t *q, unsigned mode, int wake_flags, void *key)
 {
 	return wake_up_process(q->private);
+}
+
+int
+woken_wake_function(wait_queue_entry_t *wait, unsigned int mode, int sync,
+    void *key)
+{
+	smp_mb();
+	atomic_set_int(&wait->flags, WQ_FLAG_WOKEN);
+	return default_wake_function(wait, mode, sync, key);
 }
 
 int
@@ -105,29 +116,29 @@ int
 wait_on_bit_timeout(unsigned long *word, int bit, unsigned mode,
 		    unsigned long timeout)
 {
-	int rv, awakened = 0, timeout_expired = 0;
-	long start_time;
+	unsigned int start = ticks;
+	int flags = (mode & TASK_INTERRUPTIBLE) ? PCATCH : 0;
+	int error, timo;
 
-	if (!test_bit(bit, word))
-		return 0;
+	while (test_bit(bit, word)) {
+		if (timeout == MAX_SCHEDULE_TIMEOUT) {
+			timo = 0;
+		} else {
+			unsigned int elapsed = (unsigned int)ticks - start;
 
-	start_time = ticks;
-	set_current_state(mode);
-
-	do {
-		rv = tsleep(word, mode, "lwobt", timeout);
-		if (rv == 0)
-			awakened = 1;
-		if (time_after_eq(start_time, timeout))
-			timeout_expired = 1;
-	} while (test_bit(bit, word) && !timeout_expired);
-
-	set_current_state(TASK_RUNNING);
-
-	if (awakened)
-		return 0;
-
-	return 1;
+			if (elapsed >= timeout)
+				return 1;
+			timo = min_t(unsigned long, timeout - elapsed, INT_MAX);
+		}
+		/* Pair the recheck with clear_and_wake_up_bit(). */
+		tsleep_interlock(word, flags);
+		if (!test_bit(bit, word))
+			break;
+		error = tsleep(word, flags | PINTERLOCKED, "lwobt", timo);
+		if (error && error != EWOULDBLOCK)
+			return 1;
+	}
+	return 0;
 }
 
 void __init_waitqueue_head(wait_queue_head_t *q,

@@ -30,6 +30,42 @@
 #ifndef _LINUX_IOPOLL_H
 #define _LINUX_IOPOLL_H
 
+#define poll_timeout_us(op, cond, sleep_us, timeout_us, sleep_before)	\
+({									\
+	struct timeval __end, __now;					\
+	int __timed_out = 0;						\
+	uint64_t __timeout_us = timeout_us;				\
+	int __sleep_us = sleep_us;					\
+									\
+	if (__timeout_us) {						\
+		microuptime(&__now);					\
+		__end.tv_sec = __timeout_us / USEC_PER_SEC;		\
+		__end.tv_usec = __timeout_us % USEC_PER_SEC;		\
+		timevaladd(&__end, &__now);				\
+	}								\
+									\
+	if ((sleep_before) && (__sleep_us))				\
+		DELAY(__sleep_us);					\
+									\
+	for (;;) {							\
+		op;							\
+		if (cond)						\
+			break;						\
+		if (__timeout_us) {					\
+			microuptime(&__now);				\
+			if (timevalcmp(&__end, &__now, <=)) {		\
+				__timed_out = 1;			\
+				break;					\
+			}						\
+		}							\
+		if (__sleep_us)						\
+			DELAY(__sleep_us);				\
+	}								\
+	(__timed_out) ? -ETIMEDOUT : 0;					\
+})
+
+#define poll_timeout_us_atomic poll_timeout_us
+
 #define	read_poll_timeout(_pollfp, _var, _cond, _us, _to, _early_sleep, ...)	\
 ({										\
 	struct timeval __now, __end;						\

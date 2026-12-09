@@ -29,6 +29,7 @@
 
 #include <linux/pagemap.h>
 #include <linux/types.h>
+#include <sys/bus_dma.h>
 #include <drm/ttm/ttm_caching.h>
 #include <drm/ttm/ttm_kmap_iter.h>
 

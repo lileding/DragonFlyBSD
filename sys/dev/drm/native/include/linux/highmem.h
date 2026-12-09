@@ -56,6 +56,11 @@ static inline void kunmap(struct page *pg)
 	/* Nothing to do on systems with a direct memory map */
 }
 
+/* The direct map is permanent and needs no per-thread mapping slot. */
+#define kmap_local_page(pg)			kmap(pg)
+#define kmap_local_page_try_from_panic(pg)	kmap(pg)
+#define kunmap_local(addr)			((void)(addr))
+
 static inline void *kmap_atomic(struct page *pg)
 {
 	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS( (struct vm_page *)pg ));

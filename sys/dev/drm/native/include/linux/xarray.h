@@ -112,6 +112,18 @@ xa_is_err(const void *e)
 }
 
 static inline int
+xa_alloc_cyclic_irq(struct xarray *xa, u32 *id, void *entry, int limit,
+    u32 *next, gfp_t flags)
+{
+	int ret;
+
+	xa_lock_irq(xa);
+	ret = __xa_alloc_cyclic(xa, id, entry, limit, next, flags);
+	xa_unlock_irq(xa);
+	return ret;
+}
+
+static inline int
 xa_alloc(struct xarray *xa, u32 *id, void *entry, int limit, gfp_t gfp)
 {
 	int r;
@@ -125,6 +137,10 @@ static inline void *
 xa_load(struct xarray *xa, unsigned long index)
 {
 	void *r;
+
+	/* A caller may hold xa_lock across lookup and reference acquisition. */
+	if (lockstatus(&xa->xa_lock, curthread) == LK_EXCLUSIVE)
+		return __xa_load(xa, index);
 	lockmgr(&xa->xa_lock, LK_EXCLUSIVE);
 	r = __xa_load(xa, index);
 	lockmgr(&xa->xa_lock, LK_RELEASE);

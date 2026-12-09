@@ -28,6 +28,6 @@
 #define _LINUX_IO_64_NONATOMIC_LO_HI_H_
 
 #include <linux/io.h>
-#include <asm-generic/int-ll64.h>
+#include <linux/types.h>
 
 #endif	/* _LINUX_IO_64_NONATOMIC_LO_HI_H_ */

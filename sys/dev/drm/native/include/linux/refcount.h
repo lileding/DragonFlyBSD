@@ -36,6 +36,31 @@ typedef struct refcount_struct {
 	atomic_t refs;
 } refcount_t;
 
+static inline bool
+refcount_inc_not_zero(refcount_t *r)
+{
+	return atomic_inc_not_zero(&r->refs);
+}
+
+static inline bool
+refcount_dec_and_lock_irqsave(refcount_t *r, spinlock_t *lock,
+    unsigned long *flags)
+{
+	if (atomic_add_unless(&r->refs, -1, 1))
+		return false;
+	spin_lock_irqsave(lock, *flags);
+	if (atomic_dec_and_test(&r->refs))
+		return true;
+	spin_unlock_irqrestore(lock, *flags);
+	return false;
+}
+
+static inline unsigned int
+refcount_read(const refcount_t *r)
+{
+	return atomic_read(&r->refs);
+}
+
 #define REFCOUNT_SATURATED	(INT_MIN / 2)
 
 static inline void

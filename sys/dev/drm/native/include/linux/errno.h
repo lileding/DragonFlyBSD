@@ -33,6 +33,8 @@
 #endif
 
 #define ECHRNG		EDOM
+#define ENOKEY		ENOENT
+#define ENOPKG		ENOENT
 #define ENOTSUPP	EOPNOTSUPP
 #define ETIME		ETIMEDOUT
 #define ENODATA		ECONNREFUSED

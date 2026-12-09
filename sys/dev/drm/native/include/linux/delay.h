@@ -38,6 +38,23 @@ static inline void msleep(unsigned int msecs)
 	tsleep(&dummy, 0, "linux_msleep", delay);
 }
 
+static inline unsigned long
+msleep_interruptible(unsigned int msecs)
+{
+	static int ident;
+	unsigned long start = jiffies;
+	int delay = MAX(msecs_to_jiffies(msecs), 1);
+	int error;
+
+	error = tsleep(&ident, PCATCH, "lnxms", delay);
+	if (error == EINTR || error == ERESTART) {
+		unsigned long elapsed = jiffies - start;
+		if (elapsed < delay)
+			return jiffies_to_msecs(delay - elapsed);
+	}
+	return 0;
+}
+
 static __inline void
 mdelay(unsigned long msecs)
 {
@@ -55,6 +72,12 @@ static __inline void
 usleep_range(unsigned long min, unsigned long max)
 {
 	DELAY(min);
+}
+
+static inline void
+fsleep(unsigned long usecs)
+{
+	DELAY(usecs);
 }
 
 #endif	/* _LINUX_DELAY_H_ */

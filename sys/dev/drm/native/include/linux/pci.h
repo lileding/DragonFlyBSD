@@ -50,6 +50,10 @@
 #include <bus/pci/pcivar.h>
 #include <bus/pci/pcireg.h>
 
+#define PCI_DEVICE(v, p) \
+	.vendor = (v), .device = (p), \
+	.subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID
+
 #define PCI_ANY_ID	(~0u)
 
 struct pci_bus;
@@ -64,6 +68,23 @@ struct pci_device_id {
 	uint32_t class_mask;
 	unsigned long driver_data;
 };
+
+static inline const struct pci_device_id *
+linux_pci_match_device(const struct pci_device_id *id, device_t dev)
+{
+	uint32_t class = pci_get_class(dev) << 16 | pci_get_subclass(dev) << 8 |
+	    pci_get_progif(dev);
+
+	for (; id->vendor; id++) {
+		if ((id->vendor == PCI_ANY_ID || id->vendor == pci_get_vendor(dev)) &&
+		    (id->device == PCI_ANY_ID || id->device == pci_get_device(dev)) &&
+		    (id->subvendor == PCI_ANY_ID || id->subvendor == pci_get_subvendor(dev)) &&
+		    (id->subdevice == PCI_ANY_ID || id->subdevice == pci_get_subdevice(dev)) &&
+		    !((class ^ id->class) & id->class_mask))
+			return id;
+	}
+	return NULL;
+}
 
 typedef unsigned short pci_dev_flags_t;
 
@@ -95,6 +116,12 @@ struct pci_dev {
 	struct irq_data	*_irq_entry;
 	int		_irq_handler;	/* request_irq() installed a handler */
 };
+
+static inline const struct pci_device_id *
+pci_match_id(const struct pci_device_id *ids, struct pci_dev *pdev)
+{
+	return linux_pci_match_device(ids, pdev->dev.bsddev);
+}
 
 struct pci_bus {
 	struct pci_dev *self;		/* handle to pdev self */
@@ -330,7 +357,8 @@ pci_resource_len(struct pci_dev *pdev, int bar)
 }
 
 static inline void __iomem *
-pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
+pci_iomap_range(struct pci_dev *dev, int bar, unsigned long offset,
+    unsigned long maxlen)
 {
 	struct resource_list_entry *rle;
 	resource_size_t base, size;
@@ -341,10 +369,19 @@ pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
 		return NULL;
 
 	size = rman_get_size(rle->res);
+	if (offset >= size)
+		return NULL;
+	size -= offset;
 	if (maxlen && size > maxlen)
 		size = maxlen;
 
-	return ioremap(base, size);
+	return ioremap(base + offset, size);
+}
+
+static inline void __iomem *
+pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
+{
+	return pci_iomap_range(dev, bar, 0, maxlen);
 }
 
 static inline void
@@ -665,7 +702,7 @@ struct linux_resource {
 };
 
 #define DEFINE_RES_MEM(_start, _size)		\
-	{					\
+	(struct linux_resource) {					\
 		.start = (_start),		\
 		.end = (_start) + (_size) - 1,	\
 	}

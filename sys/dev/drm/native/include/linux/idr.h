@@ -102,6 +102,14 @@ ida_simple_get(struct ida *ida, unsigned int start, unsigned int end, gfp_t gfp_
 }
 
 static inline int
+ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, gfp_t flags)
+{
+	if (min > max || min > INT_MAX)
+		return -ENOSPC;
+	return idr_alloc(&ida->idr, NULL, min, max >= INT_MAX ? 0 : max + 1, flags);
+}
+
+static inline int
 ida_alloc_max(struct ida *ida, unsigned int max, gfp_t flags)
 {
 	return idr_alloc(&ida->idr, NULL, 0, max >= INT_MAX ? 0 : max + 1, flags);

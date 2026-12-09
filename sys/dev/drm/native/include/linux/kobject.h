@@ -47,6 +47,8 @@ enum kobject_action {
 	KOBJ_MAX
 };
 
+struct kobj_attribute { };
+
 struct kobject {
 	const char *name;
 	struct kref kref;

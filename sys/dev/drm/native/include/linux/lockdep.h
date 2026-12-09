@@ -32,6 +32,8 @@
 
 #include <sys/lock.h>
 
+#define lockdep_assert_not_held(l) KKASSERT(lockstatus((l), curthread) != LK_EXCLUSIVE)
+
 static inline void
 lockdep_assert_held(struct lock *l)
 {
@@ -39,6 +41,12 @@ lockdep_assert_held(struct lock *l)
 }
 
 #define might_lock(lock) do { } while (0)
+
+struct pin_cookie { };
+#define lockdep_init_map(map, name, key, subclass) do { } while (0)
+#define lockdep_pin_lock(l)	((struct pin_cookie){})
+#define lockdep_unpin_lock(l, cookie)	do { } while (0)
+#define lockdep_assert(c)	do { } while (0)
 
 struct lock_class_key {
 };

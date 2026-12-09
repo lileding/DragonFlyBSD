@@ -64,6 +64,15 @@ struct hrtimer {
 extern void hrtimer_init(struct hrtimer *timer, clockid_t which_clock,
 			 enum hrtimer_mode mode);
 
+static inline void
+hrtimer_setup(struct hrtimer *timer,
+    enum hrtimer_restart (*fn)(struct hrtimer *), clockid_t clock,
+    enum hrtimer_mode mode)
+{
+	hrtimer_init(timer, clock, mode);
+	timer->function = fn;
+}
+
 extern void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 				   u64 range_ns, const enum hrtimer_mode mode);
 

@@ -98,9 +98,12 @@ del_timer_sync(struct timer_list *timer)
 	return callout_drain(&(timer)->timer_callout) == 0;
 }
 
+#define timer_delete(t)	del_timer(t)
+#define timer_delete_sync(t)	callout_drain(&(t)->timer_callout)
+
 #define del_singleshot_timer_sync(timer)	del_timer_sync(timer)
 
-#define	timer_pending(timer)	callout_pending(&(timer)->timer_callout)
+#define	timer_pending(timer)	callout_pending(__DECONST(struct callout *, &(timer)->timer_callout))
 
 static inline unsigned long
 round_jiffies(unsigned long j)

@@ -33,10 +33,24 @@
 /* time values in nanoseconds */
 typedef s64	ktime_t;
 
+#define KTIME_MAX INT64_MAX
+
+static inline ktime_t
+ms_to_ktime(u64 ms)
+{
+	return ms * NSEC_PER_MSEC;
+}
+
 static inline ktime_t
 ktime_set(const s64 secs, const unsigned long nsecs)
 {
 	return (secs * NSEC_PER_SEC) + (s64)nsecs;
+}
+
+static inline s64
+ktime_to_ms(const ktime_t kt)
+{
+	return kt / NSEC_PER_MSEC;
 }
 
 static inline s64

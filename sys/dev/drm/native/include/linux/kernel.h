@@ -51,12 +51,18 @@
 
 #undef	ALIGN
 #define	ALIGN(x, y)		roundup2((x), (y))
+#define PTR_ALIGN(x, y)		((__typeof(x))roundup2((unsigned long)(x), (y)))
 #define	IS_ALIGNED(x, y)	(((x) & ((y) - 1)) == 0)
 #define	DIV_ROUND_UP		howmany
 #define DIV_ROUND_UP_ULL(X, N)	DIV_ROUND_UP((unsigned long long)(X), (N))
-#define	DIV_ROUND_DOWN_ULL(x, n) (((unsigned long long)(x) / (n)) * (n))
+#define	DIV_ROUND_DOWN_ULL(x, n) ((unsigned long long)(x) / (n))
 
 #define udelay(t)       	DELAY(t)
+
+#define container_of_const(ptr, type, member) container_of(ptr, type, member)
+/* i915 checks that page offsets fit in pgoff_t before conversion. */
+#define castable_to_type(n, type) (sizeof(n) <= sizeof(type))
+#define typeof_member(s, e)	__typeof__(((s *)0)->e)
 
 #define container_of(ptr, type, member)				\
 ({								\

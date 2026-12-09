@@ -28,6 +28,28 @@
 #define _LINUX_RCULIST_H_
 
 #include <linux/list.h>
+#include <linux/rcupdate.h>
+
+static inline void
+linux_list_add_rcu(struct list_head *entry, struct list_head *prev,
+    struct list_head *next)
+{
+	entry->prev = prev;
+	entry->next = next;
+	rcu_assign_pointer(prev->next, entry);
+	next->prev = entry;
+}
+
+#define list_add_rcu(entry, head) linux_list_add_rcu(entry, head, (head)->next)
+#define list_add_tail_rcu(entry, head) linux_list_add_rcu(entry, (head)->prev, head)
+#define list_del_rcu(entry) __list_del_entry(entry)
+#define list_for_each_entry_rcu(pos, head, member) \
+	for ((pos) = list_entry(rcu_dereference_raw((head)->next), \
+	    typeof(*(pos)), member); &(pos)->member != (head); \
+	    (pos) = list_entry(rcu_dereference_raw((pos)->member.next), \
+	    typeof(*(pos)), member))
+#define list_for_each_entry_lockless(pos, head, member) \
+	list_for_each_entry_rcu(pos, head, member)
 
 static inline void hlist_add_behind_rcu(struct hlist_node *n,
 				        struct hlist_node *prev)

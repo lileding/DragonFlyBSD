@@ -26,6 +26,9 @@
 #ifndef	_LINUX_STDDEF_H_
 #define	_LINUX_STDDEF_H_
 
+#define DECLARE_FLEX_ARRAY(t, n) \
+	struct { struct {} n ## __unused; t n[]; }
+
 #undef NULL
 #define NULL	((void *)0)
 

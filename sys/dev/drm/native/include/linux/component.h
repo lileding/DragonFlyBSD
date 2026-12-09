@@ -27,6 +27,8 @@
 #ifndef _LINUX_COMPONENT_H_
 #define _LINUX_COMPONENT_H_
 
+#include <sys/errno.h>
+
 struct device;
 
 struct component_ops {
@@ -35,5 +37,17 @@ struct component_ops {
 	void (*unbind)(struct device *comp, struct device *master,
 		       void *master_data);
 };
+
+/* DragonFly has no Linux component masters (MEI, PXP or HDA). */
+static inline int
+component_add_typed(struct device *dev, const struct component_ops *ops, int type)
+{
+	return -ENODEV;
+}
+
+static inline void
+component_del(struct device *dev, const struct component_ops *ops)
+{
+}
 
 #endif	/* _LINUX_COMPONENT_H_ */

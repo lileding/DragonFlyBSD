@@ -103,6 +103,8 @@ io_mapping_init_wc(struct io_mapping *iomap,
 	iomap->base = base;
 	iomap->size = size;
 	iomap->vaddr = ioremap_wc(base, size);
+	if (!iomap->vaddr)
+		return NULL;
 	iomap->prot = pgprot_writecombine(PAGE_KERNEL_IO);
 
 	return iomap;

@@ -44,6 +44,8 @@
 struct tasklet_struct {
 	unsigned long state;
 	void (*func)(unsigned long);
+	void (*callback)(struct tasklet_struct *);
+	STAILQ_ENTRY(tasklet_struct) link;
 	unsigned long data;
 	atomic_t count;
 };
@@ -66,6 +68,8 @@ void enable_irq(unsigned int irq);
 
 void tasklet_init(struct tasklet_struct *t,
 		  void (*func)(unsigned long), unsigned long data);
+void tasklet_setup(struct tasklet_struct *, void (*)(struct tasklet_struct *));
+#define from_tasklet(var, t, member) container_of(t, typeof(*(var)), member)
 void tasklet_schedule(struct tasklet_struct *t);
 void tasklet_hi_schedule(struct tasklet_struct *t);
 void tasklet_kill(struct tasklet_struct *t);
@@ -74,16 +78,19 @@ int tasklet_trylock(struct tasklet_struct *t);
 void tasklet_unlock(struct tasklet_struct *t);
 void tasklet_unlock_wait(struct tasklet_struct *t);
 
+bool tasklet_enable(struct tasklet_struct *t);
+
 static inline void
-tasklet_enable(struct tasklet_struct *t)
+tasklet_disable_nosync(struct tasklet_struct *t)
 {
-	atomic_dec(&t->count);
+	atomic_inc(&t->count);
 }
 
 static inline void
 tasklet_disable(struct tasklet_struct *t)
 {
-	atomic_inc(&t->count);
+	tasklet_disable_nosync(t);
+	tasklet_unlock_wait(t);
 }
 
 #endif	/* _LINUX_INTERRUPT_H_ */

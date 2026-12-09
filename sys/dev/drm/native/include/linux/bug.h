@@ -42,7 +42,7 @@
 
 #define	BUILD_BUG_ON_MSG(cond, msg)	do { } while (0)
 
-#define BUILD_BUG_ON_INVALID(expr)	((void)(expr))
+#define BUILD_BUG_ON_INVALID(expr)	((void)sizeof((long)(expr)))
 
 #define BUILD_BUG_ON_ZERO(x)	0
 
