@@ -14,6 +14,12 @@ for arch in aarch64 x86_64; do
 	esac
 	world=$("$make" -f Makefile.inc1 TARGET_ARCH="$arch" -v SUBDIR)
 	gnu=$("$make" -C gnu/usr.bin MACHINE_ARCH="$arch" -v SUBDIR)
+	for goal in all install; do
+		libs=$("$make" -C lib MACHINE_ARCH="$arch" -v SUBDIR "$goal")
+		check "$libs" libnvmm "$enabled"
+		check "$libs" libvgl "$enabled"
+		check "$libs" libkvm yes
+	done
 	check "$world" stand "$enabled"
 	check "$gnu" gdb "$enabled"
 	check "$world" bin yes
