@@ -210,6 +210,23 @@ drop(struct drm_framebuffer *f)
 	drm_gem_object_release(f->obj[0]);
 }
 static const struct drm_framebuffer_funcs ff = {.destroy = drop};
+static int worker_fb_error;
+
+static void
+init_worker_fb(struct work_struct *work)
+{
+	char name[sizeof(fb[1].comm)];
+
+	if (curproc != NULL) {
+		worker_fb_error = EINVAL;
+		return;
+	}
+	strlcpy(name, curthread->td_comm, sizeof(name));
+	worker_fb_error = drm_framebuffer_init(d, &fb[1], &ff);
+	if (!worker_fb_error && (!name[0] || strcmp(fb[1].comm, name)))
+		worker_fb_error = EINVAL;
+}
+
 static const struct drm_plane_funcs pf = {.destroy = drm_plane_cleanup,
     .reset = drm_atomic_helper_plane_reset,
     .atomic_duplicate_state = drm_atomic_helper_plane_duplicate_state,
@@ -351,6 +368,8 @@ static struct dev_ops ops = {
 static int
 test(void)
 {
+	struct work_struct work;
+
 	kprintf("KMS begin\n");
 	hw.bsddev = devclass_get_device(devclass_find("vgapci"), 0);
 	CK(hw.bsddev);
@@ -398,8 +417,13 @@ test(void)
 		fb[i].width = 640;
 		fb[i].height = 480;
 		fb[i].pitches[0] = 2560;
-		OK(drm_framebuffer_init(d, &fb[i], &ff));
 	}
+	OK(drm_framebuffer_init(d, &fb[0], &ff));
+	INIT_WORK(&work, init_worker_fb);
+	CK(schedule_work(&work));
+	flush_work(&work);
+	OK(worker_fb_error);
+	kprintf("FBTHREAD PASS framebuffer creation without curproc\n");
 	kprintf("KMS objects plane=%u crtc=%u encoder=%u connector=%u\n", p.base.id,
 	    c.base.id, enc.base.id, con.base.id);
 	OK(testedid());

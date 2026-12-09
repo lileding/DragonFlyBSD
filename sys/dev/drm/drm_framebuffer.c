@@ -886,7 +886,9 @@ int drm_framebuffer_init(struct drm_device *dev, struct drm_framebuffer *fb,
 #ifdef __linux__
 	strscpy(fb->comm, current->comm);
 #else
-	strlcpy(fb->comm, curproc->p_comm, sizeof(fb->comm));
+	/* Console setup can run on a kernel thread without a process. */
+	strlcpy(fb->comm, curproc ? curproc->p_comm : curthread->td_comm,
+	    sizeof(fb->comm));
 #endif
 
 	ret = __drm_mode_object_add(dev, &fb->base, DRM_MODE_OBJECT_FB,
