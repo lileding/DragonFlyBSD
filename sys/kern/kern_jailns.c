@@ -9,6 +9,7 @@
 #include <sys/caps.h>
 #include <sys/event.h>
 #include <sys/filedesc.h>
+#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -17,6 +18,7 @@
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
+#include <sys/resourcevar.h>
 #include <sys/sbuf.h>
 #include <sys/signalvar.h>
 #include <sys/spinlock2.h>
@@ -631,17 +633,6 @@ jailns_attr_can_write(const struct jailns_attr *attr, struct ucred *cred)
 	return ((attr->mode & S_IWOTH) != 0);
 }
 
-/* Whether ns is top or one of its descendants. */
-static bool
-jailns_is_within(const struct jail_ns *ns, const struct jail_ns *top)
-{
-	for (; ns != NULL; ns = ns->parent) {
-		if (ns == top)
-			return (true);
-	}
-	return (false);
-}
-
 /* Whether ns or any ancestor is currently closed by jail.kill. */
 static bool
 jailns_any_closed(const struct jail_ns *ns)
@@ -727,6 +718,8 @@ void
 jailns_proc_fork(struct proc *parent, struct proc *child)
 {
 	struct jail_ns *ns;
+	struct ucred *ncred = NULL, *old_pcr = NULL, *old_tdcr = NULL;
+	struct lwp *lp2;
 	bool should_kill;
 
 	jailns_lock_exclusive();
@@ -746,12 +739,35 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 		jailns_vis_hold(parent->p_vis);
 		child->p_vis = parent->p_vis;
 	}
+	if (!should_kill && child->p_ucred != parent->p_ucred)
+		ncred = crhold(parent->p_ucred);
 	spin_unlock(&parent->p_spin);
+	if (ncred != NULL) {
+		old_pcr = child->p_ucred;
+		if (ncred->cr_ruidinfo != old_pcr->cr_ruidinfo) {
+			chgproccnt(old_pcr->cr_ruidinfo, -1, 0);
+			chgproccnt(ncred->cr_ruidinfo, 1, 0);
+		}
+		spin_lock(&child->p_spin);
+		child->p_ucred = ncred;
+		spin_unlock(&child->p_spin);
+		if (jailed(ncred))
+			child->p_flags |= P_JAILED;
+		lp2 = FIRST_LWP_IN_PROC(child);
+		if (lp2 != NULL && lp2->lwp_thread != NULL) {
+			old_tdcr = lp2->lwp_thread->td_ucred;
+			lp2->lwp_thread->td_ucred = crhold(ncred);
+		}
+	}
 	LIST_INSERT_HEAD(&ns->procs, child, p_nslink);
 	/* Parent (or proc0 for root) already keeps ns populated. */
 	jailns_nlive_add(ns, NULL, NULL);
 	jailns_unlock();
 
+	if (old_tdcr != NULL)
+		crfree(old_tdcr);
+	if (old_pcr != NULL)
+		crfree(old_pcr);
 	if (should_kill)
 		ksignal(child, SIGKILL);
 }
@@ -836,37 +852,6 @@ jailns_proc_eff_caps_locked(const struct proc *p, struct syscaps *capsp)
 		bzero(capsp, sizeof(*capsp));
 }
 
-static bool
-jailns_env_equal_locked(const struct jail_ns *a, const struct jail_ns *b)
-{
-	return (a->eff_vis == b->eff_vis &&
-	    bcmp(&a->eff_caps, &b->eff_caps, sizeof(a->eff_caps)) == 0);
-}
-
-static bool
-jailns_caps_need_apply(const __syscaps_t *cur, const __syscaps_t *req)
-{
-	int i;
-
-	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
-		if ((cur->caps[i] & req->caps[i]) != req->caps[i])
-			return (true);
-	}
-	return (false);
-}
-
-static void
-jailns_apply_caps_private(struct ucred *cr, const __syscaps_t *req)
-{
-	__syscapelm_t anymask;
-	int i;
-
-	anymask = (__syscapelm_t)__SYSCAP_ALL << __SYSCAP_SHIFT(SYSCAP_ANY);
-	cr->cr_caps.caps[0] |= anymask;
-	for (i = 0; i < __SYSCAP_NUMELMS; ++i)
-		cr->cr_caps.caps[i] |= req->caps[i];
-}
-
 int
 jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
     pid_t caller_pid, uint64_t caller_forkid)
@@ -877,7 +862,8 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 	struct jailns_vis *old_vis;
 	struct ucred *pcred, *newcr, *oldcr, *old_tdcr;
 	struct proc *p;
-	bool by_zero, self, same_env;
+	__syscaps_t desired_caps;
+	bool by_zero, need_cred;
 	int error;
 
 	by_zero = (pid == 0);
@@ -901,13 +887,12 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 		PRELE(p);
 		return (EINVAL);
 	}
-	self = (p->p_forkid == caller_forkid);
 
 	jailns_notify_init(&notify);
 	old = NULL;
 	old_vis = NULL;
 	pcred = NULL;
-	newcr = NULL;
+	newcr = crget();
 	oldcr = NULL;
 	old_tdcr = NULL;
 	jailns_lock_exclusive();
@@ -929,77 +914,66 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			pcred = crhold(p->p_ucred);
 			spin_unlock(&p->p_spin);
 			error = p_trespass(cred, pcred);
-			same_env = (p->p_ns == ns ||
-			    jailns_env_equal_locked(p->p_ns, ns));
 			if (error != 0) {
 				/* p_trespass denied migration. */
-			} else if (p->p_ns != ns &&
-			    (jailns_any_closed(p->p_ns) ||
-			    jailns_any_closed(ns))) {
-				error = EBUSY;
-			} else if (!same_env && !(self && p == curproc &&
-			    jailns_is_within(ns, p->p_ns))) {
-				error = EPERM;
-			} else if (!same_env && p->p_nthreads != 1) {
-				error = EBUSY;
-			} else if (!same_env && p->p_vis != ns->eff_vis &&
-			    p->p_fd != NULL && p->p_fd->fd_refcnt > 1) {
-				error = EBUSY;
-			} else if (p->p_ns != ns &&
-			    !(self && jailns_is_within(ns, p->p_ns)) &&
-			    !jailns_attr_can_write(
-			    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
-				error = EPERM;
 			} else if (p->p_ns != ns) {
-				if (jailns_caps_need_apply(&p->p_ucred->cr_caps,
-				    &ns->eff_caps)) {
-					newcr = crdup(p->p_ucred);
-					if (p->p_flags & P_WEXIT)
-						error = ESRCH;
-					else if (!same_env &&
-					    p->p_nthreads != 1)
-						error = EBUSY;
-					else
-						jailns_apply_caps_private(newcr,
-						    &ns->eff_caps);
+				if (jailns_any_closed(p->p_ns) ||
+				    jailns_any_closed(ns)) {
+					error = EBUSY;
+				} else if (!jailns_attr_can_write(
+				    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
+					error = EPERM;
+				} else if (p->p_vis != ns->eff_vis &&
+				    p->p_fd != NULL &&
+				    p->p_fd->fd_refcnt > 1) {
+					error = EBUSY;
 				}
-				if (error == 0) {
-					if (newcr != NULL ||
-					    p->p_vis != ns->eff_vis) {
-						if (p->p_vis != ns->eff_vis &&
-						    ns->eff_vis != NULL)
-							jailns_vis_hold(
-							    ns->eff_vis);
-						spin_lock(&p->p_spin);
-						if (newcr != NULL) {
-							oldcr = p->p_ucred;
-							p->p_ucred = newcr;
-							if (p == curproc) {
-								old_tdcr =
-								    curthread->td_ucred;
-								curthread->td_ucred =
-								    crhold(newcr);
-							}
-							newcr = NULL;
+			}
+			if (error == 0 && p->p_ns != ns) {
+				jailns_compute_caps(&p->p_base_caps,
+				    &ns->eff_caps, &desired_caps);
+				need_cred = (bcmp(&p->p_ucred->cr_caps,
+				    &desired_caps, sizeof(desired_caps)) != 0);
+				if (need_cred) {
+					*newcr = *p->p_ucred;
+					uihold(newcr->cr_uidinfo);
+					uihold(newcr->cr_ruidinfo);
+					if (jailed(newcr))
+						prison_hold(newcr->cr_prison);
+					newcr->cr_ref = 1;
+					newcr->cr_caps = desired_caps;
+				}
+				if (need_cred || p->p_vis != ns->eff_vis) {
+					if (p->p_vis != ns->eff_vis &&
+					    ns->eff_vis != NULL)
+						jailns_vis_hold(ns->eff_vis);
+					spin_lock(&p->p_spin);
+					if (need_cred) {
+						oldcr = p->p_ucred;
+						p->p_ucred = newcr;
+						if (p == curproc) {
+							old_tdcr =
+							    curthread->td_ucred;
+							curthread->td_ucred =
+							    crhold(newcr);
 						}
-						if (p->p_vis != ns->eff_vis) {
-							old_vis = p->p_vis;
-							p->p_vis = ns->eff_vis;
-						}
-						spin_unlock(&p->p_spin);
+						newcr = NULL;
 					}
-					old = p->p_ns;
-					common = jailns_common_ancestor(old,
-					    ns);
-					ns->flags |= JAILNS_F_SEALED;
-					LIST_REMOVE(p, p_nslink);
-					LIST_INSERT_HEAD(&ns->procs, p,
-					    p_nslink);
-					jailns_hold(ns);
-					p->p_ns = ns;
-					jailns_nlive_add(ns, common, &notify);
-					jailns_nlive_sub(old, common, &notify);
+					if (p->p_vis != ns->eff_vis) {
+						old_vis = p->p_vis;
+						p->p_vis = ns->eff_vis;
+					}
+					spin_unlock(&p->p_spin);
 				}
+				old = p->p_ns;
+				common = jailns_common_ancestor(old, ns);
+				ns->flags |= JAILNS_F_SEALED;
+				LIST_REMOVE(p, p_nslink);
+				LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
+				jailns_hold(ns);
+				p->p_ns = ns;
+				jailns_nlive_add(ns, common, &notify);
+				jailns_nlive_sub(old, common, &notify);
 			}
 		}
 		lwkt_reltoken(&p->p_token);
