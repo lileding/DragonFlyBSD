@@ -35,6 +35,29 @@
 
 #include "drm_internal.h"
 
+#ifdef __DragonFly__
+int
+drm_getpciinfo(struct drm_device *dev, void *data, struct drm_file *file_priv)
+{
+	struct drm_pciinfo *info = data;
+	struct pci_dev *pdev = dev->pdev;
+
+	if (!pdev || !pdev->bus || !pdev->dev.bsddev)
+		return -ENODEV;
+
+	info->domain = pci_get_domain(pdev->dev.bsddev);
+	info->bus = pdev->bus->number;
+	info->dev = PCI_SLOT(pdev->devfn);
+	info->func = PCI_FUNC(pdev->devfn);
+	info->vendor_id = pdev->vendor;
+	info->device_id = pdev->device;
+	info->subvendor_id = pdev->subsystem_vendor;
+	info->subdevice_id = pdev->subsystem_device;
+	info->revision_id = pdev->revision;
+	return 0;
+}
+#endif
+
 static int drm_get_pci_domain(struct drm_device *dev)
 {
 #ifndef __alpha__

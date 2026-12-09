@@ -3,7 +3,10 @@
 #include <linux/firmware.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <drm/drm.h>
 #include <drm/drm_device.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_ioctl.h>
 #include <sys/module.h>
 
 #define EDU_ID		0x00
@@ -92,6 +95,8 @@ edu_attach(device_t dev)
 	static const u8 bytes[] = "DRM\0firmware\377";
 	const struct firmware *fw, *second;
 	struct pci_dev *pdev;
+	struct drm_pciinfo info;
+	unsigned int flags;
 	dma_addr_t addr;
 	u8 *buf;
 	int i;
@@ -99,6 +104,14 @@ edu_attach(device_t dev)
 	drm_init_pdev(dev, &sc->drm.pdev);
 	pdev = sc->drm.pdev;
 	sc->drm.dev = &pdev->dev;
+	CHECK(drm_ioctl_flags(DRM_IOCTL_NR(DRM_IOCTL_GET_PCIINFO), &flags));
+	CHECK(flags & DRM_RENDER_ALLOW);
+	CHECK(drm_getpciinfo(&sc->drm, &info, NULL) == 0);
+	CHECK(info.vendor_id == 0x1234 && info.device_id == 0x11e8);
+	CHECK(info.domain == pci_get_domain(dev) && info.bus == pci_get_bus(dev));
+	CHECK(info.dev == pci_get_slot(dev) && info.func == pci_get_function(dev));
+	CHECK(info.revision_id == pci_get_revid(dev));
+	kprintf("PCIINFO PASS render node permission and PCI identity\n");
 	CHECK(request_firmware(&fw, image, &pdev->dev) == 0);
 	CHECK(fw->datasize == sizeof(bytes) - 1);
 	CHECK(memcmp(fw->data, bytes, fw->datasize) == 0);
