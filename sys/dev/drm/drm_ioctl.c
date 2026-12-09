@@ -862,9 +862,11 @@ long drm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			return -EINVAL;
 		desc = &drm_ioctls[nr];
 	}
-	/* NVIF carries a variable-length payload in the ioctl encoding. */
+	/* NVIF uses both drmCommandWrite and drmCommandWriteRead. */
 	if (desc->func_ext) {
-		if (!usize || (cmd & IOC_DIRMASK) != (desc->cmd & IOC_DIRMASK))
+		unsigned int dir = cmd & IOC_DIRMASK;
+
+		if (!usize || (dir != IOC_IN && dir != IOC_INOUT))
 			return -EINVAL;
 		drm_file_update_pid(priv);
 		if (drm_dev_is_unplugged(dev))

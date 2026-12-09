@@ -77,6 +77,9 @@ main(void)
 	CK(ioctl(f, _IOW('d', 0x0d, struct cap), &cap) == 0);
 	uint64_t nv[2] = {0};
 	CK(ioctl(f, _IOWR('d', 0x40, uint64_t), nv) == -1 && errno == EINVAL);
+	nv[0] = 0x1234;
+	CK(ioctl(f, _IOW('d', 0x40, uint64_t), nv) == 0);
+	CK(ioctl(f, _IOR('d', 0x40, uint64_t[2]), nv) == -1 && errno == EINVAL);
 	CK(ioctl(f, _IOWR('d', 0x40, uint64_t[2]), nv) == 0);
 	uint32_t *np = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, f, nv[1]);
 	CK(np != MAP_FAILED);
