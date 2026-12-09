@@ -45,7 +45,7 @@ cd "$iso"
 makefs -t cd9660 -o rockridge -o label=DRMTEST -o 'bootimage=i386;boot/cdboot' \
     -o no-emul-boot "$out/drm.iso" . >"$out/iso.log" 2>&1
 cd "$out"
-timeout 120 qemu-system-x86_64 -accel tcg -cpu max -m 1024 -smp 2 -nic none \
+timeout 120 qemu-system-x86_64 -accel tcg -cpu max -m 1024 -smp 2 -nic none -device edu,dma_mask=0xffffffff \
     -boot d -cdrom drm.iso -display none -serial file:serial.log -monitor none \
     -no-reboot >qemu.log 2>&1
 sh "$testdir/check.sh" serial.log

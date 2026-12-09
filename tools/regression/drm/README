@@ -16,6 +16,8 @@ The guest has no network or host disks. Load the probe modules only inside
 this disposable guest. They create synthetic devices, run tests at load
 time and rely on guest shutdown for final teardown.
 
+pci.c drives QEMU EDU to check BAR mapping, MMIO, legacy interrupts,
+MSI, handler re-registration and coherent DMA in both directions.
 kms-probe.c and kms.c exercise a timer-backed display, GPIO DDC, DP AUX,
 link status, MST topology state and slot accounting, EDID, hotplug,
 atomic modesetting, dumb buffers, pixel checks and devfs events.
