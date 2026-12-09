@@ -57,7 +57,7 @@ virtiofs_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 		error = copyin(data, &args, sizeof(args));
 		if (error != 0)
 			return (error);
-		if (args.tag == NULL)
+		if (args.flags != 0 || args.tag == NULL)
 			return (EINVAL);
 		error = copyinstr(args.tag, tag, sizeof(tag), NULL);
 		if (error != 0)
@@ -81,27 +81,22 @@ virtiofs_mount(struct mount *mp, char *mntpt, caddr_t data, struct ucred *cred)
 	if (tag[0] == '\0')
 		return (EINVAL);
 
-	fmp = fuse_mount_alloc(&vtfs_transport_ops, NULL);
-	error = vtfs_acquire(tag, fmp, &sc);
-	if (error != 0) {
-		fuse_mount_free(fmp);
+	error = vtfs_acquire(tag, &sc);
+	if (error != 0)
 		return (error);
-	}
-	fmp->transport_priv = sc;
+
+	fmp = fuse_mount_alloc(&vtfs_transport_ops, sc);
 
 	bzero(sbp->f_mntfromname, sizeof(sbp->f_mntfromname));
 	strlcpy(sbp->f_mntfromname, tag, sizeof(sbp->f_mntfromname));
 
 	error = fuse_mount_common_init(mp, fmp, cred);
 	if (error != 0) {
-		vtfs_release(sc);
 		fmp->transport_priv = NULL;
+		vtfs_release(sc);
 		fuse_mount_free(fmp);
 		return (error);
 	}
-
-	if (fmp->max_write > vtfs_max_io_size(sc))
-		fmp->max_write = vtfs_max_io_size(sc);
 
 	return (0);
 }

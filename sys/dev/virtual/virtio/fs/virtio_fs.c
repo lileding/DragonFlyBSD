@@ -36,7 +36,6 @@
 #include <sys/queue.h>
 #include <sys/sglist.h>
 #include <sys/endian.h>
-#include <sys/limits.h>
 
 #include <dev/virtual/virtio/virtio/virtio_v1.h>
 #include <dev/virtual/virtio/virtio/virtqueue_v1.h>
@@ -45,38 +44,38 @@
 #include "virtio_v1_if.h"
 
 #define VTFS_HIPRIO_VQ		0
-#define VTFS_FIRST_REQ_VQ	1
-#define VTFS_MAX_REQ_VQS	16
+#define VTFS_REQ_VQ		1
+#define VTFS_NVQS		2
+
+#define VTFS_ENQUEUE_RETRIES	30
+#define VTFS_REPLY_RETRIES	6
 
 static MALLOC_DEFINE(M_VTFS, "vtfs", "VirtIO File System");
+
+struct vtfs_req {
+	struct fuse_ipc		*fip;
+	uint32_t		 used_len;
+	bool			 done;
+	bool			 detached;
+	TAILQ_ENTRY(vtfs_req)	 wait_link;
+};
 
 struct vtfs_vq {
 	struct vtfs_softc	*sc;
 	struct virtqueue	*vq;
+	struct sglist		*vq_sg;
 	struct mtx		 vq_mtx;
-	int			 idx;
-};
-
-struct vtfs_req {
-	struct fuse_ipc		*fip;
-	struct sglist		*sg;
-	int			 done;
-	int			 aborted;
-	int			 err;
-	uint32_t		 used_len;
+	TAILQ_HEAD(, vtfs_req)	 vq_waiters;
 };
 
 struct vtfs_softc {
 	device_t		 vtfs_dev;
-	uint64_t		 vtfs_features;
 	char			 vtfs_tag[VIRTIO_FS_TAG_LEN + 1];
-	int			 vtfs_nreq_vqs;
-	int			 vtfs_nvqs;
-	struct vtfs_vq		*vtfs_vqs;
-	struct fuse_mount	*vtfs_fmp;
+	struct vtfs_vq		 vtfs_vqs[VTFS_NVQS];
+	int			 vtfs_detached;
+	bool			 vtfs_vqs_ready;
 	bool			 vtfs_registered;
 	bool			 vtfs_mounted;
-	bool			 vtfs_dying;
 	TAILQ_ENTRY(vtfs_softc)	 vtfs_link;
 };
 
@@ -149,42 +148,66 @@ vtfs_probe(device_t dev)
 static int
 vtfs_alloc_virtqueues(struct vtfs_softc *sc)
 {
-	struct vq_alloc_info *info;
+	struct vq_alloc_info info[VTFS_NVQS];
 	int i, error;
 
-	sc->vtfs_vqs = kmalloc(sc->vtfs_nvqs * sizeof(struct vtfs_vq),
-	    M_VTFS, M_WAITOK | M_ZERO);
-	info = kmalloc(sc->vtfs_nvqs * sizeof(struct vq_alloc_info),
-	    M_TEMP, M_WAITOK | M_ZERO);
+	for (i = 0; i < VTFS_NVQS; i++) {
+		struct vtfs_vq *q = &sc->vtfs_vqs[i];
 
-	for (i = 0; i < sc->vtfs_nvqs; i++) {
-		sc->vtfs_vqs[i].sc = sc;
-		sc->vtfs_vqs[i].idx = i;
-		mtx_init(&sc->vtfs_vqs[i].vq_mtx,
+		q->sc = sc;
+		q->vq_sg = sglist_alloc(VTFS_MAX_SEGS, M_WAITOK);
+		mtx_init(&q->vq_mtx,
 		    i == VTFS_HIPRIO_VQ ? "vtfs_hpq" : "vtfs_reqq");
+		TAILQ_INIT(&q->vq_waiters);
 
-		if (i == VTFS_HIPRIO_VQ) {
-			VQ_ALLOC_INFO_INIT(&info[i], VTFS_MAX_SEGS,
-			    vtfs_vq_intr, &sc->vtfs_vqs[i],
-			    &sc->vtfs_vqs[i].vq, "%s hiprio",
-			    device_get_nameunit(sc->vtfs_dev));
-		} else {
-			VQ_ALLOC_INFO_INIT(&info[i], VTFS_MAX_SEGS,
-			    vtfs_vq_intr, &sc->vtfs_vqs[i],
-			    &sc->vtfs_vqs[i].vq, "%s request %d",
-			    device_get_nameunit(sc->vtfs_dev), i - 1);
-		}
+		VQ_ALLOC_INFO_INIT(&info[i], VTFS_MAX_SEGS,
+		    vtfs_vq_intr, q, &q->vq, "%s %s",
+		    device_get_nameunit(sc->vtfs_dev),
+		    i == VTFS_HIPRIO_VQ ? "hiprio" : "request");
 	}
 
-	error = virtio_v1_alloc_virtqueues(sc->vtfs_dev, sc->vtfs_nvqs, info);
-	kfree(info, M_TEMP);
+	error = virtio_v1_alloc_virtqueues(sc->vtfs_dev, VTFS_NVQS, info);
 	if (error != 0) {
-		for (i = 0; i < sc->vtfs_nvqs; i++)
+		for (i = 0; i < VTFS_NVQS; i++) {
+			sglist_free(sc->vtfs_vqs[i].vq_sg);
+			sc->vtfs_vqs[i].vq_sg = NULL;
 			mtx_uninit(&sc->vtfs_vqs[i].vq_mtx);
-		kfree(sc->vtfs_vqs, M_VTFS);
-		sc->vtfs_vqs = NULL;
+		}
+		return (error);
 	}
-	return (error);
+
+	sc->vtfs_vqs_ready = true;
+	return (0);
+}
+
+static void
+vtfs_free_virtqueues(struct vtfs_softc *sc)
+{
+	int i;
+
+	if (!sc->vtfs_vqs_ready)
+		return;
+
+	for (i = 0; i < VTFS_NVQS; i++) {
+		struct vtfs_vq *q = &sc->vtfs_vqs[i];
+		struct vtfs_req *req;
+		int last = 0;
+
+		mtx_lock(&q->vq_mtx);
+		while (q->vq != NULL &&
+		    (req = virtio_v1_virtqueue_drain(q->vq, &last)) != NULL) {
+			KKASSERT(req->detached);
+			fuse_ipc_put(req->fip);
+			kfree(req, M_VTFS);
+		}
+		if (q->vq_sg != NULL) {
+			sglist_free(q->vq_sg);
+			q->vq_sg = NULL;
+		}
+		q->vq = NULL;
+		mtx_unlock(&q->vq_mtx);
+	}
+	sc->vtfs_vqs_ready = false;
 }
 
 static int
@@ -193,8 +216,7 @@ vtfs_attach(device_t dev)
 	struct vtfs_softc *sc;
 	struct virtio_fs_config cfg;
 	uint64_t want_features;
-	uint32_t nreq;
-	int error, i, len;
+	int error, i;
 
 	sc = device_get_softc(dev);
 	sc->vtfs_dev = dev;
@@ -203,7 +225,7 @@ vtfs_attach(device_t dev)
 
 	want_features = VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC |
 	    VIRTIO_RING_F_EVENT_IDX;
-	sc->vtfs_features = virtio_v1_negotiate_features(dev, want_features);
+	virtio_v1_negotiate_features(dev, want_features);
 	error = virtio_v1_finalize_features(dev);
 	if (error != 0) {
 		device_printf(dev, "cannot finalize features: %d\n", error);
@@ -218,25 +240,12 @@ vtfs_attach(device_t dev)
 	virtio_v1_read_device_config_array(dev,
 	    offsetof(struct virtio_fs_config, tag),
 	    cfg.tag, sizeof(uint8_t), VIRTIO_FS_TAG_LEN);
-	virtio_v1_read_device_config(dev,
-	    offsetof(struct virtio_fs_config, num_request_queues),
-	    &cfg.num_request_queues, sizeof(cfg.num_request_queues));
 	bcopy(cfg.tag, sc->vtfs_tag, VIRTIO_FS_TAG_LEN);
 	sc->vtfs_tag[VIRTIO_FS_TAG_LEN] = '\0';
-	len = strlen(sc->vtfs_tag);
-	if (len == 0 || strchr(sc->vtfs_tag, '/') != NULL) {
+	if (sc->vtfs_tag[0] == '\0' || strchr(sc->vtfs_tag, '/') != NULL) {
 		device_printf(dev, "invalid filesystem tag\n");
 		return (ENXIO);
 	}
-
-	nreq = le32toh(cfg.num_request_queues);
-	if (nreq == 0)
-		nreq = 1;
-	if (nreq > VTFS_MAX_REQ_VQS)
-		nreq = VTFS_MAX_REQ_VQS;
-
-	sc->vtfs_nreq_vqs = (int)nreq;
-	sc->vtfs_nvqs = 1 + sc->vtfs_nreq_vqs;
 
 	error = vtfs_alloc_virtqueues(sc);
 	if (error != 0) {
@@ -247,79 +256,36 @@ vtfs_attach(device_t dev)
 	error = virtio_v1_setup_intr(dev, INTR_MPSAFE);
 	if (error != 0) {
 		device_printf(dev, "cannot setup interrupts: %d\n", error);
-		goto fail_vqs;
+		virtio_v1_stop(dev);
+		vtfs_free_virtqueues(sc);
+		return (error);
 	}
 
-	for (i = 0; i < sc->vtfs_nvqs; i++)
+	for (i = 0; i < VTFS_NVQS; i++)
 		virtio_v1_virtqueue_enable_intr(sc->vtfs_vqs[i].vq);
 
 	return (0);
-
-fail_vqs:
-	virtio_v1_stop(dev);
-	for (i = 0; i < sc->vtfs_nvqs; i++)
-		mtx_uninit(&sc->vtfs_vqs[i].vq_mtx);
-	kfree(sc->vtfs_vqs, M_VTFS);
-	sc->vtfs_vqs = NULL;
-	return (error);
 }
 
 static int
 vtfs_attach_completed(device_t dev)
 {
-	struct vtfs_softc *sc;
-
-	sc = device_get_softc(dev);
+	struct vtfs_softc *sc = device_get_softc(dev);
 
 	mtx_lock(&vtfs_list_mtx);
 	TAILQ_INSERT_TAIL(&vtfs_dev_list, sc, vtfs_link);
 	sc->vtfs_registered = true;
 	mtx_unlock(&vtfs_list_mtx);
 
-	device_printf(dev, "tag \"%s\", %d request queue(s)\n",
-	    sc->vtfs_tag, sc->vtfs_nreq_vqs);
-
+	device_printf(dev, "tag \"%s\"\n", sc->vtfs_tag);
 	return (0);
-}
-
-static void
-vtfs_req_free(struct vtfs_req *req)
-{
-	if (req->sg != NULL) {
-		sglist_free(req->sg);
-		req->sg = NULL;
-	}
-	kfree(req, M_VTFS);
-}
-
-static void
-vtfs_drain_vq(struct vtfs_vq *q)
-{
-	struct vtfs_req *req;
-	int last = 0;
-
-	mtx_lock(&q->vq_mtx);
-	while ((req = virtio_v1_virtqueue_drain(q->vq, &last)) != NULL) {
-		if (req->aborted) {
-			fuse_ipc_put(req->fip);
-			vtfs_req_free(req);
-		} else {
-			req->err = ENXIO;
-			req->done = 1;
-			wakeup(req);
-		}
-	}
-	wakeup(q);
-	mtx_unlock(&q->vq_mtx);
 }
 
 static int
 vtfs_detach(device_t dev)
 {
-	struct vtfs_softc *sc;
+	struct vtfs_softc *sc = device_get_softc(dev);
 	int i;
-
-	sc = device_get_softc(dev);
 
 	mtx_lock(&vtfs_list_mtx);
 	if (sc->vtfs_mounted) {
@@ -330,21 +296,25 @@ vtfs_detach(device_t dev)
 		TAILQ_REMOVE(&vtfs_dev_list, sc, vtfs_link);
 		sc->vtfs_registered = false;
 	}
-	sc->vtfs_dying = true;
 	mtx_unlock(&vtfs_list_mtx);
+
+	atomic_store_rel_int(&sc->vtfs_detached, 1);
+
+	if (sc->vtfs_vqs_ready) {
+		for (i = 0; i < VTFS_NVQS; i++) {
+			struct vtfs_vq *q = &sc->vtfs_vqs[i];
+
+			mtx_lock(&q->vq_mtx);
+			if (q->vq != NULL)
+				virtio_v1_virtqueue_disable_intr(q->vq);
+			mtx_unlock(&q->vq_mtx);
+		}
+	}
 
 	if (device_is_attached(dev))
 		virtio_v1_stop(dev);
 
-	if (sc->vtfs_vqs != NULL) {
-		for (i = 0; i < sc->vtfs_nvqs; i++) {
-			vtfs_drain_vq(&sc->vtfs_vqs[i]);
-			mtx_uninit(&sc->vtfs_vqs[i].vq_mtx);
-		}
-		kfree(sc->vtfs_vqs, M_VTFS);
-		sc->vtfs_vqs = NULL;
-	}
-
+	vtfs_free_virtqueues(sc);
 	return (0);
 }
 
@@ -352,19 +322,28 @@ static void
 vtfs_vq_intr(void *xarg)
 {
 	struct vtfs_vq *q = xarg;
+	struct vtfs_softc *sc = q->sc;
 	struct vtfs_req *req;
 	uint32_t len;
-	int woke = 0;
+	int woke;
+
+	if (atomic_load_acq_int(&sc->vtfs_detached))
+		return;
 
 again:
+	woke = 0;
 	mtx_lock(&q->vq_mtx);
+	if (atomic_load_acq_int(&sc->vtfs_detached) || q->vq == NULL) {
+		mtx_unlock(&q->vq_mtx);
+		return;
+	}
 	while ((req = virtio_v1_virtqueue_dequeue(q->vq, &len)) != NULL) {
 		woke = 1;
 		req->used_len = len;
-		req->done = 1;
-		if (req->aborted) {
+		req->done = true;
+		if (req->detached) {
 			fuse_ipc_put(req->fip);
-			vtfs_req_free(req);
+			kfree(req, M_VTFS);
 		} else {
 			wakeup(req);
 		}
@@ -380,23 +359,18 @@ again:
 }
 
 int
-vtfs_acquire(const char *tag, struct fuse_mount *fmp, struct vtfs_softc **scp)
+vtfs_acquire(const char *tag, struct vtfs_softc **scp)
 {
 	struct vtfs_softc *sc;
 
 	mtx_lock(&vtfs_list_mtx);
 	TAILQ_FOREACH(sc, &vtfs_dev_list, vtfs_link) {
 		if (strcmp(sc->vtfs_tag, tag) == 0) {
-			if (sc->vtfs_dying) {
-				mtx_unlock(&vtfs_list_mtx);
-				return (ENXIO);
-			}
 			if (sc->vtfs_mounted) {
 				mtx_unlock(&vtfs_list_mtx);
 				return (EBUSY);
 			}
 			sc->vtfs_mounted = true;
-			sc->vtfs_fmp = fmp;
 			*scp = sc;
 			mtx_unlock(&vtfs_list_mtx);
 			return (0);
@@ -413,100 +387,134 @@ vtfs_release(struct vtfs_softc *sc)
 		return;
 
 	mtx_lock(&vtfs_list_mtx);
-	sc->vtfs_fmp = NULL;
 	sc->vtfs_mounted = false;
 	mtx_unlock(&vtfs_list_mtx);
 }
 
-uint32_t
-vtfs_max_io_size(struct vtfs_softc *sc __unused)
+/*
+ * Build readable (request) and writable (reply) scatter-gather segments.
+ * Use a separate sub-sglist for the writable portion so DragonFly's
+ * _sglist_append_range() cannot coalesce physically adjacent request and
+ * reply buffers across the readable/writable descriptor boundary.
+ */
+static int
+vtfs_build_sg(struct sglist *sg, struct fuse_ipc *fip, size_t reply_maxlen,
+    int *readablep, int *writablep)
 {
-	return (VTFS_MAX_IO_SIZE);
-}
+	int error;
 
-static void
-vtfs_translate_request_oflags(struct fuse_ipc *fip)
-{
-	struct fuse_in_header *ihd = fuse_in(fip);
+	sglist_reset(sg);
+	error = sglist_append(sg, fip->request.buf, fip->request.len);
+	if (error != 0)
+		return (error);
+	*readablep = sg->sg_nseg;
+	*writablep = 0;
 
-	switch (ihd->opcode) {
-	case FUSE_OPEN:
-	case FUSE_OPENDIR:
-		if (fuse_in_data_size(fip) >= sizeof(struct fuse_open_in)) {
-			struct fuse_open_in *foi = fuse_in_data(fip);
-			foi->flags = vtfs_dfly_to_linux_oflags(foi->flags);
-		}
-		break;
-	case FUSE_CREATE:
-		if (fuse_in_data_size(fip) >= sizeof(struct fuse_create_in)) {
-			struct fuse_create_in *fci = fuse_in_data(fip);
-			fci->flags = vtfs_dfly_to_linux_oflags(fci->flags);
-		}
-		break;
-	default:
-		break;
+	if (reply_maxlen > 0) {
+		struct sglist wsg;
+
+		if (sg->sg_nseg >= sg->sg_maxseg)
+			return (EFBIG);
+		sglist_init(&wsg, sg->sg_maxseg - sg->sg_nseg,
+		    &sg->sg_segs[sg->sg_nseg]);
+		error = sglist_append(&wsg, fip->reply.buf, reply_maxlen);
+		if (error != 0)
+			return (error);
+		*writablep = wsg.sg_nseg;
+		sg->sg_nseg += *writablep;
 	}
+
+	return (0);
 }
 
 static int
-vtfs_submit(struct vtfs_vq *q, struct vtfs_req *req, int readable, int writable,
-    bool wait_reply, bool *handed_off)
+vtfs_submit(struct vtfs_vq *q, struct fuse_ipc *fip, size_t reply_maxlen,
+    uint32_t *used_lenp)
 {
-	struct vtfs_softc *sc = q->sc;
-	struct fuse_ipc *fip = req->fip;
 	struct fuse_mount *fmp = fip->fmp;
-	int error, retry;
+	struct vtfs_req *req;
+	int error, readable, writable, retry;
 
-	*handed_off = false;
+	req = kmalloc(sizeof(*req), M_VTFS, M_WAITOK | M_ZERO);
+	req->fip = fip;
+	req->detached = (used_lenp == NULL);
+
 	mtx_lock(&q->vq_mtx);
+	error = vtfs_build_sg(q->vq_sg, fip, reply_maxlen,
+	    &readable, &writable);
+	if (error != 0) {
+		mtx_unlock(&q->vq_mtx);
+		kfree(req, M_VTFS);
+		return (error);
+	}
+
+	retry = 0;
 	for (;;) {
-		if (sc->vtfs_dying || fuse_test_dead(fmp)) {
+		if (fuse_test_dead(fmp)) {
 			mtx_unlock(&q->vq_mtx);
+			kfree(req, M_VTFS);
 			return (ENOTCONN);
 		}
-		error = virtio_v1_virtqueue_enqueue(q->vq, req, req->sg,
+		error = virtio_v1_virtqueue_enqueue(q->vq, req, q->vq_sg,
 		    readable, writable);
 		if (error == 0)
 			break;
 		if ((error == ENOSPC || error == EMSGSIZE) &&
-		    !virtio_v1_virtqueue_empty(q->vq)) {
+		    !virtio_v1_virtqueue_empty(q->vq) &&
+		    retry++ < VTFS_ENQUEUE_RETRIES) {
 			mtxsleep(q, &q->vq_mtx, 0, "vtfsq", hz);
 			continue;
 		}
 		mtx_unlock(&q->vq_mtx);
-		return (error);
+		kfree(req, M_VTFS);
+		return (error == ENOSPC ? ETIMEDOUT : error);
 	}
 
+	/* Ring now owns a reference to fip until completion or drain. */
+	refcount_acquire(&fip->refcnt);
 	virtio_v1_virtqueue_notify(q->vq);
 
-	if (!wait_reply) {
-		*handed_off = true;
+	if (used_lenp == NULL) {
 		mtx_unlock(&q->vq_mtx);
 		return (0);
 	}
 
+	TAILQ_INSERT_TAIL(&q->vq_waiters, req, wait_link);
 	retry = 0;
+	error = 0;
 	while (!req->done) {
-		if (sc->vtfs_dying || fuse_test_dead(fmp)) {
-			req->aborted = 1;
-			*handed_off = true;
-			mtx_unlock(&q->vq_mtx);
-			return (ENOTCONN);
+		if (fuse_test_dead(fmp)) {
+			error = ENOTCONN;
+			break;
 		}
 		error = mtxsleep(req, &q->vq_mtx, 0, "vtfsio", 5 * hz);
-		if (req->done)
+		if (req->done) {
+			error = 0;
 			break;
+		}
 		if (error == EWOULDBLOCK) {
-			if (retry++ < 6)
+			if (retry++ < VTFS_REPLY_RETRIES) {
+				error = 0;
 				continue;
-			req->aborted = 1;
-			*handed_off = true;
-			mtx_unlock(&q->vq_mtx);
-			return (ETIMEDOUT);
+			}
+			error = ETIMEDOUT;
+			break;
 		}
 	}
+	TAILQ_REMOVE(&q->vq_waiters, req, wait_link);
 
+	if (!req->done) {
+		/* Hand off req and ring's fip reference to completion/drain. */
+		req->detached = true;
+		mtx_unlock(&q->vq_mtx);
+		return (error);
+	}
+
+	*used_lenp = req->used_len;
 	mtx_unlock(&q->vq_mtx);
+
+	fuse_ipc_put(fip);
+	kfree(req, M_VTFS);
 	return (0);
 }
 
@@ -514,138 +522,65 @@ static int
 vtfs_transport_tx(struct fuse_mount *fmp, struct fuse_ipc *fip)
 {
 	struct vtfs_softc *sc = fmp->transport_priv;
-	struct vtfs_vq *q;
-	struct vtfs_req *req;
-	struct fuse_in_header *ihd;
 	struct fuse_out_header *ohd;
 	size_t reply_maxlen;
-	int error, readable, writable;
-	bool handed_off;
+	uint32_t used_len;
+	int error;
 
-	if (sc == NULL || sc->vtfs_dying)
+	if (sc == NULL)
 		return (ENOTCONN);
 
-	ihd = fuse_in(fip);
-	vtfs_translate_request_oflags(fip);
-	reply_maxlen = vtfs_reply_maxlen(ihd);
-	if (reply_maxlen < sizeof(struct fuse_out_header))
-		reply_maxlen = sizeof(struct fuse_out_header);
-
+	vtfs_abi_translate_req(fip);
+	reply_maxlen = vtfs_abi_reply_maxlen(fip);
 	fuse_buf_alloc(&fip->reply, reply_maxlen);
 
-	req = kmalloc(sizeof(*req), M_VTFS, M_WAITOK | M_ZERO);
-	req->sg = sglist_alloc(VTFS_MAX_SEGS, M_WAITOK);
-	req->fip = fip;
-
-	sglist_reset(req->sg);
-	error = sglist_append(req->sg, fip->request.buf, fip->request.len);
+	error = vtfs_submit(&sc->vtfs_vqs[VTFS_REQ_VQ], fip, reply_maxlen,
+	    &used_len);
 	if (error != 0)
-		goto fail;
-	readable = req->sg->sg_nseg;
-
-	error = sglist_append(req->sg, fip->reply.buf, reply_maxlen);
-	if (error != 0)
-		goto fail;
-	writable = req->sg->sg_nseg - readable;
-
-	/* Retain a reference while the descriptor chain is owned by the ring. */
-	refcount_acquire(&fip->refcnt);
-	q = &sc->vtfs_vqs[VTFS_FIRST_REQ_VQ];
-	error = vtfs_submit(q, req, readable, writable, true, &handed_off);
-	if (error != 0) {
-		if (!handed_off) {
-			fuse_ipc_put(fip);
-			vtfs_req_free(req);
-		}
 		return (error);
-	}
 
-	error = req->err;
-	if (error == 0) {
-		if (req->used_len < sizeof(*ohd)) {
-			error = EIO;
-		} else {
-			ohd = fuse_out(fip);
-			if (ohd->len < sizeof(*ohd) ||
-			    ohd->len > reply_maxlen ||
-			    ohd->len > req->used_len) {
-				error = EPROTO;
-			} else {
-				fip->reply.len = ohd->len;
-				if (ohd->error < 0) {
-					uint32_t uerr = -(uint32_t)ohd->error;
-					ohd->error = -vtfs_linux_to_dfly_errno(
-					    uerr > INT_MAX ? INT_MAX : (int)uerr);
-				} else if (ohd->error > 0) {
-					ohd->error = vtfs_linux_to_dfly_errno(ohd->error);
-				}
-			}
-		}
-	}
+	if (used_len < sizeof(*ohd))
+		return (EIO);
 
-	fuse_ipc_put(fip);
-	vtfs_req_free(req);
-	return (error);
+	ohd = fuse_out(fip);
+	if (ohd->len < sizeof(*ohd) || ohd->len > reply_maxlen ||
+	    ohd->len > used_len || ohd->unique != fip->unique)
+		return (EPROTO);
 
-fail:
-	vtfs_req_free(req);
-	return (error);
+	fip->reply.len = ohd->len;
+	ohd->error = vtfs_abi_translate_error(ohd->error);
+	return (0);
 }
 
 static int
 vtfs_transport_tx_noreply(struct fuse_mount *fmp, struct fuse_ipc *fip)
 {
 	struct vtfs_softc *sc = fmp->transport_priv;
-	struct vtfs_vq *q;
-	struct vtfs_req *req;
-	int error, readable;
-	bool handed_off;
 
-	if (sc == NULL || sc->vtfs_dying) {
-		fuse_ipc_put(fip);
+	if (sc == NULL)
 		return (ENOTCONN);
-	}
 
-	req = kmalloc(sizeof(*req), M_VTFS, M_WAITOK | M_ZERO);
-	req->sg = sglist_alloc(VTFS_MAX_SEGS, M_WAITOK);
-	req->fip = fip;
-	req->aborted = 1;
-
-	sglist_reset(req->sg);
-	error = sglist_append(req->sg, fip->request.buf, fip->request.len);
-	if (error != 0) {
-		vtfs_req_free(req);
-		fuse_ipc_put(fip);
-		return (error);
-	}
-	readable = req->sg->sg_nseg;
-
-	q = &sc->vtfs_vqs[VTFS_HIPRIO_VQ];
-	error = vtfs_submit(q, req, readable, 0, false, &handed_off);
-	if (error != 0) {
-		if (!handed_off) {
-			vtfs_req_free(req);
-			fuse_ipc_put(fip);
-		}
-		return (error);
-	}
-
-	return (0);
+	return (vtfs_submit(&sc->vtfs_vqs[VTFS_HIPRIO_VQ], fip, 0, NULL));
 }
 
 static void
 vtfs_transport_kill(struct fuse_mount *fmp)
 {
 	struct vtfs_softc *sc = fmp->transport_priv;
+	struct vtfs_req *req;
 	int i;
 
-	if (sc == NULL || sc->vtfs_vqs == NULL)
+	if (sc == NULL || !sc->vtfs_vqs_ready)
 		return;
 
-	for (i = 0; i < sc->vtfs_nvqs; i++) {
-		mtx_lock(&sc->vtfs_vqs[i].vq_mtx);
-		wakeup(&sc->vtfs_vqs[i]);
-		mtx_unlock(&sc->vtfs_vqs[i].vq_mtx);
+	for (i = 0; i < VTFS_NVQS; i++) {
+		struct vtfs_vq *q = &sc->vtfs_vqs[i];
+
+		mtx_lock(&q->vq_mtx);
+		TAILQ_FOREACH(req, &q->vq_waiters, wait_link)
+			wakeup(req);
+		wakeup(q);
+		mtx_unlock(&q->vq_mtx);
 	}
 }
 

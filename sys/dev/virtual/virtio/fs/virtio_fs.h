@@ -46,21 +46,18 @@ struct virtiofs_mount_args {
 
 #include <vfs/fuse/fuse.h>
 
-#define VTFS_MAX_IO_SIZE	(64 * 1024)
 #define VTFS_MAX_SEGS		64
 
 struct vtfs_softc;
 
 extern const struct fuse_transport_ops vtfs_transport_ops;
 
-int	 vtfs_acquire(const char *tag, struct fuse_mount *fmp,
-	     struct vtfs_softc **scp);
+int	 vtfs_acquire(const char *tag, struct vtfs_softc **scp);
 void	 vtfs_release(struct vtfs_softc *sc);
-uint32_t vtfs_max_io_size(struct vtfs_softc *sc);
 
-int	 vtfs_linux_to_dfly_errno(int err);
-uint32_t vtfs_dfly_to_linux_oflags(uint32_t dflags);
-size_t	 vtfs_reply_maxlen(const struct fuse_in_header *ihd);
+void	 vtfs_abi_translate_req(struct fuse_ipc *fip);
+size_t	 vtfs_abi_reply_maxlen(const struct fuse_ipc *fip);
+int32_t	 vtfs_abi_translate_error(int32_t err);
 
 #endif /* _KERNEL */
 

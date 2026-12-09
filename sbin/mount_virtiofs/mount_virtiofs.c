@@ -79,9 +79,9 @@ main(int argc, char **argv)
 	checkpath(argv[1], mntpath);
 
 	error = getvfsbyname("virtiofs", &vfc);
-	if (error && vfsisloadable("virtiofs")) {
-		if (vfsload("virtiofs"))
-			err(1, "vfsload(virtiofs)");
+	if (error && vfsisloadable("virtio_fs")) {
+		if (vfsload("virtio_fs"))
+			err(1, "vfsload(virtio_fs)");
 		endvfsent();
 		error = getvfsbyname("virtiofs", &vfc);
 	}
