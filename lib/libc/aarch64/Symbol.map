@@ -1,0 +1,13 @@
+DF404.0 {
+	_setjmp;
+	_longjmp;
+	setjmp;
+	longjmp;
+	sigsetjmp;
+	siglongjmp;
+};
+DFprivate_1.0 {
+	___longjmp;
+	__longjmp;
+	__siglongjmp;
+};
