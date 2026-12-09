@@ -32,7 +32,7 @@ SRCS+=  __errno_location.c _atomic_lock.c _once_stub.c _rand48.c \
 	nlist.c nrand48.c ntp_gettime.c opendir.c \
 	pause.c pmadvise.c popen.c posix_spawn.c posixshm.c \
 	psignal.c pw_scan.c pwcache.c \
-	readdir.c readpassphrase.c rewinddir.c ovsbrk.c signbit.c \
+	readdir.c readpassphrase.c rewinddir.c signbit.c \
 	sysvipc.c sysvipc_shmget.c sysvipc_shmctl.c \
 	sysvipc_shmdt.c sysvipc_shmat.c\
 	scandir.c seed48.c seekdir.c sysvipc_semctl.c sysvipc_semget.c sysvipc_semop.c \
@@ -46,6 +46,11 @@ SRCS+=  __errno_location.c _atomic_lock.c _once_stub.c _rand48.c \
 	ualarm.c ucontext.c ulimit.c uname.c unvis.c usleep.c utime.c \
 	utmp.c utmpx.c \
 	valloc.c vis.c wait.c wait3.c waitpid.c waitid.c wordexp.c
+
+# Only x86-64 predates the working sbrk system call.
+.if ${MACHINE_ARCH} == "x86_64"
+SRCS+=	ovsbrk.c
+.endif
 
 # machine-dependent gen sources
 .include "${.CURDIR}/${MACHINE_ARCH}/gen/Makefile.inc"
