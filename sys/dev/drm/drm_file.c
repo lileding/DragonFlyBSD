@@ -509,8 +509,12 @@ drm_mmap_native(struct dev_mmap_single_args *ap)
 	if (!drm_core_check_feature(dev, DRIVER_GEM) || !dev->vma_offset_manager ||
 	    !drm_dev_enter(dev, &idx))
 		return ENODEV;
-	*ap->a_object = drm_gem_mmap(ap->a_fp, ap->a_nprot,
-	    *ap->a_offset, ap->a_size);
+	if (dev->driver->mmap)
+		*ap->a_object = dev->driver->mmap(ap->a_fp, ap->a_nprot,
+		    *ap->a_offset, ap->a_size);
+	else
+		*ap->a_object = drm_gem_mmap(ap->a_fp, ap->a_nprot,
+		    *ap->a_offset, ap->a_size);
 	drm_dev_exit(idx);
 	if (!*ap->a_object)
 		return EINVAL;

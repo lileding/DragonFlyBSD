@@ -328,8 +328,8 @@ struct drm_driver {
 				struct dma_buf_attachment *attach,
 				struct sg_table *sgt);
 
-#ifdef __OpenBSD__
 	struct vm_object *(*mmap)(struct file *, vm_prot_t, vm_ooffset_t, vm_size_t);
+#ifdef __OpenBSD__
 	size_t gem_size;
 #endif
 
