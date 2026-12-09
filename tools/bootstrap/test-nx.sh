@@ -15,6 +15,11 @@ done
 for script in MKexpanded.sh MKlib_gen.sh; do
 	grep -F "$script " "$tmp/ncurses" | grep -F "$HOST_CC"
 done
+for lib in libtic libncurses; do
+	"$make" -C "lib/libncurses/$lib" -v CFLAGS -v MKDEP >"$tmp/$lib"
+done
+test "$(grep -c compat/darwin.h "$tmp/libtic")" = 2
+if grep -q compat/darwin.h "$tmp/libncurses"; then exit 1; fi
 cd "$tmp"
 printf 'int main(void) { return 0; }\n' >main.c
 printf 'int helper() { return 1; }\n' >helper.cc
