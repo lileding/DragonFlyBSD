@@ -13,14 +13,13 @@ extern void monstartup(void *, void *);
 extern int eprol, etext;
 #endif
 
-/* Preserve the incoming stack pointer before the C prologue. */
+/* x0 points to argc.  The kernel may have aligned sp below it. */
 __asm__(".text\n"
     ".globl _start\n"
     ".type _start,%function\n"
     "_start:\n"
     "mov x29, xzr\n"
     "mov x30, xzr\n"
-    "mov x0, sp\n"
     "b __start\n"
     ".size _start, .-_start");
 

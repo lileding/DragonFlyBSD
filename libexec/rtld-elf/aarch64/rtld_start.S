@@ -4,14 +4,14 @@
 resident_start:
 .rtld_start:
 	mov	x29, xzr
-	mov	x0, sp
+	mov	x19, x0		/* Preserve the argument pointer across _rtld. */
 	sub	sp, sp, #16
 	mov	x1, sp
 	add	x2, sp, #8
 	bl	_rtld
 	mov	x16, x0
 	ldp	x1, x2, [sp], #16
-	mov	x0, sp
+	mov	x0, x19
 	br	x16
 	.size .rtld_start, .-.rtld_start
 
