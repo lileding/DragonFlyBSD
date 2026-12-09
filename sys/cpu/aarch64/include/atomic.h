@@ -59,6 +59,7 @@ atomic_subtract_int(volatile u_int *p, u_int v)
 	__atomic_fetch_sub(p, v, __ATOMIC_SEQ_CST);
 }
 
+#ifdef _KERNEL
 static __inline void
 atomic_intr_init(__atomic_intr_t *p)
 {
@@ -113,6 +114,7 @@ atomic_intr_handler_is_enabled(__atomic_intr_t *p)
 {
 	return (0);
 }
+#endif
 
 static __inline void
 atomic_set_short(volatile u_short *p, u_short v)
