@@ -163,14 +163,16 @@ static void
 drm_release_pdev_irq(struct pci_dev *pdev)
 {
 	if (pdev->_irqr != NULL) {
+		drm_teardown_irq(pdev);
 		bus_release_resource(pdev->dev.bsddev, SYS_RES_IRQ,
 		    pdev->_irqrid, pdev->_irqr);
 		pdev->_irqr = NULL;
 	}
-	if (pdev->_irq_type == PCI_INTR_TYPE_MSI) {
+	if (pdev->_irq_type == PCI_INTR_TYPE_MSI)
 		pci_release_msi(pdev->dev.bsddev);
-		pdev->_irq_type = 0;
-	}
+	pdev->_irq_type = 0;
+	pdev->irq = 0;
+	pdev->msi_enabled = 0;
 }
 
 /*
@@ -234,7 +236,6 @@ pci_disable_msi(struct pci_dev *pdev)
 
 	if (pdev->_irq_type == PCI_INTR_TYPE_MSI)
 		drm_release_pdev_irq(pdev);
-	pdev->msi_enabled = 0;
 }
 
 void drm_fini_pdev(struct pci_dev **pdev)

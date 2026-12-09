@@ -42,14 +42,15 @@ void __iomem *
 __ioremap_common(unsigned long phys_addr, unsigned long size, int cache_mode)
 {
 	struct iomap *imp;
+	unsigned long offset = phys_addr & PAGE_MASK;
 
-	/* Ensure mappings are page-aligned */
-	BUG_ON(phys_addr & PAGE_MASK);
-	BUG_ON(size & PAGE_MASK);
+	if (size == 0 || size - 1 > ULONG_MAX - phys_addr ||
+	    size > ULONG_MAX - offset - PAGE_MASK)
+		return NULL;
 
 	imp = kmalloc(sizeof(struct iomap), M_DRM, M_WAITOK);
-	imp->paddr = phys_addr;
-	imp->npages = size / PAGE_SIZE;
+	imp->paddr = trunc_page(phys_addr);
+	imp->npages = atop(round_page(offset + size));
 	imp->pmap_addr = pmap_mapdev_attr(phys_addr, size, cache_mode);
 	lockmgr(&iomap_lock, LK_EXCLUSIVE);
 	SLIST_INSERT_HEAD(&iomap_list, imp, im_iomaps);
@@ -60,19 +61,20 @@ __ioremap_common(unsigned long phys_addr, unsigned long size, int cache_mode)
 
 void iounmap(void __iomem *ptr)
 {
-	struct iomap *imp, *tmp_imp;
-	int found = 0;
+	struct iomap *imp;
 	int indx;
 	vm_paddr_t paddr_end;
 
-	SLIST_FOREACH_MUTABLE(imp, &iomap_list, im_iomaps, tmp_imp) {
+	lockmgr(&iomap_lock, LK_EXCLUSIVE);
+	SLIST_FOREACH(imp, &iomap_list, im_iomaps) {
 		if (imp->pmap_addr == ptr) {
-			found = 1;
+			SLIST_REMOVE(&iomap_list, imp, iomap, im_iomaps);
 			break;
 		}
 	}
+	lockmgr(&iomap_lock, LK_RELEASE);
 
-	if (!found) {
+	if (imp == NULL) {
 		kprintf("iounmap: invalid address %p\n", ptr);
 		return;
 	}
@@ -93,12 +95,8 @@ void iounmap(void __iomem *ptr)
 
 	}
 
-	pmap_unmapdev((vm_offset_t)imp->pmap_addr, imp->npages * PAGE_SIZE);
-
-	lockmgr(&iomap_lock, LK_EXCLUSIVE);
-	SLIST_REMOVE(&iomap_list, imp, iomap, im_iomaps);
-	lockmgr(&iomap_lock, LK_RELEASE);
-
+	pmap_unmapdev(trunc_page((vm_offset_t)imp->pmap_addr),
+	    imp->npages * PAGE_SIZE);
 	kfree(imp);
 }
 

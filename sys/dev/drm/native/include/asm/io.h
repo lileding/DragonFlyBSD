@@ -111,7 +111,7 @@ writeq(u64 value, volatile void __iomem *addr)
 
 struct iomap {
 	vm_paddr_t paddr;
-	int npages;
+	vm_size_t npages;
 	void *pmap_addr;
 	SLIST_ENTRY(iomap) im_iomaps;
 };

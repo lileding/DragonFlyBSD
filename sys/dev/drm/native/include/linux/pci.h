@@ -92,6 +92,7 @@ struct pci_dev {
 	int		_irq_type;
 	struct resource	*_irqr;
 	int		_irqrid;
+	struct irq_data	*_irq_entry;
 	int		_irq_handler;	/* request_irq() installed a handler */
 };
 
@@ -245,6 +246,8 @@ typedef int pci_power_t;
 
 #include <asm/pci.h>
 
+#define DEVICE_COUNT_RESOURCE	6
+
 static inline struct resource_list_entry*
 _pci_get_rle(struct pci_dev *pdev, int bar)
 {
@@ -252,6 +255,8 @@ _pci_get_rle(struct pci_dev *pdev, int bar)
 	device_t dev = pdev->dev.bsddev;
 	struct resource_list_entry *rle;
 
+	if ((unsigned int)bar >= DEVICE_COUNT_RESOURCE)
+		return NULL;
 	dinfo = device_get_ivars(dev);
 
 	/* Some child devices don't have registered resources, they
@@ -273,24 +278,28 @@ _pci_get_rle(struct pci_dev *pdev, int bar)
 
 /*
  * Returns the first address (memory address or I/O port number)
- * associated with one of the PCI I/O regions.The region is selected by
+ * associated with one of the PCI I/O regions. The region is selected by
  * the integer bar (the base address register), ranging from 0–5 (inclusive).
- * The return value can be used by ioremap()
+ * Only memory regions can be used with ioremap().
  */
 static inline phys_addr_t
 pci_resource_start(struct pci_dev *pdev, int bar)
 {
+	struct resource_list_entry *rle;
 	struct resource *res;
 	int rid;
 
-	rid = PCIR_BAR(bar);
-	res = bus_alloc_resource_any(pdev->dev.bsddev, SYS_RES_MEMORY, &rid, RF_SHAREABLE);
-	if (res == NULL) {
-		kprintf("pci_resource_start(0x%p, 0x%x) failed\n", pdev, PCIR_BAR(bar));
-		return -1;
-	}
+	if ((unsigned int)bar >= DEVICE_COUNT_RESOURCE)
+		return 0;
+	rle = _pci_get_rle(pdev, bar);
+	if (rle && rle->res)
+		return rman_get_start(rle->res);
 
-	return rman_get_start(res);
+	/* Let the PCI bus assign a memory BAR not reserved at enumeration. */
+	rid = PCIR_BAR(bar);
+	res = bus_alloc_resource_any(pdev->dev.bsddev, SYS_RES_MEMORY, &rid,
+	    RF_SHAREABLE);
+	return res ? rman_get_start(res) : 0;
 }
 
 static inline phys_addr_t
@@ -299,26 +308,34 @@ pci_resource_len(struct pci_dev *pdev, int bar)
 	struct resource_list_entry *rle;
 
 	rle = _pci_get_rle(pdev, bar);
-	if (rle == NULL)
-		return -1;
+	if (rle == NULL || rle->res == NULL)
+		return 0;
 
-	return  rman_get_size(rle->res);
+	return rman_get_size(rle->res);
 }
 
-static inline void __iomem *pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
+static inline void __iomem *
+pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
 {
+	struct resource_list_entry *rle;
 	resource_size_t base, size;
 
 	base = pci_resource_start(dev, bar);
-	size = pci_resource_len(dev, bar);
-
-	if (base == 0)
+	rle = _pci_get_rle(dev, bar);
+	if (!base || !rle || !rle->res || rle->type != SYS_RES_MEMORY)
 		return NULL;
 
+	size = rman_get_size(rle->res);
 	if (maxlen && size > maxlen)
 		size = maxlen;
 
 	return ioremap(base, size);
+}
+
+static inline void
+pci_iounmap(struct pci_dev *dev, void __iomem *addr)
+{
+	iounmap(addr);
 }
 
 static inline int
@@ -388,9 +405,6 @@ pci_pcie_cap(struct pci_dev *pdev)
 	return pci_get_pciecap_ptr(pdev->dev.bsddev);
 }
 
-/* DRM_MAX_PCI_RESOURCE */
-#define DEVICE_COUNT_RESOURCE	6
-
 #include <uapi/linux/pci_regs.h>
 
 /* From FreeBSD */
@@ -413,6 +427,7 @@ pci_disable_device(struct pci_dev *pdev)
 
 void drm_init_pdev(device_t, struct pci_dev **);
 void drm_fini_pdev(struct pci_dev **);
+void drm_teardown_irq(struct pci_dev *);
 int pci_enable_msi(struct pci_dev *pdev);
 void pci_disable_msi(struct pci_dev *pdev);
 
@@ -534,14 +549,11 @@ pci_unmap_rom(struct pci_dev *pdev, void __iomem *rom)
 static inline int
 pci_resource_flags(struct pci_dev *pdev, int bar)
 {
-	/* Hardcoded to return only the type */
-	if ((bar & PCIM_BAR_SPACE) == PCIM_BAR_IO_SPACE) {
-		kprintf("pci_resource_flags: pdev=%p bar=%d type=IO\n", pdev, bar);
-		return IORESOURCE_IO;
-	} else {
-		kprintf("pci_resource_flags: pdev=%p bar=%d type=MEM\n", pdev, bar);
-		return IORESOURCE_MEM;
-	}
+	struct resource_list_entry *rle = _pci_get_rle(pdev, bar);
+
+	if (rle == NULL)
+		return 0;
+	return rle->type == SYS_RES_IOPORT ? IORESOURCE_IO : IORESOURCE_MEM;
 }
 
 enum pci_bus_speed {
