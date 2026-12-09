@@ -14,5 +14,9 @@ CFLAGS+=	-I${CONTRIBDIR}/../libarchive -I${CONTRIBDIR}/../libarchive_fe
 CFLAGS+=	${PRIVATELIB_CFLAGS}
 LDFLAGS+=	${PRIVATELIB_LDFLAGS}
 
+.if defined(NOSHARED) && ${NOSHARED:tl} != "no"
+DPADD+=	${LIBCRYPTO} ${LIBBSDXML}
+LDADD+=	-lprivate_crypto -lbsdxml
+.endif
 
 .include <bsd.prog.mk>

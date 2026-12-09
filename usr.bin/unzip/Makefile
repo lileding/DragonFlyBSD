@@ -16,4 +16,10 @@ CFLAGS+=	-I${CONTRIBDIR}/../libarchive -I${CONTRIBDIR}/../libarchive_fe
 SYMLINKS=	bsdunzip ${BINDIR}/unzip
 MLINKS=		bsdunzip.1 unzip.1
 
+.if defined(NOSHARED) && ${NOSHARED:tl} != "no"
+DPADD+=	${LIBBZ2} ${LIBLZMA} ${LIBCRYPTO} ${LIBZ} ${LIBZSTD} ${LIBBSDXML}
+LDADD+=	-lbz2 -llzma -lprivate_crypto -lz -lprivate_zstd -lbsdxml
+LDFLAGS+=	${PRIVATELIB_LDFLAGS}
+.endif
+
 .include <bsd.prog.mk>

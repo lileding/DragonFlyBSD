@@ -32,4 +32,10 @@ magic.5: ${CONTRIBDIR}/doc/magic.man
 	    -e s@__MAGIC__@${MAGIC}@g ${.ALLSRC} > ${.TARGET}
 
 CLEANFILES+=	file.1 magic.5
+
+.if defined(NOSHARED) && ${NOSHARED:tl} != "no"
+DPADD+=	${LIBBZ2} ${LIBLZMA}
+LDADD+=	-lbz2 -llzma
+.endif
+
 .include <bsd.prog.mk>

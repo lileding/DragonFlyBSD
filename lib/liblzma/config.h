@@ -185,7 +185,9 @@
 /* #undef HAVE_ICONV */
 
 /* Define to 1 if you have the <immintrin.h> header file. */
+#if defined(__x86_64__) || defined(__i386__)
 #define HAVE_IMMINTRIN_H 1
+#endif
 
 /* Define to 1 if you have the <inttypes.h> header file. */
 #define HAVE_INTTYPES_H 1
@@ -329,7 +331,9 @@
 
 /* Define to 1 if _mm_set_epi64x and _mm_clmulepi64_si128 are usable. See
    configure.ac for details. */
+#if defined(__x86_64__) || defined(__i386__)
 #define HAVE_USABLE_CLMUL 1
+#endif
 
 /* Define to 1 if you have the 'utime' function. */
 /* #undef HAVE_UTIME */

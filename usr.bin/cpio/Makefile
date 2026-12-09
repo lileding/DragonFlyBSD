@@ -15,4 +15,9 @@ CFLAGS+=	${PRIVATELIB_CFLAGS}
 SYMLINKS=	bsdcpio ${BINDIR}/cpio
 MLINKS=	bsdcpio.1 cpio.1
 
+.if defined(NOSHARED) && ${NOSHARED:tl} != "no"
+DPADD+=	${LIBBSDXML}
+LDADD+=	-lbsdxml
+.endif
+
 .include <bsd.prog.mk>

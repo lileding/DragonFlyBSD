@@ -16,4 +16,9 @@ CFLAGS+=	${PRIVATELIB_CFLAGS}
 SYMLINKS=	bsdtar ${BINDIR}/tar
 MLINKS=	bsdtar.1 tar.1
 
+.if defined(NOSHARED) && ${NOSHARED:tl} != "no"
+DPADD+=	${LIBBSDXML}
+LDADD+=	-lbsdxml
+.endif
+
 .include <bsd.prog.mk>
