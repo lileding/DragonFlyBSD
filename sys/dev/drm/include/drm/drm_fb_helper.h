@@ -69,6 +69,9 @@ struct drm_fb_helper_surface_size {
  * Driver callbacks used by the fbdev emulation helper library.
  */
 struct drm_fb_helper_funcs {
+	/* Release driver-owned scanout resources after a successful probe. */
+	void (*fb_release)(struct drm_fb_helper *helper);
+
 	/**
 	 * @fb_dirty:
 	 *

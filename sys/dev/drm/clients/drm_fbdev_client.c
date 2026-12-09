@@ -18,10 +18,10 @@ static void drm_fbdev_client_unregister(struct drm_client_dev *client)
 {
 	struct drm_fb_helper *fb_helper = drm_fb_helper_from_client(client);
 
-	if (fb_helper->info) {
+	if (fb_helper->info)
 		drm_fb_helper_unregister_info(fb_helper);
+	if (client->dev->fb_helper == fb_helper)
 		drm_fb_helper_fini(fb_helper);
-	}
 	drm_client_release(&fb_helper->client);
 	drm_fb_helper_unprepare(fb_helper);
 	kfree(fb_helper);

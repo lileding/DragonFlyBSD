@@ -670,7 +670,7 @@ retry:
 		if (conn_configured & BIT(i))
 			continue;
 
-		if (conn_seq == 0 && !connector->has_tile)
+		if (num_tiled_conns && conn_seq == 0 && !connector->has_tile)
 			continue;
 
 		if (connector->status == connector_status_connected)
@@ -752,6 +752,8 @@ retry:
 			mode_replace(dev, &modes[i],
 				     drm_connector_fallback_non_tiled_mode(connector));
 		}
+		if (!modes[i])
+			goto bail;
 		crtcs[i] = crtc;
 
 		drm_dbg_kms(dev, "[CONNECTOR::%d:%s] on [CRTC:%d:%s] using %s mode: %s\n",
@@ -866,8 +868,17 @@ int drm_client_modeset_probe(struct drm_client_dev *client, unsigned int width, 
 	mutex_lock(&client->modeset_mutex);
 
 	mutex_lock(&dev->mode_config.mutex);
-	for (i = 0; i < connector_count; i++)
-		total_modes_count += connectors[i]->funcs->fill_modes(connectors[i], width, height);
+	for (i = 0; i < connector_count; i++) {
+		int count;
+
+		connector = connectors[i];
+		count = connector->funcs->fill_modes(connector, width, height);
+		drm_dbg_kms(dev, "[CONNECTOR:%d:%s] %s, %d modes, encoder mask %#x\n",
+			    connector->base.id, connector->name,
+			    drm_get_connector_status_name(connector->status),
+			    count, connector->possible_encoders);
+		total_modes_count += count;
+	}
 	if (!total_modes_count)
 		drm_dbg_kms(dev, "No connectors reported connected with modes\n");
 	drm_client_connectors_enabled(connectors, connector_count, enabled);

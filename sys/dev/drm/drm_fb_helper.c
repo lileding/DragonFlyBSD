@@ -497,6 +497,8 @@ static void drm_fb_helper_release_info(struct drm_fb_helper *fb_helper)
 	if (info->cmap.len)
 		fb_dealloc_cmap(&info->cmap);
 #endif
+	if (fb_helper->fb && fb_helper->funcs && fb_helper->funcs->fb_release)
+		fb_helper->funcs->fb_release(fb_helper);
 	if (fb_helper->buffer) {
 		drm_client_buffer_delete(fb_helper->buffer);
 		fb_helper->buffer = NULL;
@@ -1293,6 +1295,7 @@ int drm_fb_helper_set_par(struct fb_info *info)
 	struct fb_var_screeninfo *var = &info->var;
 #endif
 	bool force;
+	int ret;
 
 	if (oops_in_progress)
 		return -EBUSY;
@@ -1319,7 +1322,9 @@ int drm_fb_helper_set_par(struct fb_info *info)
 	force = true;
 #endif
 
-	__drm_fb_helper_restore_fbdev_mode_unlocked(fb_helper, force);
+	ret = __drm_fb_helper_restore_fbdev_mode_unlocked(fb_helper, force);
+	if (ret)
+		drm_err(fb_helper->dev, "fbdev modeset failed: %d\n", ret);
 
 	return 0;
 }
@@ -1565,8 +1570,8 @@ static int __drm_fb_helper_find_sizes(struct drm_fb_helper *fb_helper,
 	}
 
 	if (crtc_count == 0 || sizes->fb_width == -1 || sizes->fb_height == -1) {
-#ifdef __linux__
-		drm_info(dev, "Cannot find any crtc or sizes\n");
+#if defined(__linux__) || defined(__DragonFly__)
+		drm_info(dev, "No usable display mode, deferring console setup\n");
 		return -EAGAIN;
 #else
 		drm_info(dev, "Cannot find any crtc or sizes - going 1024x768\n");
@@ -1621,8 +1626,8 @@ static int drm_fb_helper_single_fb_probe(struct drm_fb_helper *fb_helper)
 
 	ret = drm_fb_helper_find_sizes(fb_helper, &sizes);
 	if (ret) {
-		/* First time: disable all crtc's.. */
-		if (!fb_helper->deferred_setup)
+		/* Don't blank the firmware scanout while waiting for a mode. */
+		if (ret != -EAGAIN && !fb_helper->deferred_setup)
 			drm_client_modeset_commit(client);
 		return ret;
 	}
@@ -1770,7 +1775,11 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 	width = dev->mode_config.max_width;
 	height = dev->mode_config.max_height;
 
-	drm_client_modeset_probe(&fb_helper->client, width, height);
+	ret = drm_client_modeset_probe(&fb_helper->client, width, height);
+	if (ret) {
+		mutex_unlock(&fb_helper->lock);
+		return ret;
+	}
 
 	info = drm_fb_helper_alloc_info(fb_helper);
 	if (IS_ERR(info)) {
