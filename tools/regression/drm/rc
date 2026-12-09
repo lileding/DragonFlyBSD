@@ -4,6 +4,8 @@ uname -a
 echo DRM-TEST-BEGIN
 kldload /boot/kernel/drm.ko
 echo DRM-LOAD=$?
+kldload /boot/kernel/nvgpu.ko
+echo NVGPU-LOAD=$?
 kldload /boot/kernel/edu.ko
 echo PCI-LOAD=$?
 kldload /boot/kernel/kms.ko

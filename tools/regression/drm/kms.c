@@ -75,6 +75,18 @@ main(void)
 	setbuf(stdout, NULL);
 	CK(f >= 0 && helper >= 0 && kq >= 0);
 	CK(ioctl(f, _IOW('d', 0x0d, struct cap), &cap) == 0);
+	uint64_t nv[2] = {0};
+	CK(ioctl(f, _IOWR('d', 0x40, uint64_t), nv) == -1 && errno == EINVAL);
+	CK(ioctl(f, _IOWR('d', 0x40, uint64_t[2]), nv) == 0);
+	uint32_t *np = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, f, nv[1]);
+	CK(np != MAP_FAILED);
+	struct drm_gem_close nvclose = {.handle = nv[0]};
+	CK(ioctl(f, DRM_IOCTL_GEM_CLOSE, &nvclose) == 0);
+	np[0] = 0x12345678;
+	np[2047] = 0xabcdef01;
+	CK(np[0] == 0x12345678 && np[2047] == 0xabcdef01);
+	CK(munmap(np, 8192) == 0);
+	printf("NVBO PASS sized ioctl, GART, pin, mmap and close before fault\n");
 	CK(read(f, &e, sizeof(e)) == -1 && errno == EAGAIN);
 	EV_SET(&kn, f, EVFILT_READ, EV_ADD, 0, 0, NULL);
 	CK(kevent(kq, &kn, 1, NULL, 0, NULL) == 0);

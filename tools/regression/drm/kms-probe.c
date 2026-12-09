@@ -63,7 +63,48 @@ static struct drm_device *d;
 #include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_ttm.h>
 #include <drm/clients/drm_client_setup.h>
+#include <drm/drm_ioctl.h>
+#include "nvgpu/nvgpu_device_priv.h"
+#include "nvgpu/nvgpu_bo.h"
+#include "nvgpu/nvgpu_ttm.h"
+#include "nvgpu/nvgpu_unload.h"
+#include "nvgpu/nvdrm_nouveau_abi.h"
+
+static struct nvgpu_device gpu;
+static struct dma_resv vm_resv;
+
+/* Exercise the variable-size dispatch and the real nvgpu GART allocator. */
+static int
+nvbo_create(struct drm_device *dev, void *data, struct drm_file *file, size_t len)
+{
+	uint64_t *words = data;
+	struct nvgpu_bo_create_args args = {
+	    .size = PAGE_SIZE * 2, .domain = NOUVEAU_GEM_DOMAIN_GART};
+	struct nvgpu_bo_info info;
+	struct nvgpu_bo *bo;
+	vm_paddr_t pa;
+
+	if (len != 2 * sizeof(*words))
+		return -EINVAL;
+	OK(nvgpu_bo_create_handle(&gpu, &vm_resv, file, &args, &info));
+	OK(nvgpu_bo_lookup(file, info.handle, &bo));
+	OK(nvgpu_bo_get_paddr_at(bo, PAGE_SIZE, &pa));
+	CK(pa && info.map_handle && info.size == args.size);
+	OK(nvgpu_bo_scanout_pin(bo));
+	OK(nvgpu_bo_scanout_unpin(bo));
+	nvgpu_bo_release(bo);
+	words[0] = info.handle;
+	words[1] = info.map_handle;
+	return 0;
+}
+
+static const struct drm_ioctl_desc nvbo_ioctls[] = {
+	{.cmd = _IOC(IOC_INOUT, 'd', DRM_COMMAND_BASE, 0),
+	    .func_ext = nvbo_create, .flags = DRM_AUTH, .name = "NVBO_CREATE"},
+};
+
 static struct drm_driver drv = {.dumb_create = drm_gem_dma_dumb_create,
+    .ioctls = nvbo_ioctls, .num_ioctls = ARRAY_SIZE(nvbo_ioctls),
     .driver_features = DRIVER_MODESET | DRIVER_ATOMIC | DRIVER_GEM,
     DRM_FBDEV_TTM_DRIVER_OPS,
     .name = "kmstest",
@@ -316,6 +357,12 @@ test(void)
 	drm_mode_set_crtcinfo(&mode, 0);
 	d = drm_dev_alloc(&drv, &hw);
 	CK(!IS_ERR_OR_NULL(d));
+	gpu.dev = hw.bsddev;
+	d->dev_private = &gpu;
+	nvgpu_device_set_drm(&gpu, d, NULL);
+	dma_resv_init(&vm_resv);
+	OK(nvgpu_unload_init(&gpu));
+	OK(nvgpu_ttm_init(&gpu, d));
 	OK(drmm_mode_config_init(d));
 	d->mode_config.funcs = &mc;
 	d->mode_config.max_width = 1920;
@@ -425,6 +472,9 @@ finish(void)
 	for (int i = 0; i < 2; i++)
 		drm_atomic_private_obj_fini(&priv[i]);
 	drm_dp_aux_unregister(&aux);
+	nvgpu_ttm_fini(&gpu);
+	nvgpu_unload_fini(&gpu);
+	dma_resv_fini(&vm_resv);
 	drm_dev_put(d);
 	kprintf("KMS PASS bad source, test-only, modeset, nonblocking flip, disable, "
 	        "cleanup\n");

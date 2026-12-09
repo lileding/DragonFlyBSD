@@ -27,6 +27,22 @@ if [ ! -s "$out/needs" ] || [ -s "$out/unresolved" ]; then
 fi
 cp "$out/drm.ko" "$iso/boot/kernel/"
 make -f "$testdir/probes.mk" OUT="$out" TESTDIR="$testdir" probes >"$out/probes.log" 2>&1
+nv=$root/sys/dev/drm/nvgpu
+mkdir -p "$out$nv"
+cd "$nv"
+make -j"$jobs" depend >"$out/nvgpu-depend.log" 2>&1
+make -j"$jobs" all >"$out/nvgpu-build.log" 2>&1
+cp "$out$nv/nvgpu.ko" "$out/"
+nm -u "$out/nvgpu.ko" | awk '{print $NF}' | sort -u >"$out/nvgpu-needs"
+nm -g "$out/drm.ko" | awk 'NF == 3 {print $NF}' | sort -u >"$out/drm-provides"
+sort -u "$out/provides" "$out/drm-provides" >"$out/nvgpu-provides"
+comm -23 "$out/nvgpu-needs" "$out/nvgpu-provides" >"$out/nvgpu-unresolved"
+if [ ! -s "$out/nvgpu-needs" ] || [ -s "$out/nvgpu-unresolved" ]; then
+    echo "nvgpu symbol check failed" >&2
+    cat "$out/nvgpu-unresolved" >&2
+    exit 1
+fi
+cp "$out/nvgpu.ko" "$iso/boot/kernel/"
 cd "$testdir"
 cc -static -O2 -I/usr/local/include/libdrm -o "$iso/bin/kmstest" kms.c
 cc -static -O2 -o "$iso/bin/vmtest" vmtest.c

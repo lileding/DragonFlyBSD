@@ -9,7 +9,8 @@ tree set BOOTDIR. JOBS defaults to 8.
     KERNBUILDDIR=/path/to/sys/X86_64_GENERIC tools/regression/drm/run.sh
 
 The script prints the fresh output directory before building. It contains
-drm.ko, separate build logs, the bootable drm.iso and serial.log. To check
+matching drm.ko and nvgpu.ko modules, separate build and symbol check
+logs for each module, the bootable drm.iso and serial.log. To check
 an existing log, run sh tools/regression/drm/check.sh /path/to/serial.log.
 
 The guest has no network or host disks. Load the probe modules only inside
@@ -25,6 +26,11 @@ link status, MST topology state and slot accounting, EDID, hotplug,
 atomic modesetting, dumb buffers, pixel checks and devfs events. The
 fbdev client registers a 640x480 syscons framebuffer before testing
 blanking and two atomic display suspend/resume cycles.
+The same synthetic device uses nvgpu's TTM allocator to check GART
+page lookup, scanout pinning and a mapping first accessed after GEM
+handle close. A test ioctl exercises variable-length DRM dispatch.
+There is no GPU passthrough. The guest does not test NVIDIA hardware,
+GSP firmware boot, NVIF commands, VRAM transfers or physical scanout.
 ttm-sched.c tests memory management, migration and job scheduling.
 probe.c and vmtest.c exercise GEM mappings. prime.c and sync.c cover
 DMA-BUF sharing and synchronization. The guest deliberately submits a
