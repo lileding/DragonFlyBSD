@@ -81,8 +81,6 @@ bfd/configure
 bfd/configure.ac
 bfd/configure.com
 bfd/configure.host
-bfd/cpu-aarch64.c
-bfd/cpu-aarch64.h
 bfd/cpu-alpha.c
 bfd/cpu-arc.c
 bfd/cpu-arm.c
@@ -275,11 +273,8 @@ bfd/elf64-sparc.c
 bfd/elf64-tilegx.c
 bfd/elf64-tilegx.h
 bfd/elfn32-mips.c
-bfd/elfnn-aarch64.c
 bfd/elfnn-ia64.c
 bfd/elfnn-riscv.c
-bfd/elfxx-aarch64.c
-bfd/elfxx-aarch64.h
 bfd/elfxx-ia64.c
 bfd/elfxx-ia64.h
 bfd/elfxx-mips.c
@@ -563,8 +558,6 @@ gas/config/rl78-defs.h
 gas/config/rl78-parse.y
 gas/config/rx-defs.h
 gas/config/rx-parse.y
-gas/config/tc-aarch64.c
-gas/config/tc-aarch64.h
 gas/config/tc-alpha.c
 gas/config/tc-alpha.h
 gas/config/tc-arc.c
@@ -944,7 +937,6 @@ include/mach-o/
 include/oasys.h
 include/opcode/ChangeLog-0415
 include/opcode/ChangeLog-9103
-include/opcode/aarch64.h
 include/opcode/alpha.h
 include/opcode/arc-attrs.h
 include/opcode/arc-func.h
@@ -1065,7 +1057,6 @@ ld/elf-hints-local.h
 ld/emulparams/README
 ld/emulparams/aarch64cloudabi.sh
 ld/emulparams/aarch64cloudabib.sh
-ld/emulparams/aarch64elf.sh
 ld/emulparams/aarch64elf32.sh
 ld/emulparams/aarch64elf32b.sh
 ld/emulparams/aarch64elfb.sh
@@ -1372,7 +1363,6 @@ ld/emulparams/z80.sh
 ld/emulparams/z8001.sh
 ld/emulparams/z8002.sh
 ld/emultempl/README
-ld/emultempl/aarch64elf.em
 ld/emultempl/aix.em
 ld/emultempl/alphaelf.em
 ld/emultempl/arclinux.em
@@ -1649,17 +1639,7 @@ opcodes/ChangeLog-9899
 opcodes/MAINTAINERS
 opcodes/Makefile.am
 opcodes/Makefile.in
-opcodes/aarch64-asm-2.c
-opcodes/aarch64-asm.c
-opcodes/aarch64-asm.h
-opcodes/aarch64-dis-2.c
-opcodes/aarch64-dis.c
-opcodes/aarch64-dis.h
 opcodes/aarch64-gen.c
-opcodes/aarch64-opc-2.c
-opcodes/aarch64-opc.c
-opcodes/aarch64-opc.h
-opcodes/aarch64-tbl.h
 opcodes/aclocal.m4
 opcodes/alpha-dis.c
 opcodes/alpha-opc.c
