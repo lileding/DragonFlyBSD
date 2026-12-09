@@ -98,6 +98,8 @@ typedef void VOID;
  */
 #if defined(__amd64__) || defined(__x86_64__)
 #define MDE_CPU_X64
+#elif defined(__aarch64__)
+#define MDE_CPU_AARCH64
 #endif
 /* FreeBSD doesn't have/use MDE_CPU_EBC or MDE_CPU_IPF (ia64) */
 

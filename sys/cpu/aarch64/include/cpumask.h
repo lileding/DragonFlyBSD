@@ -173,6 +173,14 @@ typedef __cpumask_t cpumask_t;
 		(mask).ary[3] |= (val).ary[3];		\
 	} while (0)
 
+#define CPUMASK_XORMASK(mask, val)			\
+	do {							\
+		(mask).ary[0] ^= (val).ary[0];		\
+		(mask).ary[1] ^= (val).ary[1];		\
+		(mask).ary[2] ^= (val).ary[2];		\
+		(mask).ary[3] ^= (val).ary[3];		\
+	} while (0)
+
 #define CPUMASK_INVMASK(mask)		do { \
 					(mask).ary[0] ^= -1L; \
 					(mask).ary[1] ^= -1L; \
