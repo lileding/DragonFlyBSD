@@ -8,6 +8,7 @@ DF404.0 {
 	_setjmp;
 	_longjmp;
 	setjmp;
+	sbrk;
 	longjmp;
 	sigsetjmp;
 	siglongjmp;

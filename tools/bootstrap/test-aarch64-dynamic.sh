@@ -44,7 +44,7 @@ readelf -Wr "$out/plugin.so" | grep -q R_AARCH64_TLSDESC
 readelf -Wl "$out/hello" | grep -q " TLS "
 readelf -Wr "$out/libc.so.8" | grep -q R_AARCH64_TLS_TPREL64
 for symbol in fpgetround fpsetround fpgetmask fpsetmask fpgetsticky fpsetsticky \
-    _setjmp _longjmp setjmp longjmp sigsetjmp siglongjmp; do
+    sbrk _setjmp _longjmp setjmp longjmp sigsetjmp siglongjmp; do
     readelf -W --dyn-syms "$out/libc.so.8" | grep -q " $symbol@@DF404.0"
 done
 readelf -d "$out/plugin.so" | grep -q 'NEEDED.*libm.so.4'
