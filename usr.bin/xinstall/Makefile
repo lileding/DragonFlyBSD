@@ -13,6 +13,7 @@ CFLAGS+=        -DHAVE_NETDB_H -I${.CURDIR}/../../usr.sbin/mtree
 #
 .if defined(BOOTSTRAPPING) && ${.MAKE.OS} == "Darwin"
 .include "../../tools/bootstrap/compat/pwcache.mk"
+CFLAGS+= -DDARWIN_INSTALL
 .elif defined(BOOTSTRAPPING) && ${WORLD_VERSION} < 500302
 CFLAGS+=-I${.CURDIR}/../../lib/libc/include
 CFLAGS+=-include ${.CURDIR}/../../include/grp.h

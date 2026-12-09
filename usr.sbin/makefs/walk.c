@@ -58,6 +58,32 @@
 #include "mtree.h"
 #include "extern.h"
 
+#ifdef FFS_BOOTSTRAP
+#include "../../tools/bootstrap/compat/install_meta.h"
+
+static void
+read_install(const char *path, struct stat *st)
+{
+	struct install_meta meta;
+	ssize_t size;
+
+	st->st_uid = st->st_gid = st->st_flags = 0;
+	if (S_ISLNK(st->st_mode))
+		return;
+	size = getxattr(path, INSTALL_ATTR, &meta, sizeof(meta), 0, XATTR_NOFOLLOW);
+	if (size == -1 && errno == ENOATTR)
+		return;
+	if (size == -1)
+		err(1, "%s: getxattr", path);
+	if (size != sizeof(meta))
+		errx(1, "%s: invalid install metadata", path);
+	st->st_uid = meta.uid;
+	st->st_gid = meta.gid;
+	st->st_mode = (st->st_mode & S_IFMT) | (meta.mode & ALLPERMS);
+	st->st_flags = meta.flags;
+}
+#endif
+
 static	void	 apply_specdir(const char *, NODE *, fsnode *, int);
 static	void	 apply_specentry(const char *, NODE *, fsnode *);
 static	fsnode	*create_fsnode(const char *, const char *, const char *,
@@ -127,6 +153,10 @@ walk_dir(const char *root, const char *dir, fsnode *parent, fsnode *join)
 			errx(1, "Pathname too long.");
 		if (lstat(path, &stbuf) == -1)
 			err(1, "Can't lstat `%s'", path);
+#ifdef FFS_BOOTSTRAP
+		if (getenv("DFLY_INSTALL_META") != NULL)
+			read_install(path, &stbuf);
+#endif
 #ifdef S_ISSOCK
 		if (S_ISSOCK(stbuf.st_mode & S_IFMT)) {
 			if (debug & DEBUG_WALK_DIR_NODE)

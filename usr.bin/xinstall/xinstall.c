@@ -53,6 +53,12 @@
 #include <vis.h>
 
 #include "mtree.h"
+#ifdef DARWIN_INSTALL
+#include "../../tools/bootstrap/compat/install_meta.h"
+static int record_meta;
+#else
+#define record_meta 0
+#endif
 
 /* Bootstrap aid - this doesn't exist in most older releases */
 #ifndef MAP_FAILED
@@ -99,6 +105,20 @@ static void	strip(const char *);
 static int	trymmap(int);
 static void	usage(void);
 
+#ifdef DARWIN_INSTALL
+static void
+record_install(const char *path, unsigned long flags)
+{
+	struct install_meta meta = {
+		uid == (uid_t)-1 ? 0 : uid,
+		gid == (gid_t)-1 ? 0 : gid, mode, flags
+	};
+
+	if (setxattr(path, INSTALL_ATTR, &meta, sizeof(meta), 0, XATTR_NOFOLLOW))
+		err(1, "%s: setxattr", path);
+}
+#endif
+
 int
 main(int argc, char *argv[])
 {
@@ -139,7 +159,7 @@ main(int argc, char *argv[])
 			dodir = 1;
 			break;
 		case 'f':
-#ifdef _ST_FLAGS_PRESENT_
+#if defined(_ST_FLAGS_PRESENT_) || defined(DARWIN_INSTALL)
 			haveopt_f = 1;
 			fflags = optarg;
 #endif
@@ -241,8 +261,11 @@ main(int argc, char *argv[])
 	if (docompare && dostrip)
 		safecopy = 1;
 
+#ifdef DARWIN_INSTALL
+	record_meta = dounpriv && getenv("DFLY_INSTALL_META") != NULL;
+#endif
 	/* get group and owner id's */
-	if (group != NULL && !dounpriv) {
+	if (group != NULL && (!dounpriv || record_meta)) {
 		if (gid_from_group(group, &gid) == -1) {
 			id_t id;
 			if (!parseid(group, &id))
@@ -252,7 +275,7 @@ main(int argc, char *argv[])
 	} else
 		gid = (gid_t)-1;
 
-	if (owner != NULL && !dounpriv) {
+	if (owner != NULL && (!dounpriv || record_meta)) {
 		if (uid_from_user(owner, &uid) == -1) {
 			id_t id;
 			if (!parseid(owner, &id))
@@ -262,8 +285,8 @@ main(int argc, char *argv[])
 	} else
 		uid = (uid_t)-1;
 
-#ifdef _ST_FLAGS_PRESENT_
-	if (fflags != NULL && !dounpriv) {
+#if defined(_ST_FLAGS_PRESENT_) || defined(DARWIN_INSTALL)
+	if (fflags != NULL && (!dounpriv || record_meta)) {
 		if (strtofflags(&fflags, &fset, &fclr))
 			errx(EX_USAGE, "%s: invalid flag", fflags);
 		iflags |= SETFLAGS;
@@ -817,6 +840,13 @@ install(const char *from_name, const char *to_name, u_long fset, u_long fclr,
 			err(EX_OSERR,"%s: chown/chgrp", to_name);
 		}
 
+#ifdef DARWIN_INSTALL
+	if (record_meta) {
+		if (!(to_sb.st_mode & S_IWUSR) && fchmod(to_fd, 0600))
+			err(1, "%s: fchmod", to_name);
+		record_install(to_name, fset);
+	}
+#endif
 	if (mode != to_sb.st_mode) {
 		if (fchmod(to_fd,
 		     dounpriv ? mode & (S_IRWXU|S_IRWXG|S_IRWXO) : mode)) {
@@ -1127,6 +1157,10 @@ install_dir(char *path)
 				break;
 		}
 
+#ifdef DARWIN_INSTALL
+	if (record_meta)
+		record_install(path, 0);
+#endif
 	if (!dounpriv) {
 		if ((gid != (gid_t)-1 || uid != (uid_t)-1) &&
 		    chown(path, uid, gid))
