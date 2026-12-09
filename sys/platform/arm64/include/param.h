@@ -38,6 +38,7 @@
  * Machine dependent constants for arm64.
  */
 
+#include <cpu/param.h>
 #include <machine/alignbytes.h>
 
 #define	STACKALIGNBYTES	(16 - 1)
@@ -114,10 +115,6 @@
 
 #define	MAXPHYS		(128 * 1024)	/* max raw I/O transfer size */
 #define	MAXDUMPPGS	(MAXPHYS / PAGE_SIZE)
-
-#define	DEV_BSHIFT	9		/* log2(DEV_BSIZE) */
-#define	DEV_BSIZE	(1<<DEV_BSHIFT)
-#define	DEV_BMASK	(DEV_BSIZE - 1)
 
 #ifndef BLKDEV_IOSIZE
 #define	BLKDEV_IOSIZE	PAGE_SIZE	/* default block device I/O size */

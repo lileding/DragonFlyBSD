@@ -180,6 +180,14 @@ typedef __cpumask_t cpumask_t;
 					(mask).ary[3] ^= -1L; \
 					} while (0)
 
+#define	__CPU_SETSIZE		((int)(sizeof(cpumask_t) * 8))
+
+#define	__CPU_COUNT(set)	(					\
+				__builtin_popcountl((set)->ary[0]) +	\
+				__builtin_popcountl((set)->ary[1]) +	\
+				__builtin_popcountl((set)->ary[2]) +	\
+				__builtin_popcountl((set)->ary[3]))
+
 #define __CPU_CLR(cpu, set)	CPUMASK_NANDBIT(*set, cpu)
 #define __CPU_EQUAL(a, b)	CPUMASK_CMPMASKEQ(*a, *b)
 #define __CPU_ISSET(cpu, set)	CPUMASK_TESTBIT(*set, cpu)

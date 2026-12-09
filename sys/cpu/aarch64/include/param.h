@@ -28,8 +28,11 @@
 #ifndef _CPU_PARAM_H_
 #define	_CPU_PARAM_H_
 
-/*
- * cpu/aarch64 param.h - most definitions are in platform/arm64 param.h
- */
+#define	DEV_BSHIFT	9		/* log2(DEV_BSIZE) */
+#define	DEV_BSIZE	(1<<DEV_BSHIFT)
+#define	DEV_BMASK	(DEV_BSIZE - 1)
+
+#define btodb(bytes)	((daddr_t)((unsigned long)(bytes) >> DEV_BSHIFT))
+#define dbtob(db)	((off_t)(db) << DEV_BSHIFT)
 
 #endif /* _CPU_PARAM_H_ */

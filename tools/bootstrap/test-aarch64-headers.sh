@@ -5,8 +5,16 @@ world=$2
 export OBJFORMAT_PATH="$tools" PATH="$tools/usr/bin:$PATH"
 export CCVER=gcc120 LDVER=ld.bfd BINUTILSVER=binutils234
 cc -nostdinc -isystem "$world/usr/include" -Werror -fsyntax-only -x c - <<'C'
+#include <cpu/param.h>
+_Static_assert(DEV_BSIZE == 512, "wrong disk block size");
 #include <sys/param.h>
 #include <sys/stat.h>
+#include <sys/disklabel32.h>
+#include <sched.h>
+_Static_assert(LABELSECTOR32 == 1 && LABELOFFSET32 == 0, "disklabel layout");
+_Static_assert(btodb(1ULL << 39) == (1ULL << 30), "block conversion");
+_Static_assert(dbtob(1U << 23) == (1ULL << 32), "byte conversion");
+int count(cpu_set_t *set) { return CPU_COUNT(set); }
 #include <stdint.h>
 #include <float.h>
 _Static_assert(LDBL_MANT_DIG == 113, "expected binary128 long double");
