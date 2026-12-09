@@ -838,21 +838,12 @@ int drm_client_modeset_probe(struct drm_client_dev *client, unsigned int width, 
 	drm_client_for_each_connector_iter(connector, &conn_iter) {
 		struct drm_connector **tmp;
 
-#ifdef __linux__
-		tmp = krealloc(connectors, (connector_count + 1) * sizeof(*connectors), GFP_KERNEL);
+		tmp = krealloc(connectors, (connector_count + 1) * sizeof(*connectors),
+		    M_DRM, GFP_KERNEL | M_NULLOK);
 		if (!tmp) {
 			ret = -ENOMEM;
 			goto free_connectors;
 		}
-#else
-		tmp = kmalloc((connector_count + 1) * sizeof(*connectors), M_DRM, GFP_KERNEL | M_NULLOK);
-		if (!tmp) {
-			ret = -ENOMEM;
-			goto free_connectors;
-		}
-		memcpy(tmp, connectors, connector_count * sizeof(*connectors));
-		kfree(connectors);
-#endif
 
 		connectors = tmp;
 		drm_connector_get(connector);

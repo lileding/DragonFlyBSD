@@ -1247,20 +1247,10 @@ static int prepare_signaling(struct drm_device *dev,
 
 			ret = -ENOMEM;
 
-#ifdef __linux__
 			f = krealloc(*fence_state, sizeof(**fence_state) *
-				     (*num_fences + 1), GFP_KERNEL);
-			if (!f)
-				goto err_free_event;
-#else
-			f = kmalloc(sizeof(**fence_state) *
 				     (*num_fences + 1), M_DRM, GFP_KERNEL | M_NULLOK);
 			if (!f)
 				goto err_free_event;
-			memcpy(f, *fence_state,
-			    sizeof(**fence_state) * (*num_fences));
-			kfree(*fence_state);
-#endif
 
 			memset(&f[*num_fences], 0, sizeof(*f));
 
@@ -1296,20 +1286,10 @@ static int prepare_signaling(struct drm_device *dev,
 		if (!fence_ptr)
 			continue;
 
-#ifdef __linux__
 		f = krealloc(*fence_state, sizeof(**fence_state) *
-			     (*num_fences + 1), GFP_KERNEL);
-		if (!f)
-			return -ENOMEM;
-#else
-		f = kmalloc(sizeof(**fence_state) *
 			     (*num_fences + 1), M_DRM, GFP_KERNEL | M_NULLOK);
 		if (!f)
 			return -ENOMEM;
-		memcpy(f, *fence_state,
-		    sizeof(**fence_state) * (*num_fences));
-		kfree(*fence_state);
-#endif
 
 		memset(&f[*num_fences], 0, sizeof(*f));
 
