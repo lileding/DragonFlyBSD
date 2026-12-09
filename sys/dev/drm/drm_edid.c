@@ -2119,19 +2119,9 @@ static struct edid *edid_filter_invalid_blocks(struct edid *edid,
 
 	*alloc_size = edid_size_by_blocks(valid_blocks);
 
-#ifdef __linux__
-	new = krealloc(edid, *alloc_size, GFP_KERNEL);
+	new = krealloc(edid, *alloc_size, M_DRM, GFP_KERNEL);
 	if (!new)
 		kfree(edid);
-#else
-	new = kmalloc(*alloc_size, M_DRM, GFP_KERNEL);
-	if (!new) {
-		kfree(edid);
-		return NULL;
-	}
-	memcpy(new, edid, EDID_LENGTH);
-	kfree(edid);
-#endif
 
 	return new;
 }
@@ -2421,17 +2411,9 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 		goto ok;
 
 	alloc_size = edid_size(edid);
-#ifdef __linux__
-	new = krealloc(edid, alloc_size, GFP_KERNEL);
+	new = krealloc(edid, alloc_size, M_DRM, GFP_KERNEL);
 	if (!new)
 		goto fail;
-#else
-	new = kmalloc(alloc_size, M_DRM, GFP_KERNEL);
-	if (!new)
-		goto fail;
-	memcpy(new, edid, EDID_LENGTH);
-	kfree(edid);
-#endif
 	edid = new;
 
 	num_blocks = edid_block_count(edid);
@@ -2461,17 +2443,9 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 			if (eeodb > num_blocks) {
 				num_blocks = eeodb;
 				alloc_size = edid_size_by_blocks(num_blocks);
-#ifdef __linux__
-				new = krealloc(edid, alloc_size, GFP_KERNEL);
+				new = krealloc(edid, alloc_size, M_DRM, GFP_KERNEL);
 				if (!new)
 					goto fail;
-#else
-				new = kmalloc(alloc_size, M_DRM, GFP_KERNEL);
-				if (!new)
-					goto fail;
-				memcpy(new, edid, EDID_LENGTH);
-				kfree(edid);
-#endif
 				edid = new;
 			}
 		}
@@ -6057,17 +6031,9 @@ static void parse_cta_vdb(struct drm_connector *connector, const struct cea_db *
 		return;
 
 	/* Gracefully handle multiple VDBs, however unlikely that is */
-#ifdef __linux__
-	vics = krealloc(info->vics, info->vics_len + len, GFP_KERNEL);
+	vics = krealloc(info->vics, info->vics_len + len, M_DRM, GFP_KERNEL);
 	if (!vics)
 		return;
-#else
-	vics = kmalloc(info->vics_len + len, M_DRM, GFP_KERNEL);
-	if (!vics)
-		return;
-	memcpy(vics, info->vics, info->vics_len);
-	kfree(info->vics);
-#endif
 
 	vic_index = info->vics_len;
 	info->vics_len += len;
