@@ -73,6 +73,7 @@ struct jailfs_open {
 	size_t			 wlen;
 	size_t			 wcap;
 	bool			 dirty;
+	struct jail_ns		*wns;		/* held; writer ns intersection */
 	struct ucred		*wcred;		/* held */
 	pid_t			 wpid;
 	uint64_t		 wforkid;
@@ -365,11 +366,55 @@ jailfs_open_free(struct jailfs_open *jo)
 		sbuf_delete(jo->rsbuf);
 	if (jo->wbuf != NULL)
 		kfree(jo->wbuf, M_JAILFS);
+	if (jo->wns != NULL)
+		jailns_drop(jo->wns);
 	if (jo->wcred != NULL)
 		crfree(jo->wcred);
 	jailns_drop(jo->ns);
 	lockuninit(&jo->lock);
 	kfree(jo, M_JAILFS);
+}
+
+static void
+jailfs_open_track_writer(struct jailfs_open *jo, bool reset, bool wrote_bytes,
+    bool had_bytes)
+{
+	struct jail_ns *cns, *merged;
+
+	if (!reset && jo->dirty && !wrote_bytes)
+		return;
+	cns = jailns_curproc_ns();
+	if (reset || !jo->dirty) {
+		if (jo->wns != NULL)
+			jailns_drop(jo->wns);
+		jo->wns = cns;
+	} else {
+		merged = jailns_intersect_ns(jo->wns, cns);
+		if (merged != NULL)
+			jailns_hold(merged);
+		if (jo->wns != NULL)
+			jailns_drop(jo->wns);
+		if (cns != NULL)
+			jailns_drop(cns);
+		jo->wns = merged;
+	}
+	if (curproc == NULL) {
+		jo->wpid = -1;
+		jo->wforkid = 0;
+	} else if (reset || !jo->dirty || (wrote_bytes && !had_bytes)) {
+		jo->wpid = curproc->p_pid;
+		jo->wforkid = curproc->p_forkid;
+	} else if (wrote_bytes &&
+	    (jo->wpid != curproc->p_pid || jo->wforkid != curproc->p_forkid)) {
+		jo->wpid = -1;
+		jo->wforkid = 0;
+	}
+	if (reset || !jo->dirty || wrote_bytes) {
+		if (jo->wcred != NULL)
+			crfree(jo->wcred);
+		jo->wcred = crhold(curthread->td_ucred);
+	}
+	jo->dirty = true;
 }
 
 void
@@ -767,8 +812,8 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
     struct file *fp)
 {
 	struct jailfs_mount *kmp = entry->mount;
+	struct jailfs_store_ctx ctx;
 	struct jailfs_open *jo;
-	struct ucred *cred;
 	int error = 0;
 
 	if (fp == NULL)
@@ -786,10 +831,13 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 		    jailns_is_dead(jo->ns)) {
 			error = ENOENT;
 		} else {
-			cred = jo->wcred != NULL ? jo->wcred : fp->f_cred;
+			ctx.open_gen = jo->open_gen;
+			ctx.cred = jo->wcred != NULL ? jo->wcred : fp->f_cred;
+			ctx.caller_pid = jo->wpid;
+			ctx.caller_forkid = jo->wforkid;
+			ctx.writer_ns = jo->wns;
 			error = jailfs_ctrl_store(jo->index, jo->ns,
-			    jo->wbuf != NULL ? jo->wbuf : "", jo->wlen,
-			    jo->open_gen, cred, jo->wpid, jo->wforkid);
+			    jo->wbuf != NULL ? jo->wbuf : "", jo->wlen, &ctx);
 		}
 	}
 	jailfs_open_free(jo);
@@ -811,12 +859,7 @@ jailfs_entry_truncate(struct jailfs_entry *entry, struct file *fp)
 	jo = (struct jailfs_open *)fp->f_data1;
 	lockmgr(&jo->lock, LK_EXCLUSIVE);
 	jo->wlen = 0;
-	jo->dirty = true;
-	jo->wpid = curproc->p_pid;
-	jo->wforkid = curproc->p_forkid;
-	if (jo->wcred != NULL)
-		crfree(jo->wcred);
-	jo->wcred = crhold(curthread->td_ucred);
+	jailfs_open_track_writer(jo, true, false, false);
 	lockmgr(&jo->lock, LK_RELEASE);
 	return (0);
 }
@@ -901,7 +944,7 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 	char stackbuf[128];
 	char *tmp;
 	u_int index = JAILFS_SLOT_CTRL(entry->slot);
-	size_t limit, base_len, offset, len, end;
+	size_t limit, base_len, prev_wlen, offset, len, end;
 	int error;
 
 	if (!jailfs_ctrl_writable(index))
@@ -962,6 +1005,7 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 			return (error);
 		}
 	}
+	prev_wlen = jo->wlen;
 	if (end > jo->wcap) {
 		jo->wbuf = kmalloc(limit, M_JAILFS, M_WAITOK | M_ZERO);
 		jo->wcap = limit;
@@ -981,12 +1025,8 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 	}
 	if (end > jo->wlen)
 		jo->wlen = end;
-	jo->dirty = true;
-	jo->wpid = curproc->p_pid;
-	jo->wforkid = curproc->p_forkid;
-	if (jo->wcred != NULL)
-		crfree(jo->wcred);
-	jo->wcred = crhold(curthread->td_ucred);
+	jailfs_open_track_writer(jo, false,
+	    len > 0 || end > prev_wlen || preload != NULL, prev_wlen > 0);
 	lockmgr(&jo->lock, LK_RELEASE);
 	return (0);
 }

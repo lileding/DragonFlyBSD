@@ -19,7 +19,7 @@ typedef int (*jailfs_ctrl_create_t)(struct jail_ns *, struct ucred *);
 typedef int (*jailfs_ctrl_remove_t)(struct jail_ns *, struct ucred *);
 typedef int (*jailfs_ctrl_load_t)(struct jail_ns *, struct sbuf *);
 typedef int (*jailfs_ctrl_store_t)(struct jail_ns *, const char *, size_t,
-	uint64_t, struct ucred *, pid_t, uint64_t);
+	const struct jailfs_store_ctx *);
 typedef int (*jailfs_ctrl_kqfilter_t)(struct jail_ns *, struct knote *);
 
 struct jailfs_ctrl_desc {
@@ -39,18 +39,18 @@ struct jailfs_ctrl_desc {
 
 static int jailfs_load_capability(struct jail_ns *, struct sbuf *);
 static int jailfs_store_capability(struct jail_ns *, const char *, size_t,
-	uint64_t, struct ucred *, pid_t, uint64_t);
+	const struct jailfs_store_ctx *);
 static int jailfs_load_conf(struct jail_ns *, struct sbuf *);
 static int jailfs_store_conf(struct jail_ns *, const char *, size_t,
-	uint64_t, struct ucred *, pid_t, uint64_t);
+	const struct jailfs_store_ctx *);
 static int jailfs_load_events(struct jail_ns *, struct sbuf *);
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
-	uint64_t, struct ucred *, pid_t, uint64_t);
+	const struct jailfs_store_ctx *);
 static int jailfs_store_kill(struct jail_ns *, const char *, size_t,
-	uint64_t, struct ucred *, pid_t, uint64_t);
+	const struct jailfs_store_ctx *);
 static int jailfs_store_visibility(struct jail_ns *, const char *, size_t,
-	uint64_t, struct ucred *, pid_t, uint64_t);
+	const struct jailfs_store_ctx *);
 
 static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 	{
@@ -225,16 +225,14 @@ jailfs_ctrl_load(u_int index, struct jail_ns *ns, struct sbuf *sb)
 
 int
 jailfs_ctrl_store(u_int index, struct jail_ns *ns, const char *buffer,
-    size_t length, uint64_t open_gen, struct ucred *cred, pid_t caller_pid,
-    uint64_t caller_forkid)
+    size_t length, const struct jailfs_store_ctx *ctx)
 {
 	const struct jailfs_ctrl_desc *desc;
 
 	KKASSERT(index < nitems(jailfs_ctrls));
 	desc = &jailfs_ctrls[index];
 	return (desc->store == NULL ? EPERM :
-	    desc->store(ns, buffer, length, open_gen, cred, caller_pid,
-	    caller_forkid));
+	    desc->store(ns, buffer, length, ctx));
 }
 
 int
@@ -361,14 +359,11 @@ jailfs_load_capability(struct jail_ns *ns, struct sbuf *sb)
 
 static int
 jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
-    uint64_t open_gen, struct ucred *cred, pid_t caller_pid,
-    uint64_t caller_forkid)
+    const struct jailfs_store_ctx *ctx)
 {
 	__syscaps_t caps;
 	size_t pos = 0;
 
-	(void)caller_pid;
-	(void)caller_forkid;
 	bzero(&caps, sizeof(caps));
 	while (pos < length) {
 		size_t line_start = pos, line_end, p, tok;
@@ -404,7 +399,7 @@ jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
 			    (__syscapelm_t)__SYSCAP_ALL << __SYSCAP_SHIFT(cap);
 		}
 	}
-	return (jailns_cap_set(ns, &caps, open_gen, cred));
+	return (jailns_cap_set(ns, &caps, ctx->open_gen, ctx->cred));
 }
 
 static int
@@ -437,14 +432,11 @@ jailfs_trim_span(const char *buf, size_t *startp, size_t *endp)
 
 static int
 jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
-    uint64_t open_gen, struct ucred *cred, pid_t caller_pid,
-    uint64_t caller_forkid)
+    const struct jailfs_store_ctx *ctx)
 {
 	bool transient = false;
 	size_t pos = 0;
 
-	(void)caller_pid;
-	(void)caller_forkid;
 	while (pos < length) {
 		size_t line_start = pos, line_end, eq;
 		size_t ks, ke, vs, ve;
@@ -486,7 +478,8 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 			return (EINVAL);
 		}
 	}
-	return (jailns_conf_set_transient(ns, transient, open_gen, cred));
+	return (jailns_conf_set_transient(ns, transient, ctx->open_gen,
+	    ctx->cred));
 }
 
 static int
@@ -547,18 +540,16 @@ jailfs_load_pids(struct jail_ns *ns, struct sbuf *sb)
 
 static int
 jailfs_store_pids(struct jail_ns *ns, const char *buffer, size_t length,
-    uint64_t open_gen, struct ucred *cred, pid_t caller_pid,
-    uint64_t caller_forkid)
+    const struct jailfs_store_ctx *ctx)
 {
 	uint64_t value;
 	int error;
 
-	(void)open_gen;
 	error = jailfs_parse_uint(buffer, length, (uint64_t)PID_MAX, &value);
 	if (error != 0)
 		return (EINVAL);
-	return (jailns_proc_migrate(ns, (pid_t)value, cred, caller_pid,
-	    caller_forkid));
+	return (jailns_proc_migrate(ns, (pid_t)value, ctx->cred,
+	    ctx->caller_pid, ctx->caller_forkid));
 }
 
 static int
@@ -634,8 +625,7 @@ jailfs_parse_vis_perms(const char *s, size_t len, uint8_t *permsp)
 
 static int
 jailfs_store_visibility(struct jail_ns *ns, const char *buffer, size_t length,
-    uint64_t open_gen, struct ucred *cred, pid_t caller_pid,
-    uint64_t caller_forkid)
+    const struct jailfs_store_ctx *ctx)
 {
 	struct jailns_vis_spec *specs;
 	char *pathbuf;
@@ -643,8 +633,6 @@ jailfs_store_visibility(struct jail_ns *ns, const char *buffer, size_t length,
 	u_int count = 0;
 	int error = 0;
 
-	(void)caller_pid;
-	(void)caller_forkid;
 	specs = kmalloc(sizeof(*specs) * JAILNS_VIS_MAX_RULES, M_JAILFS,
 	    M_WAITOK);
 	bufcap = length + 4;
@@ -712,7 +700,8 @@ jailfs_store_visibility(struct jail_ns *ns, const char *buffer, size_t length,
 		}
 	}
 	if (error == 0)
-		error = jailns_vis_set(ns, specs, count, open_gen, cred);
+		error = jailns_vis_set(ns, specs, count, ctx->open_gen,
+		    ctx->cred);
 	kfree(pathbuf, M_JAILFS);
 	kfree(specs, M_JAILFS);
 	return (error);
@@ -720,16 +709,12 @@ jailfs_store_visibility(struct jail_ns *ns, const char *buffer, size_t length,
 
 static int
 jailfs_store_kill(struct jail_ns *ns, const char *buffer, size_t length,
-    uint64_t open_gen, struct ucred *cred, pid_t caller_pid,
-    uint64_t caller_forkid)
+    const struct jailfs_store_ctx *ctx)
 {
 	uint64_t value;
 	int error;
 
-	(void)open_gen;
-	(void)cred;
-	(void)caller_pid;
-	(void)caller_forkid;
+	(void)ctx;
 	error = jailfs_parse_uint(buffer, length, 1, &value);
 	if (error != 0 || value != 1)
 		return (EINVAL);

@@ -75,6 +75,10 @@ uint64_t	jailns_id(const struct jail_ns *);
 struct jail_ns	*jailns_parent(const struct jail_ns *);
 bool		jailns_is_dead(const struct jail_ns *);
 bool		jailns_is_root(const struct jail_ns *);
+bool		jailns_is_within(const struct jail_ns *,
+		    const struct jail_ns *);
+struct jail_ns	*jailns_intersect_ns(struct jail_ns *, struct jail_ns *);
+struct jail_ns	*jailns_curproc_ns(void);
 
 /* Takes the hierarchy lock; true once a child or process has used ns. */
 bool		jailns_is_sealed(const struct jail_ns *);

@@ -236,6 +236,46 @@ jailns_is_root(const struct jail_ns *ns)
 }
 
 bool
+jailns_is_within(const struct jail_ns *ns, const struct jail_ns *ancestor)
+{
+	if (ancestor == NULL)
+		return (false);
+	for (; ns != NULL; ns = ns->parent) {
+		if (ns == ancestor)
+			return (true);
+	}
+	return (false);
+}
+
+struct jail_ns *
+jailns_intersect_ns(struct jail_ns *a, struct jail_ns *b)
+{
+	if (a == NULL || b == NULL)
+		return (NULL);
+	if (jailns_is_within(a, b))
+		return (a);
+	if (jailns_is_within(b, a))
+		return (b);
+	return (NULL);
+}
+
+struct jail_ns *
+jailns_curproc_ns(void)
+{
+	struct proc *p = curproc;
+	struct jail_ns *ns;
+
+	if (p == NULL)
+		return (NULL);
+	jailns_lock_shared();
+	ns = p->p_ns;
+	if (ns != NULL)
+		jailns_hold(ns);
+	jailns_unlock();
+	return (ns);
+}
+
+bool
 jailns_is_sealed(const struct jail_ns *ns)
 {
 	bool sealed;

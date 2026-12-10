@@ -92,6 +92,14 @@ int	jailfs_entry_kqfilter(struct jailfs_entry *, struct knote *);
 #define JAILFS_CTRL_COUNT	6
 #define JAILFS_STORE_LIMIT_MAX	(64 * 1024)
 
+struct jailfs_store_ctx {
+	uint64_t	 open_gen;
+	struct ucred	*cred;
+	pid_t		 caller_pid;
+	uint64_t	 caller_forkid;
+	struct jail_ns	*writer_ns;
+};
+
 const char	*jailfs_ctrl_name(u_int);
 u_int		 jailfs_ctrl_attr_slot(u_int);
 bool		 jailfs_ctrl_readable(u_int);
@@ -105,7 +113,7 @@ int		 jailfs_ctrl_create(u_int, struct jail_ns *, struct ucred *);
 int		 jailfs_ctrl_remove(u_int, struct jail_ns *, struct ucred *);
 int		 jailfs_ctrl_load(u_int, struct jail_ns *, struct sbuf *);
 int		 jailfs_ctrl_store(u_int, struct jail_ns *, const char *,
-		    size_t, uint64_t, struct ucred *, pid_t, uint64_t);
+		    size_t, const struct jailfs_store_ctx *);
 int		 jailfs_ctrl_kqfilter(u_int, struct jail_ns *, struct knote *);
 
 #endif /* _KERNEL */
