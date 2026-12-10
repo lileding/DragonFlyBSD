@@ -8,7 +8,6 @@
 #include <sys/jailns.h>
 #include <sys/caps.h>
 #include <sys/event.h>
-#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -17,7 +16,6 @@
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
-#include <sys/resourcevar.h>
 #include <sys/sbuf.h>
 #include <sys/signalvar.h>
 #include <sys/spinlock2.h>
@@ -725,7 +723,6 @@ jailns_proc_init0(struct proc *p)
 	struct jail_ns *root = &jailns_root_node;
 
 	KKASSERT(p->p_ns == NULL);
-	bzero(&p->p_base_caps, sizeof(p->p_base_caps));
 	jailns_hold(root);
 	p->p_ns = root;
 	LIST_INSERT_HEAD(&root->procs, p, p_nslink);
@@ -749,8 +746,6 @@ void
 jailns_proc_fork(struct proc *parent, struct proc *child)
 {
 	struct jail_ns *ns;
-	struct ucred *ncred = NULL, *old_pcr = NULL, *old_tdcr = NULL;
-	struct lwp *lp2;
 	bool should_kill;
 
 	jailns_lock_exclusive();
@@ -764,41 +759,17 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 	}
 	jailns_hold(ns);
 	child->p_ns = ns;
-	child->p_base_caps = parent->p_base_caps;
 	spin_lock(&parent->p_spin);
 	if (parent->p_vis != NULL) {
 		jailns_vis_hold(parent->p_vis);
 		child->p_vis = parent->p_vis;
 	}
-	if (!should_kill && child->p_ucred != parent->p_ucred)
-		ncred = crhold(parent->p_ucred);
 	spin_unlock(&parent->p_spin);
-	if (ncred != NULL) {
-		old_pcr = child->p_ucred;
-		if (ncred->cr_ruidinfo != old_pcr->cr_ruidinfo) {
-			chgproccnt(old_pcr->cr_ruidinfo, -1, 0);
-			chgproccnt(ncred->cr_ruidinfo, 1, 0);
-		}
-		spin_lock(&child->p_spin);
-		child->p_ucred = ncred;
-		spin_unlock(&child->p_spin);
-		if (jailed(ncred))
-			child->p_flags |= P_JAILED;
-		lp2 = FIRST_LWP_IN_PROC(child);
-		if (lp2 != NULL && lp2->lwp_thread != NULL) {
-			old_tdcr = lp2->lwp_thread->td_ucred;
-			lp2->lwp_thread->td_ucred = crhold(ncred);
-		}
-	}
 	LIST_INSERT_HEAD(&ns->procs, child, p_nslink);
 	/* Parent (or proc0 for root) already keeps ns populated. */
 	jailns_nlive_add(ns, NULL, NULL);
 	jailns_unlock();
 
-	if (old_tdcr != NULL)
-		crfree(old_tdcr);
-	if (old_pcr != NULL)
-		crfree(old_pcr);
 	if (should_kill)
 		ksignal(child, SIGKILL);
 }
@@ -856,31 +827,6 @@ jailns_recompute_caps_locked(struct jail_ns *ns)
 	for (i = 0; i < __SYSCAP_NUMELMS; ++i)
 		ns->eff_caps.caps[i] = ns->parent->eff_caps.caps[i] |
 		    ns->local_caps.caps[i];
-}
-
-void
-jailns_compute_caps(const struct syscaps *base, const struct syscaps *ns_caps,
-    struct syscaps *out)
-{
-	__syscapelm_t ns_any = 0;
-	int i;
-
-	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
-		out->caps[i] = base->caps[i] | ns_caps->caps[i];
-		if (ns_caps->caps[i] != 0)
-			ns_any = (__syscapelm_t)__SYSCAP_ALL <<
-			    __SYSCAP_SHIFT(SYSCAP_ANY);
-	}
-	out->caps[0] |= ns_any;
-}
-
-void
-jailns_proc_eff_caps_locked(const struct proc *p, struct syscaps *capsp)
-{
-	if (p->p_ns != NULL)
-		*capsp = p->p_ns->eff_caps;
-	else
-		bzero(capsp, sizeof(*capsp));
 }
 
 int
