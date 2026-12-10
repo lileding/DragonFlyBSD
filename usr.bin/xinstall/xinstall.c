@@ -107,6 +107,7 @@ main(int argc, char *argv[])
 	u_long fset;
 	u_long fclr;
 	int ch, no_target;
+	int resolve_attrs;
 	u_int iflags;
 	char *p;
 	const char *to_name;
@@ -139,7 +140,7 @@ main(int argc, char *argv[])
 			dodir = 1;
 			break;
 		case 'f':
-#ifdef _ST_FLAGS_PRESENT_
+#if defined(_ST_FLAGS_PRESENT_) || defined(INSTALL_METADATA)
 			haveopt_f = 1;
 			fflags = optarg;
 #endif
@@ -241,8 +242,12 @@ main(int argc, char *argv[])
 	if (docompare && dostrip)
 		safecopy = 1;
 
+	resolve_attrs = !dounpriv;
+#ifdef INSTALL_METADATA
+	resolve_attrs |= INSTALL_METADATA;
+#endif
 	/* get group and owner id's */
-	if (group != NULL && !dounpriv) {
+	if (group != NULL && resolve_attrs) {
 		if (gid_from_group(group, &gid) == -1) {
 			id_t id;
 			if (!parseid(group, &id))
@@ -252,7 +257,7 @@ main(int argc, char *argv[])
 	} else
 		gid = (gid_t)-1;
 
-	if (owner != NULL && !dounpriv) {
+	if (owner != NULL && resolve_attrs) {
 		if (uid_from_user(owner, &uid) == -1) {
 			id_t id;
 			if (!parseid(owner, &id))
@@ -262,8 +267,8 @@ main(int argc, char *argv[])
 	} else
 		uid = (uid_t)-1;
 
-#ifdef _ST_FLAGS_PRESENT_
-	if (fflags != NULL && !dounpriv) {
+#if defined(_ST_FLAGS_PRESENT_) || defined(INSTALL_METADATA)
+	if (fflags != NULL && resolve_attrs) {
 		if (strtofflags(&fflags, &fset, &fclr))
 			errx(EX_USAGE, "%s: invalid flag", fflags);
 		iflags |= SETFLAGS;
@@ -817,6 +822,10 @@ install(const char *from_name, const char *to_name, u_long fset, u_long fclr,
 			err(EX_OSERR,"%s: chown/chgrp", to_name);
 		}
 
+#ifdef INSTALL_METADATA
+	if (dounpriv && INSTALL_METADATA)
+		record_install(to_name, to_fd, uid, gid, mode, fset);
+#endif
 	if (mode != to_sb.st_mode) {
 		if (fchmod(to_fd,
 		     dounpriv ? mode & (S_IRWXU|S_IRWXG|S_IRWXO) : mode)) {
@@ -1127,6 +1136,10 @@ install_dir(char *path)
 				break;
 		}
 
+#ifdef INSTALL_METADATA
+	if (dounpriv && INSTALL_METADATA)
+		record_install(path, -1, uid, gid, mode, 0);
+#endif
 	if (!dounpriv) {
 		if ((gid != (gid_t)-1 || uid != (uid_t)-1) &&
 		    chown(path, uid, gid))
