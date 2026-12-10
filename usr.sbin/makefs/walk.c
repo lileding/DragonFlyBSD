@@ -163,6 +163,10 @@ walk_dir(const char *root, const char *dir, fsnode *parent, fsnode *join)
 		}
 
 		cur = create_fsnode(root, dir, name, &stbuf);
+#ifdef INSTALL_METADATA
+		if (INSTALL_METADATA)
+			cur->inode->file_flags = read_install(path, &cur->inode->st);
+#endif
 		cur->parent = parent;
 		if (dot) {
 				/* ensure "." is at the start of the list */
