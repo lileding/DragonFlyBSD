@@ -549,7 +549,7 @@ jailfs_store_pids(struct jail_ns *ns, const char *buffer, size_t length,
 	if (error != 0)
 		return (EINVAL);
 	return (jailns_proc_migrate(ns, (pid_t)value, ctx->cred,
-	    ctx->caller_pid, ctx->caller_forkid));
+	    ctx->caller_pid, ctx->caller_forkid, ctx->writer_ns));
 }
 
 static int

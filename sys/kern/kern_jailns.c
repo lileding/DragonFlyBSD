@@ -8,7 +8,6 @@
 #include <sys/jailns.h>
 #include <sys/caps.h>
 #include <sys/event.h>
-#include <sys/filedesc.h>
 #include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
@@ -684,20 +683,12 @@ jailns_any_closed(const struct jail_ns *ns)
 	return (false);
 }
 
-/* Caller holds the hierarchy lock, which pins both ancestries. */
-static struct jail_ns *
-jailns_common_ancestor(struct jail_ns *left, struct jail_ns *right)
+/* Caller holds the hierarchy lock; true when a and b share security env. */
+static bool
+jailns_env_equal_locked(const struct jail_ns *a, const struct jail_ns *b)
 {
-	struct jail_ns *a;
-	struct jail_ns *b;
-
-	for (a = left; a != NULL; a = a->parent) {
-		for (b = right; b != NULL; b = b->parent) {
-			if (a == b)
-				return (a);
-		}
-	}
-	panic("jailns: namespaces %p and %p share no root", left, right);
+	return (a->eff_vis == b->eff_vis &&
+	    bcmp(&a->eff_caps, &b->eff_caps, sizeof(a->eff_caps)) == 0);
 }
 
 static void
@@ -894,21 +885,23 @@ jailns_proc_eff_caps_locked(const struct proc *p, struct syscaps *capsp)
 
 int
 jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
-    pid_t caller_pid, uint64_t caller_forkid)
+    pid_t caller_pid, uint64_t caller_forkid, struct jail_ns *writer_ns)
 {
 	struct jailns_notify notify;
-	struct jail_ns *common;
-	struct jail_ns *old;
-	struct jailns_vis *old_vis;
-	struct ucred *pcred, *newcr, *oldcr, *old_tdcr;
+	struct jail_ns *closer_ns, *old;
+	struct ucred *pcred;
 	struct proc *p;
-	__syscaps_t desired_caps;
-	bool by_zero, need_cred;
+	bool by_zero;
 	int error;
 
+	if (curproc == NULL)
+		return (EPERM);
 	by_zero = (pid == 0);
-	if (by_zero)
+	if (by_zero) {
+		if (caller_pid < 0)
+			return (EPERM);
 		pid = caller_pid;
+	}
 	if (pid <= 0)
 		return (EINVAL);
 	if (pid == curproc->p_pid) {
@@ -930,20 +923,18 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 
 	jailns_notify_init(&notify);
 	old = NULL;
-	old_vis = NULL;
 	pcred = NULL;
-	newcr = crget();
-	oldcr = NULL;
-	old_tdcr = NULL;
 	jailns_lock_exclusive();
+	closer_ns = curproc->p_ns;
 	if (ns->dead) {
 		error = ENOENT;
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_PIDS], cred)) {
 		error = EACCES;
+	} else if (!jailns_is_within(ns, writer_ns) ||
+	    !jailns_is_within(ns, closer_ns)) {
+		error = EPERM;
 	} else {
-		if (p->p_ns != NULL)
-			jailns_notify_reserve(&notify,
-			    jailns_depth(ns) + 2 * jailns_depth(p->p_ns));
+		jailns_notify_reserve(&notify, jailns_depth(ns));
 		lwkt_gettoken(&p->p_token);
 		if (p->p_flags & P_WEXIT) {
 			error = ESRCH;
@@ -954,66 +945,28 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			pcred = crhold(p->p_ucred);
 			spin_unlock(&p->p_spin);
 			error = p_trespass(cred, pcred);
-			if (error != 0) {
-				/* p_trespass denied migration. */
-			} else if (p->p_ns != ns) {
+			if (error == 0 && p->p_ns != ns) {
 				if (jailns_any_closed(p->p_ns) ||
 				    jailns_any_closed(ns)) {
 					error = EBUSY;
-				} else if (!jailns_attr_can_write(
+				} else if (!jailns_is_within(p->p_ns,
+				    writer_ns) ||
+				    !jailns_is_within(p->p_ns, closer_ns) ||
+				    !jailns_is_within(ns, p->p_ns) ||
+				    !jailns_env_equal_locked(p->p_ns, ns) ||
+				    !jailns_attr_can_write(
 				    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
 					error = EPERM;
-				} else if (p->p_vis != ns->eff_vis &&
-				    p->p_fd != NULL &&
-				    p->p_fd->fd_refcnt > 1) {
-					error = EBUSY;
 				}
 			}
 			if (error == 0 && p->p_ns != ns) {
-				jailns_compute_caps(&p->p_base_caps,
-				    &ns->eff_caps, &desired_caps);
-				need_cred = (bcmp(&p->p_ucred->cr_caps,
-				    &desired_caps, sizeof(desired_caps)) != 0);
-				if (need_cred) {
-					*newcr = *p->p_ucred;
-					uihold(newcr->cr_uidinfo);
-					uihold(newcr->cr_ruidinfo);
-					if (jailed(newcr))
-						prison_hold(newcr->cr_prison);
-					newcr->cr_ref = 1;
-					newcr->cr_caps = desired_caps;
-				}
-				if (need_cred || p->p_vis != ns->eff_vis) {
-					if (p->p_vis != ns->eff_vis &&
-					    ns->eff_vis != NULL)
-						jailns_vis_hold(ns->eff_vis);
-					spin_lock(&p->p_spin);
-					if (need_cred) {
-						oldcr = p->p_ucred;
-						p->p_ucred = newcr;
-						if (p == curproc) {
-							old_tdcr =
-							    curthread->td_ucred;
-							curthread->td_ucred =
-							    crhold(newcr);
-						}
-						newcr = NULL;
-					}
-					if (p->p_vis != ns->eff_vis) {
-						old_vis = p->p_vis;
-						p->p_vis = ns->eff_vis;
-					}
-					spin_unlock(&p->p_spin);
-				}
 				old = p->p_ns;
-				common = jailns_common_ancestor(old, ns);
 				ns->flags |= JAILNS_F_SEALED;
 				LIST_REMOVE(p, p_nslink);
 				LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
 				jailns_hold(ns);
 				p->p_ns = ns;
-				jailns_nlive_add(ns, common, &notify);
-				jailns_nlive_sub(old, common, &notify);
+				jailns_nlive_add(ns, old, &notify);
 			}
 		}
 		lwkt_reltoken(&p->p_token);
@@ -1022,14 +975,6 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 
 	if (pcred != NULL)
 		crfree(pcred);
-	if (newcr != NULL)
-		crfree(newcr);
-	if (oldcr != NULL)
-		crfree(oldcr);
-	if (old_tdcr != NULL)
-		crfree(old_tdcr);
-	if (old_vis != NULL)
-		jailns_vis_drop(old_vis);
 	jailns_notify_flush(&notify);
 	if (old != NULL)
 		jailns_drop(old);

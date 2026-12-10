@@ -184,9 +184,9 @@ bool		jailns_vis_hide_eacces(struct thread *, struct nchandle *,
 bool		jailns_events_populated(const struct jail_ns *);
 int		jailns_events_kqfilter(struct jail_ns *, struct knote *);
 
-/* Transfers process pid (0: caller_pid/caller_forkid) into the target ns. */
+/* Transfers process pid (0: caller_pid/caller_forkid) outward into ns. */
 int		jailns_proc_migrate(struct jail_ns *, pid_t, struct ucred *,
-		    pid_t, uint64_t);
+		    pid_t, uint64_t, struct jail_ns *);
 
 /* Live direct members' pids; free with jailns_procs_free(). */
 void		jailns_procs_snapshot(struct jail_ns *, pid_t **, u_int *);
