@@ -7,7 +7,6 @@ pulled   = 4 July 2015
 location = lib/libm
 excludes = noieee_src
            shlib_version
-           src/ld128
            arch/alpha
            arch/arm
            arch/hp*
@@ -50,3 +49,6 @@ src/s_lround.c             (sign comparison mismatch)
 src/s_lroundf.c            (sign comparison mismatch)
 src/s_nan.c                (#include diff from OpenBSD)
 src/w_drem.c               (ansify prototype)
+
+Restored ld128 sources and adapted arm64 fenv.c from OpenBSD src
+6709a8142f4da1c265379d7bda98f0ee88b44f7e for DragonFly aarch64.

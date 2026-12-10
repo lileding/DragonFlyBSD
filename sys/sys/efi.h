@@ -116,7 +116,11 @@ struct efi_tblhdr {
 	uint32_t	__res;
 };
 
+#ifdef __x86_64__
 #define EFIABI	__attribute__((ms_abi))
+#else
+#define EFIABI
+#endif
 
 struct efi_rt {
 	struct efi_tblhdr rt_hdr;

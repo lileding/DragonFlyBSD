@@ -72,7 +72,7 @@ SUBDIR=	${SUBDIR_ORDERED} \
 	libm \
 	libmagic \
 	${_libnetgraph} \
-	libnvmm \
+	${_libnvmm} \
 	libpam \
 	libposix1e \
 	libpthread \
@@ -88,9 +88,14 @@ SUBDIR=	${SUBDIR_ORDERED} \
 	libtelnet \
 	libthread_xu \
 	libu4bhid \
-	libvgl \
+	${_libvgl} \
 	libwrap \
 	liby
+
+.if ${MACHINE_ARCH} == "x86_64"
+_libnvmm=	libnvmm
+_libvgl=	libvgl
+.endif
 
 .if make(install)
 SUBDIR:=	libc ${SUBDIR:Nlibc}

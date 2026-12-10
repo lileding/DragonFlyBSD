@@ -47,7 +47,11 @@ __END_DECLS
 #else
 #define	FLT_EVAL_METHOD	(-1)		/* i387 semantics are...interesting */
 #endif
+#ifdef __aarch64__
+#define	DECIMAL_DIG	__DECIMAL_DIG__
+#else
 #define	DECIMAL_DIG	21		/* max precision in decimal digits */
+#endif
 #endif
 
 #define FLT_MANT_DIG	24		/* p */
@@ -80,6 +84,22 @@ __END_DECLS
 #define	DBL_HAS_SUBNORM	1
 #endif /* __ISO_C_VISIBLE >= 2011 */
 
+#ifdef __aarch64__
+#define LDBL_MANT_DIG	__LDBL_MANT_DIG__
+#define LDBL_EPSILON	__LDBL_EPSILON__
+#define LDBL_DIG	__LDBL_DIG__
+#define LDBL_MIN_EXP	__LDBL_MIN_EXP__
+#define LDBL_MIN	__LDBL_MIN__
+#define LDBL_MIN_10_EXP	__LDBL_MIN_10_EXP__
+#define LDBL_MAX_EXP	__LDBL_MAX_EXP__
+#define LDBL_MAX	__LDBL_MAX__
+#define LDBL_MAX_10_EXP	__LDBL_MAX_10_EXP__
+#if __ISO_C_VISIBLE >= 2011
+#define LDBL_TRUE_MIN	__LDBL_DENORM_MIN__
+#define LDBL_DECIMAL_DIG __LDBL_DECIMAL_DIG__
+#define LDBL_HAS_SUBNORM __LDBL_HAS_DENORM__
+#endif
+#else
 #define LDBL_MANT_DIG	64
 #define LDBL_EPSILON	1.0842021724855044340E-19L
 #define LDBL_DIG	18
@@ -95,4 +115,5 @@ __END_DECLS
 #define	LDBL_HAS_SUBNORM 1
 #endif /* __ISO_C_VISIBLE >= 2011 */
 
+#endif /* __aarch64__ */
 #endif /* _FLOAT_H_ */

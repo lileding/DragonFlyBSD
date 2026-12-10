@@ -8,7 +8,7 @@ SUBDIR= dialog grep rcs
 SUBDIR+=cvs
 .endif
 
-.if !defined(NO_GDB)
+.if !defined(NO_GDB) && ${MACHINE_ARCH} != "aarch64"
 SUBDIR+=gdb
 .endif
 

@@ -33,7 +33,6 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/efi.h>
-#include <machine/efi.h>
 
 #include "libefivar_int.h"
 

@@ -1911,7 +1911,7 @@ main(int argc, char **argv)
 {
 	struct partinfo pinfo;
 	char	*device, *special;
-	char	ch;
+	int	ch;
 	unsigned int	size=0;
 	size_t	len;
 	unsigned int	Nflag=0;

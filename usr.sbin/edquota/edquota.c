@@ -93,7 +93,8 @@ main(int argc, char **argv)
 	int i, quotatype, range, tmpfd;
 	uid_t startuid, enduid;
 	u_int32_t *limp;
-	char *protoname, *cp, *oldoptarg, ch;
+	char *protoname, *cp, *oldoptarg;
+	int ch;
 	int eflag = 0, tflag = 0, pflag = 0;
 	char *fspath = NULL;
 	char buf[MAXLOGNAME];

@@ -68,9 +68,8 @@ syslog_FLAGS+=		-I${LCRYPTO_SRC}/arch/amd64
 chacha_FLAGS_FILES=	chacha.c
 chacha_FLAGS=	'-D__bounded__(x,y,z)='
 
-# DragonFly base assumes x86_64.
-# Do not use assembly with -flto.
-.if !empty(CFLAGS:M-flto*)
+# The bundled assembly requires x86-64 and is incompatible with LTO.
+.if ${MACHINE_ARCH} != "x86_64" || !empty(CFLAGS:M-flto*)
 crypto_FLAGS+=	-DOPENSSL_NO_ASM
 CRYPTO_ASM=
 .else

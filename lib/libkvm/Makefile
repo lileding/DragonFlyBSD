@@ -9,7 +9,10 @@ SHLIBDIR?= /lib
 CFLAGS+=-I${SYSDIR}
 SRCS=	kvm.c kvm_${MACHINE_ARCH}.c kvm_file.c kvm_getloadavg.c \
 	kvm_getswapinfo.c kvm_proc.c kvm_util.c	kvm_vm_map.c \
-	kern_kinfo.c kvm_minidump_${MACHINE_ARCH}.c
+	kern_kinfo.c
+.if ${MACHINE_ARCH} == "x86_64"
+SRCS+=	kvm_minidump_x86_64.c
+.endif
 INCS=	kvm.h
 
 MAN=	kvm.3 kvm_geterr.3 kvm_getfiles.3 kvm_getloadavg.3 kvm_getprocs.3 \

@@ -110,7 +110,11 @@
 #define HAVE_FENV_H 1
 
 /* Define to 1 if the target supports __attribute__((ifunc(...))). */
-#define HAVE_IFUNC 1  
+#ifdef __aarch64__
+#define HAVE_IFUNC 0
+#else
+#define HAVE_IFUNC 1
+#endif
 
 /* Have support for 1 byte integers. */
 #define HAVE_INT1 1  

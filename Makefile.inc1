@@ -38,7 +38,10 @@ SUBDIR+= sbin
 .if !defined(NO_SHARE)
 SUBDIR+= share
 .endif
+# No ARM64 loader is available yet.
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} != "aarch64"
 SUBDIR+= stand
+.endif
 SUBDIR+= sys
 SUBDIR+= usr.bin
 SUBDIR+= usr.sbin
@@ -122,6 +125,8 @@ BUILD_ARCH!=	sysctl -n hw.machine_arch
 .if !defined(TARGET_PLATFORM)
 .if ${TARGET_ARCH} == "x86_64"
 TARGET_PLATFORM= pc64
+.elif ${TARGET_ARCH} == "aarch64"
+TARGET_PLATFORM= arm64
 .else
 .error Unknown target architecture.
 .endif
@@ -135,6 +140,11 @@ TARGET_PLATFORM= pc64
 
 _default_compiler=	gcc120
 _alt_compilers=		gcc80
+
+# The in-tree GCC 8 configuration only supports x86.
+.if ${TARGET_ARCH} == "aarch64"
+.MAKEFLAGS: -DNO_ALTCOMPILER
+.endif
 
 # List of compilers to build.
 _build_compilers=	${_default_compiler}

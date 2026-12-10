@@ -108,6 +108,12 @@ struct reg_save_area {
 	uint64_t rdi, rsi, rdx, rcx, r8, r9;
 	/* XMM registers follow, but we don't use them */
 };
+#elif defined(__aarch64__)
+struct my_va_list {
+	va_list args;
+	uint64_t slots[];
+};
+typedef struct my_va_list *machine_va_list;
 #endif
 
 static int cflag;
@@ -501,8 +507,11 @@ print_entry(FILE *fo, int n, int row, struct ktr_entry *entry,
 					      (char *)&entry->ktr_data,
 					      info->kf_data_size))
 				err(2, "Can't generate va_list from %s", fmt);
-			kvmfprintf(fo, kvm_string(info->kf_format, &fmtctx),
-				   (void *)ap);
+#ifdef __aarch64__
+			kvmfprintf(fo, fmt, ap->args);
+#else
+			kvmfprintf(fo, fmt, (void *)ap);
+#endif
 			va_list_cleanup(&ap);
 		}
 	}
@@ -1317,6 +1326,28 @@ va_list_rewind(struct my_va_list *valist)
 	valist->gp_offset = 0;
 }
 
+#elif defined(__aarch64__)
+static int
+va_list_push_integral(machine_va_list valist, void *val, size_t valsize,
+		     size_t *stacksize)
+{
+	if (valsize > sizeof(uint64_t))
+		return -1;
+	memcpy(&valist->slots[*stacksize], val, valsize);
+	++*stacksize;
+	return 0;
+}
+
+static void
+va_list_rewind(machine_va_list valist)
+{
+	/* Zero register offsets make va_arg consume only stack slots. */
+	valist->args.__stack = valist->slots;
+}
+#else
+#error "Don't know how to get a va_list on this platform"
+#endif
+
 static void
 va_list_cleanup(machine_va_list *_valist)
 {
@@ -1324,10 +1355,12 @@ va_list_cleanup(machine_va_list *_valist)
 	if (!_valist || !*_valist)
 		return;
 	valist = *_valist;
+#ifdef __x86_64__
 	if (valist->reg_save_area)
 		free(valist->reg_save_area);
 	if (valist->overflow_arg_area_save)
 		free(valist->overflow_arg_area_save);
+#endif
 	free(valist);
 }
 
@@ -1335,15 +1368,26 @@ static int
 va_list_from_blob(machine_va_list *_valist, const char *fmt, char *blob, size_t blobsize)
 {
 	machine_va_list valist;
-	struct reg_save_area *regs;
 	enum argument_class argclass;
 	const char *f;
 	size_t stacksize, sz;
 
+#ifdef __aarch64__
+	/* The packed blob can contain at most one argument per byte. */
+	if (blobsize > KTR_BUFSIZE)
+		return -1;
+	valist = calloc(1, sizeof(*valist) + blobsize * sizeof(uint64_t));
+	if (valist == NULL)
+		return -1;
+#else
+	struct reg_save_area *regs;
+
 	if (!(valist = malloc(sizeof(*valist))))
 		return -1;
-	if (!(regs = malloc(sizeof(*regs))))
-		goto free_valist;
+	if (!(regs = malloc(sizeof(*regs)))) {
+		free(valist);
+		return -1;
+	}
 	*valist = (struct my_va_list) {
 		.gp_offset = 0,
 		.fp_offset = 0,
@@ -1351,6 +1395,7 @@ va_list_from_blob(machine_va_list *_valist, const char *fmt, char *blob, size_t 
 		.reg_save_area = regs,
 		.overflow_arg_area_save = NULL,
 	};
+#endif
 	stacksize = 0;
 
 	for (f = fmt; *f != '\0'; ++f) {
@@ -1381,16 +1426,7 @@ va_list_from_blob(machine_va_list *_valist, const char *fmt, char *blob, size_t 
 	*_valist = valist;
 	return 0;
 free_areas:
-	if (valist->reg_save_area)
-		free(valist->reg_save_area);
-	if (valist->overflow_arg_area_save)
-		free(valist->overflow_arg_area_save);
-free_valist:
-	free(valist);
+	va_list_cleanup(&valist);
 	*_valist = NULL;
 	return -1;
 }
-
-#else
-#error "Don't know how to get a va_list on this platform"
-#endif

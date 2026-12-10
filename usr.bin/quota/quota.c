@@ -99,7 +99,7 @@ main(int argc, char *argv[])
 	int ngroups; 
 	gid_t mygid, gidset[NGROUPS];
 	int i, gflag = 0, uflag = 0;
-	char ch;
+	int ch;
 
 	while ((ch = getopt(argc, argv, "glquv")) != -1) {
 		switch(ch) {

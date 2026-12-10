@@ -29,6 +29,8 @@ CFLAGS+=	-D_AVOID_WEAKREF
 OBJS=		${LIB2OBJS}
 SRCS=		${LIB2ADD:T} ${LIB2ADDEH:T}
 
+.include "../libgcc/Makefile.lse"
+
 FLAGS_GROUPS=		sse2
 sse2_FLAGS=		-msse2
 sse2_FLAGS_FILES=	${sse2_files}

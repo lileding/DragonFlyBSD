@@ -31,102 +31,17 @@
 #include <ieeefp.h>
 #include <math.h>
 
-#ifdef EXT_IMPLICIT_NBIT
-#define	LDBL_NBIT	0
-#else /* EXT_IMPLICIT_NBIT */
-#define	LDBL_NBIT	0x80000000
-#endif /* EXT_IMPLICIT_NBIT */
-
-/* Return (x + ulp) for normal positive x. Assumes no overflow. */
+/* Step by one representable value, including across a word boundary. */
 static inline long double
 inc(long double x)
 {
-	struct ieee_ext *p = (struct ieee_ext *)&x;
-
-#ifdef EXT_FRACHMBITS
-	uint64_t frach;
-
-	frach = ((uint64_t)p->ext_frach << EXT_FRACHMBITS) | p->ext_frachm;
-	frach++;
-	p->ext_frach = frach >> EXT_FRACHMBITS;
-	p->ext_frachm = frach & 0x00000000ffffffff;
-#else /* EXT_FRACHMBITS */
-	uint32_t frach;
-
-	p->ext_frach++;
-	frach = p->ext_frach;
-#endif /* EXT_FRACHMBITS */
-
-	if (frach == 0) {
-
-#ifdef EXT_FRACLMBITS
-		uint64_t fracl;
-
-		fracl = ((uint64_t)p->ext_fraclm << EXT_FRACLBITS) |
-			p->ext_fracl;
-		fracl++;
-		p->ext_fraclm = fracl >> EXT_FRACLBITS;
-		p->ext_fracl = fracl & 0x00000000ffffffff;
-#else /* EXT_FRACLMBITS */
-		uint32_t fracl;
-
-		p->ext_fracl++;
-		fracl = p->ext_fracl;
-#endif /* EXT_FRACLMBITS */
-
-		if (fracl == 0) {
-			p->ext_exp++;
-			p->ext_frach |= LDBL_NBIT;
-		}
-	}
-
-	return x;
+	return nextafterl(x, INFINITY);
 }
 
-/* Return (x - ulp) for normal positive x. Assumes no underflow. */
 static inline long double
 dec(long double x)
 {
-	struct ieee_ext *p = (struct ieee_ext *)&x;
-
-#ifdef EXT_FRACLMBITS
-	uint64_t fracl;
-
-	fracl = ((uint64_t)p->ext_fraclm << EXT_FRACLBITS) | p->ext_fracl;
-	fracl--;
-	p->ext_fraclm = fracl >> EXT_FRACLBITS;
-	p->ext_fracl = fracl & 0x00000000ffffffff;
-#else /* EXT_FRACLMBITS */
-	uint32_t fracl;
-
-	p->ext_fracl--;
-	fracl = p->ext_fracl;
-#endif /* EXT_FRACLMBITS */
-
-	if (fracl == 0) {
-
-#ifdef EXT_FRACHMBITS
-		uint64_t frach;
-
-		frach = ((uint64_t)p->ext_frach << EXT_FRACHMBITS) |
-			p->ext_frachm;
-		frach--;
-		p->ext_frach = frach >> EXT_FRACHMBITS;
-		p->ext_frachm = frach & 0x00000000ffffffff;
-#else /* EXT_FRACHMBITS */
-		uint32_t frach;
-
-		p->ext_frach--;
-		frach = p->ext_frach;
-#endif /* EXT_FRACHMBITS */
-
-		if (frach == LDBL_NBIT) {
-			p->ext_exp--;
-			p->ext_frach |= LDBL_NBIT;
-		}
-	}
-
-	return x;
+	return nextafterl(x, 0.0L);
 }
 
 /*

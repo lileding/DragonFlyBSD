@@ -4,7 +4,7 @@ LIB=		common-target
 INTERNALLIB=	YES
 
 .PATH: ${GCCDIR}/gcc/common
-.PATH: ${GCCDIR}/gcc/common/config/i386
+.PATH: ${GCCDIR}/gcc/common/config/${GCC_CPU}
 
 common_out_object_file=	${common_out_file:T:.cc=.o}
 

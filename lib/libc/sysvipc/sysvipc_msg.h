@@ -109,7 +109,7 @@ struct msqid_pool {
 	struct sysv_mutex mutex;
 #endif
 	struct msqid_ds_internal ds;
-	char gen;
+	signed char gen;
 	int nfree_msgmaps;	/* # of free map entries */
 	short free_msgmaps;	/* head of linked list of free map entries */
 	short free_msghdrs;/* list of free msg headers */

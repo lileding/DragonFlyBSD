@@ -30,7 +30,11 @@
 
 #include <unistd.h>
 
+#ifdef __aarch64__
+#define	cpu_pause()	__asm __volatile("yield":::"memory")
+#else
 #define	cpu_pause()	__asm __volatile("pause":::"memory")
+#endif
 
 typedef int umtx_t;
 

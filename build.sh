@@ -8,16 +8,17 @@ case ${1-} in
 Usage: sh build.sh [make options] [NAME=value ...] [target ...]
        sh build.sh --check
 DragonFly uses native make. TARGET_ARCH defaults to the host CPU.
-  sh build.sh -j8 TARGET_ARCH=x86_64 buildcrossworld
-  sh build.sh TARGET_ARCH=x86_64 DESTDIR=/usr/cross/x86_64 installcrossworld
-  sh build.sh -j8 TARGET_ARCH=x86_64 crossworld
-  sh build.sh -j8 TARGET_ARCH=x86_64 buildworld
-  sh build.sh TARGET_ARCH=x86_64 world-image
+  sh build.sh -j8 TARGET_ARCH=aarch64 buildcrossworld
+  sh build.sh TARGET_ARCH=aarch64 DESTDIR=/usr/cross/aarch64 installcrossworld
+  sh build.sh -j8 TARGET_ARCH=aarch64 crossworld
+  sh build.sh -j8 TARGET_ARCH=aarch64 buildworld
+  sh build.sh TARGET_ARCH=aarch64 world-image
   sh build.sh -j8 TARGET_ARCH=x86_64 KERNCONF=X86_64_GENERIC buildkernel
   sh build.sh TARGET_ARCH=x86_64 uefi-image
 crossworld installs to DESTDIR or the target-specific crossworld directory in obj.
 Cross-host checks: bootstrap-check, toolchain-check, world-check, kernel-check, image-check.
 On DragonFly, image targets use native install privileges.
+For TARGET_ARCH=aarch64, world-image creates a raw UFS1 userland disk.
 Use a case-sensitive volume for sources, objects and image staging.
 MAKEOBJDIRPREFIX defaults to ../obj/<OS>-<CPU> on cross hosts.
 HOST_CC and HOST_CXX default to gcc-12 and g++-12 on cross hosts.

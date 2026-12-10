@@ -12,7 +12,8 @@ A list of files and directories removed is in README.DELETED
 
 Local modifications applied to following files:
 	binutils/readelf.c (process_dragonfly_elf_note)
-	bfd/config.bfd (x86_64_pei_vec)
+	bfd/config.bfd (x86_64_pei_vec, AArch64 DragonFly target)
+	ld/emulparams/aarch64elf.sh (map ELF headers on DragonFly)
 	bfd/bfdver.h (new)
 	bfd/elfxx-x86.c (linker path)
 	bfd/plugin.c (plugin dir path)

@@ -3,6 +3,13 @@ __<gcc120.Makefile.inc>__:
 
 .include <bsd.dragonfly.mk>
 
+.if ${MACHINE_ARCH} == "aarch64"
+GCC_CPU=	aarch64
+CFLAGS+=	-DDFLY_GCC_AARCH64
+.else
+GCC_CPU=	i386
+.endif
+
 GCCDIR=		${DF.SRCTOP}/contrib/gcc-12
 OCCDIR=		${DF.OBJTOP}/gnu/usr.bin/cc120
 CCDIR=		${DF.SRCTOP}/gnu/usr.bin/cc120
@@ -24,7 +31,7 @@ CFLAGS+=	-I${OCCDIR}/cc_tools/tools
 CFLAGS+=	-I${GCCDIR}/include
 CFLAGS+=	-I${GCCDIR}/gcc
 CFLAGS+=	-I${GCCDIR}/gcc/config
-CFLAGS+=	-I${GCCDIR}/gcc/config/i386
+CFLAGS+=	-I${GCCDIR}/gcc/config/${GCC_CPU}
 CFLAGS+=	-I${DF.SRCTOP}/gnu/usr.bin/gmp
 .endif
 

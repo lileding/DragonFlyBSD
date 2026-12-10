@@ -251,6 +251,10 @@
 #define TPUTS_PUTC_ARGTYPE int
 
 /* Define the system hardware platform */
+#ifdef __aarch64__
+#define UNAME_HARDWARE MACHINE
+#endif
+
 #ifdef _ENABLEX64
 #define UNAME_HARDWARE "x86_64"
 #endif
