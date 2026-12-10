@@ -26,19 +26,25 @@
  * THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-#ifndef _VIRTIO_PCI_H
-#define _VIRTIO_PCI_H
+#ifndef _VIRTIO_PCI_V1_H
+#define _VIRTIO_PCI_V1_H
+
+struct vtpci_v1_common;
+struct virtqueue;
 
 struct vtpci_interrupt {
 	struct resource		*vti_irq;
 	int			 vti_rid;
 	void			*vti_handler;
+	volatile int		 vti_stopped;
+	volatile int		 vti_inprog;
+	struct vtpci_v1_common	*vti_cn;
+	struct virtqueue	*vti_vq;
 };
 
 struct vtpci_v1_virtqueue {
 	struct virtqueue	*vtv_vq;
 	int			 vtv_no_intr;
-	int			 vtv_notify_offset;
 };
 
 struct vtpci_v1_common {
@@ -77,10 +83,10 @@ struct vtpci_v1_common {
 	int                 vtpci_v1_nmsix_resources;
 	int                *vtpci_v1_msix_rids;
 	int                 vtpci_v1_msi_rid;
-	int                 vtpci_v1_irq_flags;
+	u_int               vtpci_v1_irq_flags;
 };
 
-extern int vtpci_v1_disable_msix;
+extern int vtpci_disable_msix;
 
 static inline device_t
 vtpci_v1_child_device(struct vtpci_v1_common *cn)
@@ -106,12 +112,6 @@ vtpci_v1_is_modern(struct vtpci_v1_common *cn)
 	return ((cn->vtpci_v1_flags & VTPCI_FLAG_MODERN) != 0);
 }
 
-static inline int
-vtpci_v1_virtqueue_count(struct vtpci_v1_common *cn)
-{
-	return (cn->vtpci_v1_nvqs);
-}
-
 void	vtpci_v1_init(struct vtpci_v1_common *cn, device_t dev, bool modern);
 int	vtpci_v1_add_child(struct vtpci_v1_common *cn);
 int	vtpci_v1_delete_child(struct vtpci_v1_common *cn);
@@ -130,4 +130,4 @@ int	vtpci_v1_alloc_virtqueues(struct vtpci_v1_common *cn, int nvqs,
 int	vtpci_v1_setup_interrupts(struct vtpci_v1_common *cn, int type);
 void	vtpci_v1_release_child_resources(struct vtpci_v1_common *cn);
 
-#endif /* _VIRTIO_PCI_H */
+#endif /* _VIRTIO_PCI_V1_H */

@@ -163,9 +163,8 @@ static void	vtpci_msix_intr(void *);
 #define vtpci_write_config_2(sc, o, v)	bus_write_2((sc)->vtpci_res, (o), (v))
 #define vtpci_write_config_4(sc, o, v)	bus_write_4((sc)->vtpci_res, (o), (v))
 
-/* Tunables. */
-static int vtpci_disable_msix = 0;
-TUNABLE_INT("hw.virtio.pci.disable_msix", &vtpci_disable_msix);
+/* Tunable/sysctl defined in virtio_pci_v1_core.c and shared with modern PCI. */
+extern int vtpci_disable_msix;
 
 static device_method_t vtpci_methods[] = {
 	/* Device interface. */

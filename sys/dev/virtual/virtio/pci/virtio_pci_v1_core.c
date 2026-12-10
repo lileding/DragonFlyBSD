@@ -34,9 +34,9 @@
 #include <sys/sysctl.h>
 #include <sys/module.h>
 #include <sys/malloc.h>
-
-#include <sys/bus.h>
 #include <sys/rman.h>
+
+#include <machine/atomic.h>
 
 #include <bus/pci/pcivar.h>
 #include <bus/pci/pcireg.h>
@@ -57,7 +57,7 @@ static int	vtpci_v1_alloc_intr_msix_pervq(struct vtpci_v1_common *);
 static int	vtpci_v1_alloc_intr_msix_shared(struct vtpci_v1_common *);
 static int	vtpci_v1_alloc_intr_msi(struct vtpci_v1_common *);
 static int	vtpci_v1_alloc_intr_intx(struct vtpci_v1_common *);
-static int	vtpci_v1_alloc_interrupt(struct vtpci_v1_common *, int, int,
+static int	vtpci_v1_alloc_interrupt(struct vtpci_v1_common *, int, u_int,
 		    struct vtpci_interrupt *);
 static void	vtpci_v1_free_interrupt(struct vtpci_v1_common *,
 		    struct vtpci_interrupt *);
@@ -94,10 +94,10 @@ SYSCTL_DECL(_hw_virtio);
 SYSCTL_NODE(_hw_virtio, OID_AUTO, pci, CTLFLAG_RD, 0,
     "VirtIO PCI driver parameters");
 
-int vtpci_v1_disable_msix = 0;
+int vtpci_disable_msix = 0;
 SYSCTL_INT(_hw_virtio_pci, OID_AUTO, disable_msix, CTLFLAG_RW,
-    &vtpci_v1_disable_msix, 0, "If set to 1, disables MSI-X.");
-TUNABLE_INT("hw.virtio.pci.disable_msix", &vtpci_v1_disable_msix);
+    &vtpci_disable_msix, 0, "If set to 1, disables MSI-X.");
+TUNABLE_INT("hw.virtio.pci.disable_msix", &vtpci_disable_msix);
 
 static uint8_t
 vtpci_v1_read_isr(struct vtpci_v1_common *cn)
@@ -181,14 +181,17 @@ vtpci_v1_add_child(struct vtpci_v1_common *cn)
 int
 vtpci_v1_delete_child(struct vtpci_v1_common *cn)
 {
-	device_t dev;
+	device_t dev, child;
 	int error;
 
 	dev = cn->vtpci_v1_dev;
-
-	error = bus_generic_detach(dev);
-	if (error)
-		return (error);
+	child = cn->vtpci_v1_child_dev;
+	if (child != NULL) {
+		error = device_delete_child(dev, child);
+		if (error)
+			return (error);
+		cn->vtpci_v1_child_dev = NULL;
+	}
 
 	return (0);
 }
@@ -216,6 +219,7 @@ vtpci_v1_reinit(struct vtpci_v1_common *cn)
 	}
 
 	if (vtpci_v1_is_msix_enabled(cn)) {
+		pci_enable_msix(cn->vtpci_v1_dev);
 		error = vtpci_v1_set_host_msix_vectors(cn);
 		if (error)
 			return (error);
@@ -343,6 +347,7 @@ vtpci_v1_alloc_virtqueues(struct vtpci_v1_common *cn, int nvqs,
 	if (cn->vtpci_v1_vqs == NULL)
 		return (ENOMEM);
 
+	error = 0;
 	for (idx = 0; idx < nvqs; idx++) {
 		struct vtpci_v1_virtqueue *vqx;
 		struct vq_alloc_info *info;
@@ -355,6 +360,10 @@ vtpci_v1_alloc_virtqueues(struct vtpci_v1_common *cn, int nvqs,
 
 		size = vtpci_v1_get_vq_size(cn, idx);
 		notify_offset = vtpci_v1_get_vq_notify_off(cn, idx);
+		if (notify_offset == ~(bus_size_t)0) {
+			error = ENXIO;
+			break;
+		}
 
 		error = virtio_v1_virtqueue_alloc(dev, idx, size, notify_offset, align,
 		    ~(vm_paddr_t)0, info, &vq);
@@ -366,16 +375,21 @@ vtpci_v1_alloc_virtqueues(struct vtpci_v1_common *cn, int nvqs,
 
 		vtpci_v1_set_vq(cn, vq);
 
-		vqx->vtv_vq = *info->vqai_vq = vq;
+		vqx->vtv_vq = vq;
 		vqx->vtv_no_intr = info->vqai_intr == NULL;
 
 		cn->vtpci_v1_nvqs++;
 	}
 
-	if (error)
+	if (error) {
 		vtpci_v1_free_virtqueues(cn);
+		return (error);
+	}
 
-	return (error);
+	for (idx = 0; idx < nvqs; idx++)
+		*vq_info[idx].vqai_vq = cn->vtpci_v1_vqs[idx].vtv_vq;
+
+	return (0);
 }
 
 static int
@@ -419,7 +433,8 @@ vtpci_v1_alloc_msix(struct vtpci_v1_common *cn, int nvectors)
 static int
 vtpci_v1_alloc_msi(struct vtpci_v1_common *cn)
 {
-	int flags, rid;
+	u_int flags;
+	int rid;
 
 	rid = 0;
 	if (pci_alloc_1intr(cn->vtpci_v1_dev, 1, &rid, &flags) != PCI_INTR_TYPE_MSI)
@@ -434,7 +449,7 @@ vtpci_v1_alloc_intr_msix_pervq(struct vtpci_v1_common *cn)
 {
 	int i, nvectors, error;
 
-	if (vtpci_v1_disable_msix != 0 || cn->vtpci_v1_flags & VTPCI_FLAG_NO_MSIX)
+	if (vtpci_disable_msix != 0 || cn->vtpci_v1_flags & VTPCI_FLAG_NO_MSIX)
 		return (ENOTSUP);
 
 	for (nvectors = 0, i = 0; i < cn->vtpci_v1_nvqs; i++) {
@@ -456,7 +471,7 @@ vtpci_v1_alloc_intr_msix_shared(struct vtpci_v1_common *cn)
 {
 	int error;
 
-	if (vtpci_v1_disable_msix != 0 || cn->vtpci_v1_flags & VTPCI_FLAG_NO_MSIX)
+	if (vtpci_disable_msix != 0 || cn->vtpci_v1_flags & VTPCI_FLAG_NO_MSIX)
 		return (ENOTSUP);
 
 	error = vtpci_v1_alloc_msix(cn, 1);
@@ -496,7 +511,7 @@ vtpci_v1_alloc_intr_intx(struct vtpci_v1_common *cn)
 }
 
 static int
-vtpci_v1_alloc_interrupt(struct vtpci_v1_common *cn, int rid, int flags,
+vtpci_v1_alloc_interrupt(struct vtpci_v1_common *cn, int rid, u_int flags,
     struct vtpci_interrupt *intr)
 {
 	struct resource *irq;
@@ -507,6 +522,10 @@ vtpci_v1_alloc_interrupt(struct vtpci_v1_common *cn, int rid, int flags,
 
 	intr->vti_irq = irq;
 	intr->vti_rid = rid;
+	intr->vti_stopped = 0;
+	intr->vti_inprog = 0;
+	intr->vti_cn = cn;
+	intr->vti_vq = NULL;
 
 	return (0);
 }
@@ -519,8 +538,14 @@ vtpci_v1_free_interrupt(struct vtpci_v1_common *cn, struct vtpci_interrupt *intr
 	dev = cn->vtpci_v1_dev;
 
 	if (intr->vti_handler != NULL) {
+		atomic_swap_int(&intr->vti_stopped, 1);
 		bus_teardown_intr(dev, intr->vti_irq, intr->vti_handler);
 		intr->vti_handler = NULL;
+		while (atomic_load_acq_int(&intr->vti_inprog) != 0) {
+			tsleep_interlock(intr, 0);
+			if (atomic_load_acq_int(&intr->vti_inprog) != 0)
+				tsleep(intr, PINTERLOCKED, "vtpciirq", hz / 10);
+		}
 	}
 
 	if (intr->vti_irq != NULL) {
@@ -529,6 +554,8 @@ vtpci_v1_free_interrupt(struct vtpci_v1_common *cn, struct vtpci_interrupt *intr
 		intr->vti_irq = NULL;
 		intr->vti_rid = -1;
 	}
+	intr->vti_cn = NULL;
+	intr->vti_vq = NULL;
 }
 
 static void
@@ -612,7 +639,8 @@ static int
 vtpci_v1_alloc_intr_resources(struct vtpci_v1_common *cn)
 {
 	struct vtpci_interrupt *intr;
-	int i, rid, flags, nvq_intrs, error;
+	u_int flags;
+	int i, rid, nvq_intrs, error;
 
 	if (cn->vtpci_v1_flags & VTPCI_FLAG_INTX) {
 		rid = 0;
@@ -629,6 +657,8 @@ vtpci_v1_alloc_intr_resources(struct vtpci_v1_common *cn)
 	if (error || cn->vtpci_v1_flags & (VTPCI_FLAG_INTX | VTPCI_FLAG_MSI))
 		return (error);
 	nvq_intrs = cn->vtpci_v1_nmsix_resources - 1;
+	if (nvq_intrs == 0)
+		return (0);
 	cn->vtpci_v1_msix_vq_interrupts = kmalloc(nvq_intrs *
 	    sizeof(struct vtpci_interrupt), M_DEVBUF, M_NOWAIT | M_ZERO);
 	if (cn->vtpci_v1_msix_vq_interrupts == NULL)
@@ -650,7 +680,7 @@ vtpci_v1_setup_intx_interrupt(struct vtpci_v1_common *cn, int type)
 
 	intr = &cn->vtpci_v1_device_interrupt;
 
-	error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_intx_intr, cn, &intr->vti_handler, NULL);
+	error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_intx_intr, intr, &intr->vti_handler, NULL);
 
 	return (error);
 }
@@ -670,7 +700,8 @@ vtpci_v1_setup_pervq_msix_interrupts(struct vtpci_v1_common *cn, int type)
 		if (vqx->vtv_no_intr)
 			continue;
 
-		error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_vq_intr, vqx->vtv_vq, &intr->vti_handler, NULL);
+		intr->vti_vq = vqx->vtv_vq;
+		error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_vq_intr, intr, &intr->vti_handler, NULL);
 		if (error)
 			return (error);
 
@@ -722,18 +753,22 @@ vtpci_v1_setup_msix_interrupts(struct vtpci_v1_common *cn, int type)
 
 	intr = &cn->vtpci_v1_device_interrupt;
 
-	error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_config_intr, cn, &intr->vti_handler, NULL);
+	error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_config_intr, intr, &intr->vti_handler, NULL);
 	if (error)
 		return (error);
 
 	if (cn->vtpci_v1_flags & VTPCI_FLAG_SHARED_MSIX) {
 		intr = &cn->vtpci_v1_msix_vq_interrupts[0];
 
-		error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_vq_shared_intr, cn, &intr->vti_handler, NULL);
+		error = bus_setup_intr(cn->vtpci_v1_dev, intr->vti_irq, type, vtpci_v1_vq_shared_intr, intr, &intr->vti_handler, NULL);
 	} else
 		error = vtpci_v1_setup_pervq_msix_interrupts(cn, type);
+	if (error)
+		return (error);
 
-	return (error ? error : vtpci_v1_set_host_msix_vectors(cn));
+	/* Enable PCI MSI-X before programming VirtIO MSI-X vector registers. */
+	pci_enable_msix(cn->vtpci_v1_dev);
+	return (vtpci_v1_set_host_msix_vectors(cn));
 }
 
 static int
@@ -756,9 +791,6 @@ vtpci_v1_setup_intrs(struct vtpci_v1_common *cn, int type)
 	else
 		error = vtpci_v1_setup_msix_interrupts(cn, type);
 
-	if (error == 0 && (cn->vtpci_v1_flags & VTPCI_FLAG_MSIX))
-		pci_enable_msix(cn->vtpci_v1_dev);
-
 	return (error);
 }
 
@@ -769,6 +801,9 @@ vtpci_v1_setup_interrupts(struct vtpci_v1_common *cn, int type)
 	int attempt, error;
 
 	dev = cn->vtpci_v1_dev;
+
+	if (cn->vtpci_v1_flags & VTPCI_FLAG_ITYPE_MASK)
+		return (EALREADY);
 
 	for (attempt = 0; attempt < 5; attempt++) {
 		/*
@@ -833,19 +868,53 @@ vtpci_v1_reinit_virtqueue(struct vtpci_v1_common *cn, int idx)
 	return (error);
 }
 
-static void
-vtpci_v1_intx_intr(void *xcn)
+static inline bool
+vtpci_v1_intr_enter(struct vtpci_interrupt *intr)
 {
+	atomic_fetchadd_int(&intr->vti_inprog, 1);
+	if (atomic_load_acq_int(&intr->vti_stopped) != 0) {
+		if (atomic_fetchadd_int(&intr->vti_inprog, -1) == 1)
+			wakeup(intr);
+		return (false);
+	}
+	return (true);
+}
+
+static inline void
+vtpci_v1_intr_leave(struct vtpci_interrupt *intr)
+{
+	if (atomic_fetchadd_int(&intr->vti_inprog, -1) == 1 &&
+	    atomic_load_acq_int(&intr->vti_stopped) != 0)
+		wakeup(intr);
+}
+
+static void
+vtpci_v1_config_intr_dispatch(struct vtpci_v1_common *cn)
+{
+	device_t child;
+
+	child = cn->vtpci_v1_child_dev;
+	if (child != NULL && device_is_attached(child))
+		VIRTIO_V1_CONFIG_CHANGE(child);
+}
+
+static void
+vtpci_v1_intx_intr(void *xintr)
+{
+	struct vtpci_interrupt *intr = xintr;
 	struct vtpci_v1_common *cn;
 	struct vtpci_v1_virtqueue *vqx;
 	int i;
 	uint8_t isr;
 
-	cn = xcn;
+	if (!vtpci_v1_intr_enter(intr))
+		return;
+
+	cn = intr->vti_cn;
 	isr = vtpci_v1_read_isr(cn);
 
 	if (isr & VIRTIO_PCI_ISR_CONFIG)
-		vtpci_v1_config_intr(cn);
+		vtpci_v1_config_intr_dispatch(cn);
 
 	if (isr & VIRTIO_PCI_ISR_INTR) {
 		vqx = &cn->vtpci_v1_vqs[0];
@@ -854,44 +923,56 @@ vtpci_v1_intx_intr(void *xcn)
 				virtio_v1_virtqueue_intr(vqx->vtv_vq);
 		}
 	}
+
+	vtpci_v1_intr_leave(intr);
 }
 
 static void
-vtpci_v1_vq_shared_intr(void *xcn)
+vtpci_v1_vq_shared_intr(void *xintr)
 {
+	struct vtpci_interrupt *intr = xintr;
 	struct vtpci_v1_common *cn;
 	struct vtpci_v1_virtqueue *vqx;
 	int i;
 
-	cn = xcn;
+	if (!vtpci_v1_intr_enter(intr))
+		return;
+
+	cn = intr->vti_cn;
 	vqx = &cn->vtpci_v1_vqs[0];
 
 	for (i = 0; i < cn->vtpci_v1_nvqs; i++, vqx++) {
 		if (vqx->vtv_no_intr == 0)
 			virtio_v1_virtqueue_intr(vqx->vtv_vq);
 	}
+
+	vtpci_v1_intr_leave(intr);
 }
 
 static void
-vtpci_v1_vq_intr(void *xvq)
+vtpci_v1_vq_intr(void *xintr)
 {
-	struct virtqueue *vq;
+	struct vtpci_interrupt *intr = xintr;
 
-	vq = xvq;
-	virtio_v1_virtqueue_intr(vq);
+	if (!vtpci_v1_intr_enter(intr))
+		return;
+
+	virtio_v1_virtqueue_intr(intr->vti_vq);
+
+	vtpci_v1_intr_leave(intr);
 }
 
 static void
-vtpci_v1_config_intr(void *xcn)
+vtpci_v1_config_intr(void *xintr)
 {
-	struct vtpci_v1_common *cn;
-	device_t child;
+	struct vtpci_interrupt *intr = xintr;
 
-	cn = xcn;
-	child = cn->vtpci_v1_child_dev;
+	if (!vtpci_v1_intr_enter(intr))
+		return;
 
-	if (child != NULL)
-		VIRTIO_V1_CONFIG_CHANGE(child);
+	vtpci_v1_config_intr_dispatch(intr->vti_cn);
+
+	vtpci_v1_intr_leave(intr);
 }
 
 static int
