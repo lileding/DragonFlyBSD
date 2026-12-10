@@ -51,4 +51,12 @@ _stage-world: .USE
 	cd ${.CURDIR} && awk -f ${_image_src}/world-spec.awk >${_stage}/world.spec
 
 _pack-world: .USE
+# Only the pc64 vkernel disk needs a root device and a PC console.
+.if ${TARGET_PLATFORM} == "pc64"
+	sh ${_image_src}/configure.sh ${_root} /dev/vkd0
+.endif
 	${_ufs} -s 2g ${_disk} ${_root}
+
+.if ${TARGET_PLATFORM} == "pc64" && ${TARGET_ARCH} == "x86_64"
+.include "pc64.mk"
+.endif
