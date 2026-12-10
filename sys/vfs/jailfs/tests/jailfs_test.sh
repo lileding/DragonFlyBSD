@@ -278,27 +278,38 @@ expect_error "nobody self migrate 0 from root ns without source write perm" \
 expect_error "nobody external migrate from root ns" "Operation not permitted" \
     su -m nobody -c "'${JFTEST}' write '${submnt}/sub/jail.pids' \"\$\$\""
 "${JFTEST}" enter-as 65534 65534 "${root}/a/jail.pids" /bin/sh -e -c "
-	echo 0 > '${submnt}/sub/jail.pids'
-	grep -qx \$\$ '${submnt}/sub/jail.pids'
-	mkdir '${submnt}/sub2'
+	mkdir '${submnt}/sub/leaf' '${submnt}/sub2'
 	sleep 30 &
 	p=\$!
-	'${JFTEST}' write '${submnt}/sub2/jail.pids' \"\$p\"
-	grep -qx \"\$p\" '${submnt}/sub2/jail.pids'
-	'${JFTEST}' write '${submnt}/jail.pids' \"\$p\"
-	grep -qx \"\$p\" '${submnt}/jail.pids'
-	'${JFTEST}' write '${submnt}/sub2/jail.pids' \"\$p\"
-	'${JFTEST}' write '${submnt}/sub2/jail.kill' 1
+	'${JFTEST}' write '${submnt}/sub/jail.pids' \"\$p\"
+	grep -qx \"\$p\" '${submnt}/sub/jail.pids'
+	'${JFTEST}' write '${submnt}/sub/leaf/jail.pids' \"\$p\"
+	grep -qx \"\$p\" '${submnt}/sub/leaf/jail.pids'
+	if '${JFTEST}' write '${submnt}/sub/jail.pids' \"\$p\" 2>/dev/null; then
+		echo 'unexpected upward move leaf -> sub' >&2
+		exit 1
+	fi
+	if '${JFTEST}' write '${submnt}/sub2/jail.pids' \"\$p\" 2>/dev/null; then
+		echo 'unexpected sibling move leaf -> sub2' >&2
+		exit 1
+	fi
+	'${JFTEST}' write '${submnt}/sub/leaf/jail.kill' 1
 	wait \"\$p\" 2>/dev/null || true
-"
+	echo 0 > '${submnt}/sub/jail.pids'
+	grep -qx \$\$ '${submnt}/sub/jail.pids'
+	if '${JFTEST}' write '${submnt}/jail.pids' 0 2>/dev/null; then
+		echo 'unexpected self upward move sub -> a' >&2
+		exit 1
+	fi
+" || fail "delegated outward orbit migration failed"
 expect_error "nobody migrate out to unowned root ns denied" \
     "Permission denied" \
     "${JFTEST}" enter-as 65534 65534 "${root}/a/jail.pids" \
     "${JFTEST}" write "${root}/jail.pids" 0
-wait_populated "${root}/a/sub2" 0
+wait_populated "${root}/a/sub/leaf" 0
 wait_populated "${root}/a/sub" 0
 wait_populated "${root}/a" 0
-su -m nobody -c "rmdir '${submnt}/sub2'"
+su -m nobody -c "rmdir '${submnt}/sub/leaf' '${submnt}/sub2'"
 su -m nobody -c "chmod 0700 '${submnt}/sub'"
 expect_eq "delegated chmod" "$(stat -f %Lp "${root}/a/sub")" "700"
 su -m nobody -c "rmdir '${submnt}/sub'"
@@ -323,19 +334,40 @@ chown 0:0 "${root}/a" "${root}/a/jail.pids"
 chmod 0755 "${root}/a"
 chmod 0644 "${root}/a/jail.pids"
 
-echo "--- 5. always close-to-commit (load / store)"
+echo "--- 5. always close-to-commit and concentric outward jail.pids"
+mkdir "${root}/a/b/c" "${root}/a/sib"
 sleep 60 &
 worker=$!
 
-"${JFTEST}" split-commit "${root}/a/b/jail.pids" "${worker}" "${root}/a/b/jail.pids"
+"${JFTEST}" split-commit "${root}/a/jail.pids" "${worker}" "${root}/a/jail.pids"
+expect_member "${root}/a" "${worker}"
+expect_eq "a events populated" "$(cat "${root}/a/jail.events")" "populated 1"
+
+"${JFTEST}" append "${root}/a/b/jail.pids" "${worker}
+"
 expect_member "${root}/a/b" "${worker}"
+expect_not_member "${root}/a" "${worker}"
 expect_eq "a/b events populated" "$(cat "${root}/a/b/jail.events")" "populated 1"
 expect_eq "a ancestor events populated" "$(cat "${root}/a/jail.events")" "populated 1"
 
-"${JFTEST}" append "${root}/a/jail.pids" "${worker}
-"
-expect_member "${root}/a" "${worker}"
-expect_not_member "${root}/a/b" "${worker}"
+# Concentric orbit invariants: no upward, sibling, out-of-subtree, shared-zero,
+# or delayed-close migration via jail.pids (even as root).
+expect_error "root upward move a/b -> a denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/a/jail.pids" "${worker}"
+expect_error "root upward move a/b -> root denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/jail.pids" "${worker}"
+expect_error "root sibling move a/b -> a/sib denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/a/sib/jail.pids" "${worker}"
+expect_error "out-of-subtree supervisor denied" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/a/sib/jail.pids" \
+    "${JFTEST}" write "${root}/a/b/c/jail.pids" "${worker}"
+expect_error "shared-zero across two processes denied" \
+    "Operation not permitted" \
+    "${JFTEST}" shared-zero "${root}/a/jail.pids"
+expect_error "delayed-close from narrower orbit denied" \
+    "Operation not permitted" \
+    "${JFTEST}" delayed-close "${root}/a/b/c/jail.pids" "${worker}" \
+    "${root}/a/sib/jail.pids"
 
 expect_error "invalid pid on close" "Invalid argument" \
     "${JFTEST}" write "${root}/a/jail.pids" "notapid"
@@ -351,21 +383,22 @@ expect_error "write to read-only events" "Operation not permitted" \
 "${JFTEST}" open-close "${root}/a/jail.kill"
 kill -0 "${worker}" || fail "worker killed by open-close without write"
 
-"${JFTEST}" read-reload "${root}/a/b/jail.pids" "${worker}" "${root}/a/b/jail.pids"
-expect_member "${root}/a/b" "${worker}"
+"${JFTEST}" read-reload "${root}/a/b/c/jail.pids" "${worker}" "${root}/a/b/c/jail.pids"
+expect_member "${root}/a/b/c" "${worker}"
 
 # Normal unmount succeeds immediately even while processes live inside the ns.
 mount -t jailfs /a "${submnt}"
 unmount_checked "${submnt}"
 kill -0 "${worker}" || fail "worker affected by unmounting a view"
-expect_member "${root}/a/b" "${worker}"
+expect_member "${root}/a/b/c" "${worker}"
 
 # Forced unmount must revoke an open dirty fd instead of committing on close.
+mkdir "${root}/a/b/c/d"
 mount -t jailfs /a "${submnt}"
 hold_fifo=$(mktemp -u /tmp/jailfs-fifo.XXXXXX)
 mkfifo "${hold_fifo}"
 hold_err=$(mktemp /tmp/jailfs-herr.XXXXXX)
-"${JFTEST}" write-hold "${submnt}/jail.pids" "${worker}" <"${hold_fifo}" 2>"${hold_err}" &
+"${JFTEST}" write-hold "${submnt}/b/c/d/jail.pids" "${worker}" <"${hold_fifo}" 2>"${hold_err}" &
 hold_pid=$!
 exec 4>"${hold_fifo}"
 tries=0
@@ -380,14 +413,16 @@ exec 4>&-
 if wait "${hold_pid}"; then
 	fail "dirty fd after forced unmount unexpectedly committed"
 fi
-expect_not_member "${root}/a" "${worker}"
-expect_member "${root}/a/b" "${worker}"
+expect_not_member "${root}/a/b/c/d" "${worker}"
+expect_member "${root}/a/b/c" "${worker}"
 rm -f "${hold_fifo}" "${hold_err}"
 
 kill "${worker}" 2>/dev/null || true
 wait "${worker}" 2>/dev/null || true
+wait_populated "${root}/a/b/c" 0
 wait_populated "${root}/a/b" 0
 wait_populated "${root}/a" 0
+rmdir "${root}/a/b/c/d" "${root}/a/b/c" "${root}/a/sib"
 
 echo "--- 6. fork inheritance, daemonization, jail.kill, and jail.events"
 mkdir "${root}/svc"
@@ -601,12 +636,26 @@ expect_exists "${root}/tp2"
 unmount_checked "${submnt}"
 expect_absent "${root}/tp2"
 
-echo "--- 6c. jail.capability and security-boundary migration"
+echo "--- 6c. jail.capability and volunteer jail.exec boundary entry"
 expect_error "jail.capability on root" "Operation not supported" \
     touch "${root}/jail.capability"
+expect_error "jail.exec cannot be touched on plain node" \
+    "Operation not supported" touch "${root}/jail.exec"
+mount -t jailfs / "${other}"
 mkdir "${root}/cap"
 expect_absent "${root}/cap/jail.capability"
+expect_absent "${root}/cap/jail.exec"
+expect_error "touch jail.exec on plain child" "Operation not supported" \
+    touch "${root}/cap/jail.exec"
+touch "${root}/cap/jail.capability"
+expect_absent "${root}/cap/jail.exec"
 printf '# deny net\nnonet\n' > "${root}/cap/jail.capability"
+expect_exists "${root}/cap/jail.exec"
+expect_exists "${other}/cap/jail.exec"
+expect_eq "cap listing with jail.exec" "$(listing "${root}/cap")" \
+    "jail.capability jail.events jail.exec jail.kill jail.pids"
+expect_error "rm jail.exec unsupported" "Operation not supported" \
+    rm "${root}/cap/jail.exec"
 expect_eq "cap nonet read" "$(cat "${root}/cap/jail.capability")" "nonet"
 printf 'noexec_suid\n' >> "${root}/cap/jail.capability"
 expect_eq "cap append read" "$(cat "${root}/cap/jail.capability")" \
@@ -614,126 +663,172 @@ expect_eq "cap append read" "$(cat "${root}/cap/jail.capability")" \
 noexec_suid"
 expect_error "cap unknown name" "Invalid argument" \
     "${JFTEST}" write "${root}/cap/jail.capability" "not_a_real_cap"
+printf '\n' > "${root}/cap/jail.capability"
+expect_absent "${root}/cap/jail.exec"
+expect_absent "${other}/cap/jail.exec"
+printf 'nonet\n' > "${root}/cap/jail.capability"
+expect_exists "${root}/cap/jail.exec"
 rm "${root}/cap/jail.capability"
 expect_absent "${root}/cap/jail.capability"
+expect_absent "${root}/cap/jail.exec"
+expect_absent "${other}/cap/jail.exec"
+unmount_checked "${other}"
 
-# nonet blocks AF_INET for root and non-root, keeps AF_LOCAL, does not jail.
+# nonet boundary: jail.pids denied (EPERM), jail.exec enters cleanly.
 printf 'nonet\n' > "${root}/cap/jail.capability"
-"${JFTEST}" socket inet || fail "host AF_INET socket unexpectedly failed"
-expect_error "nonet blocks AF_INET" "Operation not permitted" \
+expect_error "jail.pids cannot cross cap boundary" "Operation not permitted" \
     "${JFTEST}" enter "${root}/cap/jail.pids" "${JFTEST}" socket inet
-"${JFTEST}" enter "${root}/cap/jail.pids" "${JFTEST}" socket local ||
+"${JFTEST}" socket inet || fail "host AF_INET socket unexpectedly failed"
+expect_error "nonet blocks AF_INET via jail.exec" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/cap/jail.exec" "${JFTEST}" socket inet
+"${JFTEST}" exec-enter "${root}/cap/jail.exec" "${JFTEST}" socket local ||
     fail "nonet unexpectedly blocked AF_LOCAL"
 expect_eq "nonet keeps jailed=0" \
-    "$("${JFTEST}" enter "${root}/cap/jail.pids" /sbin/sysctl -n jail.jailed)" \
+    "$("${JFTEST}" exec-enter "${root}/cap/jail.exec" /sbin/sysctl -n jail.jailed)" \
     "0"
 expect_error "nonet blocks AF_INET for nobody" "Operation not permitted" \
-    "${JFTEST}" enter-as 65534 65534 "${root}/cap/jail.pids" "${JFTEST}" socket inet
+    "${JFTEST}" exec-enter-as 65534 65534 "${root}/cap/jail.exec" \
+    "${JFTEST}" socket inet
 
-# Immediate noexec enforcement (no implicit exec exemption) + nested narrowing.
+# Plain child under cap inherits nonet without exposing jail.exec; members of
+# cap can move outward into cap/sub via jail.pids, while host processes cannot.
 mkdir "${root}/cap/sub"
 expect_absent "${root}/cap/sub/jail.capability"
-expect_error "inherited nonet blocks AF_INET" "Operation not permitted" \
+expect_absent "${root}/cap/sub/jail.exec"
+expect_error "host jail.pids into cap/sub denied" "Operation not permitted" \
     "${JFTEST}" enter "${root}/cap/sub/jail.pids" "${JFTEST}" socket inet
+"${JFTEST}" exec-enter "${root}/cap/jail.exec" /bin/sh -e -c "
+	echo 0 > '${root}/cap/sub/jail.pids'
+	grep -qx \$\$ '${root}/cap/sub/jail.pids'
+	if '${JFTEST}' socket inet 2>/dev/null; then
+		echo 'unexpected inet in cap/sub' >&2
+		exit 1
+	fi
+" || fail "same-env outward jail.pids inside cap failed"
+wait_populated "${root}/cap/sub" 0
+
+# noexec boundary: launching execve succeeds, subsequent execve fails EACCES.
 mkdir "${root}/cap/strict"
 printf 'noexec\n' > "${root}/cap/strict/jail.capability"
-expect_error "noexec blocks immediate exec" "Permission denied" \
+expect_exists "${root}/cap/strict/jail.exec"
+expect_error "jail.pids into strict denied" "Operation not permitted" \
     "${JFTEST}" enter "${root}/cap/strict/jail.pids" /bin/echo hi
+noexec_out=$(mktemp /tmp/jf-noexec.XXXXXX)
+if "${JFTEST}" exec-enter "${root}/cap/strict/jail.exec" \
+    "${JFTEST}" try-exec /usr/bin/true >"${noexec_out}" 2>"${errfile}"; then
+	fail "noexec second exec unexpectedly succeeded"
+elif ! grep -q "Permission denied" "${errfile}"; then
+	fail "noexec second exec expected Permission denied, got '$(cat "${errfile}")'"
+fi
+expect_eq "noexec launching exec ran" "$(cat "${noexec_out}")" "entered-noexec"
+rm -f "${noexec_out}"
 
-# 1) External forced migration of a 2-LWP process across capability boundaries:
-#    / -> /cap (nonet) -> / -> /cap_alt (noexec)
+# Volunteer switch semantics: read 0|1, unique target replace, 0 on other is
+# no-op, arming does not seal, fork does not inherit, failed exec preserves 1,
+# passed dirty fd fails EPERM, shell workflow works, self-caps preserved.
 mkdir "${root}/cap_alt"
 printf 'noexec\n' > "${root}/cap_alt/jail.capability"
-child_pidfile=$(mktemp /tmp/jfchild.XXXXXX)
+sh -e -c "
+	read v < '${root}/cap/jail.exec' && [ \"\$v\" = '0' ]
+	echo 1 > '${root}/cap/jail.exec'
+	read v < '${root}/cap/jail.exec' && [ \"\$v\" = '1' ]
+	[ \"\$(cat '${root}/cap/jail.exec')\" = '0' ]
+	read v < '${root}/cap_alt/jail.exec' && [ \"\$v\" = '0' ]
+	echo 1 > '${root}/cap_alt/jail.exec'
+	read v < '${root}/cap/jail.exec' && [ \"\$v\" = '0' ]
+	read v < '${root}/cap_alt/jail.exec' && [ \"\$v\" = '1' ]
+	echo 0 > '${root}/cap/jail.exec'
+	read v < '${root}/cap_alt/jail.exec' && [ \"\$v\" = '1' ]
+	echo 0 > '${root}/cap_alt/jail.exec'
+	read v < '${root}/cap_alt/jail.exec' && [ \"\$v\" = '0' ]
+" || fail "jail.exec toggle/replace/no-op semantics failed"
+# Arming and disarming cap_alt must NOT have sealed it.
+printf 'noexec\n' > "${root}/cap_alt/jail.capability" ||
+    fail "arming jail.exec prematurely sealed cap_alt"
+expect_eq "exec-fail-keep preserves target and clears after success" \
+    "$("${JFTEST}" exec-fail-keep "${root}/cap/jail.exec" \
+    /nonexistent/bin/nope /bin/cat "${root}/cap/jail.exec")" "0"
+"${JFTEST}" exec-passed-fd "${root}/cap/jail.exec" ||
+    fail "exec-passed-fd did not reject cross-process close with EPERM"
+expect_error "shell echo 1 > jail.exec && exec enforces nonet" \
+    "Operation not permitted" \
+    sh -c "echo 1 > '${root}/cap/jail.exec' && exec '${JFTEST}' socket inet"
+expect_error "inside cap arming sibling cap_alt denied" \
+    "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/cap/jail.exec" \
+    "${JFTEST}" write "${root}/cap_alt/jail.exec" "1"
+expect_error "self nonet preserved across jail.exec into cap_alt" \
+    "Operation not permitted" \
+    "${JFTEST}" exec-self-nonet "${root}/cap_alt/jail.exec" \
+    "${JFTEST}" socket inet
+mkdir "${root}/cap_disarm"
+printf 'nonet\n' > "${root}/cap_disarm/jail.capability"
+sh -e -c "
+	exec 3>'${root}/cap_disarm/jail.exec'
+	echo 1 > '${root}/cap_disarm/jail.exec'
+	rm '${root}/cap_disarm/jail.capability'
+	echo 0 >&3
+	exec 3>&-
+	exec /usr/bin/true
+" || fail "open jail.exec fd disarm after boundary removal failed"
+rmdir "${root}/cap_disarm"
+wait_populated "${root}/cap_alt" 0
+
+# Unprivileged volunteer jail.exec + OpenBSD-style SUID suppression.
+suid_bin=$(mktemp /tmp/jf-suid.XXXXXX)
+cp "${JFTEST}" "${suid_bin}"
+chown 0:0 "${suid_bin}"
+chmod 4755 "${suid_bin}"
+expect_eq "host suid binary elevates nobody to euid 0" \
+    "$(su -m nobody -c "'${suid_bin}' suid-check")" \
+    "euid=0 ruid=65534 egid=65534 rgid=65534"
+mkdir "${root}/cap_pub"
+printf 'nonet\n' > "${root}/cap_pub/jail.capability"
+chmod 0666 "${root}/cap_pub/jail.exec"
+expect_eq "jail.exec suppresses suid for nobody entering sandbox" \
+    "$(su -m nobody -c "echo 1 > '${root}/cap_pub/jail.exec' && exec '${suid_bin}' suid-check")" \
+    "euid=65534 ruid=65534 egid=65534 rgid=65534"
+expect_eq "already-sandboxed nobody has suid suppressed" \
+    "$("${JFTEST}" exec-enter-as 65534 65534 "${root}/cap/jail.exec" \
+    /bin/sh -c "'${suid_bin}' suid-check")" \
+    "euid=65534 ruid=65534 egid=65534 rgid=65534"
+rm -f "${suid_bin}"
+wait_populated "${root}/cap_pub" 0
+wait_populated "${root}/cap" 0
+
+# 2-LWP outward same-env move via jail.pids (no boundary crossing).
+mkdir "${root}/grp" "${root}/grp/leaf"
 start_probe 2 none
 probe_cmd "host main inet" "inet" "ok"
 probe_cmd "host worker inet" "w-inet" "ok"
-probe_cmd "host worker fork-inet" "w-fork-inet" "ok"
-probe_cmd "host fork-child" "fork-child ${child_pidfile}" "ok"
-child_pid=$(cat "${child_pidfile}")
-expect_member "${root}" "${child_pid}"
-
-"${JFTEST}" write "${root}/cap/jail.pids" "${pw_pid}" ||
-    fail "root forced push into cap failed"
-expect_member "${root}/cap" "${pw_pid}"
-expect_not_member "${root}" "${pw_pid}"
-expect_member "${root}" "${child_pid}"
-expect_not_member "${root}/cap" "${child_pid}"
-
-probe_cmd "cap main inet blocked" "inet" "err 1"
-probe_cmd "cap worker inet blocked" "w-inet" "err 1"
-probe_cmd "cap worker fork-inet blocked" "w-fork-inet" "err 1"
-probe_cmd "cap main local allowed" "local" "ok"
-
-# 2) Forced migration /cap (nonet) -> / restores AF_INET on both LWPs.
-"${JFTEST}" write "${root}/jail.pids" "${pw_pid}" ||
-    fail "root forced pull out of cap to root failed"
-expect_member "${root}" "${pw_pid}"
-expect_not_member "${root}/cap" "${pw_pid}"
-probe_cmd "root restored main inet" "inet" "ok"
-probe_cmd "root restored worker inet" "w-inet" "ok"
-probe_cmd "root restored worker fork-inet" "w-fork-inet" "ok"
-
-# 3) Forced migration /cap (nonet) -> /cap_alt (noexec) switches caps.
-"${JFTEST}" write "${root}/cap/jail.pids" "${pw_pid}"
-probe_cmd "re-entered cap blocks inet" "inet" "err 1"
-"${JFTEST}" write "${root}/cap_alt/jail.pids" "${pw_pid}" ||
-    fail "root switch /cap -> /cap_alt failed"
-expect_member "${root}/cap_alt" "${pw_pid}"
-expect_not_member "${root}/cap" "${pw_pid}"
-probe_cmd "cap_alt restores main inet" "inet" "ok"
-probe_cmd "cap_alt restores worker inet" "w-inet" "ok"
-probe_cmd "cap_alt enforces noexec" "fork-exec" "err 13"
+"${JFTEST}" write "${root}/grp/jail.pids" "${pw_pid}" ||
+    fail "2-LWP outward move / -> /grp failed"
+expect_member "${root}/grp" "${pw_pid}"
+"${JFTEST}" write "${root}/grp/leaf/jail.pids" "${pw_pid}" ||
+    fail "2-LWP outward move /grp -> /grp/leaf failed"
+expect_member "${root}/grp/leaf" "${pw_pid}"
+expect_error "2-LWP upward move /grp/leaf -> /grp denied" \
+    "Operation not permitted" \
+    "${JFTEST}" write "${root}/grp/jail.pids" "${pw_pid}"
+probe_cmd "grp/leaf main inet" "inet" "ok"
+probe_cmd "grp/leaf worker inet" "w-inet" "ok"
 stop_probe
-kill "${child_pid}" 2>/dev/null || true
-rm -f "${child_pidfile}"
-wait_populated "${root}/cap" 0
-wait_populated "${root}/cap_alt" 0
-
-# 4) Process-own syscap_set(SYSCAP_NONET) is preserved across jailns moves.
-start_probe 1 nonet
-probe_cmd "self nonet blocks inet in root" "inet" "err 1"
-"${JFTEST}" write "${root}/cap_alt/jail.pids" "${pw_pid}"
-probe_cmd "self nonet preserved in cap_alt" "inet" "err 1"
-probe_cmd "cap_alt adds noexec over self nonet" "fork-exec" "err 13"
-"${JFTEST}" write "${root}/jail.pids" "${pw_pid}"
-probe_cmd "self nonet preserved after return to root" "inet" "err 1"
-stop_probe
-wait_populated "${root}/cap_alt" 0
-
-# 5) Delegated non-root migration between A (nonet) and B (unrestricted).
-mkdir "${root}/del_a" "${root}/del_b"
-printf 'nonet\n' > "${root}/del_a/jail.capability"
-chown 65534:65534 "${root}/del_a/jail.pids" "${root}/del_b/jail.pids"
-"${JFTEST}" enter-as 65534 65534 "${root}/del_a/jail.pids" /bin/sh -e -c "
-	if '${JFTEST}' socket inet 2>/dev/null; then
-		echo 'unexpected inet success in del_a' >&2
-		exit 1
-	fi
-	echo 0 > '${root}/del_b/jail.pids'
-	'${JFTEST}' socket inet
-	echo 0 > '${root}/del_a/jail.pids'
-	if '${JFTEST}' socket inet 2>/dev/null; then
-		echo 'unexpected inet success back in del_a' >&2
-		exit 1
-	fi
-	if '${JFTEST}' write '${root}/jail.pids' 0 2>/dev/null; then
-		echo 'unexpected escape to root by nobody' >&2
-		exit 1
-	fi
-" || fail "delegated migration between del_a and del_b failed"
-wait_populated "${root}/del_a" 0
-wait_populated "${root}/del_b" 0
-rmdir "${root}/del_b" "${root}/del_a" "${root}/cap_alt"
+wait_populated "${root}/grp/leaf" 0
+wait_populated "${root}/grp" 0
+rmdir "${root}/grp/leaf" "${root}/grp" "${root}/cap_pub" "${root}/cap_alt"
 rmdir "${root}/cap/sub" "${root}/cap/strict" "${root}/cap"
 
 echo "--- 6d. jail.visibility path sandboxing"
 expect_error "jail.visibility on root" "Operation not supported" \
     touch "${root}/jail.visibility"
+mount -t jailfs / "${other}"
 mkdir "${root}/vis"
 expect_absent "${root}/vis/jail.visibility"
+expect_absent "${root}/vis/jail.exec"
 printf '# normalize + last wins\n//tmp///x/ r\n/tmp/x rwc\n' \
     > "${root}/vis/jail.visibility"
+expect_exists "${root}/vis/jail.exec"
+expect_exists "${other}/vis/jail.exec"
 expect_eq "vis normalized read" "$(cat "${root}/vis/jail.visibility")" \
     "/tmp/x rwc"
 expect_error "vis relative path" "Invalid argument" \
@@ -744,12 +839,23 @@ expect_error "vis bad perms" "Invalid argument" \
     "${JFTEST}" write "${root}/vis/jail.visibility" "/tmp rxz"
 rm "${root}/vis/jail.visibility"
 expect_absent "${root}/vis/jail.visibility"
+expect_absent "${root}/vis/jail.exec"
+expect_absent "${other}/vis/jail.exec"
+unmount_checked "${other}"
 
-# Empty jail.visibility exposes nothing (exec fails with ENOENT).
+# Empty jail.visibility exposes nothing: exec fails ENOENT without mutating
+# caller visibility or sealing vis_empty, and jail.pids is denied (EPERM).
 mkdir "${root}/vis_empty"
 touch "${root}/vis_empty/jail.visibility"
-expect_error "empty visibility denies exec" "No such file or directory" \
+expect_exists "${root}/vis_empty/jail.exec"
+expect_error "jail.pids cannot cross vis_empty" "Operation not permitted" \
     "${JFTEST}" enter "${root}/vis_empty/jail.pids" /bin/echo hi
+expect_error "empty visibility denies exec via jail.exec" \
+    "No such file or directory" \
+    "${JFTEST}" exec-enter "${root}/vis_empty/jail.exec" /bin/echo hi
+# Failed execve did not seal vis_empty, so jail.visibility can still be removed.
+rm "${root}/vis_empty/jail.visibility"
+expect_absent "${root}/vis_empty/jail.exec"
 rmdir "${root}/vis_empty"
 
 # Build test sandbox workspace.
@@ -780,52 +886,52 @@ EOF
 
 # Unexposed paths return ENOENT (including .., /, and escaping symlinks).
 expect_error "vis hides /etc/passwd" "No such file or directory" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat /etc/passwd
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/cat /etc/passwd
 expect_error "vis hides /" "No such file or directory" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/ls /
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/ls /
 expect_error "vis hides trailing slash on hidden file" \
     "No such file or directory" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat /etc/passwd/
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/cat /etc/passwd/
 expect_error "vis denies chdir without x" "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/sh -c "cd '${vws}/ro'"
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/sh -c "cd '${vws}/ro'"
 expect_error "vis denies chroot while active" "Operation not permitted" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /usr/sbin/chroot /bin /bin/echo hi
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /usr/sbin/chroot /bin /bin/echo hi
 expect_error "vis blocks dotdot escape" "No such file or directory" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat \
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/cat \
     "${vws}/work/../../../etc/passwd"
 expect_error "vis blocks symlink escape" "No such file or directory" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat "${vws}/link_to_etc"
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/cat "${vws}/link_to_etc"
 expect_eq "vis allows readlink on exposed symlink" \
-    "$("${JFTEST}" enter "${root}/vis/jail.pids" /usr/bin/readlink "${vws}/link_to_etc")" \
+    "$("${JFTEST}" exec-enter "${root}/vis/jail.exec" /usr/bin/readlink "${vws}/link_to_etc")" \
     "/etc/passwd"
 
 # Unexposed 0700 dir for nobody must return ENOENT (not EACCES).
 expect_error "vis hides unexposed 0700 dir as ENOENT" \
     "No such file or directory" \
-    "${JFTEST}" enter-as 65534 65534 "${root}/vis/jail.pids" /bin/cat "${vws}/priv/secret"
+    "${JFTEST}" exec-enter-as 65534 65534 "${root}/vis/jail.exec" /bin/cat "${vws}/priv/secret"
 
 # Exposed paths enforce r / w / x / c with EACCES when missing perms.
 expect_eq "vis allows reading ro/file" \
-    "$("${JFTEST}" enter "${root}/vis/jail.pids" /bin/cat "${vws}/ro/file")" \
+    "$("${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/cat "${vws}/ro/file")" \
     "hello"
 expect_error "vis denies write on r" "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" "${JFTEST}" write \
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" "${JFTEST}" write \
     "${vws}/ro/file" "nope"
 expect_error "vis denies chmod on r" "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /bin/chmod 0600 "${vws}/ro/file"
-"${JFTEST}" enter "${root}/vis/jail.pids" "${JFTEST}" write \
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/chmod 0600 "${vws}/ro/file"
+"${JFTEST}" exec-enter "${root}/vis/jail.exec" "${JFTEST}" write \
     "${vws}/rw/existing" "updated" || fail "vis write to existing rw failed"
 expect_eq "vis updated rw/existing" "$(cat "${vws}/rw/existing")" "updated"
 expect_error "vis denies create without c" "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" /usr/bin/touch "${vws}/rw/new"
-"${JFTEST}" enter "${root}/vis/jail.pids" /bin/sh -c \
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" /usr/bin/touch "${vws}/rw/new"
+"${JFTEST}" exec-enter "${root}/vis/jail.exec" /bin/sh -c \
     "echo ok > '${vws}/work/a' && mv '${vws}/work/a' '${vws}/work/b' && rm '${vws}/work/b'" ||
     fail "vis rwc create/rename/unlink failed"
 expect_error "vis denies exec without x" "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" "${vws}/work/myecho" hi
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" "${vws}/work/myecho" hi
 expect_error "vis longest-prefix denies write on work/locked" \
     "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/jail.pids" "${JFTEST}" write \
+    "${JFTEST}" exec-enter "${root}/vis/jail.exec" "${JFTEST}" write \
     "${vws}/work/locked/f" "nope"
 
 # Nested transient child: intersection narrows work to r and cannot expand /etc.
@@ -842,7 +948,7 @@ ${vws}/work r
 EOF
 expect_error "child vis cannot relax ancestor /etc" \
     "No such file or directory" \
-    "${JFTEST}" enter "${root}/vis/inv/jail.pids" /bin/cat /etc/passwd
+    "${JFTEST}" exec-enter "${root}/vis/inv/jail.exec" /bin/cat /etc/passwd
 tries=0
 while [ "${tries}" -lt 50 ] && [ -e "${root}/vis/inv" ]; do
 	sleep 0.05
@@ -861,7 +967,7 @@ cat > "${root}/vis/inv2/jail.visibility" <<EOF
 ${vws}/work r
 EOF
 expect_error "child vis narrows work to read-only" "Permission denied" \
-    "${JFTEST}" enter "${root}/vis/inv2/jail.pids" /usr/bin/touch \
+    "${JFTEST}" exec-enter "${root}/vis/inv2/jail.exec" /usr/bin/touch \
     "${vws}/work/narrow_fail"
 tries=0
 while [ "${tries}" -lt 50 ] && [ -e "${root}/vis/inv2" ]; do
@@ -870,48 +976,13 @@ while [ "${tries}" -lt 50 ] && [ -e "${root}/vis/inv2" ]; do
 done
 expect_absent "${root}/vis/inv2"
 
-# External forced push of 2-LWP process into /vis and pull back to /.
-start_probe 2 none
-probe_cmd "host main read /etc/passwd" "read /etc/passwd" "ok"
-probe_cmd "host worker read /etc/passwd" "w-read /etc/passwd" "ok"
-probe_cmd "host main read ro/file" "read ${vws}/ro/file" "ok"
-probe_cmd "host worker read ro/file" "w-read ${vws}/ro/file" "ok"
-
-"${JFTEST}" write "${root}/vis/jail.pids" "${pw_pid}" ||
-    fail "root forced push into vis failed"
-expect_member "${root}/vis" "${pw_pid}"
-probe_cmd "vis hides /etc/passwd on main" "read /etc/passwd" "err 2"
-probe_cmd "vis hides /etc/passwd on worker" "w-read /etc/passwd" "err 2"
-probe_cmd "vis exposes ro/file on main" "read ${vws}/ro/file" "ok"
-probe_cmd "vis exposes ro/file on worker" "w-read ${vws}/ro/file" "ok"
-
-"${JFTEST}" write "${root}/jail.pids" "${pw_pid}" ||
-    fail "root forced pull out of vis failed"
-expect_member "${root}" "${pw_pid}"
-probe_cmd "restored /etc/passwd on main" "read /etc/passwd" "ok"
-probe_cmd "restored /etc/passwd on worker" "w-read /etc/passwd" "ok"
-stop_probe
-wait_populated "${root}/vis" 0
-
-# rfork shared filedesc (fd_refcnt > 1) cannot migrate across differing visibility.
-rf_fifo=$(mktemp -u /tmp/jfrf-in.XXXXXX)
-rf_err=$(mktemp /tmp/jfrf-err.XXXXXX)
-mkfifo "${rf_fifo}"
-"${JFTEST}" rfork-hold <"${rf_fifo}" 2>"${rf_err}" &
-rf_pid=$!
-exec 4>"${rf_fifo}"
-tries=0
-while [ "${tries}" -lt 50 ] && ! grep -q '^ready ' "${rf_err}"; do
-	sleep 0.05
-	tries=$((tries + 1))
-done
-grep -q '^ready ' "${rf_err}" ||
-    fail "rfork-hold failed to start: '$(cat "${rf_err}")'"
-expect_error "rfork shared fd denied vis migration" "Device busy" \
-    "${JFTEST}" write "${root}/vis/jail.pids" "${rf_pid}"
-exec 4>&-
-wait "${rf_pid}" 2>/dev/null || true
-rm -f "${rf_fifo}" "${rf_err}"
+# jail.pids cannot cross into a visibility boundary (even as root).
+sleep 60 &
+vis_sleeper=$!
+expect_error "root jail.pids into vis denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/vis/jail.pids" "${vis_sleeper}"
+kill "${vis_sleeper}" 2>/dev/null || true
+wait "${vis_sleeper}" 2>/dev/null || true
 wait_populated "${root}/vis" 0
 
 rm -rf "${vws}"
@@ -943,39 +1014,39 @@ EOF
 
 # Directory rename across/onto sub-rules must fail with EXDEV.
 expect_error "vis blocks dir rename escaping sub-rule" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/sub" "${vws2}/sub2"
 expect_error "vis blocks dir rename onto absent sub-rule prefix" \
     "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/evil" "${vws2}/absent_dir"
 expect_error "vis blocks dir rename onto empty sub-rule prefix" \
     "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/evil" "${vws2}/empty_dst"
 
 # File rename and hardlink across differing masks must fail with EXDEV.
 expect_error "vis blocks file rename rc -> rwc" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/rc_zone/f" "${vws2}/f_esc"
 expect_error "vis blocks file rename rwc -> rc" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/plain" "${vws2}/rc_zone/f2"
 expect_error "vis blocks hardlink rc -> rwc" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" link \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" link \
     "${vws2}/rc_zone/f" "${vws2}/hl_esc"
 expect_error "vis blocks hardlink rwc -> rc" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" link \
+    "${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" link \
     "${vws2}/plain" "${vws2}/rc_zone/hl_alias"
 
 # Authorized same-mask rename/link, same-name no-op, and clean dir rename work.
-"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+"${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/sub" "${vws2}/sub" || fail "same-name dir rename no-op failed"
-"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+"${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/plain" "${vws2}/plain2" || fail "same-mask file rename failed"
-"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" link \
+"${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" link \
     "${vws2}/plain2" "${vws2}/plain_hl" || fail "same-mask hardlink failed"
-"${JFTEST}" enter "${root}/vis2/jail.pids" "${JFTEST}" rename \
+"${JFTEST}" exec-enter "${root}/vis2/jail.exec" "${JFTEST}" rename \
     "${vws2}/free_dir" "${vws2}/free_dir2" || fail "clean dir rename failed"
 
 # Child-layer sub-rule blocks dir rename even though parent has no sub-rule.
@@ -992,7 +1063,7 @@ ${vws2}/free_dir2/guard r
 ${vws2}/child_dst/guard r
 EOF
 expect_error "child sub-rule blocks dir rename out" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/child/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/child/jail.exec" "${JFTEST}" rename \
     "${vws2}/free_dir2" "${vws2}/free_dir3"
 tries=0
 while [ "${tries}" -lt 50 ] && [ -e "${root}/vis2/child" ]; do
@@ -1014,7 +1085,7 @@ ${vws2}/child_dst/guard r
 EOF
 expect_error "child sub-rule blocks dir rename onto absent dst" \
     "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis2/child2/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis2/child2/jail.exec" "${JFTEST}" rename \
     "${vws2}/evil" "${vws2}/child_dst"
 tries=0
 while [ "${tries}" -lt 50 ] && [ -e "${root}/vis2/child2" ]; do
@@ -1047,12 +1118,12 @@ ${vws_nm}/sub/secret r
 EOF
 expect_error "nullfs vis blocks dir rename escaping sub-rule" \
     "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis_null/jail.pids" "${JFTEST}" rename \
+    "${JFTEST}" exec-enter "${root}/vis_null/jail.exec" "${JFTEST}" rename \
     "${vws_nm}/sub" "${vws_nm}/sub2"
 expect_error "nullfs vis blocks hardlink rc -> rwc" "Cross-device link" \
-    "${JFTEST}" enter "${root}/vis_null/jail.pids" "${JFTEST}" link \
+    "${JFTEST}" exec-enter "${root}/vis_null/jail.exec" "${JFTEST}" link \
     "${vws_nm}/rc/f" "${vws_nm}/hl"
-"${JFTEST}" enter "${root}/vis_null/jail.pids" "${JFTEST}" rename \
+"${JFTEST}" exec-enter "${root}/vis_null/jail.exec" "${JFTEST}" rename \
     "${vws_nm}/free" "${vws_nm}/free2" || fail "nullfs clean dir rename failed"
 "${JFTEST}" rename "${vws_nm}/hostd" "${vws_nm}/hostd2" ||
     fail "nullfs unsandboxed dir rename failed"
