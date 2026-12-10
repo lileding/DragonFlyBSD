@@ -189,6 +189,8 @@ struct jailns_vis_renlocks {
 
 void		jailns_vis_renlocks_init(struct jailns_vis_renlocks *);
 void		jailns_vis_renlocks_release(struct jailns_vis_renlocks *);
+int		jailns_vis_renlocks_acquire(struct mount *, struct mount *,
+		    struct nchandle *, bool, struct jailns_vis_renlocks *);
 void		jailns_vis_renlocks_acquire_pair(struct mount *,
 		    struct mount *, struct jailns_vis_renlocks *);
 int		jailns_vis_vnode_backing_mount(struct vnode *,

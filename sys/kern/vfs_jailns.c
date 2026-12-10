@@ -90,6 +90,91 @@ jailns_vis_renlocks_lock_all(struct jailns_vis_renlocks *rl)
 	}
 }
 
+static int
+jailns_vis_mount_backing(struct mount *mp, struct mount **bmp)
+{
+	struct vnode *rvp = NULL;
+	struct mount *b;
+
+	*bmp = NULL;
+	if (VFS_ROOT(mp, &rvp) != 0)
+		return (ENOENT);
+	b = rvp->v_mount;
+	if (b != NULL && b != mp)
+		mount_hold(b);
+	else
+		b = NULL;
+	vput(rvp);
+	*bmp = b;
+	return (0);
+}
+
+/*
+ * Serialize directory renames on mp, its backing filesystem (for nullfs),
+ * and every enclosing mount (plus each enclosing mount's backing filesystem)
+ * up to rootnch in global pointer order so visibility path resolution and
+ * the subsequent commit observe a stable directory topology.
+ */
+int
+jailns_vis_renlocks_acquire(struct mount *mp, struct mount *backing_mp,
+    struct nchandle *rootnch, bool excl, struct jailns_vis_renlocks *rl)
+{
+	struct mount *cur, *next, *enc_backing;
+	int i, nchain, error;
+
+	jailns_vis_renlocks_init(rl);
+	if (mp == NULL)
+		return (ENOENT);
+
+	cur = mp;
+	jailns_vis_renlocks_append(rl, cur, excl, false);
+	while (cur != rootnch->mount) {
+		if (vfs_busy(cur, LK_NOWAIT) != 0) {
+			error = ENOENT;
+			goto fail;
+		}
+		next = cur->mnt_ncmounton.mount;
+		if (next == NULL || next == cur) {
+			vfs_unbusy(cur);
+			error = ENOENT;
+			goto fail;
+		}
+		mount_hold(next);
+		vfs_unbusy(cur);
+		for (i = 0; i < rl->count; ++i) {
+			if (rl->ents[i].mp == next) {
+				mount_drop(next);
+				error = ELOOP;
+				goto fail;
+			}
+		}
+		jailns_vis_renlocks_append(rl, next, false, true);
+		cur = next;
+	}
+	nchain = rl->count;
+	for (i = 1; i < nchain; ++i) {
+		cur = rl->ents[i].mp;
+		if (vfs_busy(cur, LK_NOWAIT) != 0) {
+			error = ENOENT;
+			goto fail;
+		}
+		error = jailns_vis_mount_backing(cur, &enc_backing);
+		vfs_unbusy(cur);
+		if (error != 0)
+			goto fail;
+		if (enc_backing != NULL)
+			jailns_vis_renlocks_append(rl, enc_backing, false,
+			    true);
+	}
+	if (backing_mp != NULL && backing_mp != mp)
+		jailns_vis_renlocks_append(rl, backing_mp, excl, false);
+	jailns_vis_renlocks_lock_all(rl);
+	return (0);
+fail:
+	jailns_vis_renlocks_release(rl);
+	return (error);
+}
+
 void
 jailns_vis_renlocks_acquire_pair(struct mount *mp1, struct mount *mp2,
     struct jailns_vis_renlocks *rl)
