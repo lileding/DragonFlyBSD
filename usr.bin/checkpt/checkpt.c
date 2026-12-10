@@ -51,7 +51,7 @@ main(int ac, char **av)
 {
     int fd;
     int error;
-    char ch;
+    int ch;
     const char *filename = NULL;
 
     while ((ch = getopt(ac, av, "r:")) != -1) {

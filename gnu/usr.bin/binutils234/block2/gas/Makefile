@@ -1,6 +1,6 @@
 .include "../../Makefile.inc1"
 .include "../Makefile.block2"
-.include "x86_64-dragonfly/Makefile"
+.include "${TARGET_ARCH:U${MACHINE_ARCH}}-dragonfly/Makefile"
 
 .PATH: ${SRCDIR}/gas ${SRCDIR}/gas/config
 
@@ -37,6 +37,10 @@ SRCS+=	app.c \
 	symbols.c \
 	write.c
 
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "aarch64" && ${CCVER} == "gcc120"
+FLAGS.write.o+=	-Wno-error=dangling-pointer
+.endif
+
 # only when NEED_LITERAL_POOL
 #SRCS+=	literal.c
 
@@ -47,7 +51,7 @@ BULIBS_INC:=	# empty
 
 CFLAGS+=	-I${SRCDIR}/gas -I${SRCDIR}/gas/config
 CFLAGS+=	-I${.OBJDIR} -I${.CURDIR} -I${SRCDIR}
-CFLAGS+=	-I${.CURDIR}/x86_64-dragonfly
+CFLAGS+=	-I${.CURDIR}/${TARGET_ARCH:U${MACHINE_ARCH}}-dragonfly
 CFLAGS+=	${_BULIBS_INC}	# for bfd.h
 
 CFLAGS+=	-DTARGET_ALIAS=\"${TARGET_ALIAS}\"

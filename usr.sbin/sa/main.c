@@ -73,7 +73,7 @@ cmpf_t   sa_cmp = cmp_usrsys;
 int
 main(int argc, char **argv)
 {
-	char ch;
+	int ch;
 	char pathacct[] = _PATH_ACCT;
 	int error = 0;
 

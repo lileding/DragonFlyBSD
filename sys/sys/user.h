@@ -53,6 +53,9 @@
 #ifndef _SYS_TYPES_H_
 #include <sys/types.h>
 #endif
+#ifndef _CPU_TYPES_H_
+#include <machine/types.h>
+#endif
 #ifndef _SYS_ERRNO_H_
 #include <sys/errno.h>
 #endif

@@ -96,7 +96,8 @@ main(int argc, char **argv)
 	struct group *gr;
 	int gflag = 0, uflag = 0, errs = 0;
 	long i, argnum, done = 0;
-	char ch, *qfnp;
+	int ch;
+	char *qfnp;
 
 	while ((ch = getopt(argc, argv, "aguv")) != -1) {
 		switch(ch) {

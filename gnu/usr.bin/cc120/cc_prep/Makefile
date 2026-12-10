@@ -46,7 +46,12 @@ configargs.h: Makefile
 	echo 'static const struct {'						>> ${.TARGET}
 	echo '  const char *name, *value;'					>> ${.TARGET}
 	echo '} configure_default_options[] ='					>> ${.TARGET}
+.if ${GCC_CPU} == "aarch64"
+	echo '  { { "arch", "armv8-a" } };' >> ${.TARGET}
+.else
 	echo '  { { "cpu", "generic" }, { "arch", "x86-64" } };'		>> ${.TARGET}
+
+.endif
 
 tm.h:
 	echo '#ifndef GCC_TM_H'			>  ${.TARGET}
@@ -85,7 +90,10 @@ tm_p.h:
 	echo '#ifndef GCC_TM_P_H'			>  ${.TARGET}
 	echo '#define GCC_TM_P_H'			>> ${.TARGET}
 	echo '#ifdef IN_GCC'				>> ${.TARGET}
-	echo '# include "config/i386/i386-protos.h"'	>> ${.TARGET}
+	echo '# include "config/${GCC_CPU}/${GCC_CPU}-protos.h"'	>> ${.TARGET}
+.if ${GCC_CPU} == "aarch64"
+	echo '# include "config/arm/aarch-common-protos.h"' >> ${.TARGET}
+.endif
 	echo '# include "tm-preds.h"'			>> ${.TARGET}
 	echo '#endif'					>> ${.TARGET}
 	echo '#endif /* GCC_TM_P_H */'			>> ${.TARGET}
@@ -140,8 +148,14 @@ i386-builtin-types.inc:
 GENFILES=	version.h configargs.h tm.h tm_p.h \
 		options.h options.cc options-save.cc \
 		specs.h bversion.h plugin-version.h \
-		all-tree.def pass-instances.def \
-		i386-builtin-types.inc
+		all-tree.def pass-instances.def
+.if ${GCC_CPU} == "aarch64"
+GENFILES+=	aarch64-builtin-iterators.h
+aarch64-builtin-iterators.h: geniterators.sh iterators.md
+	sh ${.ALLSRC} > ${.TARGET}
+.else
+GENFILES+=	i386-builtin-types.inc
+.endif
 
 CLEANFILES=	${GENFILES} optionlist
 

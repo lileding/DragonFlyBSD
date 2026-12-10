@@ -4,6 +4,14 @@ __<cc.Makefile.inc>__:
 .include <bsd.dragonfly.mk>
 .include "Makefile.version"
 
+TARGET_ARCH?=	${MACHINE_ARCH}
+.if ${TARGET_ARCH} == "aarch64"
+GCC_CPU=	aarch64
+CFLAGS+=	-DDFLY_GCC_AARCH64
+.else
+GCC_CPU=	i386
+.endif
+
 GCCDIR=		${DF.SRCTOP}/contrib/gcc-12
 STOPDIR=	${DF.SRCTOP}/gnu/usr.bin/cc120
 OTOPDIR=	${DF.OBJTOP}/gnu/usr.bin/cc120
@@ -70,7 +78,7 @@ DRIVER_DEFINES=	\
 .PATH: ${GCCDIR}/gcc/c
 .PATH: ${GCCDIR}/gcc/c-family
 .PATH: ${GCCDIR}/gcc/config
-.PATH: ${GCCDIR}/gcc/config/i386
+.PATH: ${GCCDIR}/gcc/config/${GCC_CPU}
 .PATH: ${TOOLDIR}
 .endif
 
@@ -89,7 +97,7 @@ FLAGS+=		-I${STOPDIR}/cc_prep
 FLAGS+=		-I${STOPDIR}/cc_prep/config
 FLAGS+=		-I${GCCDIR}/gcc
 FLAGS+=		-I${GCCDIR}/gcc/config
-FLAGS+=		-I${GCCDIR}/gcc/config/i386
+FLAGS+=		-I${GCCDIR}/gcc/config/${GCC_CPU}
 FLAGS+=		-I${TOOLDIR}
 FLAGS+=		-I${GCCDIR}/include
 

@@ -286,7 +286,8 @@ main(int ac, char **av)
 {
 	int             res, idata, rv;
 	size_t		nread, b_size = MIN_SIZE;
-	char            ch, *buf, chb[READB_LEN];
+	int             ch;
+	char            *buf, chb[READB_LEN];
 	fd_set          fd_s;
 
 	setlocale(LC_TIME, "");

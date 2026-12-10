@@ -3,6 +3,9 @@ TARGET_ARCH?=	${MACHINE_ARCH}
 .if !defined(TARGET_PLATFORM) && !exists(${.CURDIR}/sys/cpu/${TARGET_ARCH})
 .error Unsupported TARGET_ARCH=${TARGET_ARCH} in this tree
 .endif
+.if ${TARGET_ARCH} == "aarch64" && (make(*kernel) || make(kernel-check))
+.error TARGET_ARCH=aarch64 supports userland only
+.endif
 
 .if make(installworld) && !defined(NO_INITRD)
 _stage_initrd=	yes

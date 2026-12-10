@@ -13,7 +13,7 @@ _crossdest:=	${DESTDIRBASE}/crossworld_${TARGET_ARCH}
 .endif
 
 # Use ld's sysroot-relative SEARCH_DIR entries in the generated linker scripts.
-.for emulation in x86_64
+.for emulation in aarch64 x86_64
 XMAKE+=	_${emulation}_path="=/lib:=/usr/lib"
 .endfor
 XMAKE+=	_i386_path="=/lib/i386:=/usr/lib/i386"

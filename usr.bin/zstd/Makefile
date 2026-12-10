@@ -70,6 +70,11 @@ MLINKS=	zstd.1 unzstd.1 \
 	zstd.1 zstdcat.1 \
 	zstd.1 zstdmt.1
 
+.if ${MACHINE_ARCH} == "aarch64" && ${CCVER} == "gcc120"
+# GCC 12 arm_neon.h uses flat initializers for nested vector types.
+CFLAGS+=	-Wno-missing-braces
+.endif
+
 WARNS?=	2
 
 #.if defined(RESCUE)

@@ -188,7 +188,8 @@ usage(const char* prog)
 int
 main(int argc, char *argv[])
 {
-	char	c, *prog, *ptr;
+	int	c;
+	char	*prog, *ptr;
 	int	sleep_type;
 
 	prog = argv[0];
