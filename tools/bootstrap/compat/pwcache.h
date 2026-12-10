@@ -5,7 +5,16 @@
 #include <sys/types.h>
 #include <grp.h>
 #include <pwd.h>
+#ifdef __linux__
+#include <libutil.h>
+#include "linux/defs.h"
+
+/* The reset callbacks are optional in pwcache. */
+#define setgroupent	NULL
+#define setpassent	NULL
+#else
 #include <util.h>
+#endif
 
 #define NELEM(a)	(sizeof(a) / sizeof((a)[0]))
 #define _DIAGASSERT	assert

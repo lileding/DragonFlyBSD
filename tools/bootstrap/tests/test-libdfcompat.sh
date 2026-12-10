@@ -6,6 +6,11 @@ lib=$stage/lib/libdfcompat.a
 test -s "$lib"
 db_files=
 printf '%s\n' pwcache.no getid.no >expected
+if [ "$(uname -s)" = Linux ]; then
+	grep -q 'lib/libc/db/hash/hash.c' "$stage/obj/hash.d"
+	db_files="hash hash_bigkey hash_buf hash_func hash_log2 hash_page getcap dbopen"
+	for file in $db_files; do echo "$file.no" >>expected; done
+fi
 ar -t "$lib" >members
 # Darwin ar may also list the archive index.
 sed '/^__\.SYMDEF/d' members >objects
@@ -15,6 +20,11 @@ nm -g "$lib" >symbols
 for name in dfly_user_from_uid dfly_group_from_gid setup_getid; do
 	grep -Eq " T _?$name$" symbols
 done
+if [ "$(uname -s)" = Linux ]; then
+	for name in dbopen __hash_open cgetent; do
+		grep -Eq " T $name$" symbols
+	done
+fi
 
 # Only account lookups need the pwcache aliases.
 for file in pwcache getid mtree xinstall; do

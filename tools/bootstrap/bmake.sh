@@ -33,6 +33,7 @@ libs=
 set -- -DMAKE_NATIVE "-DMAKE_MACHINE_ARCH=\"$arch\""
 case "$(uname -s)" in
 Darwin) set -- "$@" -DFORK_FUNCTION=fork ;;
+Linux) set -- "$@" -D_GNU_SOURCE -include bsd/string.h; libs=-lbsd ;;
 esac
 # Keep the source list in sync with usr.bin/bmake/Makefile.
 "${HOST_CC:?}" "$@" -I. -I"$root/usr.bin/bmake" \

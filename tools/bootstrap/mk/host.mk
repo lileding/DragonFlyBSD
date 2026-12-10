@@ -9,18 +9,32 @@ NOOBJ=		yes
 
 PROGS=		mtree install crunchide
 CFLAGS+=	-MMD -MP
+.if ${.MAKE.OS} == "Linux"
+.include "linux.mk"
+CFLAGS+=	${LINUX_CFLAGS}
+LDADD_linux=	-lbsd -lmd
+LDADD_crunchide= -lbsd
+.endif
 
 # Directory staging needs neither crypto digests nor DragonFly file flags.
 SRCS_mtree=	compare.c crc.c create.c excludes.c misc.c mtree.c spec.c \
 		verify.c specspec.c only.c pack_dev.c stat_flags.c
 CFLAGS_mtree=	${accounts_FLAGS} -DNO_MD5 -DNO_SHA -DNO_RMD160
-LDADD_mtree=	${LIBDFCOMPAT} -lutil
+LDADD_mtree=	${LIBDFCOMPAT} ${LDADD_linux} -lutil
 
 .PATH: ${SRCTOP}/usr.bin/xinstall
 SRCS_install=	xinstall.c
 CFLAGS_install=	${accounts_FLAGS}
 CFLAGS_install+= -include ${BOOTSTRAP}/compat/install_meta.h
-LDADD_install=	${LIBDFCOMPAT}
+.if ${.MAKE.OS} == "Linux"
+# Share mtree's flag parser with install on hosts without strtofflags.
+OBJS_install+=	stat_flags.no
+FLAGS_GROUPS+=	fileflags
+fileflags_FLAGS_FILES=	stat_flags.c
+fileflags_FLAGS= -DHAVE_STRUCT_STAT_ST_FLAGS=1 -include ${_linux_compat}/flags.h
+stat_flags.no xinstall.no: ${.PARSEDIR}/host.mk
+.endif
+LDADD_install=	${LIBDFCOMPAT} ${LDADD_linux}
 mtree.nx install.nx: ${LIBDFCOMPAT}
 
 .PATH: ${SRCTOP}/usr.bin/crunch/crunchide

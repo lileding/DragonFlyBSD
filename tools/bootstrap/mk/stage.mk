@@ -13,6 +13,10 @@ stage-host-tools: .PHONY
 .endfor
 	${LN} -fs ${stage}/mtree ${BTOOLSDEST}/usr/sbin/mtree
 	mkdir -p ${BTOOLSDEST}/usr/include/sys
+.if ${.MAKE.OS} == "Linux"
+	grep '^\#define[[:space:]]*_CTYPE_' ${.CURDIR}/include/ctype.h > \
+	    ${BTOOLSDEST}/usr/include/dragonfly_ctype.h
+.endif
 .for header in tree.h spinlock.h
 	${LN} -fs ${.CURDIR}/sys/sys/${header} ${BTOOLSDEST}/usr/include/sys/${header}
 .endfor

@@ -27,7 +27,7 @@ EOF
 esac
 case $(uname -s) in
 DragonFly) make=make ;;
-Darwin)
+Darwin|Linux)
 	# Keep native host binaries separate on shared source volumes.
 	export MAKEOBJDIRPREFIX="${MAKEOBJDIRPREFIX:-$(dirname "$PWD")/obj/$(uname -s)-$(uname -m)}"
 	export NO_ALTCOMPILER=yes

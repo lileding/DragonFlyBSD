@@ -28,7 +28,13 @@ CFLAGS+=	-D__DragonFly__ -DBOOTSTRAPPING \
 		-MMD -MP
 LDADD=		${LIBDFCOMPAT} -lutil
 
+.if ${.MAKE.OS} == "Linux"
+.include "linux.mk"
+CFLAGS+=	${LINUX_CFLAGS} -DSIGINFO=SIGUSR1 -include ${_linux_compat}/flags.h
+LDADD+=		-lbsd -lmd
+.else
 CFLAGS+=	-DHAVE_STRUCT_STAT_ST_FLAGS=1
+.endif
 
 makefs.nx: ${LIBDFCOMPAT}
 ../bin/makefs: makefs.nx

@@ -1,10 +1,26 @@
 # These programs run on the host and generate files for the target.
 _compat:=	${.PARSEDIR:H}/compat
 
-.if ${_bootstrap_dir:Mshare/syscons/mapsmk}
+.if ${.MAKE.OS} == "Linux" && (${_bootstrap_dir:Mgames/boggle/mkdict} || \
+    ${_bootstrap_dir:Mgames/fortune/strfile} || ${_bootstrap_dir:Mgames/phantasia/setup})
+.include "linux.mk"
+_generator_flags=	${LINUX_CFLAGS}
+.if ${_bootstrap_dir:Mgames/phantasia/setup}
+_generator_flags+=	-include ${_linux_compat}/phantasia.h
+.endif
+LDADD+=			-lbsd
+.elif ${_bootstrap_dir:Mshare/syscons/mapsmk}
 _generator_flags=	-I${_compat}/mapsmk
+.elif ${.MAKE.OS} == "Linux" && ${_bootstrap_dir:Mlib/libmagic/mkmagic}
+_generator_flags=	-D_GNU_SOURCE -I${_compat}/linux/mkmagic -include bsd/string.h
+LDADD+=			-lbsd
 .elif ${_bootstrap_dir:Mlib/libncurses/libtic}
 _generator_flags=	-include ${_compat}/btools.h
+.if ${.MAKE.OS} == "Linux"
+_generator_flags+=	-include ${_compat}/linux/getcap.h
+.endif
+.elif ${.MAKE.OS} == "Linux" && ${_bootstrap_dir:Mlib/libncurses/tic_next}
+LDADD_tic_next=	${LIBDFCOMPAT} -lbsd
 .elif ${_bootstrap_dir:Mgnu/usr.bin/cc120/cc_tools/*}
 _generator_flags=	-I${_host_config}
 .endif
