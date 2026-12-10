@@ -18,6 +18,7 @@ struct jail_ns;
 struct jailns_vis;
 struct knote;
 struct lwp;
+struct mount;
 struct nchandle;
 struct proc;
 struct sbuf;
@@ -171,6 +172,27 @@ int		jailns_vis_check_nch(struct thread *, struct nchandle *,
 		    struct nchandle *, int, uint8_t);
 int		jailns_vis_check_pair(struct thread *, const char *,
 		    const char *, bool);
+#define JAILNS_VIS_STACK_RENLOCKS 16
+
+struct jailns_vis_renlock_ent {
+	struct mount	*mp;
+	bool		 excl;
+};
+
+struct jailns_vis_renlocks {
+	struct jailns_vis_renlock_ent	 stack[JAILNS_VIS_STACK_RENLOCKS];
+	struct jailns_vis_renlock_ent	*ents;
+	int				 count;
+	int				 cap;
+	int				 locked;
+};
+
+void		jailns_vis_renlocks_init(struct jailns_vis_renlocks *);
+void		jailns_vis_renlocks_release(struct jailns_vis_renlocks *);
+void		jailns_vis_renlocks_acquire_pair(struct mount *,
+		    struct mount *, struct jailns_vis_renlocks *);
+int		jailns_vis_vnode_backing_mount(struct vnode *,
+		    struct mount **);
 bool		jailns_vis_hide_eacces(struct thread *, struct nchandle *,
 		    struct nchandle *, int);
 
