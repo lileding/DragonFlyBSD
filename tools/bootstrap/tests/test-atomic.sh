@@ -14,6 +14,13 @@ static wide value;
 int
 main(void)
 {
+	unsigned char byte = 0x20;
+	unsigned short halfword = 0x101;
+	if (__atomic_fetch_or(&byte, 3, __ATOMIC_SEQ_CST) != 0x20 || byte != 0x23)
+		return 4;
+	if (__atomic_exchange_n(&halfword, 3, __ATOMIC_SEQ_CST) != 0x101 ||
+	    halfword != 3)
+		return 5;
 	wide start = (wide)1 << 100;
 	wide expected = 0;
 

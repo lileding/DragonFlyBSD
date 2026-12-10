@@ -251,7 +251,7 @@
 #define TPUTS_PUTC_ARGTYPE int
 
 /* Define the system hardware platform */
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 #define UNAME_HARDWARE MACHINE
 #endif
 

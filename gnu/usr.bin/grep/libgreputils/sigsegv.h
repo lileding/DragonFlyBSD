@@ -26,7 +26,7 @@
 /* Define the fault context structure.  */
 #if (defined __linux__ && !defined __ANDROID__) \
     || (defined __FreeBSD__ && (defined __arm__ || defined __armhf__ || defined __arm64__)) \
-    || (defined __DragonFly__ && defined __aarch64__) \
+    || (defined __DragonFly__ && (defined __aarch64__ || defined __riscv)) \
     || defined __NetBSD__ \
     || defined _AIX || defined __sun \
     || defined __CYGWIN__
@@ -184,7 +184,7 @@ extern int sigsegv_leave_handler (void (*continuation) (void*, void*, void*), vo
  */
 # if (defined __linux__ && !defined __ANDROID__) \
      || (defined __FreeBSD__ && (defined __arm__ || defined __armhf__ || defined __arm64__)) \
-     || (defined __DragonFly__ && defined __aarch64__) \
+     || (defined __DragonFly__ && (defined __aarch64__ || defined __riscv)) \
      || defined __NetBSD__ \
      || (defined __APPLE__ && defined __MACH__) \
      || defined _AIX || defined __sun \

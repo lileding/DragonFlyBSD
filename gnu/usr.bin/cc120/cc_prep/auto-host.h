@@ -333,6 +333,8 @@
 #ifndef USED_FOR_TARGET
 #ifdef DFLY_GCC_AARCH64
 #define EXTRA_MODES_FILE "config/aarch64/aarch64-modes.def"
+#elif defined(DFLY_GCC_RISCV64)
+#define EXTRA_MODES_FILE "config/riscv/riscv-modes.def"
 #else
 #define EXTRA_MODES_FILE "config/i386/i386-modes.def"
 #endif
@@ -603,7 +605,12 @@
 
 /* Define if your assembler supports .sleb128 and .uleb128. */
 #ifndef USED_FOR_TARGET
+/* RISC-V GAS 2.34 accepts only constant LEB128 operands. */
+#ifdef DFLY_GCC_RISCV64
+#define HAVE_AS_LEB128 0
+#else
 #define HAVE_AS_LEB128 1
+#endif
 #endif
 
 

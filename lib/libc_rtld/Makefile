@@ -36,8 +36,8 @@ SRCS+=	getenv.c realpath.c
 SRCS+=	strtok.c strdup.c strlen.c stpncpy.c strchr.c strcspn.c strlcat.c \
 	strlcpy.c strncmp.c strncpy.c strrchr.c strspn.c strstr.c
 
-.if ${MACHINE_ARCH} == "aarch64"
-.PATH: ${.CURDIR}/../libc/aarch64/gen ${.CURDIR}/../libc/aarch64/sys
+.if ${MACHINE_ARCH} == "aarch64" || ${MACHINE_ARCH} == "riscv64"
+.PATH: ${.CURDIR}/../libc/${MACHINE_ARCH}/gen ${.CURDIR}/../libc/${MACHINE_ARCH}/sys
 SRCS+=	memmove.c bzero.c memcmp.c memcpy.c memset.c strcat.c strcmp.c strcpy.c
 SRCS+=	setjmp.S cerror.c
 CFLAGS+= -fno-builtin -fno-tree-loop-distribute-patterns

@@ -26,6 +26,8 @@ TARGET_INC=	options.h
 TARGET_INC+=	insn-constants.h
 .if ${GCC_CPU} == "aarch64"
 TARGET_INC+=	config/aarch64/biarchlp64.h config/aarch64/aarch64.h
+.elif ${GCC_CPU} == "riscv"
+TARGET_INC+=	config/riscv/riscv.h
 .else
 TARGET_INC+=	config/i386/biarch64.h
 TARGET_INC+=	config/i386/i386.h
@@ -39,6 +41,8 @@ TARGET_INC+=	config/dragonfly-stdint.h
 .if ${GCC_CPU} == "aarch64"
 TARGET_INC+=	config/aarch64/aarch64-elf.h config/aarch64/aarch64-errata.h
 TARGET_INC+=	aarch64-dragonfly.h
+.elif ${GCC_CPU} == "riscv"
+TARGET_INC+=	riscv64-dragonfly.h
 .else
 TARGET_INC+=	config/i386/x86-64.h
 TARGET_INC+=	config/i386/dragonfly.h

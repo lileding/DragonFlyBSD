@@ -12,6 +12,8 @@ bootstrap-check: .PHONY
 toolchain-check: .PHONY
 .if ${TARGET_ARCH} == "aarch64"
 	${_test} ${_tests}/test-arch.sh ${_dfmake}
+.elif ${TARGET_ARCH} == "riscv64"
+	${_test} ${_tests}/test-riscv64-tools.sh ${CTOOLSDEST}
 .else
 	${_test} ${_tests}/test-cross-tools.sh ${_dfmake}
 .endif
@@ -19,6 +21,8 @@ toolchain-check: .PHONY
 world-check: .PHONY
 .if ${TARGET_ARCH} == "aarch64"
 	${_test} ${_tests}/test-aarch64-world.sh ${CTOOLSDEST} ${WORLDDEST}
+.elif ${TARGET_ARCH} == "riscv64"
+	${_test} ${_tests}/test-riscv64-world.sh ${CTOOLSDEST} ${WORLDDEST}
 .else
 .for test in host-commands stage-flags cross-tools nx world-generators
 	${_test} ${_tests}/test-${test}.sh ${_dfmake}
@@ -30,7 +34,7 @@ kernel-check: .PHONY
 	${_test} ${_tests}/test-kernels.sh ${_dfmake}
 
 image-check: .PHONY
-.if ${TARGET_ARCH} == "aarch64"
+.if ${TARGET_ARCH} == "aarch64" || ${TARGET_ARCH} == "riscv64"
 	${_test} ${_tests}/test-raw-image.sh ${IMAGEDIR} ${TARGET_ARCH}
 .else
 	${_test} ${_tests}/check-images.sh ${_dfmake} ${IMAGEDIR}

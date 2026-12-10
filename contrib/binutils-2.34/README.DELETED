@@ -136,7 +136,6 @@ bfd/cpu-pj.c
 bfd/cpu-plugin.c
 bfd/cpu-powerpc.c
 bfd/cpu-pru.c
-bfd/cpu-riscv.c
 bfd/cpu-rl78.c
 bfd/cpu-rs6000.c
 bfd/cpu-rx.c
@@ -274,13 +273,10 @@ bfd/elf64-tilegx.c
 bfd/elf64-tilegx.h
 bfd/elfn32-mips.c
 bfd/elfnn-ia64.c
-bfd/elfnn-riscv.c
 bfd/elfxx-ia64.c
 bfd/elfxx-ia64.h
 bfd/elfxx-mips.c
 bfd/elfxx-mips.h
-bfd/elfxx-riscv.c
-bfd/elfxx-riscv.h
 bfd/elfxx-sparc.c
 bfd/elfxx-sparc.h
 bfd/elfxx-tilegx.c
@@ -653,8 +649,6 @@ gas/config/tc-ppc.c
 gas/config/tc-ppc.h
 gas/config/tc-pru.c
 gas/config/tc-pru.h
-gas/config/tc-riscv.c
-gas/config/tc-riscv.h
 gas/config/tc-rl78.c
 gas/config/tc-rl78.h
 gas/config/tc-rx.c
@@ -765,7 +759,6 @@ gas/itbl-lex.c
 gas/itbl-lex.h
 gas/itbl-lex.l
 gas/itbl-ops.c
-gas/itbl-ops.h
 gas/itbl-parse.c
 gas/itbl-parse.h
 gas/itbl-parse.y
@@ -980,7 +973,6 @@ include/opcode/pn.h
 include/opcode/ppc.h
 include/opcode/pru.h
 include/opcode/pyr.h
-include/opcode/riscv.h
 include/opcode/rl78.h
 include/opcode/rx.h
 include/opcode/s12z.h
@@ -1178,7 +1170,6 @@ ld/emulparams/elf32lppcnto.sh
 ld/emulparams/elf32lppcsim.sh
 ld/emulparams/elf32lr5900.sh
 ld/emulparams/elf32lr5900n32.sh
-ld/emulparams/elf32lriscv-defs.sh
 ld/emulparams/elf32lriscv.sh
 ld/emulparams/elf32lriscv_ilp32.sh
 ld/emulparams/elf32lriscv_ilp32f.sh
@@ -1239,8 +1230,6 @@ ld/emulparams/elf64btsmip.sh
 ld/emulparams/elf64btsmip_fbsd.sh
 ld/emulparams/elf64hppa.sh
 ld/emulparams/elf64lppc.sh
-ld/emulparams/elf64lriscv-defs.sh
-ld/emulparams/elf64lriscv.sh
 ld/emulparams/elf64lriscv_lp64.sh
 ld/emulparams/elf64lriscv_lp64f.sh
 ld/emulparams/elf64ltsmip.sh
@@ -1399,7 +1388,6 @@ ld/emultempl/pep.em
 ld/emultempl/ppc32elf.em
 ld/emultempl/ppc64elf.em
 ld/emultempl/pruelf.em
-ld/emultempl/riscvelf.em
 ld/emultempl/rxelf.em
 ld/emultempl/s390.em
 ld/emultempl/scoreelf.em
@@ -1839,8 +1827,6 @@ opcodes/ppc-dis.c
 opcodes/ppc-opc.c
 opcodes/pru-dis.c
 opcodes/pru-opc.c
-opcodes/riscv-dis.c
-opcodes/riscv-opc.c
 opcodes/rl78-decode.c
 opcodes/rl78-decode.opc
 opcodes/rl78-dis.c

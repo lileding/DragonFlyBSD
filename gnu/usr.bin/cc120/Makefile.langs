@@ -104,7 +104,7 @@ GTFILES = $(CPPLIB_H) $(srcdir)/input.h $(srcdir)/coretypes.h \
 GTFILES_ARCH=	$(srcdir)/config/aarch64/aarch64-builtins.cc \
 		$(srcdir)/config/aarch64/aarch64-sve-builtins.h \
 		$(srcdir)/config/aarch64/aarch64-sve-builtins.cc
-.else
+.elif ${GCC_CPU} == "i386"
 GTFILES_ARCH= \
   $(srcdir)/config/i386/i386-builtins.cc \
   $(srcdir)/config/i386/i386-expand.cc \
@@ -192,6 +192,8 @@ lang_opt_files=		${GCCDIR}/gcc/lto/lang.opt \
 			${GCCDIR}/gcc/analyzer/analyzer.opt
 .if ${GCC_CPU} == "aarch64"
 extra_opt_files=	$(srcdir)/config/aarch64/aarch64.opt
+.elif ${GCC_CPU} == "riscv"
+extra_opt_files=	$(srcdir)/config/riscv/riscv.opt
 .else
 extra_opt_files=	$(srcdir)/config/fused-madd.opt \
 			$(srcdir)/config/i386/i386.opt
@@ -220,6 +222,10 @@ EXTRA_OBJS=	aarch64-builtins.o aarch-common.o aarch64-sve-builtins.o \
 		aarch64-bti-insert.o aarch64-cc-fusion.o
 C_TARGET_OBJS=	aarch64-c.o default-c.o
 CXX_TARGET_OBJS=	aarch64-c.o default-c.o
+.elif ${GCC_CPU} == "riscv"
+EXTRA_OBJS=	riscv-builtins.o riscv-c.o riscv-sr.o riscv-shorten-memrefs.o
+C_TARGET_OBJS=	default-c.o
+CXX_TARGET_OBJS=	default-c.o
 .else
 EXTRA_GCC_OBJS =driver-i386.o
 

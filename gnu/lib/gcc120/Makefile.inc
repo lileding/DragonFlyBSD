@@ -6,6 +6,9 @@ __<gcc120.Makefile.inc>__:
 .if ${MACHINE_ARCH} == "aarch64"
 GCC_CPU=	aarch64
 CFLAGS+=	-DDFLY_GCC_AARCH64
+.elif ${MACHINE_ARCH} == "riscv64"
+GCC_CPU=	riscv
+CFLAGS+=	-DDFLY_GCC_RISCV64
 .else
 GCC_CPU=	i386
 .endif

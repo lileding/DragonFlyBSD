@@ -47,7 +47,7 @@ __END_DECLS
 #else
 #define	FLT_EVAL_METHOD	(-1)		/* i387 semantics are...interesting */
 #endif
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 #define	DECIMAL_DIG	__DECIMAL_DIG__
 #else
 #define	DECIMAL_DIG	21		/* max precision in decimal digits */
@@ -84,7 +84,7 @@ __END_DECLS
 #define	DBL_HAS_SUBNORM	1
 #endif /* __ISO_C_VISIBLE >= 2011 */
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 #define LDBL_MANT_DIG	__LDBL_MANT_DIG__
 #define LDBL_EPSILON	__LDBL_EPSILON__
 #define LDBL_DIG	__LDBL_DIG__
@@ -115,5 +115,5 @@ __END_DECLS
 #define	LDBL_HAS_SUBNORM 1
 #endif /* __ISO_C_VISIBLE >= 2011 */
 
-#endif /* __aarch64__ */
+#endif /* binary128 long double */
 #endif /* _FLOAT_H_ */

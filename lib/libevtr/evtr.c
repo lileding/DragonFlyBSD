@@ -395,15 +395,19 @@ evtr_query_needs_parsing(evtr_query_t q)
 	return 0;
 }
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 static int conversion_size(const char **);
 
-/* KTR packs arguments. AAPCS64 stack arguments occupy eight-byte slots. */
+/* Expand packed KTR arguments into eight-byte variadic stack slots. */
 static int
 format_event(evtr_event_t ev, char *buf, size_t len)
 {
 	uint64_t slots[256] = { 0 };
+#ifdef __riscv
+	va_list ap = (void *)slots;
+#else
 	va_list ap = { .__stack = slots };
+#endif
 	const unsigned char *data = ev->fmtdata;
 	const char *f;
 	size_t n = 0;
@@ -441,7 +445,7 @@ evtr_event_data(evtr_event_t ev, char *buf, size_t len)
 	 * We shouldn't.
 	 */
 	if (ev->fmtdatalen) {
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 		if (format_event(ev, buf, len) < 0 && len)
 			buf[0] = '\0';
 #else

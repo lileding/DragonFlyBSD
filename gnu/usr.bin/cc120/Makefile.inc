@@ -8,6 +8,9 @@ TARGET_ARCH?=	${MACHINE_ARCH}
 .if ${TARGET_ARCH} == "aarch64"
 GCC_CPU=	aarch64
 CFLAGS+=	-DDFLY_GCC_AARCH64
+.elif ${TARGET_ARCH} == "riscv64"
+GCC_CPU=	riscv
+CFLAGS+=	-DDFLY_GCC_RISCV64
 .else
 GCC_CPU=	i386
 .endif
