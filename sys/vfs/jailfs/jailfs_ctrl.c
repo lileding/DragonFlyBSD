@@ -44,6 +44,9 @@ static int jailfs_load_conf(struct jail_ns *, struct sbuf *);
 static int jailfs_store_conf(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
 static int jailfs_load_events(struct jail_ns *, struct sbuf *);
+static int jailfs_load_exec(struct jail_ns *, struct sbuf *);
+static int jailfs_store_exec(struct jail_ns *, const char *, size_t,
+	const struct jailfs_store_ctx *);
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
@@ -85,6 +88,15 @@ static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 		.notify = true,
 		.load = jailfs_load_events,
 		.kqfilter = jailns_events_kqfilter,
+	},
+	{
+		.name = "jail.exec",
+		.attr_slot = JAILNS_ATTR_EXEC,
+		.store_limit = 128,
+		.nonroot = true,
+		.present = jailns_exec_present,
+		.load = jailfs_load_exec,
+		.store = jailfs_store_exec,
 	},
 	{
 		.name = "jail.kill",
@@ -490,6 +502,13 @@ jailfs_load_events(struct jail_ns *ns, struct sbuf *sb)
 	return (0);
 }
 
+static int
+jailfs_load_exec(struct jail_ns *ns, struct sbuf *sb)
+{
+	sbuf_printf(sb, "%d\n", jailns_exec_is_armed(ns) ? 1 : 0);
+	return (0);
+}
+
 static bool
 jailfs_is_space(char c)
 {
@@ -705,6 +724,20 @@ jailfs_store_visibility(struct jail_ns *ns, const char *buffer, size_t length,
 	kfree(pathbuf, M_JAILFS);
 	kfree(specs, M_JAILFS);
 	return (error);
+}
+
+static int
+jailfs_store_exec(struct jail_ns *ns, const char *buffer, size_t length,
+    const struct jailfs_store_ctx *ctx)
+{
+	uint64_t value;
+	int error;
+
+	error = jailfs_parse_uint(buffer, length, 1, &value);
+	if (error != 0)
+		return (EINVAL);
+	return (jailns_exec_set(ns, value != 0, ctx->cred, ctx->caller_pid,
+	    ctx->caller_forkid, ctx->writer_ns));
 }
 
 static int

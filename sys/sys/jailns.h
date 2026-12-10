@@ -33,7 +33,8 @@ struct vnode;
 #define JAILNS_ATTR_CONF	4
 #define JAILNS_ATTR_CAPABILITY	5
 #define JAILNS_ATTR_VISIBILITY	6
-#define JAILNS_ATTR_COUNT	7
+#define JAILNS_ATTR_EXEC	7
+#define JAILNS_ATTR_COUNT	8
 
 /* Visibility permission bits for jail.visibility rules. */
 #define JAILNS_VIS_R		0x01
@@ -182,6 +183,12 @@ int		jailns_events_kqfilter(struct jail_ns *, struct knote *);
 
 /* Transfers process pid (0: caller_pid/caller_forkid) outward into ns. */
 int		jailns_proc_migrate(struct jail_ns *, pid_t, struct ucred *,
+		    pid_t, uint64_t, struct jail_ns *);
+
+/* Volunteer next-execve boundary entry (present only on boundary nodes). */
+bool		jailns_exec_present(const struct jail_ns *);
+bool		jailns_exec_is_armed(const struct jail_ns *);
+int		jailns_exec_set(struct jail_ns *, bool, struct ucred *,
 		    pid_t, uint64_t, struct jail_ns *);
 
 /* Live direct members' pids; free with jailns_procs_free(). */

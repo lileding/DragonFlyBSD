@@ -323,6 +323,22 @@ jailfs_ns_evicted(struct jail_ns *ns)
 	jailfs_views_invalidate(ns, JAILFS_SLOT_ALL, NULL, CINV_DESTROY);
 }
 
+static void
+jailfs_sync_exec_views(struct jail_ns *ns)
+{
+	bool has_exec;
+
+	jailns_lock_shared();
+	has_exec = !jailns_is_dead(ns) && jailns_exec_present(ns);
+	jailns_unlock();
+	if (has_exec) {
+		jailfs_views_names_appeared();
+	} else {
+		jailfs_views_invalidate(ns,
+		    (int)JAILFS_CTRL_SLOT(JAILFS_CTRL_EXEC), NULL, 0);
+	}
+}
+
 ino_t
 jailfs_entry_inode(const struct jailfs_entry *entry)
 {
@@ -781,6 +797,7 @@ jailfs_entry_remove(struct jailfs_entry *dir, struct nchandle *nch,
 	cache_unlink(nch);
 	jailfs_views_invalidate(ns, (int)JAILFS_CTRL_SLOT(index), dir->mount,
 	    0);
+	jailfs_sync_exec_views(ns);
 	return (0);
 }
 
@@ -828,7 +845,7 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 		return (0);
 	if (jo->dirty) {
 		if ((vp->v_mount->mnt_kern_flag & MNTK_UNMOUNTF) != 0 ||
-		    jailns_is_dead(jo->ns)) {
+		    (jailns_is_dead(jo->ns) && jo->index != JAILFS_CTRL_EXEC)) {
 			error = ENOENT;
 		} else {
 			ctx.open_gen = jo->open_gen;
@@ -838,6 +855,8 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 			ctx.writer_ns = jo->wns;
 			error = jailfs_ctrl_store(jo->index, jo->ns,
 			    jo->wbuf != NULL ? jo->wbuf : "", jo->wlen, &ctx);
+			if (error == 0 && jailfs_ctrl_is_static(jo->index))
+				jailfs_sync_exec_views(jo->ns);
 		}
 	}
 	jailfs_open_free(jo);
@@ -949,7 +968,7 @@ jailfs_entry_write(struct jailfs_entry *entry, struct uio *uio, int ioflag,
 
 	if (!jailfs_ctrl_writable(index))
 		return (EPERM);
-	if (jailns_is_dead(ns))
+	if (jailns_is_dead(ns) && index != JAILFS_CTRL_EXEC)
 		return (ENOENT);
 	if (jailfs_entry_is_readonly(entry))
 		return (EROFS);

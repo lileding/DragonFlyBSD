@@ -341,6 +341,7 @@ struct	proc {
 	struct jail_ns	*p_ns;		/* management namespace, held until reaped */
 	struct jailns_vis *p_vis;	/* effective visibility policy, p_spin */
 	LIST_ENTRY(proc) p_nslink;	/* live member link on p_ns->procs */
+	struct jail_ns	*p_exec_ns;	/* volunteer exec target, jailns lock */
 };
 
 #define lwp_wchan	lwp_thread->td_wchan

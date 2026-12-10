@@ -94,6 +94,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_CONF] =	0644,
 	[JAILNS_ATTR_CAPABILITY] = 0644,
 	[JAILNS_ATTR_VISIBILITY] = 0644,
+	[JAILNS_ATTR_EXEC] =	0644,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -110,6 +111,7 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_CONF] =	{ 0, 0, 0644 },
 		[JAILNS_ATTR_CAPABILITY] = { 0, 0, 0644 },
 		[JAILNS_ATTR_VISIBILITY] = { 0, 0, 0644 },
+		[JAILNS_ATTR_EXEC] =	{ 0, 0, 0644 },
 	},
 };
 
@@ -341,6 +343,23 @@ jailns_child_next(struct jail_ns *parent, struct jail_ns *child)
 	return (RB_NEXT(jailns_children, &parent->children, child));
 }
 
+static bool
+jailns_ctrl_name_present_locked(const struct jail_ns *ns, const char *name,
+    size_t namelen)
+{
+	if (namelen == 9)
+		return ((bcmp(name, "jail.exec", 9) == 0 &&
+		    jailns_exec_present(ns)) ||
+		    (bcmp(name, "jail.conf", 9) == 0 &&
+		    jailns_conf_present(ns)));
+	if (namelen == 15)
+		return ((bcmp(name, "jail.capability", 15) == 0 &&
+		    jailns_cap_present(ns)) ||
+		    (bcmp(name, "jail.visibility", 15) == 0 &&
+		    jailns_vis_present(ns)));
+	return (false);
+}
+
 int
 jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
     uid_t uid, gid_t gid, mode_t mode, struct jail_ns **childp)
@@ -369,7 +388,8 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 	jailns_lock_exclusive();
 	if (parent->dead) {
 		error = ENOENT;
-	} else if (jailns_child_find(parent, name, namelen) != NULL) {
+	} else if (jailns_child_find(parent, name, namelen) != NULL ||
+	    jailns_ctrl_name_present_locked(parent, name, namelen)) {
 		error = EEXIST;
 	} else {
 		child->id = jailns_next_id++;
@@ -790,17 +810,21 @@ void
 jailns_proc_exit(struct proc *p)
 {
 	struct jailns_notify notify;
-	struct jail_ns *ns;
+	struct jail_ns *ns, *exec_ns;
 
 	KKASSERT(p->p_flags & P_WEXIT);
 	jailns_notify_init(&notify);
 	jailns_lock_exclusive();
 	ns = p->p_ns;
 	KKASSERT(ns != NULL);
+	exec_ns = p->p_exec_ns;
+	p->p_exec_ns = NULL;
 	jailns_notify_reserve(&notify, 2 * jailns_depth(ns));
 	LIST_REMOVE(p, p_nslink);
 	jailns_nlive_sub(ns, NULL, &notify);
 	jailns_unlock();
+	if (exec_ns != NULL)
+		jailns_drop(exec_ns);
 	jailns_notify_flush(&notify);
 }
 
@@ -809,13 +833,95 @@ jailns_proc_reap(struct proc *p)
 {
 	struct jailns_vis *vis = p->p_vis;
 	struct jail_ns *ns = p->p_ns;
+	struct jail_ns *exec_ns = p->p_exec_ns;
 
 	p->p_vis = NULL;
 	p->p_ns = NULL;
+	p->p_exec_ns = NULL;
 	if (vis != NULL)
 		jailns_vis_drop(vis);
+	if (exec_ns != NULL)
+		jailns_drop(exec_ns);
 	if (ns != NULL)
 		jailns_drop(ns);
+}
+
+static bool
+jailns_caps_nonempty(const __syscaps_t *caps)
+{
+	int i;
+
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
+		if (caps->caps[i] != 0)
+			return (true);
+	}
+	return (false);
+}
+
+bool
+jailns_exec_present(const struct jail_ns *ns)
+{
+	if (ns == &jailns_root_node)
+		return (false);
+	return ((ns->flags & JAILNS_F_HAS_VIS) != 0 ||
+	    jailns_caps_nonempty(&ns->local_caps));
+}
+
+bool
+jailns_exec_is_armed(const struct jail_ns *ns)
+{
+	struct proc *p = curproc;
+	bool armed;
+
+	if (p == NULL)
+		return (false);
+	jailns_lock_shared();
+	armed = (p->p_exec_ns == ns);
+	jailns_unlock();
+	return (armed);
+}
+
+int
+jailns_exec_set(struct jail_ns *ns, bool arm, struct ucred *cred,
+    pid_t caller_pid, uint64_t caller_forkid, struct jail_ns *writer_ns)
+{
+	struct proc *p = curproc;
+	struct jail_ns *old_exec = NULL;
+	int error;
+
+	if (p == NULL)
+		return (EPERM);
+	if (caller_pid != p->p_pid || caller_forkid != p->p_forkid)
+		return (EPERM);
+
+	jailns_lock_exclusive();
+	if (!arm && p->p_exec_ns == ns) {
+		old_exec = p->p_exec_ns;
+		p->p_exec_ns = NULL;
+		error = 0;
+	} else if (ns->dead || !jailns_exec_present(ns)) {
+		error = ENOENT;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_EXEC], cred)) {
+		error = EACCES;
+	} else if (!arm) {
+		error = 0;
+	} else if (p->p_ns == NULL || (p->p_flags & P_WEXIT) != 0) {
+		error = ESRCH;
+	} else if (!jailns_is_within(ns, writer_ns) ||
+	    !jailns_is_within(ns, p->p_ns)) {
+		error = EPERM;
+	} else if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns)) {
+		error = EBUSY;
+	} else {
+		old_exec = p->p_exec_ns;
+		jailns_hold(ns);
+		p->p_exec_ns = ns;
+		error = 0;
+	}
+	jailns_unlock();
+
+	jailns_drop(old_exec);
+	return (error);
 }
 
 static void
@@ -1053,6 +1159,19 @@ jailns_static_attr_init_locked(struct jail_ns *ns, u_int slot)
 	ns->attrs[slot].mode = jailns_default_modes[slot];
 }
 
+static void
+jailns_exec_sync_locked(struct jail_ns *ns, bool was_exec)
+{
+	bool now_exec = jailns_exec_present(ns);
+
+	if (!was_exec && now_exec) {
+		jailns_static_attr_init_locked(ns, JAILNS_ATTR_EXEC);
+		++ns->dirgen;
+	} else if (was_exec && !now_exec) {
+		++ns->dirgen;
+	}
+}
+
 int
 jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
 {
@@ -1193,9 +1312,12 @@ jailns_cap_remove(struct jail_ns *ns, struct ucred *cred)
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
+		bool was_exec = jailns_exec_present(ns);
+
 		ns->flags &= ~JAILNS_F_HAS_CAPS;
 		bzero(&ns->local_caps, sizeof(ns->local_caps));
 		jailns_recompute_caps_locked(ns);
+		jailns_exec_sync_locked(ns, was_exec);
 		++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
 		error = 0;
 	}
@@ -1237,8 +1359,11 @@ jailns_cap_set(struct jail_ns *ns, const struct syscaps *caps,
 	    ns->ctrl_gen[JAILNS_ATTR_CAPABILITY] != expected_gen) {
 		error = EAGAIN;
 	} else {
+		bool was_exec = jailns_exec_present(ns);
+
 		ns->local_caps = *caps;
 		jailns_recompute_caps_locked(ns);
+		jailns_exec_sync_locked(ns, was_exec);
 		++ns->ctrl_gen[JAILNS_ATTR_CAPABILITY];
 		error = 0;
 	}
@@ -1297,6 +1422,8 @@ jailns_vis_create(struct jail_ns *ns, struct ucred *cred)
 	} else if ((ns->flags & JAILNS_F_HAS_VIS) != 0) {
 		error = 0;
 	} else {
+		bool was_exec = jailns_exec_present(ns);
+
 		jailns_static_attr_init_locked(ns, JAILNS_ATTR_VISIBILITY);
 		if (ns->parent->eff_vis != NULL) {
 			jailns_vis_hold(ns->parent->eff_vis);
@@ -1307,6 +1434,7 @@ jailns_vis_create(struct jail_ns *ns, struct ucred *cred)
 		ns->local_vis = vis;
 		jailns_vis_hold(vis);
 		ns->eff_vis = vis;
+		jailns_exec_sync_locked(ns, was_exec);
 		++ns->ctrl_gen[JAILNS_ATTR_VISIBILITY];
 		vis = NULL;
 		error = 0;
@@ -1333,6 +1461,8 @@ jailns_vis_remove(struct jail_ns *ns, struct ucred *cred)
 	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
 		error = EACCES;
 	} else {
+		bool was_exec = jailns_exec_present(ns);
+
 		old_local = ns->local_vis;
 		old_eff = ns->eff_vis;
 		ns->flags &= ~JAILNS_F_HAS_VIS;
@@ -1340,6 +1470,7 @@ jailns_vis_remove(struct jail_ns *ns, struct ucred *cred)
 		ns->eff_vis = ns->parent->eff_vis;
 		if (ns->eff_vis != NULL)
 			jailns_vis_hold(ns->eff_vis);
+		jailns_exec_sync_locked(ns, was_exec);
 		++ns->ctrl_gen[JAILNS_ATTR_VISIBILITY];
 		error = 0;
 	}
