@@ -24,7 +24,6 @@ SUBDIR= 802_11 \
 	ckdist \
 	clog \
 	config \
-	cpucontrol \
 	crashinfo \
 	cron \
 	daemon \
@@ -36,9 +35,6 @@ SUBDIR= 802_11 \
 	efidp \
 	efisetup \
 	efivar \
-	fdcontrol \
-	fdformat \
-	fdwrite \
 	fstyp \
 	ftp-proxy \
 	fwcontrol \
@@ -73,7 +69,6 @@ SUBDIR= 802_11 \
 	newsyslog \
 	ngctl \
 	nghook \
-	nvmmctl \
 	pciconf \
 	periodic \
 	pfctl \
@@ -155,7 +150,12 @@ SUBDIR+=nscd
 
 .if ${MACHINE_ARCH} == "x86_64"
 SUBDIR+= \
+	cpucontrol \
+	fdcontrol \
+	fdformat \
+	fdwrite \
 	lptcontrol \
+	nvmmctl \
 	mptable \
 	rndcontrol
 .endif

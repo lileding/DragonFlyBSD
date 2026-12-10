@@ -61,7 +61,7 @@ static void	print_acpi_buffer(ACPI_BUFFER *, char);
 int
 main(int argc, char *argv[])
 {
-	char c;
+	int c;
 	int i, fd, status;
 	uuid_t uuid;
 

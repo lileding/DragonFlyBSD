@@ -32,7 +32,7 @@
  */
 
 /*
- * FreeBSD/x86_64-specific system call handling.  This is probably the most
+ * Native ELF64 system call handling.  This is probably the most
  * complex part of the entire truss program, although I've got lots of
  * it handled relatively cleanly now.  The system call names are generated
  * automatically, thanks to /usr/src/sys/kern/syscalls.master.  The
@@ -45,7 +45,11 @@
 #include <sys/syscall.h>
 
 #include <machine/reg.h>
+#ifdef __aarch64__
+#include "aarch64-regs.h"
+#else
 #include <machine/psl.h>
+#endif
 
 #include <err.h>
 #include <errno.h>
@@ -106,9 +110,9 @@ clear_fsc(void) {
  */
 
 void
-x86_64_syscall_entry(struct trussinfo *trussinfo, int nargs) {
+native_syscall_entry(struct trussinfo *trussinfo, int nargs) {
   char *buf;
-  struct reg regs = { .r_err = 0 };
+  struct reg regs = { 0 };
   int syscall_num;
   int i, reg;
   int is_xsyscall;
@@ -128,7 +132,13 @@ x86_64_syscall_entry(struct trussinfo *trussinfo, int nargs) {
   }
 
   clear_fsc();
-  i = pread(fd, &regs, sizeof(regs), 0L);
+  if (pread(fd, &regs, sizeof(regs), 0L) != sizeof(regs))
+    return;
+
+#ifdef __aarch64__
+  syscall_num = syscall_number(&regs, &reg);
+  is_xsyscall = reg;
+#else
 
   /*
    * FreeBSD has two special kinds of system call redirctions --
@@ -147,6 +157,7 @@ x86_64_syscall_entry(struct trussinfo *trussinfo, int nargs) {
     break;
   }
 
+#endif
   fsc.number = syscall_num;
   fsc.name =
     (syscall_num < 0 || syscall_num >= nsyscalls) ? NULL : syscallnames[syscall_num];
@@ -174,7 +185,14 @@ x86_64_syscall_entry(struct trussinfo *trussinfo, int nargs) {
     return;
   }
 
-  fsc.args = malloc((1+nargs) * sizeof(unsigned long));
+  fsc.args = calloc(1 + nargs, sizeof(*fsc.args));
+  if (fsc.args == NULL)
+    err(1, "calloc");
+#ifdef __aarch64__
+  for (i = 0; i < nargs && reg < 8; i++, reg++)
+    fsc.args[i] = regs.r_x[reg];
+  register_t stack = regs.r_sp;
+#else
   for (i = 0; i < nargs && reg < 6; i++, reg++) {
     switch (reg) {
     case 0: fsc.args[i] = regs.r_rdi; break;
@@ -185,15 +203,19 @@ x86_64_syscall_entry(struct trussinfo *trussinfo, int nargs) {
     case 5: fsc.args[i] = regs.r_r9; break;
     }
   }
+  register_t stack = regs.r_rsp + 2*sizeof(register_t);
+#endif
   if (nargs > i) {
     if (pread(Procfd, &fsc.args[i], (nargs-i) * sizeof(register_t),
-	      regs.r_rsp + 2*sizeof(register_t)) == -1) {
-      free(fsc.args);
+	      stack) != (ssize_t)((nargs-i) * sizeof(register_t))) {
+      clear_fsc();
       return;
     }
   }
 
   fsc.s_args = calloc(1+fsc.nargs, sizeof(char*));
+  if (fsc.s_args == NULL)
+    err(1, "calloc");
   fsc.sc = sc;
 
   /*
@@ -256,10 +278,10 @@ x86_64_syscall_entry(struct trussinfo *trussinfo, int nargs) {
  */
 
 int
-x86_64_syscall_exit(struct trussinfo *trussinfo, int syscall_num __unused) {
+native_syscall_exit(struct trussinfo *trussinfo, int syscall_num __unused) {
   char *buf;
   struct reg regs;
-  int retval;
+  long retval;
   int i;
   int errorp;
   struct syscall *sc;
@@ -284,8 +306,13 @@ x86_64_syscall_exit(struct trussinfo *trussinfo, int syscall_num __unused) {
 	  fprintf(trussinfo->outfile, "\n");
 	  return 0;
   }
+#ifdef __aarch64__
+  retval = regs.r_x[0];
+  errorp = syscall_failed(&regs);
+#else
   retval = regs.r_rax;
   errorp = !!(regs.r_rflags & PSL_C);
+#endif
 
   /*
    * This code, while simpler than the initial versions I used, could

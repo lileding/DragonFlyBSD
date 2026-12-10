@@ -14,7 +14,7 @@
 
 OPENSRC=	${.CURDIR}/../../contrib/openbsd_libm
 LIBCDIR=	${.CURDIR}/../libc
-SYM_MAPS=	${.CURDIR}/Symbol.map
+SYM_MAPS=	${.CURDIR}/Symbol.map ${.CURDIR}/Symbol.map.fenv
 VERSION_DEF=	${LIBCDIR}/Versions.def
 SYMBOL_MAPS=	${SYM_MAPS}
 LIB=		m
@@ -36,7 +36,6 @@ MACHINCSDIR=	${INCLUDEDIR}/machine
 .PATH:	${OPENSRC}/arch/amd64
 MACHINCS=   amd64/fenv.h amd64/ieee.h
 CPPFLAGS+=  -I${OPENSRC}/arch/amd64
-SYM_MAPS+=  ${.CURDIR}/Symbol.map.x86_64
 ARCH_SRCS = e_acos.S e_asin.S e_atan2.S e_exp.S e_fmod.S e_log.S e_log10.S \
 	    e_remainder.S e_remainderf.S e_scalb.S e_sqrt.S e_sqrtf.S \
 	    e_sqrtl.S \
@@ -127,6 +126,12 @@ LDFLAGS+=	-flto
 CFLAGS+=	-I${OPENSRC}/src -I${OPENSRC}/src/ld80
 SRCS+=		${LONG_SRCS}
 PAST_SRCS+=	isfinitel.c isnanl.c isnormall.c signbitl.c
+.elif ${MACHINE_ARCH} == "aarch64"
+.PATH:		${OPENSRC}/arch/aarch64 ${OPENSRC}/src/ld128
+CFLAGS+=	-I${OPENSRC}/src -I${OPENSRC}/src/ld128
+# The portable fdlibm sources use signed word masks and nested ifs.
+CFLAGS+=	-Wno-sign-compare -Wno-dangling-else
+SRCS+=		${LONG_SRCS}
 .endif
 
 # Substitute common sources with any arch specific sources

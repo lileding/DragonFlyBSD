@@ -129,7 +129,7 @@ int
 main(int argc, char **argv)
 {
 	char	*device, *special;
-	char	ch;
+	int	ch;
 	size_t	len;
 	struct stat	st;
 	struct partinfo pinfo;

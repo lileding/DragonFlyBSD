@@ -54,7 +54,7 @@ struct semid_pool {
 	struct sysv_mutex mutex;
 #endif
 	struct semid_ds_internal ds;
-	char gen;
+	signed char gen;
 };
 
 /*

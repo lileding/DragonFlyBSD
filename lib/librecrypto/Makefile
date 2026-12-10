@@ -39,8 +39,8 @@ CFLAGS+=	-DLIBRESSL_INTERNAL
 CFLAGS+=	-DLIBRESSL_CRYPTO_INTERNAL
 CFLAGS+=	-D__STRICT_ALIGNMENT
 
-# Do not use ASM if -flto for now
-.if ${CFLAGS:M-flto}
+# The bundled assembly is specific to x86-64 and incompatible with LTO.
+.if ${MACHINE_ARCH} != "x86_64" || ${CFLAGS:M-flto}
 CFLAGS+=	-DOPENSSL_NO_ASM
 NOASM_AES=	aes_cbc.c aes_core.c
 NOASM_CAMELLIA=	camellia.c cmll_cbc.c

@@ -58,7 +58,9 @@
 #include <unistd.h>
 #include <nlist.h>
 
+#ifdef __x86_64__
 #include <cpu/pmap.h>
+#endif
 #include <vm/vm.h>
 #include <vm/vm_param.h>
 #include <vm/swap_pager.h>

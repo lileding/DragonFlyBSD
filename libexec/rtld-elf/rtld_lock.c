@@ -50,7 +50,6 @@
 #include <stdio.h>
 #include <sys/file.h>
 
-#include <machine/sysarch.h>
 #include <machine/tls.h>
 
 #include "debug.h"

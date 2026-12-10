@@ -51,12 +51,15 @@ struct tls_tcb *__libc_allocate_tls(void);
 void __libc_free_tls(struct tls_tcb *tcb);
 void __libc_call_init(void);
 
-#if !defined(RTLD_STATIC_TLS_VARIANT_II)
+#if !defined(RTLD_STATIC_TLS_VARIANT_II) && !defined(RTLD_STATIC_TLS_VARIANT_I)
 #error "Unsupported TLS layout"
 #endif
 
 #ifndef PIC
 
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+static size_t tls_align = RTLD_STATIC_TLS_ALIGN;
+#endif
 static size_t tls_static_space;
 static size_t tls_init_size;
 static void *tls_init;
@@ -86,6 +89,10 @@ __libc_tls_get_addr_tcb(struct tls_tcb *tcb __unused, void *got_ptr __unused)
 void
 __libc_free_tls(struct tls_tcb *tcb)
 {
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+	if (tcb != initial_tcb)
+		free(tcb->tcb_allocation);
+#else
 	size_t data_size;
 
 	data_size = (tls_static_space + RTLD_STATIC_TLS_ALIGN_MASK) &
@@ -96,6 +103,7 @@ __libc_free_tls(struct tls_tcb *tcb)
 	} else {
 		free((char *)tcb - data_size);
 	}
+#endif
 }
 
 /*
@@ -110,10 +118,18 @@ __libc_allocate_tls(void)
 	size_t data_size;
 	struct tls_tcb *tcb;
 	Elf_Addr *dtv;
+	char *data;
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+	void *allocation;
+#endif
 
 	data_size = (tls_static_space + RTLD_STATIC_TLS_ALIGN_MASK) &
 		    ~RTLD_STATIC_TLS_ALIGN_MASK;
 
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+	/* Allow for alignment of both TP and the PT_TLS image. */
+	data_size += 2 * tls_align;
+#endif
 	/*
 	 * Allocate space.  malloc() may require a working TLS segment
 	 * so we use sbrk() for main's TLS.  Oops, but in order to be
@@ -133,12 +149,26 @@ __libc_allocate_tls(void)
 		tcb = malloc(data_size + sizeof(*tcb) + 3 * sizeof(*dtv));
 	}
 
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+	if (tcb == MAP_FAILED || tcb == NULL)
+		_exit(127);
+	allocation = tcb;
+	tcb = (struct tls_tcb *)(roundup2((uintptr_t)tcb + TLS_TP_OFFSET,
+	    tls_align) - TLS_TP_OFFSET);
+	data = (char *)roundup2((uintptr_t)(tcb + 1), tls_align);
+	dtv = (Elf_Addr *)(data + tls_static_space);
+#else
 	tcb = (struct tls_tcb *)((char *)tcb + data_size);
+	data = (char *)tcb - tls_static_space;
 	dtv = (Elf_Addr *)(tcb + 1);
+#endif
 
 	memset(tcb, 0, sizeof(*tcb));
 #ifdef RTLD_TCB_HAS_SELF_POINTER
 	tcb->tcb_self = tcb;
+#endif
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+	tcb->tcb_allocation = allocation;
 #endif
 	tcb->tcb_dtv = dtv;
 
@@ -151,11 +181,10 @@ __libc_allocate_tls(void)
 	 */
 	dtv[0] = 1;
 	dtv[1] = 1;
-	dtv[2] = (Elf_Addr)((char *)tcb - tls_static_space);
+	dtv[2] = (Elf_Addr)data;
 
-	memcpy((char *)tcb - tls_static_space,
-		tls_init, tls_init_size);
-	memset((char *)tcb - tls_static_space + tls_init_size,
+	memcpy(data, tls_init, tls_init_size);
+	memset(data + tls_init_size,
 		0, tls_static_space - tls_init_size);
 
 	/*
@@ -232,8 +261,14 @@ _libc_init_tls(void)
 
 	for (i = 0; (unsigned)i < phnum; i++) {
 		if (phdr[i].p_type == PT_TLS) {
+#ifdef RTLD_STATIC_TLS_VARIANT_I
+			if (phdr[i].p_align > tls_align)
+				tls_align = phdr[i].p_align;
+			tls_static_space = roundup2(phdr[i].p_memsz, tls_align);
+#else
 			tls_static_space = roundup2(phdr[i].p_memsz,
 			    phdr[i].p_align);
+#endif
 			tls_init_size = phdr[i].p_filesz;
 			tls_init = (void*) phdr[i].p_vaddr;
 		}

@@ -25,3 +25,12 @@ test "$(build -C bin/cat -j2 -v PROG)" = cat
 echo 'VALUE=selected' >custom.mk
 test "$(build -j2 -f "$work/custom.mk" -v VALUE)" = selected
 test "$(build TARGET_ARCH=x86_64 -v TARGET_PLATFORM)" = pc64
+grep -q 'TARGET_ARCH=aarch64 crossworld' usage
+test "$(build TARGET_ARCH=aarch64 -v TARGET_PLATFORM)" = arm64
+grep -q 'TARGET_ARCH=aarch64 buildworld' usage
+test "$(build TARGET_ARCH=aarch64 -v TARGET_PLATFORM buildworld)" = arm64
+if build TARGET_ARCH=aarch64 -v TARGET_ARCH kernel-check >log 2>&1; then exit 1; fi
+grep -q 'aarch64' log
+# A defaulted target is not inherited through the command line.
+test "$(build -v XMAKEENV | tr ' ' '\n' | grep '^TARGET_ARCH=')" = \
+    "TARGET_ARCH=$(build -v TARGET_ARCH)"

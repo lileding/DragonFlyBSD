@@ -21,7 +21,7 @@ WARNS=		1
 CFLAGS+=	-I${.CURDIR}
 CFLAGS+=	-I${.OBJDIR}
 CFLAGS+=	-I${GCCDIR}/libgcc
-CFLAGS+=	-I${GCCDIR}/libgcc/config/i386
+CFLAGS+=	-I${GCCDIR}/libgcc/config/${GCC_CPU}
 CFLAGS+=	-I../csu
 CFLAGS+=	-fbuilding-libgcc
 CFLAGS+=	-fno-stack-protector
@@ -36,6 +36,8 @@ CFLAGS+=	-DHIDE_EXPORTS
 OBJS=		${LIB2OBJS} ${LIB2OBJS_ST}
 SRCS=		${LIB2ADD:T}
 
+.include "../libgcc/Makefile.lse"
+
 FLAGS_GROUPS=		sse2
 sse2_FLAGS=		-msse2
 sse2_FLAGS_FILES=	${sse2_files}
@@ -47,6 +49,13 @@ SRCS+=		gthr-default.h sfp-machine.h unwind.h
 # provided by the system (e.g., stdint.h, tgmath.h).
 #
 # List of additional header files to install.
+.if ${GCC_CPU} == "aarch64"
+EXTRA_HEADERS=	${GCCDIR}/gcc/config/aarch64/arm_acle.h \
+		${GCCDIR}/gcc/config/aarch64/arm_bf16.h \
+		${GCCDIR}/gcc/config/aarch64/arm_fp16.h \
+		${GCCDIR}/gcc/config/aarch64/arm_neon.h \
+		${GCCDIR}/gcc/config/aarch64/arm_sve.h
+.else
 EXTRA_HEADERS= \
 	$(GCCDIR)/gcc/config/i386/cpuid.h \
 	$(GCCDIR)/gcc/config/i386/mmintrin.h \
@@ -143,6 +152,7 @@ EXTRA_HEADERS= \
 	$(GCCDIR)/gcc/config/i386/mwaitintrin.h \
 	$(GCCDIR)/gcc/config/i386/avx512fp16intrin.h \
 	$(GCCDIR)/gcc/config/i386/avx512fp16vlintrin.h
+.endif
 # Header files that are made available under the same name
 # to programs compiled with GCC.
 USER_H=	\
@@ -150,11 +160,14 @@ USER_H=	\
 	$(GCCDIR)/gcc/ginclude/stdatomic.h \
 	$(EXTRA_HEADERS)
 
+.if ${GCC_CPU} == "i386"
 CLEANFILES+=	mm_malloc.h
 mm_malloc.h: ${GCCDIR}/gcc/config/i386/gmm_malloc.h
 	cp ${.ALLSRC} ${.TARGET}
 
-FILES=		${USER_H} mm_malloc.h unwind.h
+FILES+=		mm_malloc.h
+.endif
+FILES+=		${USER_H} unwind.h
 FILESDIR=	/usr/libdata/gcc${GCCSHORTVER}
 
 .include <bsd.lib.mk>
