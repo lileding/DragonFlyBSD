@@ -39,6 +39,15 @@ usage(void)
 	    "  jftest link <src> <dst>\n"
 	    "  jftest enter <pids_file> <cmd> [args...]\n"
 	    "  jftest enter-as <uid> <gid> <pids_file> <cmd> [args...]\n"
+	    "  jftest exec-enter <exec_file> <cmd> [args...]\n"
+	    "  jftest exec-enter-as <uid> <gid> <exec_file> <cmd> [args...]\n"
+	    "  jftest try-exec <cmd>\n"
+	    "  jftest suid-check\n"
+	    "  jftest shared-zero <pids_file>\n"
+	    "  jftest delayed-close <target_pids> <payload> <move_pids>\n"
+	    "  jftest exec-fail-keep <exec_file> <bad_cmd> <good_cmd> [args...]\n"
+	    "  jftest exec-passed-fd <exec_file>\n"
+	    "  jftest exec-self-nonet <exec_file> <cmd> [args...]\n"
 	    "  jftest probe-worker <nthreads> <self_cap>\n"
 	    "  jftest rfork-hold\n");
 	exit(2);
@@ -321,17 +330,17 @@ cmd_link(const char *src, const char *dst)
 }
 
 static int
-cmd_enter(const char *pids_path, char **argv)
+cmd_enter_payload(const char *path, const char *payload, char **argv)
 {
 	int fd;
 
-	fd = open(pids_path, O_WRONLY | O_TRUNC);
+	fd = open(path, O_WRONLY | O_TRUNC);
 	if (fd < 0)
-		err(1, "open %s", pids_path);
-	if (write_all(fd, "0\n", 2) < 0)
-		err(1, "write %s", pids_path);
+		err(1, "open %s", path);
+	if (write_all(fd, payload, strlen(payload)) < 0)
+		err(1, "write %s", path);
 	if (close(fd) < 0)
-		err(1, "close %s", pids_path);
+		err(1, "close %s", path);
 	execv(argv[0], argv);
 	err(1, "execv %s", argv[0]);
 }
@@ -352,8 +361,8 @@ parse_ulong(const char *s, const char *what)
 }
 
 static int
-cmd_enter_as(const char *uidstr, const char *gidstr, const char *pids_path,
-    char **argv)
+cmd_enter_as_payload(const char *uidstr, const char *gidstr, const char *path,
+    const char *payload, char **argv)
 {
 	uid_t uid;
 	gid_t gid;
@@ -361,13 +370,13 @@ cmd_enter_as(const char *uidstr, const char *gidstr, const char *pids_path,
 
 	uid = (uid_t)parse_ulong(uidstr, "uid");
 	gid = (gid_t)parse_ulong(gidstr, "gid");
-	fd = open(pids_path, O_WRONLY | O_TRUNC);
+	fd = open(path, O_WRONLY | O_TRUNC);
 	if (fd < 0)
-		err(1, "open %s", pids_path);
-	if (write_all(fd, "0\n", 2) < 0)
-		err(1, "write %s", pids_path);
+		err(1, "open %s", path);
+	if (write_all(fd, payload, strlen(payload)) < 0)
+		err(1, "write %s", path);
 	if (close(fd) < 0)
-		err(1, "close %s", pids_path);
+		err(1, "close %s", path);
 	if (setgroups(1, &gid) < 0)
 		err(1, "setgroups");
 	if (setgid(gid) < 0)
@@ -376,6 +385,159 @@ cmd_enter_as(const char *uidstr, const char *gidstr, const char *pids_path,
 		err(1, "setuid");
 	execv(argv[0], argv);
 	err(1, "execv %s", argv[0]);
+}
+
+static int
+cmd_try_exec(const char *cmd)
+{
+	printf("entered-noexec\n");
+	fflush(stdout);
+	execl(cmd, cmd, (char *)NULL);
+	err(1, "execl %s", cmd);
+}
+
+static int
+cmd_suid_check(void)
+{
+	printf("euid=%u ruid=%u egid=%u rgid=%u\n",
+	    (unsigned)geteuid(), (unsigned)getuid(),
+	    (unsigned)getegid(), (unsigned)getgid());
+	return (0);
+}
+
+static int
+cmd_shared_zero(const char *path)
+{
+	pid_t pid;
+	int fd, status;
+
+	fd = open(path, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", path);
+	if (write_all(fd, "0", 1) < 0)
+		err(1, "write part 1");
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		if (write_all(fd, "\n", 1) < 0)
+			_exit(1);
+		_exit(0);
+	}
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0)
+		errx(1, "child write failed");
+	if (close(fd) < 0)
+		err(1, "close %s", path);
+	return (0);
+}
+
+static int
+cmd_delayed_close(const char *target, const char *payload, const char *move)
+{
+	int fd;
+
+	fd = open(target, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", target);
+	if (write_all(fd, payload, strlen(payload)) < 0)
+		err(1, "write %s", target);
+	cmd_write(move, "0\n", O_TRUNC);
+	if (close(fd) < 0)
+		err(1, "close %s", target);
+	return (0);
+}
+
+static int
+read_small(const char *path, char *buf, size_t cap)
+{
+	ssize_t n;
+	int fd;
+
+	fd = open(path, O_RDONLY);
+	if (fd < 0)
+		err(1, "open %s", path);
+	n = read(fd, buf, cap - 1);
+	if (n < 0)
+		err(1, "read %s", path);
+	buf[n] = '\0';
+	close(fd);
+	return (0);
+}
+
+static int
+cmd_exec_fail_keep(const char *exec_path, const char *bad_cmd, char **argv)
+{
+	char buf[16];
+	pid_t pid;
+	int status;
+
+	cmd_write(exec_path, "1\n", O_TRUNC);
+	read_small(exec_path, buf, sizeof(buf));
+	if (strcmp(buf, "1\n") != 0)
+		errx(1, "expected armed 1, got '%s'", buf);
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		read_small(exec_path, buf, sizeof(buf));
+		_exit(strcmp(buf, "0\n") == 0 ? 0 : 1);
+	}
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0)
+		errx(1, "child unexpectedly inherited armed jail.exec");
+	if (execl(bad_cmd, bad_cmd, (char *)NULL) == 0)
+		errx(1, "bad_cmd unexpectedly succeeded");
+	read_small(exec_path, buf, sizeof(buf));
+	if (strcmp(buf, "1\n") != 0)
+		errx(1, "armed target lost after failed execve: '%s'", buf);
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
+static int
+cmd_exec_passed_fd(const char *exec_path)
+{
+	char ch;
+	pid_t pid;
+	int fd, pfd[2], status;
+
+	if (pipe(pfd) < 0)
+		err(1, "pipe");
+	fd = open(exec_path, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", exec_path);
+	if (write_all(fd, "1\n", 2) < 0)
+		err(1, "write %s", exec_path);
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		close(pfd[1]);
+		while (read(pfd[0], &ch, 1) > 0)
+			continue;
+		close(pfd[0]);
+		if (close(fd) == 0)
+			_exit(0);
+		_exit(errno);
+	}
+	close(pfd[0]);
+	close(fd);
+	close(pfd[1]);
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status))
+		errx(1, "waitpid failed");
+	if (WEXITSTATUS(status) != EPERM)
+		errx(1, "expected EPERM (%d), got %d", EPERM,
+		    WEXITSTATUS(status));
+	return (0);
+}
+
+static int
+cmd_exec_self_nonet(const char *exec_path, char **argv)
+{
+	if (syscap_set(SYSCAP_NONET, __SYSCAP_ALL, NULL, 0) < 0)
+		err(1, "syscap_set");
+	return (cmd_enter_payload(exec_path, "1\n", argv));
 }
 
 struct worker_ctx {
@@ -747,9 +909,29 @@ main(int argc, char **argv)
 	if (strcmp(argv[1], "link") == 0 && argc == 4)
 		return (cmd_link(argv[2], argv[3]));
 	if (strcmp(argv[1], "enter") == 0 && argc >= 4)
-		return (cmd_enter(argv[2], &argv[3]));
+		return (cmd_enter_payload(argv[2], "0\n", &argv[3]));
 	if (strcmp(argv[1], "enter-as") == 0 && argc >= 6)
-		return (cmd_enter_as(argv[2], argv[3], argv[4], &argv[5]));
+		return (cmd_enter_as_payload(argv[2], argv[3], argv[4],
+		    "0\n", &argv[5]));
+	if (strcmp(argv[1], "exec-enter") == 0 && argc >= 4)
+		return (cmd_enter_payload(argv[2], "1\n", &argv[3]));
+	if (strcmp(argv[1], "exec-enter-as") == 0 && argc >= 6)
+		return (cmd_enter_as_payload(argv[2], argv[3], argv[4],
+		    "1\n", &argv[5]));
+	if (strcmp(argv[1], "try-exec") == 0 && argc == 3)
+		return (cmd_try_exec(argv[2]));
+	if (strcmp(argv[1], "suid-check") == 0 && argc == 2)
+		return (cmd_suid_check());
+	if (strcmp(argv[1], "shared-zero") == 0 && argc == 3)
+		return (cmd_shared_zero(argv[2]));
+	if (strcmp(argv[1], "delayed-close") == 0 && argc == 5)
+		return (cmd_delayed_close(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "exec-fail-keep") == 0 && argc >= 5)
+		return (cmd_exec_fail_keep(argv[2], argv[3], &argv[4]));
+	if (strcmp(argv[1], "exec-passed-fd") == 0 && argc == 3)
+		return (cmd_exec_passed_fd(argv[2]));
+	if (strcmp(argv[1], "exec-self-nonet") == 0 && argc >= 4)
+		return (cmd_exec_self_nonet(argv[2], &argv[3]));
 	if (strcmp(argv[1], "probe-worker") == 0 && argc == 4)
 		return (cmd_probe_worker(argv[2], argv[3]));
 	if (strcmp(argv[1], "rfork-hold") == 0 && argc == 2)
