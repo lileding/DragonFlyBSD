@@ -38,10 +38,6 @@
 #include <sys/module.h>
 #include <sys/systm.h>
 
-DECLARE_CLASS(vtmmio_driver);
-extern driver_t vtmmio_root_driver;
-extern driver_t vtmmio_v1_root_driver;
-
 struct virtio_feature_desc;
 struct vqentry;
 struct vtmmio_virtqueue;
@@ -70,9 +66,6 @@ struct vtmmio_softc {
 
 	int				vtmmio_config_irq;
 };
-
-int vtmmio_probe(device_t);
-int vtmmio_attach(device_t);
 
 #define VIRTIO_MMIO_MAGIC_VALUE		0x000
 #define VIRTIO_MMIO_VERSION		0x004

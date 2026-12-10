@@ -29,132 +29,160 @@
 #include <sys/bus.h>
 #include <sys/kernel.h>
 #include <sys/limits.h>
-#include <sys/module.h>
-#include <sys/rman.h>
 #include <sys/machintr.h>
+#include <sys/malloc.h>
+#include <sys/module.h>
+#include <sys/queue.h>
+#include <sys/rman.h>
 
-/* DragonFly: SYS_RES_* / bus accessors live in <sys/bus.h> + <sys/rman.h>. */
 #include "virtio_mmio.h"
 
-/*
- * Children added by the identify routine are tracked here so the MOD_UNLOAD
- * handler can delete them.  Otherwise the device_t's would linger on nexus
- * after a kldunload, and the next kldload would create duplicates.
- */
-#define VTMMIO_KENV_MAXDEV	32
-static device_t	vtmmio_kenv_children[VTMMIO_KENV_MAXDEV];
-static int	vtmmio_kenv_nchildren;
+struct vtmmio_kenv_child {
+	SLIST_ENTRY(vtmmio_kenv_child)	link;
+	device_t			dev;
+};
 
-/* Parse <size>@<baseaddr>:<irq>[:<unit>] and add a child. */
-static void
-vtmmio_parsearg(driver_t *driver, device_t parent, char *arg)
+static SLIST_HEAD(, vtmmio_kenv_child) vtmmio_kenv_children =
+    SLIST_HEAD_INITIALIZER(vtmmio_kenv_children);
+static bool vtmmio_kenv_identified;
+
+static bool
+vtmmio_parse_ulong(const char *s, char **endp, unsigned long *valp)
 {
-	device_t child;
+	unsigned long val;
+	char *end;
+
+	if (s[0] < '0' || s[0] > '9')
+		return (false);
+	val = strtoul(s, &end, 0);
+	if (end == s || val == ULONG_MAX)
+		return (false);
+	*endp = end;
+	*valp = val;
+	return (true);
+}
+
+/* Probe MMIO header via nexus before creating a child device. */
+static int
+vtmmio_probe_mmio_version(device_t parent, u_long baseaddr, u_long sz,
+    uint32_t *versionp)
+{
 	struct resource *res;
-	char *p;
-	unsigned long sz;
-	unsigned long baseaddr;
-	unsigned long irq;
-	unsigned long unit;
+	uint32_t magic, version, devid;
 	int rid;
 
-	/* <size> */
-	sz = strtoul(arg, &p, 0);
-	if ((sz == 0) || (sz == ULONG_MAX))
-		goto bad;
-	switch (*p) {
-	case 'E': case 'e':
-		sz <<= 10;
-		/* FALLTHROUGH */
-	case 'P': case 'p':
-		sz <<= 10;
-		/* FALLTHROUGH */
-	case 'T': case 't':
-		sz <<= 10;
-		/* FALLTHROUGH */
-	case 'G': case 'g':
-		sz <<= 10;
-		/* FALLTHROUGH */
-	case 'M': case 'm':
-		sz <<= 10;
-		/* FALLTHROUGH */
-	case 'K': case 'k':
-		sz <<= 10;
-		p++;
-		break;
+	rid = 0;
+	res = BUS_ALLOC_RESOURCE(parent, parent, SYS_RES_MEMORY, &rid,
+	    baseaddr, baseaddr + sz - 1, sz, 0, -1);
+	if (res == NULL)
+		return (EBUSY);
+	if (BUS_ACTIVATE_RESOURCE(parent, parent, SYS_RES_MEMORY, rid, res) != 0) {
+		BUS_RELEASE_RESOURCE(parent, parent, SYS_RES_MEMORY, rid, res);
+		return (ENXIO);
 	}
 
-	/* @<baseaddr> */
-	if (*p++ != '@')
+	magic = bus_read_4(res, VIRTIO_MMIO_MAGIC_VALUE);
+	version = bus_read_4(res, VIRTIO_MMIO_VERSION);
+	devid = bus_read_4(res, VIRTIO_MMIO_DEVICE_ID);
+
+	BUS_DEACTIVATE_RESOURCE(parent, parent, SYS_RES_MEMORY, rid, res);
+	BUS_RELEASE_RESOURCE(parent, parent, SYS_RES_MEMORY, rid, res);
+
+	if (magic != VIRTIO_MMIO_MAGIC_VIRT) {
+		if (bootverbose)
+			kprintf("virtio_mmio: %#lx bad magic %#x\n",
+			    baseaddr, magic);
+		return (ENXIO);
+	}
+	if (version != 1 && version != 2) {
+		if (bootverbose)
+			kprintf("virtio_mmio: %#lx unsupported version %u\n",
+			    baseaddr, version);
+		return (ENXIO);
+	}
+	if (devid == 0)
+		return (ENOENT);
+
+	*versionp = version;
+	return (0);
+}
+
+/* Parse <size>@<baseaddr>:<irq>[:<unit>] and add a typed child on nexus. */
+static void
+vtmmio_parsearg(device_t parent, const char *arg)
+{
+	struct vtmmio_kenv_child *kc;
+	device_t child;
+	const char *drvname;
+	char *p;
+	unsigned long sz, baseaddr, irq, unit;
+	uint32_t version;
+	unsigned int shift;
+	bool has_unit;
+
+	/* <size> */
+	if (!vtmmio_parse_ulong(arg, &p, &sz) || sz == 0)
 		goto bad;
-	baseaddr = strtoul(p, &p, 0);
-	if ((baseaddr == 0) || (baseaddr == ULONG_MAX))
+	shift = 0;
+	switch (*p) {
+	case 'E': case 'e': shift = 60; p++; break;
+	case 'P': case 'p': shift = 50; p++; break;
+	case 'T': case 't': shift = 40; p++; break;
+	case 'G': case 'g': shift = 30; p++; break;
+	case 'M': case 'm': shift = 20; p++; break;
+	case 'K': case 'k': shift = 10; p++; break;
+	default: break;
+	}
+	if (shift != 0) {
+		if (sz > (ULONG_MAX >> shift))
+			goto bad;
+		sz <<= shift;
+	}
+	if (sz < VIRTIO_MMIO_CONFIG)
+		goto bad;
+
+	/* @<baseaddr> */
+	if (*p++ != '@' || !vtmmio_parse_ulong(p, &p, &baseaddr) ||
+	    baseaddr == 0 || baseaddr > ULONG_MAX - (sz - 1))
 		goto bad;
 
 	/* :<irq> */
-	if (*p++ != ':')
-		goto bad;
-	irq = strtoul(p, &p, 0);
-	if ((irq == 0) || (irq == ULONG_MAX))
+	if (*p++ != ':' || !vtmmio_parse_ulong(p, &p, &irq) ||
+	    irq == 0 || irq > INT_MAX)
 		goto bad;
 
-	/* Optionally, :<unit> */
-	if (*p) {
-		if (*p++ != ':')
+	/* Optionally, :<unit> (unit 0 is valid). */
+	has_unit = false;
+	unit = 0;
+	if (*p != '\0') {
+		if (*p++ != ':' || !vtmmio_parse_ulong(p, &p, &unit) ||
+		    unit > INT_MAX)
 			goto bad;
-		unit = strtoul(p, &p, 0);
-		if ((unit == 0) || (unit == ULONG_MAX))
-			goto bad;
-	} else {
-		unit = 0;
+		has_unit = true;
 	}
-
-	/* Should have reached the end of the string. */
-	if (*p)
+	if (*p != '\0')
 		goto bad;
 
-	/* Create the child and assign its resources. */
-	child = BUS_ADD_CHILD(parent, parent, 0, NULL,
-	    unit ? (int)unit : -1);
+	if (vtmmio_probe_mmio_version(parent, baseaddr, sz, &version) != 0)
+		return;
+
+	drvname = (version == 2) ? "virtio_mmio_modern" : "virtio_mmio";
+	child = BUS_ADD_CHILD(parent, parent, 0, drvname,
+	    has_unit ? (int)unit : -1);
 	if (child == NULL)
 		return;
+
 	bus_set_resource(child, SYS_RES_MEMORY, 0, baseaddr, sz, -1);
 	/*
-	 * The x86 nexus keeps a per-CPU IRQ rman and rejects a -1 cpuid, so the
-	 * IRQ resource needs a real target CPU.  Route it to whichever CPU the
-	 * interrupt ABI assigns this GSI to (as the ISA/PCI/ACPI paths do); the
-	 * host VMM is expected to deliver the interrupt to that same CPU, per the
-	 * IOAPIC RTE destination field.
+	 * The x86 nexus keeps a per-CPU IRQ rman and rejects a -1 cpuid, so
+	 * route the GSI to whichever CPU the interrupt ABI assigns to it.
 	 */
 	bus_set_resource(child, SYS_RES_IRQ, 0, irq, 1,
 	    machintr_legacy_intr_cpuid(irq));
 
-	/* Select a root bus class before attachment; Version 2 uses V1 KOBJ. */
-	rid = 0;
-	res = bus_alloc_resource_any(child, SYS_RES_MEMORY, &rid, RF_ACTIVE);
-	if (res == NULL) {
-		device_delete_child(parent, child);
-		return;
-	}
-	if (bus_read_4(res, VIRTIO_MMIO_VERSION) == 2) {
-		bus_release_resource(child, SYS_RES_MEMORY, rid, res);
-		if (device_set_devclass(child, "virtio_mmio_modern") != 0) {
-			device_delete_child(parent, child);
-			return;
-		}
-		device_set_driver(child, &vtmmio_v1_root_driver);
-	} else {
-		bus_release_resource(child, SYS_RES_MEMORY, rid, res);
-		if (device_set_devclass(child, "virtio_mmio") != 0) {
-			device_delete_child(parent, child);
-			return;
-		}
-		device_set_driver(child, &vtmmio_root_driver);
-	}
-
-	if (vtmmio_kenv_nchildren < VTMMIO_KENV_MAXDEV)
-		vtmmio_kenv_children[vtmmio_kenv_nchildren++] = child;
-
+	kc = kmalloc(sizeof(*kc), M_DEVBUF, M_WAITOK);
+	kc->dev = child;
+	SLIST_INSERT_HEAD(&vtmmio_kenv_children, kc, link);
 	return;
 
 bad:
@@ -162,61 +190,76 @@ bad:
 }
 
 static void
-vtmmio_kenv_identify(driver_t *driver, device_t parent)
+vtmmio_kenv_identify(driver_t *driver __unused, device_t parent)
 {
 	char name[32];
 	char *val;
 	size_t n;
 
+	if (vtmmio_kenv_identified)
+		return;
+	vtmmio_kenv_identified = true;
+
 	if ((val = kgetenv("hw.virtio.mmio.device")) == NULL)
 		return;
-	vtmmio_parsearg(driver, parent, val);
+	vtmmio_parsearg(parent, val);
 	kfreeenv(val);
 
 	for (n = 1; n <= 9999; n++) {
 		ksnprintf(name, sizeof(name), "hw.virtio.mmio.device_%zu", n);
 		if ((val = kgetenv(name)) == NULL)
 			return;
-		vtmmio_parsearg(driver, parent, val);
+		vtmmio_parsearg(parent, val);
 		kfreeenv(val);
 	}
 }
 
 static device_method_t vtmmio_kenv_methods[] = {
-	/* Device interface. */
 	DEVMETHOD(device_identify,	vtmmio_kenv_identify),
-	DEVMETHOD(device_probe,		vtmmio_probe),
-
 	DEVMETHOD_END
 };
 
-DEFINE_CLASS_1(virtio_mmio, vtmmio_kenv_driver, vtmmio_kenv_methods,
-    sizeof(struct vtmmio_softc), vtmmio_driver);
+static driver_t vtmmio_kenv_driver = {
+	"virtio_mmio_kenv",
+	vtmmio_kenv_methods,
+	1
+};
 
 static devclass_t vtmmio_kenv_devclass;
 
-/*
- * Delete the identify-created children on unload so the module can be unloaded
- * and reloaded cleanly.  By the time this chained handler runs,
- * devclass_delete_driver() has already detached the driver from them (see
- * driver_module_handler(), MOD_UNLOAD), so we only delete the device_t's.
- */
 static int
 vtmmio_kenv_modevent(module_t mod __unused, int type, void *arg __unused)
 {
-	int i;
+	struct vtmmio_kenv_child *kc;
+	device_t child, parent;
+	int error;
 
-	if (type == MOD_UNLOAD) {
-		for (i = 0; i < vtmmio_kenv_nchildren; i++) {
-			if (vtmmio_kenv_children[i] == NULL)
-				continue;
-			device_delete_child(
-			    device_get_parent(vtmmio_kenv_children[i]),
-			    vtmmio_kenv_children[i]);
-			vtmmio_kenv_children[i] = NULL;
-		}
-		vtmmio_kenv_nchildren = 0;
+	if (type != MOD_UNLOAD)
+		return (0);
+
+	/*
+	 * Detach all identify-created children before removing any of their
+	 * resources so an EBUSY veto leaves active devices intact.
+	 */
+	SLIST_FOREACH(kc, &vtmmio_kenv_children, link) {
+		error = device_detach(kc->dev);
+		if (error != 0)
+			return (error);
 	}
+
+	while ((kc = SLIST_FIRST(&vtmmio_kenv_children)) != NULL) {
+		child = kc->dev;
+		parent = device_get_parent(child);
+		bus_delete_resource(child, SYS_RES_MEMORY, 0);
+		bus_delete_resource(child, SYS_RES_IRQ, 0);
+		error = device_delete_child(parent, child);
+		if (error != 0)
+			return (error);
+		SLIST_REMOVE_HEAD(&vtmmio_kenv_children, link);
+		kfree(kc, M_DEVBUF);
+	}
+
+	vtmmio_kenv_identified = false;
 	return (0);
 }
 

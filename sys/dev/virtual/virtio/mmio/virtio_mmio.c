@@ -63,6 +63,8 @@ struct vtmmio_virtqueue {
 	int			 vtv_ires_idx;
 };
 
+static int	vtmmio_probe(device_t);
+static int	vtmmio_attach(device_t);
 static int	vtmmio_detach(device_t);
 static int	vtmmio_suspend(device_t);
 static int	vtmmio_resume(device_t);
@@ -163,10 +165,7 @@ static device_method_t vtmmio_methods[] = {
 	DEVMETHOD_END
 };
 
-DEFINE_CLASS_0(virtio_mmio, vtmmio_driver, vtmmio_methods,
-    sizeof(struct vtmmio_softc));
-
-driver_t vtmmio_root_driver = {
+static driver_t vtmmio_driver = {
 	"virtio_mmio",
 	vtmmio_methods,
 	sizeof(struct vtmmio_softc)
@@ -174,12 +173,11 @@ driver_t vtmmio_root_driver = {
 
 static devclass_t vtmmio_devclass;
 
-DRIVER_MODULE(virtio_mmio, nexus, vtmmio_root_driver, vtmmio_devclass, NULL,
-    NULL);
+DRIVER_MODULE(virtio_mmio, nexus, vtmmio_driver, vtmmio_devclass, NULL, NULL);
 MODULE_VERSION(virtio_mmio, 1);
 MODULE_DEPEND(virtio_mmio, virtio, 1, 1, 1);
 
-int
+static int
 vtmmio_probe(device_t dev)
 {
 	struct vtmmio_softc *sc;
@@ -226,7 +224,7 @@ vtmmio_probe(device_t dev)
 	return (BUS_PROBE_DEFAULT);
 }
 
-int
+static int
 vtmmio_attach(device_t dev)
 {
 	struct vtmmio_softc *sc;
