@@ -174,6 +174,7 @@ struct vm_object {
 			TAILQ_HEAD(, vm_page) devp_pglist;
 			struct cdev_pager_ops *ops;
 			struct cdev *dev;
+			u_int access_state;	/* fault admission */
 		} devp;
 	} un_pager;
 

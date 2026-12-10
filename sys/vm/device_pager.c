@@ -191,6 +191,7 @@ cdev_pager_allocate(void *handle, enum obj_type tp, struct cdev_pager_ops *ops,
 	object->un_pager.devp.dev = handle;
 	object->un_pager.devp.ops = NULL; /* sentinel to detect race */
 	TAILQ_INIT(&object->un_pager.devp.devp_pglist);
+	object->un_pager.devp.access_state = 0;
 	TAILQ_INSERT_TAIL(&dev_pager_object_list, object, pager_object_entry);
 	vm_object_drop(object);
 
@@ -252,6 +253,186 @@ cdev_pager_free_page(vm_object_t object, vm_page_t m)
 }
 
 /*
+ * Fault admission for OBJT_MGTDEVICE objects.
+ *
+ * Their pages are never entered into the object: the pager returns a page
+ * owned elsewhere and vm_fault() enters it into the pmap directly.  A fault
+ * is admitted from before the pager call until its final pmap_enter(), so
+ * draining admitted faults and then removing PTEs through the object's
+ * backing list leaves no mapping that predates the drain.
+ *
+ * An invalidation blocks new faults temporarily; they wait without locks
+ * and retry.  A revocation closes admission permanently; faults fail.
+ */
+#define CDEV_ACCESS_CLOSED	0x80000000U	/* revoked */
+#define CDEV_ACCESS_BLOCK	0x01000000U	/* one invalidation in progress */
+#define CDEV_ACCESS_BLOCKS	0x7f000000U
+#define CDEV_ACCESS_COUNT	0x00ffffffU	/* admitted faults */
+
+/*
+ * Returns 0 when admitted, EAGAIN while an invalidation is in progress and
+ * ENXIO once the object has been revoked.
+ */
+int
+cdev_pager_access_enter(vm_object_t object)
+{
+	u_int *statep = &object->un_pager.devp.access_state;
+	u_int state;
+
+	state = *statep;
+	for (;;) {
+		cpu_ccfence();
+		if (state & CDEV_ACCESS_CLOSED)
+			return (ENXIO);
+		if (state & CDEV_ACCESS_BLOCKS)
+			return (EAGAIN);
+		KKASSERT((state & CDEV_ACCESS_COUNT) != CDEV_ACCESS_COUNT);
+		if (atomic_fcmpset_int(statep, &state, state + 1))
+			return (0);
+	}
+}
+
+void
+cdev_pager_access_exit(vm_object_t object)
+{
+	u_int *statep = &object->un_pager.devp.access_state;
+	u_int state;
+
+	state = atomic_fetchadd_int(statep, -1);
+	KKASSERT((state & CDEV_ACCESS_COUNT) != 0);
+	if ((state & (CDEV_ACCESS_CLOSED | CDEV_ACCESS_BLOCKS)) &&
+	    (state & CDEV_ACCESS_COUNT) == 1)
+		wakeup(statep);
+}
+
+/*
+ * Called without locks by a fault that got EAGAIN.  Returns once the
+ * invalidations have finished or the object has been revoked.
+ */
+void
+cdev_pager_access_wait(vm_object_t object)
+{
+	u_int *statep = &object->un_pager.devp.access_state;
+	u_int state;
+
+	for (;;) {
+		tsleep_interlock(statep, 0);
+		state = *statep;
+		cpu_ccfence();
+		if ((state & CDEV_ACCESS_CLOSED) ||
+		    (state & CDEV_ACCESS_BLOCKS) == 0) {
+			crit_enter();
+			tsleep_remove(curthread);
+			crit_exit();
+			break;
+		}
+		tsleep(statep, PINTERLOCKED, "cdevinv", 0);
+	}
+}
+
+/* Wait until no fault is admitted; new admission is already refused. */
+static void
+cdev_pager_access_drain(vm_object_t object, const char *wmesg)
+{
+	u_int *statep = &object->un_pager.devp.access_state;
+	u_int state;
+
+	for (;;) {
+		tsleep_interlock(statep, 0);
+		state = *statep;
+		cpu_ccfence();
+		if ((state & CDEV_ACCESS_COUNT) == 0) {
+			crit_enter();
+			tsleep_remove(curthread);
+			crit_exit();
+			break;
+		}
+		tsleep(statep, PINTERLOCKED, wmesg, 0);
+	}
+}
+
+/*
+ * Remove the user mappings of [start, end) of an OBJT_MGTDEVICE object so
+ * that the next access faults to the pager again.  The provider updates the
+ * state its fault handler consults first, then invalidates.  Faults already
+ * past admission are drained and their PTEs removed; new faults wait.
+ * An end of 0 means the whole object.  A revoked object has no mappings.
+ *
+ * Must not be called from the object's fault handler, nor while holding a
+ * lock that the fault handler may wait for.
+ */
+void
+cdev_pager_invalidate(vm_object_t object, vm_pindex_t start, vm_pindex_t end)
+{
+	u_int *statep = &object->un_pager.devp.access_state;
+	u_int state;
+
+	KKASSERT(object->type == OBJT_MGTDEVICE || object->type == OBJT_DEAD);
+	state = atomic_fetchadd_int(statep, CDEV_ACCESS_BLOCK);
+	KKASSERT((state & CDEV_ACCESS_BLOCKS) != CDEV_ACCESS_BLOCKS);
+	if ((state & CDEV_ACCESS_CLOSED) == 0) {
+		cdev_pager_access_drain(object, "cdevinv");
+		vm_object_page_remove(object, start, end, FALSE);
+	}
+	state = atomic_fetchadd_int(statep, -CDEV_ACCESS_BLOCK);
+	if ((state & CDEV_ACCESS_BLOCKS) == CDEV_ACCESS_BLOCK)
+		wakeup(statep);
+}
+
+/*
+ * Permanently revoke all user access to an OBJT_MGTDEVICE object.  New
+ * faults fail, admitted faults are drained, every PTE is removed through
+ * the backing list, and the pager destructor runs now, while the provider
+ * is still present.  The object becomes OBJT_DEAD; mappings keep only the
+ * dead object and never call the provider again.
+ *
+ * The caller holds a reference and has stopped publishing new mappings.
+ * A later or concurrent call waits for the first to finish.  Must not be
+ * called from the object's fault handler.
+ */
+void
+cdev_pager_revoke(vm_object_t object)
+{
+	u_int *statep = &object->un_pager.devp.access_state;
+	u_int state;
+
+	state = *statep;
+	for (;;) {
+		cpu_ccfence();
+		if (state & CDEV_ACCESS_CLOSED) {
+			/* Another caller owns the teardown. */
+			for (;;) {
+				tsleep_interlock(statep, 0);
+				cpu_ccfence();
+				if (object->type == OBJT_DEAD) {
+					crit_enter();
+					tsleep_remove(curthread);
+					crit_exit();
+					return;
+				}
+				tsleep(statep, PINTERLOCKED, "cdevrvw", 0);
+			}
+		}
+		KKASSERT(object->type == OBJT_MGTDEVICE);
+		if (atomic_fcmpset_int(statep, &state,
+		    state | CDEV_ACCESS_CLOSED))
+			break;
+	}
+	/* Faults waiting on an invalidation now fail instead. */
+	wakeup(statep);
+	cdev_pager_access_drain(object, "cdevrev");
+
+	vm_object_hold(object);
+	vm_object_page_remove(object, 0, 0, FALSE);
+	vm_object_pip_wait(object, "cdevrev");
+	vm_pager_deallocate(object);
+	object->handle = NULL;
+	object->type = OBJT_DEAD;
+	vm_object_drop(object);
+	wakeup(statep);
+}
+
+/*
  * No requirements.
  */
 static void
@@ -260,16 +441,14 @@ dev_pager_dealloc(vm_object_t object)
 	vm_page_t m;
 
 	/*
-	 * NOTE: Callback may recurse into the device pager so do not
-	 * obtain dev_pager_mtx until after it returns.
-	 *
-	 * The mutex should only be needed when manipulating the list.
+	 * Retire the lookup key before the destructor can free it.
+	 * The callback may reenter the pager, so run it unlocked.
 	 */
-        object->un_pager.devp.ops->cdev_pg_dtor(object->un_pager.devp.dev);
-
 	mtx_lock(&dev_pager_mtx);
 	TAILQ_REMOVE(&dev_pager_object_list, object, pager_object_entry);
 	mtx_unlock(&dev_pager_mtx);
+
+	object->un_pager.devp.ops->cdev_pg_dtor(object->un_pager.devp.dev);
 
 	if (object->type == OBJT_DEVICE) {
 		/*

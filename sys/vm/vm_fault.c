@@ -149,6 +149,7 @@ struct faultstate {
 	int first_shared;
 	int wflags;
 	int first_ba_held;	/* 0=unlocked 1=locked/rel -1=lock/atomic */
+	vm_object_t first_access;	/* admitted cdev pager object */
 	struct vnode *vp;
 };
 
@@ -228,8 +229,19 @@ release_page(struct faultstate *fs)
 }
 
 static __inline void
+fault_access_exit(struct faultstate *fs)
+{
+	if (fs->first_access != NULL) {
+		cdev_pager_access_exit(fs->first_access);
+		fs->first_access = NULL;
+	}
+}
+
+static __inline void
 unlock_map(struct faultstate *fs)
 {
+	/* The map may own the last reference to the admitted object. */
+	fault_access_exit(fs);
 	if (fs->ba != fs->first_ba)
 		vm_object_drop(fs->ba->object);
 	if (fs->first_ba && fs->first_ba_held == 1) {
@@ -295,6 +307,35 @@ unlock_things(struct faultstate *fs)
 		vput(fs->vp);
 		fs->vp = NULL;
 	}
+}
+
+/*
+ * Admit a fault on a cdev pager object; see cdev_pager_access_enter().
+ * The admission is released by unlock_map(), after the final pmap_enter().
+ * While an invalidation is in progress, drop everything, wait and retry.
+ */
+static int
+fault_access_enter(struct faultstate *fs)
+{
+	vm_object_t object = fs->first_ba->object;
+	int error;
+
+	if (object->type != OBJT_MGTDEVICE || fs->first_access != NULL)
+		return (KERN_SUCCESS);
+	error = cdev_pager_access_enter(object);
+	if (error == 0) {
+		fs->first_access = object;
+		return (KERN_SUCCESS);
+	}
+	if (error == EAGAIN) {
+		vm_object_reference_quick(object);
+		unlock_things(fs);
+		cdev_pager_access_wait(object);
+		vm_object_deallocate(object);
+		return (KERN_TRY_AGAIN);
+	}
+	unlock_things(fs);
+	return (KERN_PROTECTION_FAILURE);
 }
 
 #if 0
@@ -427,6 +468,7 @@ vm_fault(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type, int fault_flags)
 	fs.vp = NULL;
 	fs.shared = vm_shared_fault;
 	fs.first_shared = vm_shared_fault;
+	fs.first_access = NULL;
 	growstack = 1;
 
 	/*
@@ -588,6 +630,11 @@ RetryFault:
 		panic("vm_fault: unrecoverable fault at %p in entry %p",
 			(void *)vaddr, fs.entry);
 	}
+	result = fault_access_enter(&fs);
+	if (result == KERN_TRY_AGAIN)
+		goto RetryFault;
+	if (result != KERN_SUCCESS)
+		goto done2;
 
 	/*
 	 * Fail here if not a trivial anonymous page fault and TDF_NOFAULT
@@ -879,6 +926,7 @@ done:
 		fs.first_ba_held = 0;
 	}
 done2:
+	fault_access_exit(&fs);
 	if (lp)
 		lp->lwp_flags &= ~LWP_PAGING;
 
@@ -978,7 +1026,7 @@ vm_fault_bypass(struct faultstate *fs, vm_pindex_t first_pindex,
 #endif
 		return KERN_FAILURE;
 	}
-	if ((obj->flags & OBJ_DEAD) ||
+	if ((obj->flags & OBJ_DEAD) || obj->type == OBJT_DEAD ||
 	    m->valid != VM_PAGE_BITS_ALL ||
 	    m->queue - m->pc != PQ_ACTIVE ||
 	    (m->flags & PG_SWAPPED)) {
@@ -1122,6 +1170,7 @@ vm_fault_page(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
 	vm_pindex_t first_pindex;
 	vm_pindex_t first_count;
 	struct faultstate fs;
+	vm_object_t admitted;
 	int result;
 	int retry;
 	int growstack;
@@ -1161,6 +1210,7 @@ vm_fault_page(vm_map_t map, vm_offset_t vaddr, vm_prot_t fault_type,
 	fs.shared = vm_shared_fault;
 	fs.first_shared = vm_shared_fault;
 	fs.msoftonly = 0;
+	fs.first_access = NULL;
 	growstack = 1;
 
 	/*
@@ -1305,6 +1355,15 @@ RetryFault:
 	if (fs.first_ba == NULL) {
 		panic("vm_fault: unrecoverable fault at %p in entry %p",
 			(void *)vaddr, fs.entry);
+	}
+
+	result = fault_access_enter(&fs);
+	if (result == KERN_TRY_AGAIN)
+		goto RetryFault;
+	if (result != KERN_SUCCESS) {
+		*errorp = result;
+		fs.mary[0] = NULL;
+		goto done2;
 	}
 
 	/*
@@ -1471,8 +1530,15 @@ RetryFault:
 	/*
 	 * On success vm_fault_object() does not unlock or deallocate, and
 	 * fs.mary[0] will contain a busied page.  So we must unlock here
-	 * after having messed with the pmap.
+	 * after having messed with the pmap.  A cdev pager admission covers
+	 * the page until it is held or kept busy for the caller, below.
+	 * The page belongs to the backing, not the admitted pager, so
+	 * retain the pager independently across the map unlock.
 	 */
+	admitted = fs.first_access;
+	if (admitted != NULL)
+		vm_object_reference_quick(admitted);
+	fs.first_access = NULL;
 	unlock_things(&fs);
 
 	/*
@@ -1510,12 +1576,16 @@ RetryFault:
 		vm_page_hold(fs.mary[0]);
 		vm_page_wakeup(fs.mary[0]);
 	}
-	/*vm_object_deallocate(fs.first_ba->object);*/
+	if (admitted != NULL) {
+		cdev_pager_access_exit(admitted);
+		vm_object_deallocate(admitted);
+	}
 	*errorp = 0;
 
 done:
 	KKASSERT(fs.first_ba_held == 0);
 done2:
+	fault_access_exit(&fs);
 	return(fs.mary[0]);
 }
 
@@ -1538,6 +1608,7 @@ vm_fault_object_page(vm_object_t object, vm_ooffset_t offset,
 	vm_pindex_t first_pindex;
 	vm_pindex_t first_count;
 	struct faultstate fs;
+	vm_object_t admitted;
 	struct vm_map_entry entry;
 
 	/*
@@ -1560,6 +1631,7 @@ vm_fault_object_page(vm_object_t object, vm_ooffset_t offset,
 	fs.msoftonly = 0;
 	fs.vp = NULL;
 	fs.first_ba_held = -1;	/* object held across call, prevent drop */
+	fs.first_access = NULL;
 	KKASSERT((fault_flags & VM_FAULT_WIRE_MASK) == 0);
 
 	/*
@@ -1605,6 +1677,14 @@ RetryFault:
 	fs.lookup_still_valid = 1;
 	fs.first_m = NULL;
 
+	result = fault_access_enter(&fs);
+	if (result == KERN_TRY_AGAIN)
+		goto RetryFault;
+	if (result != KERN_SUCCESS) {
+		*errorp = result;
+		return(NULL);
+	}
+
 	/*
 	 * Now we have the actual (object, pindex), fault in the page.  If
 	 * vm_fault_object() fails it will unlock and deallocate the FS
@@ -1634,8 +1714,11 @@ RetryFault:
 
 	/*
 	 * On success vm_fault_object() does not unlock or deallocate, so we
-	 * do it here.  Note that the returned fs.m will be busied.
+	 * do it here.  Note that the returned fs.m will be busied.  A cdev
+	 * pager admission is released once the page is held, below.
 	 */
+	admitted = fs.first_access;
+	fs.first_access = NULL;
 	unlock_things(&fs);
 
 	/*
@@ -1669,6 +1752,8 @@ RetryFault:
 	 * Unlock everything, and return the held page.
 	 */
 	vm_page_wakeup(fs.mary[0]);
+	if (admitted != NULL)
+		cdev_pager_access_exit(admitted);
 	/*vm_object_deallocate(fs.first_ba->object);*/
 
 	*errorp = 0;
@@ -1886,7 +1971,8 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 		/*
 		 * If the object is dead, we stop here
 		 */
-		if (fs->ba->object->flags & OBJ_DEAD) {
+		if ((fs->ba->object->flags & OBJ_DEAD) ||
+		    fs->ba->object->type == OBJT_DEAD) {
 			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			return (KERN_PROTECTION_FAILURE);
