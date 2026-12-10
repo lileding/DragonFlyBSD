@@ -35,6 +35,7 @@ fi
 END
 chmod +x "$bin/sysctl"
 hostpath=$bin
+[ "$(uname -s)" != Linux ] || hostpath=$root/tools/bootstrap/linux:$bin
 cat >"$bin/dfmake" <<END
 #!/bin/sh
 set -eu

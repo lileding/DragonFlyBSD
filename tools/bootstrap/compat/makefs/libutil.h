@@ -2,10 +2,18 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/time.h>
+#ifdef __linux__
+#include_next <libutil.h>
+#define MAXFRAG 8
+#define MAXPHYS (128 * 1024)
+#define DEV_BSHIFT 9
+#define DEV_BSIZE (1 << DEV_BSHIFT)
+#else
 #include <util.h>
 
 /* DragonFly sys/stat.h flag used by the distribution directory tree. */
 #define UF_XLINK 0x00000100
+#endif
 
 void *emalloc(size_t);
 void *ecalloc(size_t, size_t);

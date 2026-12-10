@@ -12,7 +12,7 @@ host=$(uname -s)
 echo "Host: $host $(uname -m)"
 case $host in
 DragonFly) require make make; exit "$failed" ;;
-Darwin) ;;
+Darwin|Linux) ;;
 *) echo "Unsupported build host: $host" >&2; exit 1 ;;
 esac
 require HOST_CC "${HOST_CC:-gcc-12}"
@@ -21,6 +21,16 @@ for tool in awk sed grep sort find xargs m4 tar gzip; do
 	require command "$tool"
 done
 set -- -lz
+if [ "$host" = Linux ]; then
+	set -- "$@" -lbsd -lmd -ltirpc
+	require command pkg-config
+	if command -v pkg-config >/dev/null; then
+		for lib in libbsd-overlay libmd libtirpc zlib; do
+			pkg-config --print-errors --exists "$lib" || failed=1
+		done
+	fi
+	require command lex
+fi
 [ "$failed" = 0 ] || exit 1
 # A compiler on PATH may lack the SDK or the libraries used by host tools.
 work=$(mktemp -d)

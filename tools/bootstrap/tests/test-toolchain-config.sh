@@ -18,6 +18,9 @@ darwin)
 	grep -Fq "$config/darwin/gas/config.h" "$bu/block2/gas/.depend"
 	grep -Fq "$config/darwin/libbacktrace/config.h" \
 	    "$gnu/cc120/support-libs/libbacktrace/.depend" ;;
+linux)
+	grep -Fq "$config/linux/config.h" "$bu/block1/libiberty/.depend"
+	grep -Fq "$config/linux/ctf/config.h" "$bu/block1/libctf/.depend" ;;
 esac
 
 # GCC generators run on the host even when building the target compiler.
@@ -27,6 +30,10 @@ world() {
 for flag in CROSS_CFLAGS MKDEP; do
 	world "$gcc/cc_tools/libcpp" "$flag" | grep -Fq -- "-I$config/$host"
 done
+if [ "$host" = linux ]; then
+	world lib/libmagic/mkmagic CROSS_CFLAGS | grep -Fq 'compat/linux/mkmagic'
+	world lib/libmagic/mkmagic LDADD | grep -Fq -- -lbsd
+fi
 for flag in CFLAGS CROSS_CFLAGS MKDEP; do
 	flags=$(world "$gcc/$backend" "$flag")
 	case "$flags" in

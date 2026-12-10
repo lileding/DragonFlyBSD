@@ -1,4 +1,7 @@
 # Override only the host config headers, leaving tconfig.h untouched.
+.if ${.MAKE.OS} == "Linux"
+CFLAGS+=	-I${_host_config}
+.endif
 
 .if ${.CURDIR:T} == "libbacktrace" && ${.MAKE.OS} == "Darwin"
 CFLAGS+=	-I${_host_config}/libbacktrace
@@ -8,7 +11,10 @@ CFLAGS+=	-I${_host_config}/libbacktrace
 .MAKEFLAGS: EXTRA_OFILES=setproctitle.o
 .elif ${.CURDIR:M*/support-libs/liblto_plugin}
 # The host linker loads the plugin into its own process.
-.if ${.MAKE.OS} == "Darwin"
+.if ${.MAKE.OS} == "Linux"
+_plugin_ldflags=	-shared -fPIC
+CFLAGS+=		-fPIC
+.elif ${.MAKE.OS} == "Darwin"
 _plugin_ldflags=	-bundle
 .endif
 all: liblto_plugin.so
