@@ -16,6 +16,12 @@ Darwin)
 	commands='uname chflags xargs tail grep sort'
 	early='usr.bin/yacc'
 	test -x "$tools/usr/sbin/tzsetup" ;;
+Linux)
+	bin='hostname rm sh kill mv test'
+	commands='uname xargs tail grep sort m4 awk find tr gzip env'
+	early='usr.bin/sed usr.bin/mktemp usr.bin/join usr.bin/lorder usr.bin/tsort usr.bin/yacc'
+	test ! -e "$tools/usr/sbin/tzsetup"
+	test "$(PATH=$(stage STRICTTMPPATH) command -v chflags)" = "$PWD/tools/bootstrap/linux/chflags" ;;
 esac
 case "$serial" in
 "$early "*) ;;
