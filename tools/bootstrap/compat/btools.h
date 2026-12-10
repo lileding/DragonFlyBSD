@@ -20,6 +20,10 @@
 #define __always_inline	__inline __attribute__((__always_inline__))
 #endif
 
+/* Darwin's qualifier cast expands to pragmas inside expressions on GCC. */
+#undef __DECONST
+#define __DECONST(type, var)	((type)(__UINTPTR_TYPE__)(const void *)(var))
+
 #ifndef NELEM
 #define NELEM(array)	(sizeof(array) / sizeof((array)[0]))
 #endif
@@ -34,6 +38,11 @@
 #define sys_nsig	NSIG
 #define eaccess(path, mode)	faccessat(AT_FDCWD, (path), (mode), AT_EACCESS)
 
+#ifdef __APPLE__
+#define st_atim		st_atimespec
+#define st_mtim		st_mtimespec
+#define st_ctim		st_ctimespec
+#endif
 #endif
 
 #endif

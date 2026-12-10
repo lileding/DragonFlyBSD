@@ -29,7 +29,11 @@ version=$(awk '$1 == "#define" && $2 == "__DragonFly_version" {
 release=$((version / 100000)).$((version % 100000 / 100))
 arch=$2
 libs=
+# Darwin deprecates vfork and lacks DragonFly's hw.machine_arch.
 set -- -DMAKE_NATIVE "-DMAKE_MACHINE_ARCH=\"$arch\""
+case "$(uname -s)" in
+Darwin) set -- "$@" -DFORK_FUNCTION=fork ;;
+esac
 # Keep the source list in sync with usr.bin/bmake/Makefile.
 "${HOST_CC:?}" "$@" -I. -I"$root/usr.bin/bmake" \
     -DHAVE_CONFIG_H -DNO_PWD_OVERRIDE -DUSE_META \
