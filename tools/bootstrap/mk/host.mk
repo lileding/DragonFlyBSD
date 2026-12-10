@@ -19,12 +19,13 @@ LDADD_mtree=	${LIBDFCOMPAT} -lutil
 .PATH: ${SRCTOP}/usr.bin/xinstall
 SRCS_install=	xinstall.c
 CFLAGS_install=	${accounts_FLAGS}
+CFLAGS_install+= -include ${BOOTSTRAP}/compat/install_meta.h
 LDADD_install=	${LIBDFCOMPAT}
 mtree.nx install.nx: ${LIBDFCOMPAT}
 
 .PATH: ${SRCTOP}/usr.bin/crunch/crunchide
 SRCS_crunchide=	crunchide.c exec_elf64.c
-CFLAGS_crunchide= -I. -DELFSIZE=64 -DNLIST_ELF64
+CFLAGS_crunchide= -I. -DELFSIZE=64 -DNLIST_ELF64 -include ${BOOTSTRAP}/compat/elf.h
 
 .for prog in ${PROGS}
 ../bin/${prog}: ${prog}.nx

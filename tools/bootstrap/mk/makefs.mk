@@ -20,7 +20,7 @@ CFLAGS+=	-DMAKEFS -DFFS_MSDOS_ONLY -I${SRCTOP}/sbin/newfs_msdos
 
 CFLAGS+=	-D__DragonFly__ -DBOOTSTRAPPING \
 		-I${MAKEFS} -I${MTREE} -I${COMPAT}/makefs \
-		-include ${COMPAT}/pwcache.h \
+		-include ${COMPAT}/install_meta.h -include ${COMPAT}/pwcache.h \
 		-include ${COMPAT}/btools.h -include ${COMPAT}/makefs/libutil.h \
 		-DHAVE_NBTOOL_CONFIG_H=0 -DHAVE_NETDB_H=1 \
 		-DHAVE_STRUCT_STAT_BIRTHTIME=0 \

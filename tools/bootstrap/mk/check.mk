@@ -5,11 +5,11 @@ _dfmake=	${OBJTREE}/bootstrap${.CURDIR}/bin/dfmake
 _test=		cd ${.CURDIR} && env -u MAKEFLAGS -u MFLAGS sh
 
 bootstrap-check: .PHONY
-.for test in cli entry bmake host-cache host-tools
+.for test in cli entry bmake host-cache host-tools bootstrap-tools
 	${_test} ${_tests}/test-${test}.sh
 .endfor
 
 world-check: .PHONY
-.for test in stage-flags nx
+.for test in host-commands stage-flags nx
 	${_test} ${_tests}/test-${test}.sh ${_dfmake}
 .endfor
