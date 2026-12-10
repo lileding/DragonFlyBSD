@@ -11,6 +11,9 @@ _generator_flags+=	-include ${_linux_compat}/phantasia.h
 LDADD+=			-lbsd
 .elif ${_bootstrap_dir:Mshare/syscons/mapsmk}
 _generator_flags=	-I${_compat}/mapsmk
+.elif ${_bootstrap_dir:Mstand/boot/pc32/btxld}
+# btxld reads DragonFly boot structures on the host.
+_generator_flags=	-I${_compat}/btxld -include stdint.h -include ${_compat}/btools.h
 .elif ${.MAKE.OS} == "Linux" && ${_bootstrap_dir:Mlib/libmagic/mkmagic}
 _generator_flags=	-D_GNU_SOURCE -I${_compat}/linux/mkmagic -include bsd/string.h
 LDADD+=			-lbsd

@@ -21,3 +21,8 @@ test -x "$root/bin/sh"
 test -s "$root/etc/spwd.db"
 test ! -u "$root/usr/bin/passwd"
 grep -qx 'MACHINE_ARCH=x86_64' "$root/etc/os-release"
+stage KERNCONF=VKERNEL64 installkernel
+obj=$(stage -v KRNLOBJDIR)
+cmp "$obj/VKERNEL64/kernel.stripped" "$root/boot/kernel/kernel"
+sh tools/bootstrap/tests/test-module-set.sh "$obj/VKERNEL64" \
+    "$root/boot/kernel" "$(stage -v CTOOLSDEST)"

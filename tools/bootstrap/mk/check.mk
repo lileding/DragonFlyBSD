@@ -9,7 +9,17 @@ bootstrap-check: .PHONY
 	${_test} ${_tests}/test-${test}.sh
 .endfor
 
+toolchain-check: .PHONY
+	${_test} ${_tests}/test-cross-tools.sh ${_dfmake}
+
 world-check: .PHONY
-.for test in host-commands stage-flags nx
+.for test in host-commands stage-flags cross-tools nx world-generators
 	${_test} ${_tests}/test-${test}.sh ${_dfmake}
 .endfor
+
+kernel-check: .PHONY
+	${_test} ${_tests}/test-config.sh ${BTOOLSDEST}/usr/sbin/config
+	${_test} ${_tests}/test-kernels.sh ${_dfmake}
+
+image-check: .PHONY
+	${_test} ${_tests}/check-images.sh ${_dfmake} ${IMAGEDIR}
