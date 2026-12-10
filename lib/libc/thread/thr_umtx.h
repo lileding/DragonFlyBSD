@@ -30,7 +30,9 @@
 
 #include <unistd.h>
 
-#ifdef __aarch64__
+#if defined(__riscv)
+#define cpu_pause()	__asm __volatile("nop" ::: "memory")
+#elif defined(__aarch64__)
 #define	cpu_pause()	__asm __volatile("yield":::"memory")
 #else
 #define	cpu_pause()	__asm __volatile("pause":::"memory")

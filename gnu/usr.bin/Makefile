@@ -8,12 +8,12 @@ SUBDIR= dialog grep rcs
 SUBDIR+=cvs
 .endif
 
-.if !defined(NO_GDB) && ${MACHINE_ARCH} != "aarch64"
+.if !defined(NO_GDB) && ${MACHINE_ARCH} == "x86_64"
 SUBDIR+=gdb
 .endif
 
 SUBDIR+= ${BU_PRIMARY}
-.if !defined(NO_ALTBINUTILS)
+.if !defined(NO_ALTBINUTILS) && ${MACHINE_ARCH} != "riscv64"
 SUBDIR+= ${BU_BACKUP}
 .endif
 

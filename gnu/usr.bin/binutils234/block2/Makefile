@@ -16,7 +16,10 @@ SUBDIR=	addr2line \
 
 # Don't build gold linker during stage 3 cross-tools unless
 # WORLD_LDVER has been set to ld.gold (and then don't build ld.bfd)
-.if defined(SELECT_LINKER)
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "riscv64"
+# GNU gold 2.34 has no RISC-V backend.
+SUBDIR+=	ld
+.elif defined(SELECT_LINKER)
 . if ${SELECT_LINKER:Mld.gold}
 SUBDIR+=	libgold
 . else

@@ -18,7 +18,7 @@ DragonFly uses native make. TARGET_ARCH defaults to the host CPU.
 crossworld installs to DESTDIR or the target-specific crossworld directory in obj.
 Cross-host checks: bootstrap-check, toolchain-check, world-check, kernel-check, image-check.
 On DragonFly, image targets use native install privileges.
-For TARGET_ARCH=aarch64, world-image creates a raw UFS1 userland disk.
+For TARGET_ARCH=aarch64 or riscv64, world-image creates a raw UFS1 userland disk.
 Use a case-sensitive volume for sources, objects and image staging.
 MAKEOBJDIRPREFIX defaults to ../obj/<OS>-<CPU> on cross hosts.
 HOST_CC and HOST_CXX default to gcc-12 and g++-12 on cross hosts.

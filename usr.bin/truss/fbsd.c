@@ -45,7 +45,9 @@
 #include <sys/syscall.h>
 
 #include <machine/reg.h>
-#ifdef __aarch64__
+#ifdef __riscv
+#include "riscv64-regs.h"
+#elif defined(__aarch64__)
 #include "aarch64-regs.h"
 #else
 #include <machine/psl.h>
@@ -135,7 +137,7 @@ native_syscall_entry(struct trussinfo *trussinfo, int nargs) {
   if (pread(fd, &regs, sizeof(regs), 0L) != sizeof(regs))
     return;
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
   syscall_num = syscall_number(&regs, &reg);
   is_xsyscall = reg;
 #else
@@ -188,7 +190,11 @@ native_syscall_entry(struct trussinfo *trussinfo, int nargs) {
   fsc.args = calloc(1 + nargs, sizeof(*fsc.args));
   if (fsc.args == NULL)
     err(1, "calloc");
-#ifdef __aarch64__
+#ifdef __riscv
+  for (i = 0; i < nargs && reg < 8; i++, reg++)
+    fsc.args[i] = regs.a[reg];
+  register_t stack = regs.sp;
+#elif defined(__aarch64__)
   for (i = 0; i < nargs && reg < 8; i++, reg++)
     fsc.args[i] = regs.r_x[reg];
   register_t stack = regs.r_sp;
@@ -306,7 +312,10 @@ native_syscall_exit(struct trussinfo *trussinfo, int syscall_num __unused) {
 	  fprintf(trussinfo->outfile, "\n");
 	  return 0;
   }
-#ifdef __aarch64__
+#ifdef __riscv
+  retval = regs.a[0];
+  errorp = syscall_failed(&regs);
+#elif defined(__aarch64__)
   retval = regs.r_x[0];
   errorp = syscall_failed(&regs);
 #else

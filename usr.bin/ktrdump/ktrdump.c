@@ -108,7 +108,7 @@ struct reg_save_area {
 	uint64_t rdi, rsi, rdx, rcx, r8, r9;
 	/* XMM registers follow, but we don't use them */
 };
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
 struct my_va_list {
 	va_list args;
 	uint64_t slots[];
@@ -507,7 +507,7 @@ print_entry(FILE *fo, int n, int row, struct ktr_entry *entry,
 					      (char *)&entry->ktr_data,
 					      info->kf_data_size))
 				err(2, "Can't generate va_list from %s", fmt);
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 			kvmfprintf(fo, fmt, ap->args);
 #else
 			kvmfprintf(fo, fmt, (void *)ap);
@@ -1326,7 +1326,7 @@ va_list_rewind(struct my_va_list *valist)
 	valist->gp_offset = 0;
 }
 
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || defined(__riscv)
 static int
 va_list_push_integral(machine_va_list valist, void *val, size_t valsize,
 		     size_t *stacksize)
@@ -1341,8 +1341,12 @@ va_list_push_integral(machine_va_list valist, void *val, size_t valsize,
 static void
 va_list_rewind(machine_va_list valist)
 {
+#ifdef __riscv
+	valist->args = (void *)valist->slots;
+#else
 	/* Zero register offsets make va_arg consume only stack slots. */
 	valist->args.__stack = valist->slots;
+#endif
 }
 #else
 #error "Don't know how to get a va_list on this platform"
@@ -1372,7 +1376,7 @@ va_list_from_blob(machine_va_list *_valist, const char *fmt, char *blob, size_t 
 	const char *f;
 	size_t stacksize, sz;
 
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 	/* The packed blob can contain at most one argument per byte. */
 	if (blobsize > KTR_BUFSIZE)
 		return -1;

@@ -7,11 +7,13 @@ SYSDIR=	${.CURDIR}/../../sys
 LIB=	kvm
 SHLIBDIR?= /lib
 CFLAGS+=-I${SYSDIR}
-SRCS=	kvm.c kvm_${MACHINE_ARCH}.c kvm_file.c kvm_getloadavg.c \
+SRCS=	kvm.c kvm_file.c kvm_getloadavg.c \
 	kvm_getswapinfo.c kvm_proc.c kvm_util.c	kvm_vm_map.c \
 	kern_kinfo.c
 .if ${MACHINE_ARCH} == "x86_64"
-SRCS+=	kvm_minidump_x86_64.c
+SRCS+=	kvm_x86_64.c kvm_minidump_x86_64.c
+.else
+SRCS+=	kvm_live.c
 .endif
 INCS=	kvm.h
 

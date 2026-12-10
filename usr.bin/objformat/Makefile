@@ -3,6 +3,11 @@
 PROG=		objformat
 NOSHARED?=	YES
 
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "riscv64"
+# The in-tree gold linker has no RISC-V backend.
+CFLAGS+=	-DOBJFORMAT_BFD_ONLY
+.endif
+
 .if defined(OBJFORMAT_BUILTIN_CCVER_DEFAULT)
 CFLAGS+=	-DCCVER_DEFAULT="\"${OBJFORMAT_BUILTIN_CCVER_DEFAULT}\""
 .endif
@@ -25,7 +30,9 @@ LINKS+=	${BINDIR}/objformat ${BINDIR}/elfedit
 LINKS+=	${BINDIR}/objformat ${BINDIR}/gprof
 LINKS+=	${BINDIR}/objformat ${BINDIR}/ld
 LINKS+=	${BINDIR}/objformat ${BINDIR}/ld.bfd
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} != "riscv64"
 LINKS+=	${BINDIR}/objformat ${BINDIR}/ld.gold
+.endif
 LINKS+=	${BINDIR}/objformat ${BINDIR}/nm
 LINKS+=	${BINDIR}/objformat ${BINDIR}/objcopy
 LINKS+=	${BINDIR}/objformat ${BINDIR}/objdump

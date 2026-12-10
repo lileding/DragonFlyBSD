@@ -56,6 +56,10 @@ CFLAGS		+=	-Wextra -Wstrict-prototypes \
 .  if ${WARNS} >= 4
 CFLAGS		+=	-Wreturn-type -Wcast-qual -Wwrite-strings -Wswitch \
 			-Wshadow -Wcast-align -Wunused-parameter
+.   if ${MACHINE_ARCH} == "riscv64" && ${_WCCVER:Mgcc*}
+# GCC warns even for aligned malloc and sysctl buffers on strict-align CPUs.
+CFLAGS		+=	-Wno-error=cast-align
+.   endif
 .  endif
 .  if ${WARNS} >= 6
 CFLAGS		+=	-Wchar-subscripts -Winline -Wnested-externs \

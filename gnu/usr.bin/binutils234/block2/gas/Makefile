@@ -37,7 +37,7 @@ SRCS+=	app.c \
 	symbols.c \
 	write.c
 
-.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "aarch64" && ${CCVER} == "gcc120"
+.if ${CCVER} == "gcc120" && ${TARGET_ARCH:U${MACHINE_ARCH}} != "x86_64"
 FLAGS.write.o+=	-Wno-error=dangling-pointer
 .endif
 

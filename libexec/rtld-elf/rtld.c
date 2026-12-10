@@ -1266,6 +1266,11 @@ digest_dynamic1(Obj_Entry *obj, int early, const Elf_Dyn **dyn_rpath,
 	obj->pltrela = (const Elf_Rela *) obj->pltrel;
 	obj->pltrel = NULL;
 	obj->pltrelasize = obj->pltrelsize;
+	/* Some linkers include .rela.plt in DT_RELASZ. Process it once. */
+	if (obj->pltrelasize != 0 && obj->relasize >= obj->pltrelasize &&
+	    (Elf_Addr)obj->rela + obj->relasize - obj->pltrelasize ==
+	    (Elf_Addr)obj->pltrela)
+	    obj->relasize -= obj->pltrelasize;
 	obj->pltrelsize = 0;
     }
 
@@ -3190,7 +3195,6 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
     const Elf_Sym *def;
     SymLook req;
     RtldLockState lockstate;
-    tls_index ti;
     int res;
 
     def = NULL;
@@ -3309,9 +3313,10 @@ do_dlsym(void *handle, const char *name, void *retaddr, const Ver_Entry *ve,
 	else if (ELF_ST_TYPE(def->st_info) == STT_GNU_IFUNC)
 	    return (rtld_resolve_ifunc(defobj, def));
 	else if (ELF_ST_TYPE(def->st_info) == STT_TLS) {
-	    ti.ti_module = defobj->tlsindex;
-	    ti.ti_offset = def->st_value;
-	    return (__tls_get_addr(&ti));
+	    /* st_value is a module offset, before any target-specific bias. */
+	    struct tls_tcb *tcb = tls_get_tcb();
+	    return (tls_get_addr_common((Elf_Addr **)&tcb->tcb_dtv,
+		defobj->tlsindex, def->st_value));
 	} else
 	    return (defobj->relocbase + def->st_value);
     }
@@ -4505,7 +4510,7 @@ allocate_tls(Obj_Entry *objs)
     dtv[1] = tls_max_index;
 
     for (obj = objs; obj; obj = obj->next) {
-	if (obj->tlsoffset) {
+	if (obj->tls_static && obj->tlssize != 0) {
 #ifdef RTLD_STATIC_TLS_VARIANT_I
 	    addr = (Elf_Addr)tcb + TLS_TP_OFFSET + obj->tlsoffset;
 #else
@@ -4615,7 +4620,7 @@ allocate_tls_offset(Obj_Entry *obj)
 	tls_block_align = obj->tlsalign;
     }
 #endif
-    if (tls_last_offset == 0)
+    if (tls_last_offset == 0 && tls_last_size == 0)
 	off = calculate_first_tls_offset(obj->tlssize, obj->tlsalign);
     else
 	off = calculate_tls_offset(tls_last_offset, tls_last_size,

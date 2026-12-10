@@ -30,7 +30,7 @@ static const struct map *in_word_set(const char *str);
  * be updated.  (We cheat here and define the supported environments
  * statically.)
  */
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
 #define	have_LP64_OFF64		NULL
 #else
 #error platform not handled in progenv.gperf

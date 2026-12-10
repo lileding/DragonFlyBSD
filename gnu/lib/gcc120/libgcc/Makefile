@@ -55,7 +55,7 @@ EXTRA_HEADERS=	${GCCDIR}/gcc/config/aarch64/arm_acle.h \
 		${GCCDIR}/gcc/config/aarch64/arm_fp16.h \
 		${GCCDIR}/gcc/config/aarch64/arm_neon.h \
 		${GCCDIR}/gcc/config/aarch64/arm_sve.h
-.else
+.elif ${GCC_CPU} == "i386"
 EXTRA_HEADERS= \
 	$(GCCDIR)/gcc/config/i386/cpuid.h \
 	$(GCCDIR)/gcc/config/i386/mmintrin.h \

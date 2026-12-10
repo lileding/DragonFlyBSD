@@ -41,6 +41,19 @@ softfp_int_modes=	si di ti
 softfp_extensions=	sftf dftf hftf
 softfp_truncations=	tfsf tfdf tfhf
 softfp_extras=		fixhfti fixunshfti floattihf floatuntihf
+.elif ${GCC_CPU} == "riscv"
+# GCC implements the legacy byte and halfword __sync builtins here.
+FLAGS.atomic.o+=	-Wno-builtin-declaration-mismatch
+FLAGS.atomic.po+=	-Wno-builtin-declaration-mismatch
+LIB2ADD+=	${srcdir}/config/riscv/save-restore.S \
+		${srcdir}/config/riscv/muldi3.S ${srcdir}/config/riscv/multi3.c \
+		${srcdir}/config/riscv/div.S ${srcdir}/config/riscv/atomic.c
+LIB2FUNCS_EXCLUDE+=	_divsi3 _modsi3 _udivsi3 _umodsi3 _mulsi3 _muldi3
+softfp_float_modes=	tf
+softfp_int_modes=	si di ti
+softfp_extensions=	sftf dftf
+softfp_truncations=	tfsf tfdf
+softfp_extras=		divsf3 divdf3
 .else
 # From: libgcc/config/i386/t-cpuinfo
 LIB2ADD+=	${srcdir}/config/i386/cpuinfo.c
@@ -191,12 +204,18 @@ gthr-default.h: ${GCCDIR}/libgcc/gthr-posix.h
 unwind.h: ${GCCDIR}/libgcc/unwind-generic.h
 	cp ${.ALLSRC} ${.TARGET}
 
+.if ${GCC_CPU} == "riscv"
+# GCC's DWARF unwinder uses its default when there is no signal fallback.
+md-unwind-support.h:
+	: > ${.TARGET}
+.else
 .if ${GCC_CPU} == "aarch64"
 md-unwind-support.h: ${GCCDIR}/libgcc/config/aarch64/aarch64-unwind.h
 .else
 md-unwind-support.h: ${GCCDIR}/libgcc/config/i386/dragonfly-unwind.h
 .endif
 	cp ${.ALLSRC} ${.TARGET}
+.endif
 
 sfp-machine.h: ${GCCDIR}/libgcc/config/${GCC_CPU}/sfp-machine.h
 	cp ${.ALLSRC} ${.TARGET}
