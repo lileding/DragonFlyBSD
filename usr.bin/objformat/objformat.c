@@ -45,8 +45,13 @@
 
 #define LINKER_BFD     "ld.bfd"
 #define LINKER_GOLD    "ld.gold"
+#ifdef OBJFORMAT_BFD_ONLY
+#define LINKER_DEFAULT LINKER_BFD
+#define LINKER_ALT     LINKER_BFD
+#else
 #define LINKER_DEFAULT LINKER_GOLD
 #define LINKER_ALT     LINKER_BFD
+#endif
 
 #ifndef OBJFORMAT_PATH_DEFAULT
 #define OBJFORMAT_PATH_DEFAULT ""

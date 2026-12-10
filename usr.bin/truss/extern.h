@@ -42,7 +42,7 @@ extern int setup_and_wait(char **);
 extern int start_tracing(int, int);
 extern void restore_proc(int) __dead2;
 extern const char *ioctlname(register_t val);
-#if defined(__x86_64__) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
 extern void native_syscall_entry(struct trussinfo *, int);
 extern int native_syscall_exit(struct trussinfo *, int);
 #endif

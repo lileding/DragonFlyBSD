@@ -31,6 +31,16 @@ ARCHITECTURES=	bfd_aarch64_arch
 elf64-aarch64.c: elfnn-aarch64.c elf64-target.h
 	sed -e s/NN/64/g < ${CONTRIBDIR}/elfnn-aarch64.c > ${.TARGET}
 CLEANFILES+=	elf64-aarch64.c
+.elif ${TARGET_ARCH:U${MACHINE_ARCH}} == "riscv64"
+SRCS+=	cpu-riscv.c elf64-riscv.c elfxx-riscv.c elf-ifunc.c \
+	elf64.c elf.c elflink.c elf-attrs.c elf-strtab.c elf-eh-frame.c \
+	dwarf1.c dwarf2.c elf64-gen.c archive64.c
+DEFAULT_VECTOR=	riscv_elf64_vec
+VECTORS=	${DEFAULT_VECTOR} elf64_le_vec elf64_be_vec
+ARCHITECTURES=	bfd_riscv_arch
+elf64-riscv.c: elfnn-riscv.c elf64-target.h
+	sed -e s/NN/64/g < ${CONTRIBDIR}/elfnn-riscv.c > ${.TARGET}
+CLEANFILES+=	elf64-riscv.c
 .else
 # from Makefile, BFD_BACKENDS  (x86-64 specific)
 SRCS+=	elf64-x86-64.co elfxx-x86.c elf-ifunc.c elf-nacl.c elf-vxworks.c \

@@ -48,6 +48,8 @@ configargs.h: Makefile
 	echo '} configure_default_options[] ='					>> ${.TARGET}
 .if ${GCC_CPU} == "aarch64"
 	echo '  { { "arch", "armv8-a" } };' >> ${.TARGET}
+.elif ${GCC_CPU} == "riscv"
+	echo '  { { "arch", "rv64gc" }, { "abi", "lp64d" }, { "isa-spec", "2.2" } };' >> ${.TARGET}
 .else
 	echo '  { { "cpu", "generic" }, { "arch", "x86-64" } };'		>> ${.TARGET}
 
@@ -153,7 +155,7 @@ GENFILES=	version.h configargs.h tm.h tm_p.h \
 GENFILES+=	aarch64-builtin-iterators.h
 aarch64-builtin-iterators.h: geniterators.sh iterators.md
 	sh ${.ALLSRC} > ${.TARGET}
-.else
+.elif ${GCC_CPU} == "i386"
 GENFILES+=	i386-builtin-types.inc
 .endif
 

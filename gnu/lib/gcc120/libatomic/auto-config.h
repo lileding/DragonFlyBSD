@@ -4,14 +4,21 @@
 /* Define if building universal (internal helper macro) */
 /* #undef AC_APPLE_UNIVERSAL_BUILD */
 
+/* RV64GC implements subword updates with a word-sized compare-exchange. */
+#ifdef __riscv
+#define HAVE_SUBWORD_ATOMIC_RMW 0
+#else
+#define HAVE_SUBWORD_ATOMIC_RMW 1
+#endif
+
 /* Have __atomic_compare_exchange for 1 byte integers. */
-#define HAVE_ATOMIC_CAS_1 1  
+#define HAVE_ATOMIC_CAS_1 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_compare_exchange for 16 byte integers. */
 #define HAVE_ATOMIC_CAS_16 0 
 
 /* Have __atomic_compare_exchange for 2 byte integers. */
-#define HAVE_ATOMIC_CAS_2 1  
+#define HAVE_ATOMIC_CAS_2 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_compare_exchange for 4 byte integers. */
 #define HAVE_ATOMIC_CAS_4 1  
@@ -20,13 +27,13 @@
 #define HAVE_ATOMIC_CAS_8 1  
 
 /* Have __atomic_exchange for 1 byte integers. */
-#define HAVE_ATOMIC_EXCHANGE_1 1  
+#define HAVE_ATOMIC_EXCHANGE_1 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_exchange for 16 byte integers. */
 #define HAVE_ATOMIC_EXCHANGE_16 0 
 
 /* Have __atomic_exchange for 2 byte integers. */
-#define HAVE_ATOMIC_EXCHANGE_2 1  
+#define HAVE_ATOMIC_EXCHANGE_2 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_exchange for 4 byte integers. */
 #define HAVE_ATOMIC_EXCHANGE_4 1  
@@ -35,13 +42,13 @@
 #define HAVE_ATOMIC_EXCHANGE_8 1  
 
 /* Have __atomic_fetch_add for 1 byte integers. */
-#define HAVE_ATOMIC_FETCH_ADD_1 1  
+#define HAVE_ATOMIC_FETCH_ADD_1 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_fetch_add for 16 byte integers. */
 #define HAVE_ATOMIC_FETCH_ADD_16 0 
 
 /* Have __atomic_fetch_add for 2 byte integers. */
-#define HAVE_ATOMIC_FETCH_ADD_2 1  
+#define HAVE_ATOMIC_FETCH_ADD_2 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_fetch_add for 4 byte integers. */
 #define HAVE_ATOMIC_FETCH_ADD_4 1  
@@ -50,13 +57,13 @@
 #define HAVE_ATOMIC_FETCH_ADD_8 1  
 
 /* Have __atomic_fetch_op for all op for 1 byte integers. */
-#define HAVE_ATOMIC_FETCH_OP_1 1  
+#define HAVE_ATOMIC_FETCH_OP_1 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_fetch_op for all op for 16 byte integers. */
 #define HAVE_ATOMIC_FETCH_OP_16 0 
 
 /* Have __atomic_fetch_op for all op for 2 byte integers. */
-#define HAVE_ATOMIC_FETCH_OP_2 1  
+#define HAVE_ATOMIC_FETCH_OP_2 HAVE_SUBWORD_ATOMIC_RMW
 
 /* Have __atomic_fetch_op for all op for 4 byte integers. */
 #define HAVE_ATOMIC_FETCH_OP_4 1  
@@ -110,7 +117,7 @@
 #define HAVE_FENV_H 1
 
 /* Define to 1 if the target supports __attribute__((ifunc(...))). */
-#ifdef __aarch64__
+#if defined(__aarch64__) || defined(__riscv)
 #define HAVE_IFUNC 0
 #else
 #define HAVE_IFUNC 1

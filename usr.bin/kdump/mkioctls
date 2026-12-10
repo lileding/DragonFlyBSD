@@ -28,7 +28,7 @@ ioctl_includes=`
 '^#[ 	]*define[ 	]+[A-Za-z_][A-Za-z0-9_]*[ 	]+_IO[^a-z0-9_]' |
 		awk -v arch="$3" '
 			$1 == "bus/u4b/storage/rio500_usb.h" { next }
-			arch == "aarch64" && $1 == "dev/virtual/nvmm/nvmm_ioctl.h" { next }
+			arch != "x86_64" && $1 == "dev/virtual/nvmm/nvmm_ioctl.h" { next }
 			{printf("#include <%s>\\\\n", $1)}'
 	printf '/*\\\\n'
 	printf ' * We should probably install some of these to /usr/include/sys\\\\n'

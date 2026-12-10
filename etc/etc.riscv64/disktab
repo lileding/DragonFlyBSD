@@ -1,0 +1,13 @@
+# Generic memory disks.
+minimum:ty=mfs:se#512:nt#1:rm#300:\
+	:ns#2880:nc#1:\
+	:pa#2880:oa#0:ba#4096:fa#512:\
+	:pc#2880:oc#0:bc#4096:fc#512:
+minimum2:ty=mfs:se#512:nt#1:rm#300:\
+	:ns#5760:nc#1:\
+	:pa#5760:oa#0:ba#4096:fa#512:\
+	:pc#5760:oc#0:bc#4096:fc#512:
+minimum3:ty=mfs:se#512:nt#1:rm#300:\
+	:ns#8640:nc#1:\
+	:pa#8640:oa#0:ba#4096:fa#512:\
+	:pc#8640:oc#0:bc#4096:fc#512:

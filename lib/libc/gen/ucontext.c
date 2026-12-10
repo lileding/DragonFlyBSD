@@ -58,8 +58,8 @@ __sigset_block_all_setup(void)
 }
 #endif
 
-/* arm64 has no getcontext implementation yet. */
-#ifndef __aarch64__
+/* swapcontext uses the machine getcontext entry point. */
+#if defined(__x86_64__)
 /*
  * Save the calling context in (oucp) then switch to (ucp).
  */
@@ -99,8 +99,10 @@ _setcontext(const ucontext_t *ucp)
 	/*
 	 * Return failure if the context is invalid
 	 */
+#ifndef __riscv
 	if (ucp->uc_mcontext.mc_len == 0)
 		return -1;
+#endif
 
 	/*
 	 * XXX: shouldn't sigreturn() take const? or does it modify ucp?

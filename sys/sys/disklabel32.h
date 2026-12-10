@@ -51,7 +51,7 @@
  */
 
 /* XXX these should be defined per controller (or drive) elsewhere, not here! */
-#if defined(__i386__) /* used in stand/boot */ || defined(__x86_64__) || defined(__aarch64__)
+#if defined(__i386__) /* used in stand/boot */ || defined(__x86_64__) || defined(__aarch64__) || defined(__riscv)
 #define LABELSECTOR32	1			/* sector containing label */
 #define LABELOFFSET32	0			/* offset of label in sector */
 #endif

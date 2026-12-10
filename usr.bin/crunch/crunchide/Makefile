@@ -3,7 +3,7 @@
 PROG=	crunchide
 SRCS=	crunchide.c
 
-.if ${MACHINE_ARCH} == "x86_64"
+.if ${MACHINE_ARCH:M*64}
 CFLAGS+=-DNLIST_ELF64
 SRCS+=	exec_elf64.c
 .endif
