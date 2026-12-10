@@ -14,8 +14,11 @@ DragonFly uses native make. TARGET_ARCH defaults to the host CPU.
   sh build.sh -j8 TARGET_ARCH=x86_64 buildworld
   sh build.sh TARGET_ARCH=x86_64 world-image
 crossworld installs to DESTDIR or the target-specific crossworld directory in obj.
+Cross-host checks: bootstrap-check and world-check.
 On DragonFly, image targets use native install privileges.
 Use a case-sensitive volume for sources, objects and image staging.
+MAKEOBJDIRPREFIX defaults to ../obj/<OS>-<CPU> on cross hosts.
+HOST_CC and HOST_CXX default to gcc-12 and g++-12 on cross hosts.
 EOF
 	exit 0 ;;
 --check)
@@ -24,6 +27,11 @@ EOF
 esac
 case $(uname -s) in
 DragonFly) make=make ;;
+Darwin)
+	# Keep native host binaries separate on shared source volumes.
+	export MAKEOBJDIRPREFIX="${MAKEOBJDIRPREFIX:-$(dirname "$PWD")/obj/$(uname -s)-$(uname -m)}"
+	export NO_ALTCOMPILER=yes
+	make=$(sh tools/bootstrap/build.sh) ;;
 *) echo "Unsupported build host: $(uname -s)" >&2; exit 1 ;;
 esac
 for target do

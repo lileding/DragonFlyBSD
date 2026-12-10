@@ -12,7 +12,7 @@ host=$(uname -s)
 echo "Host: $host $(uname -m)"
 case $host in
 DragonFly) require make make; exit "$failed" ;;
-
+Darwin) ;;
 *) echo "Unsupported build host: $host" >&2; exit 1 ;;
 esac
 require HOST_CC "${HOST_CC:-gcc-12}"
