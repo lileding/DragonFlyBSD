@@ -17,6 +17,7 @@
 struct jail_ns;
 struct jailns_vis;
 struct knote;
+struct lwp;
 struct nchandle;
 struct proc;
 struct sbuf;
@@ -190,6 +191,13 @@ bool		jailns_exec_present(const struct jail_ns *);
 bool		jailns_exec_is_armed(const struct jail_ns *);
 int		jailns_exec_set(struct jail_ns *, bool, struct ucred *,
 		    pid_t, uint64_t, struct jail_ns *);
+int		jailns_exec_prepare(struct proc *, struct jail_ns **,
+		    struct jailns_vis **);
+void		jailns_exec_cleanup(struct lwp *, struct jail_ns *,
+		    struct jailns_vis *);
+bool		jailns_exec_nosuid(struct proc *, struct jail_ns *);
+int		jailns_proc_exec_commit(struct proc *, struct jail_ns *,
+		    struct jailns_vis *);
 
 /* Live direct members' pids; free with jailns_procs_free(). */
 void		jailns_procs_snapshot(struct jail_ns *, pid_t **, u_int *);

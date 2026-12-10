@@ -222,6 +222,7 @@ struct lwp {
 	struct spinlock lwp_spin;	/* spinlock for signal handling */
 	TAILQ_HEAD(, vm_map_backing) lwp_lpmap_backing_list;
 	sysclock_t	lwp_cpbase;	/* Measurement base */
+	struct jailns_vis *lwp_exec_vis; /* transient execve target visibility */
 };
 
 struct	proc {

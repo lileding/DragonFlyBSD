@@ -215,6 +215,8 @@ kern_execve(struct nlookupdata *nd, struct file *fp, char fileflags,
 	struct nchandle *nch;
 	struct nlookupdata nd_interpreter;
 	struct vattr_lite lva;
+	struct jail_ns *exec_ns;
+	struct jailns_vis *exec_vis;
 	int error, len, i;
 	int (*img_first) (struct image_params *);
 
@@ -224,6 +226,10 @@ kern_execve(struct nlookupdata *nd, struct file *fp, char fileflags,
 	}
 
 	KKASSERT(p);
+	error = jailns_exec_prepare(p, &exec_ns, &exec_vis);
+	if (error != 0)
+		return (error);
+	lp->lwp_exec_vis = exec_vis;
 	lwkt_gettoken(&p->p_token);
 	imgp = &image_params;
 
@@ -490,7 +496,8 @@ interpret:
 	if ((((lva.va_mode & VSUID) && p->p_ucred->cr_uid != lva.va_uid) ||
 	     ((lva.va_mode & VSGID) && p->p_ucred->cr_gid != lva.va_gid)) &&
 	    (imgp->vp->v_mount->mnt_flag & MNT_NOSUID) == 0 &&
-	    (p->p_flags & P_TRACED) == 0) {
+	    (p->p_flags & P_TRACED) == 0 &&
+	    !jailns_exec_nosuid(p, exec_ns)) {
 		/*
 		 * Turn off syscall tracing for set-id programs, except for
 		 * root.  Record any set-id flags first to make sure that
@@ -562,6 +569,10 @@ interpret:
 	 */
 	caps_exec(p);
 
+	error = jailns_proc_exec_commit(p, exec_ns, exec_vis);
+	if (error != 0)
+		goto failed;
+
         /*
          * Notify others that we exec'd, and clear the P_INEXEC flag
          * as we're now a bona fide freshly-execed process.
@@ -614,6 +625,8 @@ interpret:
 	}
 
 failed:
+
+	jailns_exec_cleanup(lp, exec_ns, exec_vis);
 
 	/*
 	 * free various allocated resources
@@ -755,6 +768,7 @@ sys_fexecve(struct sysmsg *sysmsg, const struct fexecve_args *uap)
 
 	if (error < 0) {
 		/* We hit a lethal error condition.  Let's die now. */
+		fdrop(fp);
 		exit1(W_EXITCODE(0, SIGABRT));
 		/* NOTREACHED */
 	}

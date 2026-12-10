@@ -8,6 +8,7 @@
 #include <sys/jailns.h>
 #include <sys/caps.h>
 #include <sys/event.h>
+#include <sys/jail.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
@@ -925,6 +926,171 @@ jailns_exec_set(struct jail_ns *ns, bool arm, struct ucred *cred,
 }
 
 static void
+jailns_apply_caps(const __syscaps_t *base, const __syscaps_t *ns_caps,
+    __syscaps_t *out)
+{
+	__syscapelm_t ns_any = 0;
+	int i;
+
+	for (i = 0; i < __SYSCAP_NUMELMS; ++i) {
+		out->caps[i] = base->caps[i] | ns_caps->caps[i];
+		if (ns_caps->caps[i] != 0)
+			ns_any = (__syscapelm_t)__SYSCAP_ALL <<
+			    __SYSCAP_SHIFT(SYSCAP_ANY);
+	}
+	out->caps[0] |= ns_any;
+}
+
+static int
+jailns_exec_validate_locked(struct proc *p, struct jail_ns *ns)
+{
+	if (ns->dead || !jailns_exec_present(ns))
+		return (ENOENT);
+	if (p->p_ns == NULL || !jailns_is_within(ns, p->p_ns))
+		return (EPERM);
+	if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns))
+		return (EBUSY);
+	return (0);
+}
+
+int
+jailns_exec_prepare(struct proc *p, struct jail_ns **exec_nsp,
+    struct jailns_vis **exec_visp)
+{
+	struct jail_ns *ns;
+	struct jailns_vis *vis = NULL;
+	int error;
+
+	*exec_nsp = NULL;
+	*exec_visp = NULL;
+	jailns_lock_shared();
+	ns = p->p_exec_ns;
+	if (ns == NULL) {
+		jailns_unlock();
+		return (0);
+	}
+	error = jailns_exec_validate_locked(p, ns);
+	if (error == 0) {
+		jailns_hold(ns);
+		vis = ns->eff_vis;
+		if (vis != NULL)
+			jailns_vis_hold(vis);
+		*exec_nsp = ns;
+		*exec_visp = vis;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+void
+jailns_exec_cleanup(struct lwp *lp, struct jail_ns *exec_ns,
+    struct jailns_vis *exec_vis)
+{
+	lp->lwp_exec_vis = NULL;
+	jailns_vis_drop(exec_vis);
+	jailns_drop(exec_ns);
+}
+
+bool
+jailns_exec_nosuid(struct proc *p, struct jail_ns *exec_ns)
+{
+	bool restricted;
+
+	if (p->p_ucred->cr_uid == 0)
+		return (false);
+	if (exec_ns != NULL)
+		return (true);
+	jailns_lock_shared();
+	restricted = (p->p_ns != NULL &&
+	    (p->p_ns->eff_vis != NULL ||
+	    jailns_caps_nonempty(&p->p_ns->eff_caps)));
+	jailns_unlock();
+	return (restricted);
+}
+
+int
+jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
+    struct jailns_vis *exec_vis)
+{
+	struct jailns_notify notify;
+	struct jail_ns *old_ns = NULL, *old_exec = NULL;
+	struct jailns_vis *old_vis = NULL;
+	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
+	__syscaps_t desired_caps;
+	bool need_cred;
+	int error;
+
+	KKASSERT(p == curproc);
+	if (exec_ns == NULL)
+		return (p->p_exec_ns != NULL ? EAGAIN : 0);
+
+	jailns_notify_init(&notify);
+	jailns_notify_reserve(&notify, jailns_depth(exec_ns));
+	newcr = crget();
+	jailns_lock_exclusive();
+	if (p->p_exec_ns != exec_ns || exec_ns->eff_vis != exec_vis)
+		error = EAGAIN;
+	else
+		error = jailns_exec_validate_locked(p, exec_ns);
+	if (error == 0) {
+		jailns_apply_caps(&p->p_ucred->cr_caps, &exec_ns->eff_caps,
+		    &desired_caps);
+		need_cred = (bcmp(&p->p_ucred->cr_caps, &desired_caps,
+		    sizeof(desired_caps)) != 0);
+		if (need_cred) {
+			*newcr = *p->p_ucred;
+			uihold(newcr->cr_uidinfo);
+			uihold(newcr->cr_ruidinfo);
+			if (jailed(newcr))
+				prison_hold(newcr->cr_prison);
+			newcr->cr_ref = 1;
+			newcr->cr_caps = desired_caps;
+		}
+		if (need_cred || p->p_vis != exec_vis) {
+			if (p->p_vis != exec_vis && exec_vis != NULL)
+				jailns_vis_hold(exec_vis);
+			spin_lock(&p->p_spin);
+			if (need_cred) {
+				oldcr = p->p_ucred;
+				p->p_ucred = newcr;
+				old_tdcr = curthread->td_ucred;
+				curthread->td_ucred = crhold(newcr);
+				newcr = NULL;
+			}
+			if (p->p_vis != exec_vis) {
+				old_vis = p->p_vis;
+				p->p_vis = exec_vis;
+			}
+			spin_unlock(&p->p_spin);
+		}
+		exec_ns->flags |= JAILNS_F_SEALED;
+		if (p->p_ns != exec_ns) {
+			old_ns = p->p_ns;
+			LIST_REMOVE(p, p_nslink);
+			LIST_INSERT_HEAD(&exec_ns->procs, p, p_nslink);
+			jailns_hold(exec_ns);
+			p->p_ns = exec_ns;
+			jailns_nlive_add(exec_ns, old_ns, &notify);
+		}
+		old_exec = p->p_exec_ns;
+		p->p_exec_ns = NULL;
+	}
+	jailns_unlock();
+
+	if (newcr != NULL)
+		crfree(newcr);
+	if (oldcr != NULL)
+		crfree(oldcr);
+	if (old_tdcr != NULL)
+		crfree(old_tdcr);
+	jailns_vis_drop(old_vis);
+	jailns_notify_flush(&notify);
+	jailns_drop(old_ns);
+	jailns_drop(old_exec);
+	return (error);
+}
+
+static void
 jailns_recompute_caps_locked(struct jail_ns *ns)
 {
 	int i;
@@ -1574,6 +1740,11 @@ jailns_vis_get_proc(struct thread *td)
 
 	if (td == NULL || (p = td->td_proc) == NULL)
 		return (NULL);
+	if (td->td_lwp != NULL && td->td_lwp->lwp_exec_vis != NULL) {
+		vis = td->td_lwp->lwp_exec_vis;
+		jailns_vis_hold(vis);
+		return (vis);
+	}
 	spin_lock(&p->p_spin);
 	vis = p->p_vis;
 	if (vis != NULL)
@@ -1590,6 +1761,8 @@ jailns_vis_active(struct thread *td)
 
 	if (td == NULL || (p = td->td_proc) == NULL)
 		return (false);
+	if (td->td_lwp != NULL && td->td_lwp->lwp_exec_vis != NULL)
+		return (true);
 	spin_lock(&p->p_spin);
 	active = p->p_vis != NULL;
 	spin_unlock(&p->p_spin);
