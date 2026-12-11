@@ -1572,16 +1572,25 @@ cmd_proc_probe(const char *op, const char *pidstr)
 	if (strcmp(op, "lwkt") == 0) {
 		int mib[3] = { CTL_KERN, KERN_PROC,
 		    KERN_PROC_ALL | KERN_PROC_FLAG_LWKT };
-		struct kinfo_proc *kp;
-		size_t len = 0, i, cnt;
+		struct kinfo_proc *kp = NULL;
+		size_t cap, len = 0, i, cnt;
+		int tries;
 
-		if (sysctl(mib, 3, NULL, &len, NULL, 0) < 0)
-			err(1, "sysctl lwkt size");
-		kp = malloc(len + sizeof(*kp));
-		if (kp == NULL)
-			err(1, "malloc");
-		if (sysctl(mib, 3, kp, &len, NULL, 0) < 0)
-			err(1, "sysctl lwkt");
+		for (tries = 0; tries < 5; ++tries) {
+			if (sysctl(mib, 3, NULL, &len, NULL, 0) < 0)
+				err(1, "sysctl lwkt size");
+			cap = len + 16 * sizeof(*kp);
+			kp = realloc(kp, cap);
+			if (kp == NULL)
+				err(1, "realloc");
+			len = cap;
+			if (sysctl(mib, 3, kp, &len, NULL, 0) == 0)
+				break;
+			if (errno != ENOMEM)
+				err(1, "sysctl lwkt");
+		}
+		if (tries == 5)
+			err(1, "sysctl lwkt ENOMEM");
 		cnt = len / sizeof(*kp);
 		for (i = 0; i < cnt; ++i) {
 			if (kp[i].kp_pid == -1) {
