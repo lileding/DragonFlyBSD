@@ -1660,6 +1660,106 @@ jailns_conf_set(struct jail_ns *ns, const struct jailns_conf *conf,
 }
 
 bool
+jailns_root_present(const struct jail_ns *ns)
+{
+	return ((ns->flags & JAILNS_F_HAS_ROOT) != 0);
+}
+
+int
+jailns_root_create(struct jail_ns *ns, struct ucred *cred)
+{
+	int error;
+
+	if (ns == &jailns_root_node)
+		return (EOPNOTSUPP);
+	if ((error = caps_priv_check(cred, SYSCAP_NOJAIL_CREATE)) != 0 ||
+	    (error = caps_priv_check(cred, SYSCAP_NOVFS_CHROOT)) != 0)
+		return (error);
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		error = ENOENT;
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else if (ns->parent->eff_prison != NULL) {
+		error = EOPNOTSUPP;
+	} else if (ns->parent->eff_vis != NULL) {
+		error = EPERM;
+	} else {
+		if ((ns->flags & JAILNS_F_HAS_ROOT) == 0) {
+			jailns_static_attr_init_locked(ns, JAILNS_ATTR_ROOT);
+			jailns_static_attr_init_locked(ns, JAILNS_ATTR_ID);
+			ns->flags |= JAILNS_F_HAS_ROOT;
+			++ns->ctrl_gen[JAILNS_ATTR_ROOT];
+		}
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+static void
+jailns_root_clear_locked(struct jail_ns *ns, bool remove_ctrl,
+    struct prison **old_prp, char **old_pathp)
+{
+	bool was_exec = jailns_exec_present(ns);
+
+	*old_prp = jailns_detach_prison_locked(ns);
+	*old_pathp = ns->local_root_path;
+	ns->local_root_path = NULL;
+	if (remove_ctrl)
+		ns->flags &= ~JAILNS_F_HAS_ROOT;
+	jailns_exec_sync_locked(ns, was_exec);
+	if (*old_prp != NULL)
+		++ns->dirgen;
+	++ns->ctrl_gen[JAILNS_ATTR_ROOT];
+}
+
+int
+jailns_root_remove(struct jail_ns *ns, struct ucred *cred)
+{
+	struct prison *old_pr = NULL;
+	char *old_path = NULL;
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_ROOT) == 0) {
+		error = ENOENT;
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		jailns_root_clear_locked(ns, true, &old_pr, &old_path);
+		error = 0;
+	}
+	jailns_unlock();
+	if (old_pr != NULL)
+		prison_free(old_pr);
+	if (old_path != NULL)
+		kfree(old_path, M_JAILNS);
+	return (error);
+}
+
+int
+jailns_root_get(struct jail_ns *ns, char *buf, size_t bufsz)
+{
+	int error;
+
+	jailns_lock_shared();
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_ROOT) == 0) {
+		error = ENOENT;
+	} else {
+		strlcpy(buf, ns->local_root_path != NULL ?
+		    ns->local_root_path : "", bufsz);
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+bool
 jailns_id_present(const struct jail_ns *ns)
 {
 	return (ns->eff_prison != NULL);

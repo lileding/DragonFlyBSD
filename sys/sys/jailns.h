@@ -170,6 +170,14 @@ int		jailns_conf_set(struct jail_ns *, const struct jailns_conf *,
 		    uint64_t, struct ucred *);
 
 /*
+ * jail.root filesystem root / traditional prison (optional, sealed on first use).
+ */
+bool		jailns_root_present(const struct jail_ns *);
+int		jailns_root_create(struct jail_ns *, struct ucred *);
+int		jailns_root_remove(struct jail_ns *, struct ucred *);
+int		jailns_root_get(struct jail_ns *, char *, size_t);
+
+/*
  * jail.id read-only prison identifier (present when eff_prison != NULL).
  */
 bool		jailns_id_present(const struct jail_ns *);
