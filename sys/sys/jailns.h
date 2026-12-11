@@ -39,7 +39,9 @@ struct vnode;
 #define JAILNS_ATTR_CAPABILITY	5
 #define JAILNS_ATTR_VISIBILITY	6
 #define JAILNS_ATTR_EXEC	7
-#define JAILNS_ATTR_COUNT	8
+#define JAILNS_ATTR_ROOT	8
+#define JAILNS_ATTR_ID		9
+#define JAILNS_ATTR_COUNT	10
 
 /* Visibility permission bits for jail.visibility rules. */
 #define JAILNS_VIS_R		0x01
@@ -94,7 +96,9 @@ bool		jailns_is_sealed(const struct jail_ns *);
  * kernel (e.g. transient teardown) so mounted jailfs views drop stale caches.
  */
 typedef void (*jailns_evict_hook_t)(struct jail_ns *);
+typedef void (*jailns_appear_hook_t)(void);
 void		jailns_set_evict_hook(jailns_evict_hook_t);
+void		jailns_set_appear_hook(jailns_appear_hook_t);
 
 /* Caller holds the hierarchy lock; results are valid until released. */
 const char	*jailns_name(const struct jail_ns *);
@@ -164,6 +168,12 @@ int		jailns_conf_get(struct jail_ns *, struct jailns_conf *);
 void		jailns_conf_free(struct jailns_conf *);
 int		jailns_conf_set(struct jail_ns *, const struct jailns_conf *,
 		    uint64_t, struct ucred *);
+
+/*
+ * jail.id read-only prison identifier (present when eff_prison != NULL).
+ */
+bool		jailns_id_present(const struct jail_ns *);
+int		jailns_id_get(struct jail_ns *, int *);
 
 /*
  * jail.capability static restrictions (optional, sealed on first use).
