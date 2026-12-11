@@ -30,15 +30,15 @@ main(void)
 	if (!file)
 		return 1;
 	for (int i = 0; i < 3; i++) {
-		regs.r_x[8] = numbers[i];
-		regs.r_x[0] = i ? SYS_close : 42;
-		regs.r_x[1] = 42;
-		regs.r_spsr = 0;
+		regs.x[8] = numbers[i];
+		regs.x[0] = i ? SYS_close : 42;
+		regs.x[1] = 42;
+		regs.spsr = 0;
 		if (pwrite(fileno(file), &regs, sizeof(regs), 0) != sizeof(regs))
 			return 2;
 		native_syscall_entry(&info, 1);
-		regs.r_x[0] = i ? 9 : 0x100000001UL;
-		regs.r_spsr = i ? 1U << 29 : 0;
+		regs.x[0] = i ? 9 : 0x100000001UL;
+		regs.spsr = i ? 1U << 29 : 0;
 		if (pwrite(fileno(file), &regs, sizeof(regs), 0) != sizeof(regs))
 			return 3;
 		native_syscall_exit(&info, 0);
