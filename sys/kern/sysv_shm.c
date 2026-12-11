@@ -232,6 +232,8 @@ sys_shmdt(struct sysmsg *sysmsg, const struct shmdt_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	lwkt_gettoken(&shm_token);
 	shmmap_s = (struct shmmap_state *)p->p_vmspace->vm_shm;
@@ -276,6 +278,8 @@ sys_shmat(struct sysmsg *sysmsg, const struct shmat_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	lwkt_gettoken(&shm_token);
 again:
@@ -409,6 +413,8 @@ sys_shmctl(struct sysmsg *sysmsg, const struct shmctl_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	lwkt_gettoken(&shm_token);
 	shmseg = shm_find_segment_by_shmid(uap->shmid);
@@ -617,6 +623,8 @@ sys_shmget(struct sysmsg *sysmsg, const struct shmget_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	mode = uap->shmflg & ACCESSPERMS;
 

@@ -428,6 +428,10 @@ sys_mq_open(struct sysmsg *sysmsg, const struct mq_open_args *uap)
 	char *name;
 	int mqd, error, oflag;
 
+	if (caps_priv_check_td(td,
+	    SYSCAP_NOIPC_MQUEUE | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
+
 	/* Check access mode flags */
 	oflag = uap->oflag;
 	if ((oflag & O_ACCMODE) == (O_WRONLY | O_RDWR)) {
@@ -1083,6 +1087,10 @@ sys_mq_unlink(struct sysmsg *sysmsg, const struct mq_unlink_args *uap)
 	struct mqueue *mq;
 	char *name;
 	int error, refcnt = 0;
+
+	if (caps_priv_check_td(td,
+	    SYSCAP_NOIPC_MQUEUE | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	/* Get the name from the user-space */
 	name = kmalloc(MQ_NAMELEN, M_MQBUF, M_WAITOK | M_ZERO | M_NULLOK);

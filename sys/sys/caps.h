@@ -141,7 +141,8 @@ typedef struct syscap_base {
 #define SYSCAP_NOVFS		(__SYSCAP_GROUP_0 | 8)
 #define SYSCAP_NOVFS_SENSITIVE	(__SYSCAP_GROUP_0 | 9)
 #define SYSCAP_NOMOUNT		(__SYSCAP_GROUP_0 | 10)
-#define SYSCAP_NO11		(__SYSCAP_GROUP_0 | 11)
+#define SYSCAP_NOIPC		(__SYSCAP_GROUP_0 | 11)
+#define SYSCAP_NO11		SYSCAP_NOIPC
 #define SYSCAP_NO12		(__SYSCAP_GROUP_0 | 12)
 #define SYSCAP_NO13		(__SYSCAP_GROUP_0 | 13)
 #define SYSCAP_NO14		(__SYSCAP_GROUP_0 | 14)
@@ -177,6 +178,7 @@ typedef struct syscap_base {
 #define SYSCAP_NOSETTIME	(__SYSCAP_GROUP_2 | 8)
 #define SYSCAP_NOSCHED		(__SYSCAP_GROUP_2 | 9)
 #define SYSCAP_NOSCHED_CPUSET	(__SYSCAP_GROUP_2 | 10)
+#define SYSCAP_NOVARSYM_USER	(__SYSCAP_GROUP_2 | 11)
 
 #define SYSCAP_NOEXEC_SUID	(__SYSCAP_GROUP_3 | 0)
 #define SYSCAP_NOEXEC_SGID	(__SYSCAP_GROUP_3 | 1)
@@ -229,6 +231,9 @@ typedef struct syscap_base {
 #define SYSCAP_NOMOUNT_FUSE	(__SYSCAP_GROUP_10 | 4)
 #define SYSCAP_NOMOUNT_PROCFS	(__SYSCAP_GROUP_10 | 5)
 
+#define SYSCAP_NOIPC_SYSV	(__SYSCAP_GROUP_11 | 0)
+#define SYSCAP_NOIPC_MQUEUE	(__SYSCAP_GROUP_11 | 1)
+
 #if 0
 /* TODO/DISCUSS */
 
@@ -259,7 +264,8 @@ typedef struct syscap_base {
 		"nonet_sensitive",	\
 		"novfs",		\
 		"novfs_sensitive",	\
-		"nomount"
+		"nomount",		\
+		"noipc"
 
 #define __SYSCAP_STRINGS_1		\
 		"nodriver",		\
@@ -284,7 +290,8 @@ typedef struct syscap_base {
 		"nodebug_unpriv",	\
 		"nosettime",		\
 		"nosched",		\
-		"nosched_cpuset"
+		"nosched_cpuset",	\
+		"novarsym_user"
 
 #define __SYSCAP_STRINGS_3		\
 		"noexec_suid",		\
@@ -344,6 +351,10 @@ typedef struct syscap_base {
 		"nomount_umount",	\
 		"nomount_fuse"
 
+#define __SYSCAP_STRINGS_11		\
+		"noipc_sysv",		\
+		"noipc_mqueue"
+
 #define __SYSCAP_ALLSTRINGS					\
 	const char *SyscapAllStrings[__SYSCAP_COUNT/16][16] = {	\
 		{ __SYSCAP_STRINGS_0 },				\
@@ -356,7 +367,8 @@ typedef struct syscap_base {
 		{ __SYSCAP_STRINGS_7 },				\
 		{ __SYSCAP_STRINGS_8 },				\
 		{ __SYSCAP_STRINGS_9 },				\
-		{ __SYSCAP_STRINGS_10 }				\
+		{ __SYSCAP_STRINGS_10 },			\
+		{ __SYSCAP_STRINGS_11 }				\
 	}
 
 /*

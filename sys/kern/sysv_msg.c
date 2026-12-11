@@ -218,6 +218,8 @@ sys_msgctl(struct sysmsg *sysmsg, const struct msgctl_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	lwkt_gettoken(&msg_token);
 	msqid = IPCID_TO_IX(msqid);
@@ -357,6 +359,8 @@ sys_msgget(struct sysmsg *sysmsg, const struct msgget_args *uap)
 #endif
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	eval = 0;
 	lwkt_gettoken(&msg_token);
@@ -473,6 +477,8 @@ sys_msgsnd(struct sysmsg *sysmsg, const struct msgsnd_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	lwkt_gettoken(&msg_token);
 	msqid = IPCID_TO_IX(msqid);
@@ -807,6 +813,8 @@ sys_msgrcv(struct sysmsg *sysmsg, const struct msgrcv_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	lwkt_gettoken(&msg_token);
 	msqid = IPCID_TO_IX(msqid);

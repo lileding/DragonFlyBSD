@@ -162,6 +162,12 @@ sys_varsym_set(struct sysmsg *sysmsg, const struct varsym_set_args *uap)
 	}
 	/* fall through */
     case VARSYM_USER:
+	if (lp != NULL &&
+	    (error = caps_priv_check_td(td,
+	    SYSCAP_NOVARSYM_USER | __SYSCAP_NOROOTTEST)) != 0)
+	{
+	    break;
+	}
 	/* XXX check jail / implement per-jail user */
 	/* fall through */
     case VARSYM_PROC:

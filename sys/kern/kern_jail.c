@@ -1024,7 +1024,7 @@ prison_priv_check(struct ucred *cred, int cap)
 	case SYSCAP_NOVFS:			/* meta group 8 */
 	case SYSCAP_NOVFS_SENSITIVE:		/* meta group 9 */
 	case SYSCAP_NOMOUNT:			/* meta group 10 */
-	case SYSCAP_NO11:			/* meta group 11 */
+	case SYSCAP_NOIPC:			/* meta group 11 */
 	case SYSCAP_NO12:			/* meta group 12 */
 	case SYSCAP_NO13:			/* meta group 13 */
 	case SYSCAP_NO14:			/* meta group 14 */
@@ -1043,7 +1043,12 @@ prison_priv_check(struct ucred *cred, int cap)
 	case SYSCAP_NODEBUG_UNPRIV:
 	case SYSCAP_NOSCHED:
 	case SYSCAP_NOSCHED_CPUSET:
+	case SYSCAP_NOVARSYM_USER:
 	case SYSCAP_NOSETTIME:
+		return (0);
+
+	case SYSCAP_NOIPC_SYSV:			/* group 11 allowed */
+	case SYSCAP_NOIPC_MQUEUE:
 		return (0);
 
 	case SYSCAP_NOEXEC_SUID:		/* group 3 allowed */

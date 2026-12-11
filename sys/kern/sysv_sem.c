@@ -365,6 +365,8 @@ sys___semctl(struct sysmsg *sysmsg, const struct __semctl_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	semid = IPCID_TO_IX(semid);
 	if (semid < 0 || semid >= seminfo.semmni) {
@@ -587,6 +589,8 @@ sys_semget(struct sysmsg *sysmsg, const struct semget_args *uap)
 
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	eval = 0;
 
@@ -744,6 +748,8 @@ sys_semop(struct sysmsg *sysmsg, const struct semop_args *uap)
 #endif
 	if (pr && !PRISON_CAP_ISSET(pr->pr_caps, PRISON_CAP_SYS_SYSVIPC))
 		return (ENOSYS);
+	if (caps_priv_check_self(SYSCAP_NOIPC_SYSV | __SYSCAP_NOROOTTEST) != 0)
+		return (EPERM);
 
 	semid = IPCID_TO_IX(semid);	/* Convert back to zero origin */
 
