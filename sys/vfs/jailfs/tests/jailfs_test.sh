@@ -1180,6 +1180,8 @@ setup_jroot() {
 	for sub in bin sbin usr lib libexec root; do
 		mount -t null -o ro "/${sub}" "${sr_dir}/${sub}"
 	done
+	cp "${JFTEST}" "${sr_dir}/jftest"
+	chmod 0755 "${sr_dir}/jftest"
 	printf '%s\n' "${sr_mark}" > "${sr_dir}/marker"
 	printf '#!/bin/sh\ncat /marker\n' > "${sr_dir}/tmp/jscript"
 	chmod 0755 "${sr_dir}/tmp/jscript"
@@ -1339,11 +1341,11 @@ expect_eq "jail.exec dotdot confined" \
     "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /bin/cat /../../marker)" "in-jroot-1"
 expect_eq "jail.exec shebang script in jail" \
     "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /tmp/jscript)" "in-jroot-1"
-"${JFTEST}" exec-enter "${root}/j1/jail.exec" /root/jftest bind inet 127.0.0.1 ||
+"${JFTEST}" exec-enter "${root}/j1/jail.exec" /jftest bind inet 127.0.0.1 ||
     fail "jail ipv4 bind 127.0.0.1 failed"
 expect_error "jail ipv4 bind disallowed ip" "Invalid argument" \
-    "${JFTEST}" exec-enter "${root}/j1/jail.exec" /root/jftest bind inet 127.0.0.2
-"${JFTEST}" exec-enter "${root}/j1/jail.exec" /root/jftest bind inet6 ::1 ||
+    "${JFTEST}" exec-enter "${root}/j1/jail.exec" /jftest bind inet 127.0.0.2
+"${JFTEST}" exec-enter "${root}/j1/jail.exec" /jftest bind inet6 ::1 ||
     fail "jail ipv6 bind ::1 failed"
 
 # Security hardening on jail.exec crossing jail.root.
@@ -1426,11 +1428,11 @@ printf 'allow_set_hostname = 0\n' > "${root}/j0ip/jail.conf"
 printf '%s\n' "${jroot}" > "${root}/j0ip/jail.root"
 expect_error "0-IP jail denies AF_INET bind" \
     "Address family not supported by protocol family" \
-    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /root/jftest bind inet 127.0.0.1
+    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /jftest bind inet 127.0.0.1
 expect_error "0-IP jail denies AF_INET6 bind" \
     "Address family not supported by protocol family" \
-    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /root/jftest bind inet6 ::1
-"${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /root/jftest socket local ||
+    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /jftest bind inet6 ::1
+"${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /jftest socket local ||
     fail "0-IP jail unexpectedly blocked AF_LOCAL"
 expect_error "allow_set_hostname=0 denies sethostname" "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /bin/hostname forbidden.host
@@ -1452,7 +1454,7 @@ cat > "${root}/jcombo/jail.visibility" <<EOF
 /lib rx
 /usr/lib rx
 /libexec rx
-/root rx
+/jftest rx
 /marker r
 EOF
 expect_eq "jcombo reads exposed /marker" \
@@ -1461,7 +1463,7 @@ expect_error "jcombo hides /tmp relative to jail.root" \
     "No such file or directory" \
     "${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /bin/ls /tmp
 expect_error "jcombo enforces nonet" "Operation not permitted" \
-    "${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /root/jftest socket inet
+    "${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /jftest socket inet
 rmdir "${root}/jcombo"
 
 # transient = 1 auto-teardown detaches prison immediately even while zombie unreaped.
@@ -2100,20 +2102,20 @@ rmdir "${root}/dp"
 mkdir "${root}/j3b"
 printf 'allow_sysvipc = 1\n' > "${root}/j3b/jail.conf"
 printf '%s\n' "${jroot}" > "${root}/j3b/jail.root"
-"${JFTEST}" exec-enter "${root}/j3b/jail.exec" /root/jftest sysv shm ||
+"${JFTEST}" exec-enter "${root}/j3b/jail.exec" /jftest sysv shm ||
     fail "traditional jail with allow_sysvipc=1 blocked sysv shm"
 mkdir "${root}/j3b/noipc_c" "${root}/j3b/novs_c" "${root}/j3b/pchild"
 printf 'noipc\n' > "${root}/j3b/noipc_c/jail.capability"
 expect_error "jail.root + noipc blocks sysv shm" "Operation not permitted" \
-    "${JFTEST}" exec-enter "${root}/j3b/noipc_c/jail.exec" /root/jftest sysv shm
+    "${JFTEST}" exec-enter "${root}/j3b/noipc_c/jail.exec" /jftest sysv shm
 printf 'novarsym_user\n' > "${root}/j3b/novs_c/jail.capability"
 "${JFTEST}" exec-enter "${root}/j3b/novs_c/jail.exec" \
-    /root/jftest varsym prison "jf_pr_$$" "1" ||
+    /jftest varsym prison "jf_pr_$$" "1" ||
     fail "novarsym_user unexpectedly blocked VARSYM_PRISON in jail"
 expect_error "jail.root + novarsym_user blocks VARSYM_USER" \
     "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/j3b/novs_c/jail.exec" \
-    /root/jftest varsym user "jf_pu_$$" "1"
+    /jftest varsym user "jf_pu_$$" "1"
 printf 'proc\n' > "${root}/j3b/pchild/jail.isolation"
 "${JFTEST}" exec-enter "${root}/j3b/jail.exec" /bin/sleep 30 &
 j3b_pid=$!
@@ -2128,7 +2130,7 @@ expect_eq "jail.root + proc child sees jail marker" \
 expect_error "jail.root + proc child isolated from parent jail proc" \
     "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/j3b/pchild/jail.exec" \
-    /root/jftest proc-probe kill "${j3b_pid}"
+    /jftest proc-probe kill "${j3b_pid}"
 "${JFTEST}" write "${root}/j3b/jail.kill" "1"
 wait "${j3b_pid}" 2>/dev/null || true
 wait_populated "${root}/j3b" 0
@@ -2228,7 +2230,7 @@ printf '%s\n' "${jroot}" > "${root}/jproc/jail.root"
 expect_error "/proc/curproc/jail ENOENT inside jail.root" \
     "No such file or directory" \
     "${JFTEST}" exec-enter "${root}/jproc/jail.exec" \
-    /root/jftest readlink /proc/curproc/jail
+    /jftest readlink /proc/curproc/jail
 rmdir "${root}/jproc"
 unmount_checked "${jroot}/proc"
 rmdir "${jroot}/proc"
@@ -2578,7 +2580,7 @@ printf '%s\n' "${jroot}" > "${root}/jinit/jail.root"
 printf 'init = 1\n' > "${root}/jinit/jail.conf"
 ji_jid=$(cat "${root}/jinit/jail.id")
 "${JFTEST}" jail-attach "${ji_jid}" \
-    /root/jftest init-reap /tmp/ji.ready /tmp/ji.reaped /tmp/ji.stop &
+    /jftest init-reap /tmp/ji.ready /tmp/ji.reaped /tmp/ji.stop &
 ja_pid=$!
 wait_file_nonempty "${jroot}/tmp/ji.ready"
 "${JFTEST}" jail-attach "${ji_jid}" /bin/sleep 60 &
@@ -2614,7 +2616,7 @@ printf 'init = 1\n' > "${root}/init_leg/jail.conf"
 printf 'proc\n' > "${root}/init_leg/jail.isolation"
 sysctl kern.jailns.legacy_parent=/init_leg >/dev/null
 "${JFTEST}" jail-call v1 "${jroot}" leginit1 none \
-    /root/jftest init-reap /tmp/li.ready /tmp/li.reaped /tmp/li.stop &
+    /jftest init-reap /tmp/li.ready /tmp/li.reaped /tmp/li.stop &
 li_a=$!
 wait_file_nonempty "${jroot}/tmp/li.ready"
 "${JFTEST}" jail-call v1 "${jroot}" leginit2 none /bin/sleep 60 &
