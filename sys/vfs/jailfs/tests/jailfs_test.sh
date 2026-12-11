@@ -1429,6 +1429,133 @@ expect_error "jcombo enforces nonet" "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /root/jftest socket inet
 rmdir "${root}/jcombo"
 
+# transient = 1 auto-teardown detaches prison immediately even while zombie unreaped.
+mkdir "${root}/jtr"
+printf 'transient = 1\n' > "${root}/jtr/jail.conf"
+printf '%s\n' "${jroot}" > "${root}/jtr/jail.root"
+jid_tr=$(cat "${root}/jtr/jail.id")
+"${JFTEST}" jail-zombie "${root}/jtr/jail.exec" "${root}/jtr" "${jid_tr}" \
+    /usr/bin/true || fail "transient jail immediate teardown failed"
+expect_absent "${root}/jtr"
+
+# jexec into unsealed jailfs node seals it on first use.
+mkdir "${root}/junsealed"
+printf '%s\n' "${jroot}" > "${root}/junsealed/jail.root"
+jid_u=$(cat "${root}/junsealed/jail.id")
+expect_eq "jexec seals unsealed jailfs node" \
+    "$(/usr/sbin/jexec "${jid_u}" /bin/cat /marker)" "in-jroot-1"
+expect_error "jail.root sealed after jexec" "Read-only file system" \
+    "${JFTEST}" write "${root}/junsealed/jail.root" "${jroot2}"
+rmdir "${root}/junsealed"
+
+# Bidirectional jail(2): default /legacy/<jid>, custom legacy_parent,
+# non-root orbit placement, jail.kill, and sideways jexec rejection.
+"${JFTEST}" jail-call v1 "${jroot}" "legv1.test" "127.0.0.1" \
+    /bin/sleep 30 &
+leg_pid=$!
+tries=0
+leg_jid=""
+while [ "${tries}" -lt 50 ]; do
+	leg_jid=$(jls | awk '$2 == "legv1.test" { print $1; exit }')
+	[ -n "${leg_jid}" ] && break
+	sleep 0.05
+	tries=$((tries + 1))
+done
+[ -n "${leg_jid}" ] || fail "jail(2) v1 did not appear in jls"
+expect_exists "${root}/legacy/${leg_jid}"
+expect_eq "legacy jail.id" "$(cat "${root}/legacy/${leg_jid}/jail.id")" "${leg_jid}"
+expect_eq "legacy jail.root" "$(cat "${root}/legacy/${leg_jid}/jail.root")" "${jroot}"
+grep -q '^transient = 1$' "${root}/legacy/${leg_jid}/jail.conf" ||
+    fail "legacy jail.conf missing transient = 1"
+grep -q '^hostname = legv1\.test$' "${root}/legacy/${leg_jid}/jail.conf" ||
+    fail "legacy jail.conf missing hostname"
+grep -q '^ipv4 = 127\.0\.0\.1$' "${root}/legacy/${leg_jid}/jail.conf" ||
+    fail "legacy jail.conf missing ipv4"
+expect_member "${root}/legacy/${leg_jid}" "${leg_pid}"
+"${JFTEST}" write "${root}/legacy/${leg_jid}/jail.kill" "1"
+wait "${leg_pid}" 2>/dev/null || true
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/legacy/${leg_jid}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/legacy/${leg_jid}"
+
+# jail(2) v0 + custom kern.jailns.legacy_parent.
+sysctl kern.jailns.legacy_parent=/customleg >/dev/null
+expect_eq "jail(2) v0 under custom legacy_parent" \
+    "$("${JFTEST}" jail-call v0 "${jroot}" "legv0.test" "127.0.0.1" /bin/cat /marker)" \
+    "in-jroot-1"
+expect_exists "${root}/customleg"
+rmdir "${root}/customleg"
+sysctl kern.jailns.legacy_parent=/legacy >/dev/null
+
+# jail(2) from non-root management orbit /orb lands in /orb/<jid>;
+# sideways jail_attach from /orb1 into /orb2/j is rejected EPERM.
+mkdir "${root}/orb" "${root}/orb2" "${root}/orb2/j"
+printf '%s\n' "${jroot}" > "${root}/orb2/j/jail.root"
+jid_o2=$(cat "${root}/orb2/j/jail.id")
+expect_error "sideways jail_attach orb -> orb2/j denied" \
+    "Operation not permitted" \
+    "${JFTEST}" enter "${root}/orb/jail.pids" \
+    "${JFTEST}" jail-attach "${jid_o2}" /bin/cat /marker
+"${JFTEST}" enter "${root}/orb/jail.pids" \
+    "${JFTEST}" jail-call v1 "${jroot}" "orbleg.test" "none" /bin/sleep 30 &
+orb_pid=$!
+tries=0
+orb_jid=""
+while [ "${tries}" -lt 50 ]; do
+	orb_jid=$(jls | awk '$2 == "orbleg.test" { print $1; exit }')
+	[ -n "${orb_jid}" ] && break
+	sleep 0.05
+	tries=$((tries + 1))
+done
+[ -n "${orb_jid}" ] || fail "orbit jail(2) did not appear in jls"
+expect_exists "${root}/orb/${orb_jid}"
+expect_absent "${root}/legacy/${orb_jid}"
+"${JFTEST}" write "${root}/orb/jail.kill" "1"
+wait "${orb_pid}" 2>/dev/null || true
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/orb/${orb_jid}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/orb/${orb_jid}"
+rmdir "${root}/orb" "${root}/orb2/j" "${root}/orb2"
+[ -d "${root}/legacy" ] && rmdir "${root}/legacy"
+
+# 2-CPU concurrent jail.root / jail.conf / jail.exec / jls churn stress.
+stress_worker() {
+	sw_name=$1
+	sw_i=0
+	while [ "${sw_i}" -lt 12 ]; do
+		mkdir "${root}/${sw_name}_${sw_i}" || return 1
+		printf 'transient = 1\nhostname = %s-%d\n' "${sw_name}" "${sw_i}" \
+		    > "${root}/${sw_name}_${sw_i}/jail.conf" || return 1
+		printf '%s\n' "${jroot}" > "${root}/${sw_name}_${sw_i}/jail.root" ||
+		    return 1
+		jls >/dev/null || return 1
+		"${JFTEST}" exec-enter "${root}/${sw_name}_${sw_i}/jail.exec" \
+		    /bin/cat /marker >/dev/null || return 1
+		sw_i=$((sw_i + 1))
+	done
+}
+stress_worker s1 &
+sw1=$!
+stress_worker s2 &
+sw2=$!
+wait "${sw1}" || fail "concurrent jail stress worker 1 failed"
+wait "${sw2}" || fail "concurrent jail stress worker 2 failed"
+tries=0
+while [ "${tries}" -lt 80 ]; do
+	rem=$(ls "${root}" | grep -c '^s[12]_' || true)
+	[ "${rem}" -eq 0 ] && break
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_eq "all transient stress jails evicted" \
+    "$(ls "${root}" | grep -c '^s[12]_' || true)" "0"
+
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
 jroot=""
