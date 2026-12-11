@@ -1956,6 +1956,90 @@ wait "${j3b_pid}" 2>/dev/null || true
 wait_populated "${root}/j3b" 0
 rmdir "${root}/j3b/noipc_c" "${root}/j3b/pchild" "${root}/j3b"
 
+echo "--- 6h. Stage 3B: /proc/<pid>/jail, Codex sandbox, and 3B stress"
+expect_eq "/proc/curproc/jail in root ns" \
+    "$("${JFTEST}" readlink /proc/curproc/jail)" "${root}"
+expect_eq "/proc/self/jail in root ns" \
+    "$("${JFTEST}" readlink "/proc/$$/jail")" "${root}"
+
+mkdir "${root}/pns" "${root}/pns/deep"
+expect_eq "/proc/curproc/jail in pns" \
+    "$("${JFTEST}" enter "${root}/pns/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${root}/pns"
+
+# Tie-break at same depth: oldest mount wins.
+mount -t jailfs / "${other}"
+expect_eq "same-depth tie keeps oldest mount" \
+    "$("${JFTEST}" readlink /proc/curproc/jail)" "${root}"
+unmount_checked "${other}"
+
+# Deeper subtree mount wins and is directly usable; unmount reverts cleanly.
+mount -t jailfs /pns "${submnt}"
+expect_eq "deeper mount wins for pns" \
+    "$("${JFTEST}" enter "${root}/pns/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${submnt}"
+expect_eq "deeper mount wins for pns/deep" \
+    "$("${JFTEST}" enter "${root}/pns/deep/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${submnt}/deep"
+expect_eq "root ns still uses root mount" \
+    "$("${JFTEST}" readlink /proc/curproc/jail)" "${root}"
+"${JFTEST}" enter "${root}/pns/jail.pids" /bin/mkdir /proc/curproc/jail/via_proc ||
+    fail "mkdir via /proc/curproc/jail failed"
+expect_exists "${root}/pns/via_proc"
+rmdir "${root}/pns/via_proc"
+unmount_checked "${submnt}"
+expect_eq "unmount deeper mount reverts to root mount" \
+    "$("${JFTEST}" enter "${root}/pns/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${root}/pns"
+rmdir "${root}/pns/deep" "${root}/pns"
+
+# /proc/<pid>/jail respects jail.visibility on target path.
+mkdir "${root}/pvis" "${root}/pvis_ok"
+cat > "${root}/pvis/jail.visibility" <<EOF
+/bin rx
+/lib rx
+/usr/lib rx
+/libexec rx
+/root rx
+/proc r
+EOF
+"${JFTEST}" exec-enter "${root}/pvis/jail.exec" \
+    /bin/sh -c '[ -L /proc/curproc/jail ]' ||
+    fail "lstat /proc/curproc/jail failed under visibility"
+expect_error "/proc/curproc/jail hidden by vis" "No such file or directory" \
+    "${JFTEST}" exec-enter "${root}/pvis/jail.exec" \
+    "${JFTEST}" readlink /proc/curproc/jail
+cat > "${root}/pvis_ok/jail.visibility" <<EOF
+/bin rx
+/lib rx
+/usr/lib rx
+/libexec rx
+/root rx
+/proc r
+${root}/pvis_ok rw
+EOF
+expect_eq "/proc/curproc/jail visible when target exposed" \
+    "$("${JFTEST}" exec-enter "${root}/pvis_ok/jail.exec" \
+       "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${root}/pvis_ok"
+rmdir "${root}/pvis" "${root}/pvis_ok"
+
+# Inside jail.root without inner jailfs mount: lstat succeeds, readlink ENOENT.
+mkdir -p "${jroot}/proc"
+mount -t procfs procfs "${jroot}/proc"
+mkdir "${root}/jproc"
+printf '%s\n' "${jroot}" > "${root}/jproc/jail.root"
+"${JFTEST}" exec-enter "${root}/jproc/jail.exec" \
+    /bin/sh -c '[ -L /proc/curproc/jail ]' ||
+    fail "lstat /proc/curproc/jail failed in jail.root"
+expect_error "/proc/curproc/jail ENOENT inside jail.root" \
+    "No such file or directory" \
+    "${JFTEST}" exec-enter "${root}/jproc/jail.exec" \
+    /root/jftest readlink /proc/curproc/jail
+rmdir "${root}/jproc"
+unmount_checked "${jroot}/proc"
+rmdir "${jroot}/proc"
+
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
 jroot=""
@@ -1982,6 +2066,9 @@ expect_eq "jailfs allocs after churn" "$(malloc_count jailfs)" "${baseline_fs}"
 
 echo "--- 8. unmount"
 unmount_checked "${root}"
+[ -L /proc/curproc/jail ] || fail "lstat /proc/curproc/jail failed with no mounts"
+expect_error "/proc/curproc/jail ENOENT with no mounts" \
+    "No such file or directory" "${JFTEST}" readlink /proc/curproc/jail
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
 expect_eq "jailfs allocs after unmount" "$(malloc_count jailfs)" "${unmounted_views}"
 expect_eq "prison allocs after unmount" "$(malloc_count_init prison)" "${initial_pr}"
