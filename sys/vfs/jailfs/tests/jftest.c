@@ -71,9 +71,12 @@ usage(void)
 	    "  jftest jail-attach <jid> <cmd> [args...]\n"
 	    "  jftest run-as <uid> <gid> <cmd> [args...]\n"
 	    "  jftest sysv <shm|sem|msg>\n"
+	    "  jftest sysv-mk <shm|sem|msg>\n"
+	    "  jftest sysv-op <shmat|shmctl|semop|semctl|msgsnd|msgrcv|msgctl|rmshm|rmsem|rmmsg> <id>\n"
 	    "  jftest mqueue <name>\n"
+	    "  jftest mqueue-op <create|open|unlink> <name>\n"
 	    "  jftest shm-open <name>\n"
-	    "  jftest varsym <user|proc> <name> <val>\n"
+	    "  jftest varsym <sys|prison|user|proc> <name> <val>\n"
 	    "  jftest proc-probe <kill|sigcont|ptrace|prio|kqueue|sysctl> <pid>\n"
 	    "  jftest readlink <path>\n");
 	exit(2);
@@ -1268,21 +1271,110 @@ cmd_sysv(const char *kind)
 		id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
 		if (id < 0)
 			err(1, "shmget");
-		shmctl(id, IPC_RMID, NULL);
+		if (shmctl(id, IPC_RMID, NULL) < 0)
+			err(1, "shmctl IPC_RMID");
 		return (0);
 	}
 	if (strcmp(kind, "sem") == 0) {
 		id = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
 		if (id < 0)
 			err(1, "semget");
-		semctl(id, 0, IPC_RMID);
+		if (semctl(id, 0, IPC_RMID) < 0)
+			err(1, "semctl IPC_RMID");
 		return (0);
 	}
 	if (strcmp(kind, "msg") == 0) {
 		id = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
 		if (id < 0)
 			err(1, "msgget");
-		msgctl(id, IPC_RMID, NULL);
+		if (msgctl(id, IPC_RMID, NULL) < 0)
+			err(1, "msgctl IPC_RMID");
+		return (0);
+	}
+	usage();
+	return (2);
+}
+
+static int
+cmd_sysv_mk(const char *kind)
+{
+	int id;
+
+	if (strcmp(kind, "shm") == 0)
+		id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0666);
+	else if (strcmp(kind, "sem") == 0)
+		id = semget(IPC_PRIVATE, 1, IPC_CREAT | 0666);
+	else if (strcmp(kind, "msg") == 0)
+		id = msgget(IPC_PRIVATE, IPC_CREAT | 0666);
+	else
+		usage();
+	if (id < 0)
+		err(1, "sysv-mk %s", kind);
+	printf("%d\n", id);
+	return (0);
+}
+
+static int
+cmd_sysv_op(const char *op, const char *idstr)
+{
+	int id = (int)parse_ulong(idstr, "id");
+
+	if (strcmp(op, "shmat") == 0) {
+		void *p = shmat(id, NULL, 0);
+		if (p == (void *)-1)
+			err(1, "shmat");
+		if (shmdt(p) < 0)
+			err(1, "shmdt");
+		return (0);
+	}
+	if (strcmp(op, "shmctl") == 0) {
+		struct shmid_ds ds;
+		if (shmctl(id, IPC_STAT, &ds) < 0)
+			err(1, "shmctl");
+		return (0);
+	}
+	if (strcmp(op, "semop") == 0) {
+		struct sembuf sb = { 0, 0, IPC_NOWAIT };
+		if (semop(id, &sb, 1) < 0)
+			err(1, "semop");
+		return (0);
+	}
+	if (strcmp(op, "semctl") == 0) {
+		if (semctl(id, 0, GETVAL) < 0)
+			err(1, "semctl");
+		return (0);
+	}
+	if (strcmp(op, "msgsnd") == 0) {
+		struct { long mtype; char mtext[4]; } m = { 1, "ok" };
+		if (msgsnd(id, &m, sizeof(m.mtext), IPC_NOWAIT) < 0)
+			err(1, "msgsnd");
+		return (0);
+	}
+	if (strcmp(op, "msgrcv") == 0) {
+		struct { long mtype; char mtext[4]; } m;
+		if (msgrcv(id, &m, sizeof(m.mtext), 0, IPC_NOWAIT) < 0)
+			err(1, "msgrcv");
+		return (0);
+	}
+	if (strcmp(op, "msgctl") == 0) {
+		struct msqid_ds ds;
+		if (msgctl(id, IPC_STAT, &ds) < 0)
+			err(1, "msgctl");
+		return (0);
+	}
+	if (strcmp(op, "rmshm") == 0) {
+		if (shmctl(id, IPC_RMID, NULL) < 0)
+			err(1, "shmctl IPC_RMID");
+		return (0);
+	}
+	if (strcmp(op, "rmsem") == 0) {
+		if (semctl(id, 0, IPC_RMID) < 0)
+			err(1, "semctl IPC_RMID");
+		return (0);
+	}
+	if (strcmp(op, "rmmsg") == 0) {
+		if (msgctl(id, IPC_RMID, NULL) < 0)
+			err(1, "msgctl IPC_RMID");
 		return (0);
 	}
 	usage();
@@ -1297,9 +1389,42 @@ cmd_mqueue(const char *name)
 	fd = (int)syscall(SYS_mq_open, name, O_CREAT | O_RDWR, 0600, NULL);
 	if (fd < 0)
 		err(1, "mq_open %s", name);
-	syscall(SYS_mq_close, fd);
-	syscall(SYS_mq_unlink, name);
+	if (syscall(SYS_mq_close, fd) < 0)
+		err(1, "mq_close %s", name);
+	if (syscall(SYS_mq_unlink, name) < 0)
+		err(1, "mq_unlink %s", name);
 	return (0);
+}
+
+static int
+cmd_mqueue_op(const char *op, const char *name)
+{
+	int fd;
+
+	if (strcmp(op, "create") == 0) {
+		fd = (int)syscall(SYS_mq_open, name, O_CREAT | O_RDWR, 0666,
+		    NULL);
+		if (fd < 0)
+			err(1, "mq_open create %s", name);
+		if (syscall(SYS_mq_close, fd) < 0)
+			err(1, "mq_close %s", name);
+		return (0);
+	}
+	if (strcmp(op, "open") == 0) {
+		fd = (int)syscall(SYS_mq_open, name, O_RDWR, 0, NULL);
+		if (fd < 0)
+			err(1, "mq_open %s", name);
+		if (syscall(SYS_mq_close, fd) < 0)
+			err(1, "mq_close %s", name);
+		return (0);
+	}
+	if (strcmp(op, "unlink") == 0) {
+		if (syscall(SYS_mq_unlink, name) < 0)
+			err(1, "mq_unlink %s", name);
+		return (0);
+	}
+	usage();
+	return (2);
 }
 
 static int
@@ -1310,8 +1435,10 @@ cmd_shm_open(const char *name)
 	fd = shm_open(name, O_CREAT | O_RDWR, 0600);
 	if (fd < 0)
 		err(1, "shm_open %s", name);
-	close(fd);
-	shm_unlink(name);
+	if (close(fd) < 0)
+		err(1, "close %s", name);
+	if (shm_unlink(name) < 0)
+		err(1, "shm_unlink %s", name);
 	return (0);
 }
 
@@ -1320,7 +1447,11 @@ cmd_varsym(const char *scope, const char *name, const char *val)
 {
 	int level;
 
-	if (strcmp(scope, "user") == 0)
+	if (strcmp(scope, "sys") == 0)
+		level = VARSYM_SYS;
+	else if (strcmp(scope, "prison") == 0)
+		level = VARSYM_PRISON;
+	else if (strcmp(scope, "user") == 0)
 		level = VARSYM_USER;
 	else if (strcmp(scope, "proc") == 0)
 		level = VARSYM_PROC;
@@ -1328,7 +1459,8 @@ cmd_varsym(const char *scope, const char *name, const char *val)
 		usage();
 	if (varsym_set(level, name, val) < 0)
 		err(1, "varsym_set %s", scope);
-	varsym_set(level, name, NULL);
+	if (varsym_set(level, name, NULL) < 0)
+		err(1, "varsym_set del %s", scope);
 	return (0);
 }
 
@@ -1487,8 +1619,14 @@ main(int argc, char **argv)
 		return (cmd_run_as(argv[2], argv[3], &argv[4]));
 	if (strcmp(argv[1], "sysv") == 0 && argc == 3)
 		return (cmd_sysv(argv[2]));
+	if (strcmp(argv[1], "sysv-mk") == 0 && argc == 3)
+		return (cmd_sysv_mk(argv[2]));
+	if (strcmp(argv[1], "sysv-op") == 0 && argc == 4)
+		return (cmd_sysv_op(argv[2], argv[3]));
 	if (strcmp(argv[1], "mqueue") == 0 && argc == 3)
 		return (cmd_mqueue(argv[2]));
+	if (strcmp(argv[1], "mqueue-op") == 0 && argc == 4)
+		return (cmd_mqueue_op(argv[2], argv[3]));
 	if (strcmp(argv[1], "shm-open") == 0 && argc == 3)
 		return (cmd_shm_open(argv[2]));
 	if (strcmp(argv[1], "varsym") == 0 && argc == 5)
