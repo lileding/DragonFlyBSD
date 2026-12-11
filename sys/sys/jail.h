@@ -160,6 +160,8 @@ void	prison_config_apply(struct prison *, const char *, struct iplist *,
 	    prison_cap_t, prison_cap_t, struct jail_ns *, struct iplist *);
 void	prison_swap_root(struct prison *, struct nchandle *,
 	    struct nchandle *);
+void	prison_copy_root(struct prison *, struct nchandle *);
+bool	prison_root_matches(struct prison *, const struct nchandle *);
 void	prison_detach_ns(struct prison *);
 struct prison *prison_find_hold_ns(int, struct jail_ns **);
 

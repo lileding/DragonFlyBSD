@@ -6,10 +6,13 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/jailns.h>
+#include <sys/filedesc.h>
+#include <sys/kern_syscall.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
+#include <sys/proc.h>
 #include <sys/vnode.h>
 
 void
@@ -199,4 +202,81 @@ jailns_vis_vnode_backing_mount(struct vnode *vp, struct mount **mpp)
 	vn_unlock(vp);
 	*mpp = mp;
 	return (0);
+}
+
+int
+jailns_fd_root_prep(struct nchandle *root, struct ucred *cred, bool set_cdir,
+    struct jailns_fd_root *fr)
+{
+	struct vnode *vp;
+	int error;
+
+	bzero(fr, sizeof(*fr));
+	error = kern_chroot_getvp(root, cred, &vp);
+	if (error != 0)
+		return (error);
+	fr->rdir = vp;
+	fr->jdir = vp;
+	vref(vp);
+	cache_copy(root, &fr->nrdir);
+	cache_copy(root, &fr->njdir);
+	if (set_cdir) {
+		fr->cdir = vp;
+		vref(vp);
+		cache_copy(root, &fr->ncdir);
+	}
+	return (0);
+}
+
+void
+jailns_fd_root_swap_locked(struct proc *p, struct jailns_fd_root *newfr,
+    struct jailns_fd_root *oldfr)
+{
+	struct filedesc *fdp = p->p_fd;
+
+	bzero(oldfr, sizeof(*oldfr));
+	oldfr->rdir = fdp->fd_rdir;
+	oldfr->nrdir = fdp->fd_nrdir;
+	fdp->fd_rdir = newfr->rdir;
+	fdp->fd_nrdir = newfr->nrdir;
+	newfr->rdir = NULL;
+	bzero(&newfr->nrdir, sizeof(newfr->nrdir));
+
+	oldfr->jdir = fdp->fd_jdir;
+	oldfr->njdir = fdp->fd_njdir;
+	fdp->fd_jdir = newfr->jdir;
+	fdp->fd_njdir = newfr->njdir;
+	newfr->jdir = NULL;
+	bzero(&newfr->njdir, sizeof(newfr->njdir));
+
+	if (newfr->cdir != NULL) {
+		oldfr->cdir = fdp->fd_cdir;
+		oldfr->ncdir = fdp->fd_ncdir;
+		fdp->fd_cdir = newfr->cdir;
+		fdp->fd_ncdir = newfr->ncdir;
+		newfr->cdir = NULL;
+		bzero(&newfr->ncdir, sizeof(newfr->ncdir));
+	}
+	if ((p->p_flags & P_DIDCHROOT) == 0) {
+		p->p_flags |= P_DIDCHROOT;
+		if (p->p_depth <= 65535 - 32)
+			p->p_depth += 32;
+	}
+}
+
+void
+jailns_fd_root_drop(struct jailns_fd_root *fr)
+{
+	if (fr->nrdir.ncp != NULL)
+		cache_drop(&fr->nrdir);
+	if (fr->njdir.ncp != NULL)
+		cache_drop(&fr->njdir);
+	if (fr->ncdir.ncp != NULL)
+		cache_drop(&fr->ncdir);
+	if (fr->rdir != NULL)
+		vrele(fr->rdir);
+	if (fr->jdir != NULL)
+		vrele(fr->jdir);
+	if (fr->cdir != NULL)
+		vrele(fr->cdir);
 }

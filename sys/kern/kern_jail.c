@@ -527,6 +527,26 @@ prison_swap_root(struct prison *pr, struct nchandle *new_root,
 }
 
 void
+prison_copy_root(struct prison *pr, struct nchandle *nchp)
+{
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	cache_copy(&pr->pr_root, nchp);
+	lockmgr(&jail_lock, LK_RELEASE);
+}
+
+bool
+prison_root_matches(struct prison *pr, const struct nchandle *nch)
+{
+	bool match;
+
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	match = (pr->pr_root.ncp == nch->ncp &&
+	    pr->pr_root.mount == nch->mount);
+	lockmgr(&jail_lock, LK_RELEASE);
+	return (match);
+}
+
+void
 prison_detach_ns(struct prison *pr)
 {
 	lockmgr(&jail_lock, LK_EXCLUSIVE);

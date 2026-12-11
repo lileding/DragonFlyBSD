@@ -14,6 +14,7 @@
 
 #include <sys/types.h>
 #include <sys/param.h>
+#include <sys/namecache.h>
 
 struct jail_ns;
 struct jailns_vis;
@@ -168,6 +169,21 @@ int		jailns_conf_get(struct jail_ns *, struct jailns_conf *);
 void		jailns_conf_free(struct jailns_conf *);
 int		jailns_conf_set(struct jail_ns *, const struct jailns_conf *,
 		    uint64_t, struct ucred *);
+
+struct jailns_fd_root {
+	struct vnode	*rdir;
+	struct vnode	*jdir;
+	struct vnode	*cdir;
+	struct nchandle	 nrdir;
+	struct nchandle	 njdir;
+	struct nchandle	 ncdir;
+};
+
+int		jailns_fd_root_prep(struct nchandle *, struct ucred *, bool,
+		    struct jailns_fd_root *);
+void		jailns_fd_root_swap_locked(struct proc *,
+		    struct jailns_fd_root *, struct jailns_fd_root *);
+void		jailns_fd_root_drop(struct jailns_fd_root *);
 
 /*
  * jail.root filesystem root / traditional prison (optional, sealed on first use).
