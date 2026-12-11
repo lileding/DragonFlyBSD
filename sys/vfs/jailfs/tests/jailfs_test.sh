@@ -5,7 +5,12 @@
 
 set -eu
 
-JFTEST=${JFTEST:-/root/jftest}
+JFTEST_ORIG=${JFTEST:-/root/jftest}
+jftest_dir=$(mktemp -d /tmp/jftest-bin.XXXXXX)
+chmod 0755 "${jftest_dir}"
+JFTEST="${jftest_dir}/jftest"
+cp "${JFTEST_ORIG}" "${JFTEST}"
+chmod 0755 "${JFTEST}"
 mountpoint=$(mktemp -d /tmp/jailfs.XXXXXX)
 other=$(mktemp -d /tmp/jailfs.XXXXXX)
 submnt=$(mktemp -d /tmp/jailfs.XXXXXX)
@@ -64,6 +69,7 @@ cleanup() {
 		umount "${mountpoint}" 2>/dev/null || true
 	fi
 	rmdir "${mountpoint}" "${other}" "${submnt}" 2>/dev/null || true
+	[ -n "${jftest_dir:-}" ] && rm -rf "${jftest_dir}" 2>/dev/null || true
 	rm -f "${errfile}" "${errfile}".*
 }
 trap cleanup EXIT INT TERM
@@ -908,7 +914,7 @@ cat > "${root}/vis/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws}/ro r
 ${vws}/rw rw
 ${vws}/work rwc
@@ -974,7 +980,7 @@ cat > "${root}/vis/inv/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws}/work r
 /etc r
 EOF
@@ -995,7 +1001,7 @@ cat > "${root}/vis/inv2/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws}/work r
 EOF
 expect_error "child vis narrows work to read-only" "Permission denied" \
@@ -1036,7 +1042,7 @@ cat > "${root}/vis2/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws2} rwc
 ${vws2}/rc_zone rc
 ${vws2}/sub/secret r
@@ -1089,7 +1095,7 @@ cat > "${root}/vis2/child/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws2} rwc
 ${vws2}/free_dir2/guard r
 ${vws2}/child_dst/guard r
@@ -1111,7 +1117,7 @@ cat > "${root}/vis2/child2/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws2} rwc
 ${vws2}/child_dst/guard r
 EOF
@@ -1143,7 +1149,7 @@ cat > "${root}/vis_null/jail.visibility" <<EOF
 /usr rx
 /lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 ${vws_nm} rwc
 ${vws_nm}/rc rc
 ${vws_nm}/sub/secret r
@@ -1810,7 +1816,7 @@ expect_error "novarsym_user blocks VARSYM_USER" "Operation not permitted" \
 
 mkdir "${root}/noipc_vis"
 printf 'noipc\n' > "${root}/noipc_vis/jail.capability"
-printf '/bin rx\n/lib rx\n/usr/lib rx\n/libexec rx\n/root rx\n' \
+printf '/bin rx\n/lib rx\n/usr/lib rx\n/libexec rx\n%s rx\n' "${jftest_dir}" \
     > "${root}/noipc_vis/jail.visibility"
 expect_error "vis hiding /var/run/shm blocks shm_open" \
     "No such file or directory" \
@@ -2187,7 +2193,7 @@ cat > "${root}/pvis/jail.visibility" <<EOF
 /lib rx
 /usr/lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 /proc r
 EOF
 "${JFTEST}" exec-enter "${root}/pvis/jail.exec" \
@@ -2201,7 +2207,7 @@ cat > "${root}/pvis_ok/jail.visibility" <<EOF
 /lib rx
 /usr/lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 /proc r
 ${root}/pvis_ok rw
 EOF
@@ -2310,7 +2316,7 @@ chown 65534:65534 "${codex_tmp}/inner.sh"
 /lib rx
 /usr/lib rx
 /libexec rx
-/root rx
+${jftest_dir} rx
 /proc r
 /dev/null rw
 ${codex_tmp}/inner.sh rx
@@ -2540,20 +2546,17 @@ rmdir "${root}/ni1/ni2" "${root}/ni1"
 # Unprivileged (nobody) proc + init=1 + transient=1 auto-evict.
 mkdir "${root}/init_u" "${init_tmp}/u"
 chown 65534:65534 "${root}/init_u" "${init_tmp}/u"
-init_jftest="${init_tmp}/jftest"
-cp "${JFTEST}" "${init_jftest}"
-chmod 0755 "${init_jftest}"
 "${JFTEST}" run-as 65534 65534 /bin/sh -eu -c "
 	mkdir '${root}/init_u/run'
 	printf 'transient = 1\ninit = 1\n' > '${root}/init_u/run/jail.conf'
 	printf 'proc\n' > '${root}/init_u/run/jail.isolation'
-	'${init_jftest}' exec-enter '${root}/init_u/run/jail.exec' \
-	    '${init_jftest}' init-reap '${init_tmp}/u/r' '${init_tmp}/u/rp' \
+	'${JFTEST}' exec-enter '${root}/init_u/run/jail.exec' \
+	    '${JFTEST}' init-reap '${init_tmp}/u/r' '${init_tmp}/u/rp' \
 	    '${init_tmp}/u/st' &
 	ua=\$!
 	t=0; while [ \"\$t\" -lt 80 ] && [ ! -s '${init_tmp}/u/r' ]; do sleep 0.05; t=\$((t+1)); done
 	[ -s '${init_tmp}/u/r' ]
-	'${init_jftest}' exec-enter '${root}/init_u/run/jail.exec' /bin/sleep 60 &
+	'${JFTEST}' exec-enter '${root}/init_u/run/jail.exec' /bin/sleep 60 &
 	ub=\$!
 	t=0; while [ \"\$t\" -lt 80 ] && ! grep -qx \"\$ub\" '${root}/init_u/run/jail.pids'; do sleep 0.05; t=\$((t+1)); done
 	touch '${init_tmp}/u/st'
@@ -2596,10 +2599,12 @@ rmdir "${root}/jinit"
 mkdir "${root}/init_pjoin" "${root}/init_leg"
 printf 'init = 1\n' > "${root}/init_pjoin/jail.conf"
 printf 'proc\n' > "${root}/init_pjoin/jail.isolation"
-pj_out=$("${JFTEST}" parent-join-ebusy "${root}/init_pjoin/jail.exec" \
-    "${init_tmp}/pj.ready" "${init_tmp}/pj.stop" || true)
+rm -f "${init_tmp}/pj.ack"
+"${JFTEST}" parent-join-ebusy "${root}/init_pjoin/jail.exec" \
+    "${init_tmp}/pj.ready" "${init_tmp}/pj.stop" >"${init_tmp}/pj.ack" || true
 touch "${init_tmp}/pj.stop"
-expect_eq "parent-of-init join rejected EBUSY" "${pj_out}" "ebusy-ok"
+expect_eq "parent-of-init join rejected EBUSY" \
+    "$(cat "${init_tmp}/pj.ack" 2>/dev/null || true)" "ebusy-ok"
 echo 1 > "${root}/init_pjoin/jail.kill"
 wait_populated "${root}/init_pjoin" 0
 rmdir "${root}/init_pjoin"
