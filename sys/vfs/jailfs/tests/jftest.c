@@ -8,6 +8,7 @@
 #include <sys/event.h>
 #include <sys/ipc.h>
 #include <sys/jail.h>
+#include <sys/kinfo.h>
 #include <sys/lwp.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
@@ -77,7 +78,8 @@ usage(void)
 	    "  jftest mqueue-op <create|open|unlink> <name>\n"
 	    "  jftest shm-open <name>\n"
 	    "  jftest varsym <sys|prison|user|proc> <name> <val>\n"
-	    "  jftest proc-probe <kill|sigcont|ptrace|prio|kqueue|sysctl> <pid>\n"
+	    "  jftest proc-probe <op> <pid>\n"
+	    "  jftest sigio-wait <readyfile> <hitfile>\n"
 	    "  jftest readlink <path>\n");
 	exit(2);
 }
@@ -1464,6 +1466,33 @@ cmd_varsym(const char *scope, const char *name, const char *val)
 	return (0);
 }
 
+static const char *sigio_hit_path;
+static void
+sigio_handler(int sig __unused)
+{
+	int fd = open(sigio_hit_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	if (fd >= 0) {
+		(void)write(fd, "hit\n", 4);
+		close(fd);
+	}
+}
+
+static int
+cmd_sigio_wait(const char *readyfile, const char *hitfile)
+{
+	int fd;
+
+	sigio_hit_path = hitfile;
+	if (signal(SIGIO, sigio_handler) == SIG_ERR)
+		err(1, "signal SIGIO");
+	fd = open(readyfile, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+	if (fd < 0)
+		err(1, "open %s", readyfile);
+	close(fd);
+	sleep(30);
+	return (0);
+}
+
 static int
 cmd_proc_probe(const char *op, const char *pidstr)
 {
@@ -1513,14 +1542,91 @@ cmd_proc_probe(const char *op, const char *pidstr)
 		}
 		return (0);
 	}
-	if (strcmp(op, "sysctl") == 0) {
+	if (strcmp(op, "sysctl") == 0 || strcmp(op, "args") == 0 ||
+	    strcmp(op, "cwd") == 0 || strcmp(op, "pathname") == 0) {
 		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
 		size_t len = 0;
 
+		if (strcmp(op, "args") == 0)
+			mib[2] = KERN_PROC_ARGS;
+		else if (strcmp(op, "cwd") == 0)
+			mib[2] = KERN_PROC_CWD;
+		else if (strcmp(op, "pathname") == 0)
+			mib[2] = KERN_PROC_PATHNAME;
 		if (sysctl(mib, 4, NULL, &len, NULL, 0) < 0)
-			err(1, "sysctl %d", (int)pid);
+			err(1, "sysctl %s %d", op, (int)pid);
 		if (len == 0)
-			errx(1, "sysctl %d: No such process", (int)pid);
+			errx(1, "sysctl %s %d: No such process", op, (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "getpgid") == 0) {
+		if (getpgid(pid) < 0)
+			err(1, "getpgid %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "getsid") == 0) {
+		if (getsid(pid) < 0)
+			err(1, "getsid %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "lwkt") == 0) {
+		int mib[3] = { CTL_KERN, KERN_PROC,
+		    KERN_PROC_ALL | KERN_PROC_FLAG_LWKT };
+		struct kinfo_proc *kp;
+		size_t len = 0, i, cnt;
+
+		if (sysctl(mib, 3, NULL, &len, NULL, 0) < 0)
+			err(1, "sysctl lwkt size");
+		kp = malloc(len + sizeof(*kp));
+		if (kp == NULL)
+			err(1, "malloc");
+		if (sysctl(mib, 3, kp, &len, NULL, 0) < 0)
+			err(1, "sysctl lwkt");
+		cnt = len / sizeof(*kp);
+		for (i = 0; i < cnt; ++i) {
+			if (kp[i].kp_pid == -1) {
+				free(kp);
+				return (0);
+			}
+		}
+		free(kp);
+		errx(1, "sysctl lwkt: No kernel threads");
+	}
+	if (strcmp(op, "getaff") == 0) {
+		cpumask_t mask;
+		if (lwp_getaffinity(pid, -1, &mask) < 0)
+			err(1, "lwp_getaffinity %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "setaff") == 0) {
+		cpumask_t mask;
+		CPUMASK_ASSBIT(mask, 0);
+		if (lwp_setaffinity(pid, -1, &mask) < 0)
+			err(1, "lwp_setaffinity %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "fsetown") == 0 || strcmp(op, "sigio-pgrp") == 0) {
+		int pfd[2];
+		pid_t owner = (strcmp(op, "sigio-pgrp") == 0) ? -pid : pid;
+
+		if (pipe(pfd) < 0)
+			err(1, "pipe");
+		if (fcntl(pfd[0], F_SETOWN, owner) < 0) {
+			int saved = errno;
+			close(pfd[0]);
+			close(pfd[1]);
+			errno = saved;
+			err(1, "F_SETOWN %d", (int)owner);
+		}
+		if (strcmp(op, "sigio-pgrp") == 0) {
+			if (fcntl(pfd[0], F_SETFL, O_ASYNC) < 0)
+				err(1, "F_SETFL O_ASYNC");
+			if (write(pfd[1], "x", 1) != 1)
+				err(1, "write sigio");
+			usleep(100000);
+		}
+		close(pfd[0]);
+		close(pfd[1]);
 		return (0);
 	}
 	usage();
@@ -1633,6 +1739,8 @@ main(int argc, char **argv)
 		return (cmd_varsym(argv[2], argv[3], argv[4]));
 	if (strcmp(argv[1], "proc-probe") == 0 && argc == 4)
 		return (cmd_proc_probe(argv[2], argv[3]));
+	if (strcmp(argv[1], "sigio-wait") == 0 && argc == 4)
+		return (cmd_sigio_wait(argv[2], argv[3]));
 	if (strcmp(argv[1], "readlink") == 0 && argc == 3)
 		return (cmd_readlink(argv[2]));
 	usage();
