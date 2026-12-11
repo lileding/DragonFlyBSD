@@ -27,161 +27,17 @@
  * SUCH DAMAGE.
  */
 
-#ifdef __arm__
-#include <arm/param.h>
-#else /* !__arm__ */
-
 #ifndef _MACHINE_PARAM_H_
 #define	_MACHINE_PARAM_H_
-
-/*
- * Machine dependent constants for arm64.
- */
-
-#include <machine/alignbytes.h>
-
-#define	STACKALIGNBYTES	(16 - 1)
-#define	STACKALIGN(p)	((uint64_t)(p) & ~STACKALIGNBYTES)
-
-#ifndef MACHINE
-#define	MACHINE		"arm64"
-#endif
-#ifndef MACHINE_ARCH
-#define	MACHINE_ARCH	"aarch64"
-#endif
-#ifndef MACHINE_ARCH32
-#define	MACHINE_ARCH32	"armv7"
-#endif
 
 #ifndef _MACHINE_PLATFORM
 #define	_MACHINE_PLATFORM	arm64
 #endif
+
 #ifndef MACHINE_PLATFORM
 #define	MACHINE_PLATFORM	"arm64"
 #endif
 
-#ifdef SMP
-#ifndef MAXCPU
-#define	MAXCPU		1024
-#endif
-#else
-#define	MAXCPU		256
-#endif
-
-#ifndef SMP_MAXCPU
-#define	SMP_MAXCPU	MAXCPU
-#endif
-
-#ifndef MAXMEMDOM
-#define	MAXMEMDOM	8
-#endif
-
-#ifndef ALIGNBYTES
-#define	ALIGNBYTES	__ALIGNBYTES
-#endif
-#ifndef ALIGN
-#define	ALIGN(p)	__ALIGNPTR(p)
-#endif
-/*
- * ALIGNED_POINTER is a boolean macro that checks whether an address
- * is valid to fetch data elements of type t from on this architecture.
- * This does not reflect the optimal alignment, just the possibility
- * (within reasonable limits).
- */
-#define	ALIGNED_POINTER(p, t)	((((u_long)(p)) & (sizeof(t) - 1)) == 0)
-
-/*
- * CACHE_LINE_SIZE is the compile-time maximum cache line size for an
- * architecture.  It should be used with appropriate caution.
- */
-#define	CACHE_LINE_SHIFT	7
-#define	CACHE_LINE_SIZE		(1 << CACHE_LINE_SHIFT)
-
-#define	PAGE_SHIFT_4K	12
-#define	PAGE_SIZE_4K	(1 << PAGE_SHIFT_4K)
-
-#define	PAGE_SHIFT_16K	14
-#define	PAGE_SIZE_16K	(1 << PAGE_SHIFT_16K)
-
-#define	PAGE_SHIFT_64K	16
-#define	PAGE_SIZE_64K	(1 << PAGE_SHIFT_64K)
-
-#define	PAGE_SHIFT	PAGE_SHIFT_4K
-#define	PAGE_SIZE	(1 << PAGE_SHIFT)
-#define	PAGE_MASK	(PAGE_SIZE - 1)
-
-#define	MAXPAGESIZES	4		/* maximum number of supported page sizes */
-
-#define	MAXPHYS		(128 * 1024)	/* max raw I/O transfer size */
-#define	MAXDUMPPGS	(MAXPHYS / PAGE_SIZE)
-
-#define	DEV_BSHIFT	9		/* log2(DEV_BSIZE) */
-#define	DEV_BSIZE	(1<<DEV_BSHIFT)
-#define	DEV_BMASK	(DEV_BSIZE - 1)
-
-#ifndef BLKDEV_IOSIZE
-#define	BLKDEV_IOSIZE	PAGE_SIZE	/* default block device I/O size */
-#endif
-
-/*
- * MMU segment size (level 2 block = 2MB)
- */
-#define	SEG_SHIFT	21
-#define	SEG_SIZE	(1<<SEG_SHIFT)	/* bytes per mmu segment (level 2) */
-#define	SEG_MASK	(SEG_SIZE-1)
-
-#ifndef KSTACK_PAGES
-#if defined(KASAN) || defined(KMSAN)
-#define	KSTACK_PAGES	6
-#else
-#define	KSTACK_PAGES	4	/* pages of kernel stack (with pcb) */
-#endif
-#endif
-
-#define	KSTACK_GUARD_PAGES	1	/* pages of kstack guard; 0 disables */
-#define	PCPU_PAGES		1
-
-#define	UPAGES			4
-
-#ifdef PERTHREAD_SSP
-#define	NO_PERTHREAD_SSP	__nostackprotector
-#else
-#define	NO_PERTHREAD_SSP
-#endif
-
-/*
- * Mach derived conversion macros
- */
-#define	ctob(x)		((x) << PAGE_SHIFT)
-#define	btoc(x)		(((unsigned)(x) + PAGE_MASK) >> PAGE_SHIFT)
-
-/*
- * btodb() is messy and perhaps slow because `bytes' may be an off_t.  We
- * want to shift an unsigned type to avoid sign extension and we don't
- * want to widen `bytes' unnecessarily.  Assume that the result fits in
- * a daddr_t.
- */
-#define	btodb(bytes)			/* calculates (bytes / DEV_BSIZE) */ \
-	(sizeof (bytes) > sizeof(long) \
-	 ? (daddr_t)((unsigned long long)(bytes) >> DEV_BSHIFT) \
-	 : (daddr_t)((unsigned long)(bytes) >> DEV_BSHIFT))
-
-#define	dbtob(db)			/* calculates (db * DEV_BSIZE) */ \
-	((off_t)(db) << DEV_BSHIFT)
-
-#define	arm64_btop(x)		((unsigned long)(x) >> PAGE_SHIFT)
-#define	arm64_ptob(x)		((unsigned long)(x) << PAGE_SHIFT)
-
-#define	pgtok(x)		((x) * (PAGE_SIZE / 1024))
-
-#define	round_page(x)	((((unsigned long)(x)) + PAGE_MASK) & ~(unsigned long)(PAGE_MASK))
-#define	trunc_page(x)	((unsigned long)(x) & ~(unsigned long)(PAGE_MASK))
-
-#if defined(_KERNEL) || defined(_KERNEL_STRUCTURES)
-#define	atop(x)		((vm_pindex_t)((x) >> PAGE_SHIFT))
-#define	ptoa(x)		((vm_paddr_t)(x) << PAGE_SHIFT)
-#endif
+#include <cpu/param.h>
 
 #endif /* !_MACHINE_PARAM_H_ */
-
-#endif /* !__arm__ */
