@@ -56,7 +56,8 @@ typedef enum {
 	Pmap,		/* memory map */
 	Ptype,		/* executable type */
 	Pcmdline,	/* command line */
-	Prlimit		/* resource limits */
+	Prlimit,	/* resource limits */
+	Pjail		/* current jailfs management namespace */
 } pfstype;
 
 /*
@@ -88,7 +89,7 @@ struct pfsnode {
 #define PROCFS_FILENO(pid, type) \
 	(((type) < Pproc) ? \
 			((type) + 2) : \
-			((((pid)+1) << 4) + ((int) (type))))
+			((((pid)+1) << 5) + ((int) (type))))
 
 /* XXX: Is PRIV_DEBUG_UNPRIV correct? */
 #define CHECKIO(p1, p2) \

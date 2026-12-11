@@ -47,6 +47,7 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/caps.h>
+#include <sys/jailns.h>
 #include <sys/signalvar.h>
 #include <sys/vnode.h>
 #include <sys/uio.h>
@@ -146,6 +147,7 @@ static struct proc_target {
 	{ DT_REG, N("rlimit"),	Prlimit,	NULL },
 	{ DT_LNK, N("file"),	Pfile,		NULL },
 	{ DT_LNK, N("exe"),	Pfile,		NULL },
+	{ DT_LNK, N("jail"),	Pjail,		NULL },
 #undef N
 };
 static const int nproc_targets = NELEM(proc_targets);
@@ -667,6 +669,30 @@ procfs_getattr(struct vop_getattr_args *ap)
 		break;
 	}
 
+	case Pjail: {
+		struct jail_ns *ns;
+		char *pathbuf;
+
+		if (curthread->td_ucred == NULL ||
+		    !PRISON_CHECK(curthread->td_ucred, procp->p_ucred)) {
+			error = ENOENT;
+			break;
+		}
+		ns = jailns_proc_ns(procp);
+		pfs_pdone(procp);
+		procp = NULL;
+		if (ns != NULL) {
+			pathbuf = kmalloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+			if (jailns_ns_path(ns, curproc, curthread->td_ucred,
+			    pathbuf, MAXPATHLEN) == 0)
+				vap->va_size = strlen(pathbuf);
+			kfree(pathbuf, M_TEMP);
+			jailns_drop(ns);
+		}
+		vap->va_bytes = vap->va_size;
+		break;
+	}
+
 	case Pmem:
 		/*
 		 * If we denied owner access earlier, then we have to
@@ -1165,6 +1191,29 @@ procfs_readlink(struct vop_readlink_args *ap)
 		kfree(freepath, M_TEMP);
 		pfs_pdone(procp);
 		return (error);
+	case Pjail: {
+		struct jail_ns *ns;
+		char *pathbuf;
+
+		procp = pfs_pfind(pfs->pfs_pid);
+		if (procp == NULL || procp->p_ucred == NULL ||
+		    !PRISON_CHECK(ap->a_cred, procp->p_ucred)) {
+			pfs_pdone(procp);
+			return (ENOENT);
+		}
+		ns = jailns_proc_ns(procp);
+		pfs_pdone(procp);
+		if (ns == NULL)
+			return (ENOENT);
+		pathbuf = kmalloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		error = jailns_ns_path(ns, curproc, ap->a_cred, pathbuf,
+		    MAXPATHLEN);
+		jailns_drop(ns);
+		if (error == 0)
+			error = uiomove(pathbuf, strlen(pathbuf), ap->a_uio);
+		kfree(pathbuf, M_TEMP);
+		return (error);
+	}
 	default:
 		return (EINVAL);
 	}

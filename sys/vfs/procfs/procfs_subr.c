@@ -198,6 +198,13 @@ loop:
 		vp->v_type = VLNK;
 		break;
 
+	case Pjail:
+		pfs->pfs_mode = (VREAD) |
+				(VREAD >> 3) |
+				(VREAD >> 6);
+		vp->v_type = VLNK;
+		break;
+
 	case Pmem:
 		pfs->pfs_mode = (VREAD|VWRITE);
 		vp->v_type = VREG;
