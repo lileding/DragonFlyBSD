@@ -403,6 +403,15 @@ jailns_run_evict_hook(struct jail_ns *ns)
 	lockmgr(&jailns_evict_lock, LK_RELEASE);
 }
 
+static void
+jailns_run_appear_hook(void)
+{
+	lockmgr(&jailns_evict_lock, LK_SHARED);
+	if (jailns_appear_hook != NULL)
+		jailns_appear_hook();
+	lockmgr(&jailns_evict_lock, LK_RELEASE);
+}
+
 static struct prison *
 jailns_detach_prison_locked(struct jail_ns *ns)
 {
@@ -1525,6 +1534,197 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	jailns_notify_flush(&notify);
 	jailns_drop(old_ns);
 	jailns_drop(old_exec);
+	return (error);
+}
+
+static int
+jailns_resolve_legacy_parent(struct proc *p, struct jail_ns **parentp,
+    bool *createdp)
+{
+	struct jail_ns *cur, *next;
+	char *path;
+	const char *s, *e;
+	int error = 0;
+
+	*createdp = false;
+	jailns_lock_shared();
+	cur = p->p_ns;
+	if (cur != NULL)
+		jailns_hold(cur);
+	jailns_unlock();
+	if (cur == NULL)
+		return (ESRCH);
+	if (cur != &jailns_root_node) {
+		*parentp = cur;
+		return (0);
+	}
+	path = kmalloc(MAXPATHLEN, M_JAILNS, M_WAITOK);
+	lockmgr(&jailns_legacy_lock, LK_SHARED);
+	strlcpy(path, jailns_legacy_parent, MAXPATHLEN);
+	lockmgr(&jailns_legacy_lock, LK_RELEASE);
+	for (s = path; *s != '\0'; s = e) {
+		size_t clen;
+		int tries = 0;
+
+		while (*s == '/')
+			++s;
+		if (*s == '\0')
+			break;
+		for (e = s; *e != '\0' && *e != '/'; ++e)
+			;
+		clen = (size_t)(e - s);
+		for (;;) {
+			jailns_lock_shared();
+			if (cur->dead) {
+				jailns_unlock();
+				error = ENOENT;
+				goto out;
+			}
+			next = jailns_child_find(cur, s, clen);
+			if (next != NULL)
+				jailns_hold(next);
+			jailns_unlock();
+			if (next != NULL)
+				break;
+			error = jailns_create(cur, s, clen, 0, 0, 0755, &next);
+			if (error == 0) {
+				*createdp = true;
+				break;
+			}
+			if (error != EEXIST || ++tries >= 4)
+				goto out;
+		}
+		jailns_drop(cur);
+		cur = next;
+	}
+out:
+	kfree(path, M_JAILNS);
+	if (error != 0) {
+		jailns_drop(cur);
+		return (error);
+	}
+	*parentp = cur;
+	return (0);
+}
+
+int
+jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
+    const struct sockaddr_storage *ips, u_int nips)
+{
+	struct proc *p = curproc;
+	struct jailns_notify notify;
+	struct jailns_fd_root newfr = { 0 }, oldfr = { 0 };
+	struct nchandle root_nch = { 0 };
+	struct jail_ns *parent = NULL, *child = NULL;
+	struct jail_ns *old_ns = NULL, *old_exec = NULL;
+	struct jailns_vis *old_vis = NULL;
+	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
+	char jid_name[16];
+	size_t jid_len, rlen;
+	u_int slot, i;
+	bool created_parent = false;
+	int error;
+
+	if ((error = jailns_jail_enter_prep(pr, &root_nch, &newfr)) != 0)
+		return (error);
+	if ((error = jailns_resolve_legacy_parent(p, &parent,
+	    &created_parent)) != 0)
+		goto out;
+
+	jid_len = (size_t)ksnprintf(jid_name, sizeof(jid_name), "%d",
+	    pr->pr_id);
+	child = kmalloc(sizeof(*child), M_JAILNS, M_WAITOK | M_ZERO);
+	RB_INIT(&child->children);
+	LIST_INIT(&child->procs);
+	bcopy(jid_name, child->name, jid_len + 1);
+	child->refs = 1;
+	for (slot = 0; slot < JAILNS_ATTR_COUNT; ++slot)
+		child->attrs[slot].mode = jailns_default_modes[slot];
+	child->flags = JAILNS_F_SEALED | JAILNS_F_HAS_ROOT |
+	    JAILNS_F_HAS_CONF | JAILNS_F_TRANSIENT;
+	rlen = strlen(root_path);
+	child->local_root_path = kmalloc(rlen + 1, M_JAILNS, M_WAITOK);
+	bcopy(root_path, child->local_root_path, rlen + 1);
+	if (host != NULL && host[0] != '\0') {
+		strlcpy(child->conf_host, host, sizeof(child->conf_host));
+		child->conf_flags |= JAILNS_CONF_F_HOST;
+	}
+	if (nips > 0 && ips != NULL) {
+		child->conf_ips = kmalloc(sizeof(*ips) * nips, M_JAILNS,
+		    M_WAITOK);
+		bcopy(ips, child->conf_ips, sizeof(*ips) * nips);
+		child->conf_nips = nips;
+		for (i = 0; i < nips; ++i) {
+			if (ips[i].ss_family == AF_INET)
+				child->conf_flags |= JAILNS_CONF_F_IPV4;
+			else if (ips[i].ss_family == AF_INET6)
+				child->conf_flags |= JAILNS_CONF_F_IPV6;
+		}
+	}
+
+	jailns_notify_init(&notify);
+	jailns_notify_reserve(&notify, jailns_depth(parent) + 1);
+	newcr = crget();
+	jailns_lock_exclusive();
+	lwkt_gettoken(&p->p_token);
+	if (p->p_ns == NULL || (p->p_flags & P_WEXIT) != 0)
+		error = ESRCH;
+	else if (p->p_nthreads > 1 || p->p_fd->fd_refcnt > 1)
+		error = EBUSY;
+	else if (p->p_ucred->cr_prison != NULL ||
+	    !jailns_is_within(parent, p->p_ns) || parent->eff_vis != NULL)
+		error = EPERM;
+	else if (parent->dead)
+		error = ENOENT;
+	else if (parent->eff_prison != NULL)
+		error = EOPNOTSUPP;
+	else if (jailns_any_closed(p->p_ns) || jailns_any_closed(parent))
+		error = EBUSY;
+	else if (jailns_child_find(parent, jid_name, jid_len) != NULL ||
+	    jailns_ctrl_name_present_locked(parent, jid_name, jid_len))
+		error = EEXIST;
+	else if ((error = jailns_seal_validate_locked(parent)) == 0) {
+		child->id = jailns_next_id++;
+		child->parent = parent;
+		jailns_hold(parent);
+		child->eff_caps = parent->eff_caps;
+		prison_hold(pr);
+		child->local_prison = pr;
+		child->eff_prison = pr;
+		RB_INSERT(jailns_children, &parent->children, child);
+		parent->flags |= JAILNS_F_SEALED;
+		++parent->dirgen;
+		prison_config_apply(pr, NULL, NULL, 0, 0, child, NULL);
+		jailns_jail_enter_commit_locked(p, child, pr, &newfr, &oldfr,
+		    &newcr, &oldcr, &old_tdcr, &old_vis, &old_ns, &old_exec,
+		    &notify);
+		child = NULL;
+	}
+	lwkt_reltoken(&p->p_token);
+	jailns_unlock();
+
+	if (newcr != NULL)
+		crfree(newcr);
+	if (oldcr != NULL)
+		crfree(oldcr);
+	if (old_tdcr != NULL)
+		crfree(old_tdcr);
+	jailns_vis_drop(old_vis);
+	jailns_notify_flush(&notify);
+	jailns_drop(old_ns);
+	jailns_drop(old_exec);
+	if (child != NULL) {
+		kfree(child->local_root_path, M_JAILNS);
+		kfree(child->conf_ips, M_JAILNS);
+		kfree(child, M_JAILNS);
+	}
+out:
+	if (created_parent || error == 0)
+		jailns_run_appear_hook();
+	jailns_drop(parent);
+	cache_drop(&root_nch);
+	jailns_fd_root_drop(&newfr);
+	jailns_fd_root_drop(&oldfr);
 	return (error);
 }
 
