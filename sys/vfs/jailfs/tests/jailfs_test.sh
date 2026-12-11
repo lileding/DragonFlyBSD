@@ -2459,6 +2459,9 @@ expect_member "${root}/init_p/capsub" "${a_pid}"
 expect_error "existing reaper owner blocked from init=1" \
     "Operation not permitted" \
     "${JFTEST}" reap-acquire-exec "${root}/init_p/jail.exec" /usr/bin/true
+expect_error "unrelated supervisor child blocked from init=1" \
+    "Operation not permitted" \
+    "${JFTEST}" reap-fork-exec "${root}/init_p/jail.exec" /usr/bin/true
 
 "${JFTEST}" exec-enter "${root}/init_p/jail.exec" \
     "${JFTEST}" orphan-spawn "${init_tmp}/c.info" "${a_pid}" 42 &
@@ -2587,19 +2590,78 @@ expect_error "dead jail.root init rejects jail-attach ESHUTDOWN" \
 rm -f "${jroot}/tmp/ji.ready" "${jroot}/tmp/ji.reaped" "${jroot}/tmp/ji.stop"
 rmdir "${root}/jinit"
 
+mkdir "${root}/init_pjoin" "${root}/init_leg"
+printf 'init = 1\n' > "${root}/init_pjoin/jail.conf"
+printf 'proc\n' > "${root}/init_pjoin/jail.isolation"
+"${JFTEST}" parent-join-ebusy "${root}/init_pjoin/jail.exec" \
+    "${init_tmp}/pj.ready" "${init_tmp}/pj.stop" ||
+    fail "parent-of-init join did not fail EBUSY cleanly"
+wait_populated "${root}/init_pjoin" 0
+rmdir "${root}/init_pjoin"
+
+# Legacy jail(2) entering an init=1 legacy_parent installs init & enforces ESHUTDOWN.
+printf 'init = 1\n' > "${root}/init_leg/jail.conf"
+printf 'proc\n' > "${root}/init_leg/jail.isolation"
+sysctl kern.jailns.legacy_parent=/init_leg >/dev/null
+"${JFTEST}" jail-call v1 "${jroot}" leginit1 none \
+    /root/jftest init-reap /tmp/li.ready /tmp/li.reaped /tmp/li.stop &
+li_a=$!
+wait_file_nonempty "${jroot}/tmp/li.ready"
+"${JFTEST}" jail-call v1 "${jroot}" leginit2 none /bin/sleep 60 &
+li_b=$!
+tries=0
+while [ "${tries}" -lt 80 ] && [ "$(ls "${root}/init_leg" | grep -c '^[0-9]' || true)" -lt 2 ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+touch "${jroot}/tmp/li.stop"
+wait "${li_a}" || fail "legacy init=1 first jail(2) failed"
+rc=0
+wait "${li_b}" || rc=$?
+expect_eq "legacy init=1 second jail(2) SIGKILLed on init exit" "${rc}" "137"
+wait_populated "${root}/init_leg" 0
+expect_error "dead legacy_parent init=1 rejects jail(2) ESHUTDOWN" \
+    "Can't send after socket shutdown" \
+    "${JFTEST}" jail-call v1 "${jroot}" leginit3 none /bin/sh -c 'exit 0'
+sysctl "kern.jailns.legacy_parent=${orig_legacy_parent}" >/dev/null
+rm -f "${jroot}/tmp/li.ready" "${jroot}/tmp/li.reaped" "${jroot}/tmp/li.stop"
+tries=0
+while [ "${tries}" -lt 80 ] && [ "$(ls "${root}/init_leg" | grep -c '^[0-9]' || true)" -gt 0 ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+rmdir "${root}/init_leg"
+
 mkdir "${root}/init_race"
 ri=0
-while [ "${ri}" -lt 8 ]; do
+while [ "${ri}" -lt 6 ]; do
 	rd="${root}/init_race/r_${ri}"
 	mkdir "${rd}"
 	printf 'transient = 1\ninit = 1\n' > "${rd}/jail.conf"
 	printf 'proc\n' > "${rd}/jail.isolation"
-	"${JFTEST}" exec-enter "${rd}/jail.exec" /bin/sleep 0.05 &
+	rm -f "${init_tmp}/r1" "${init_tmp}/r2" "${init_tmp}/rstop"
+	"${JFTEST}" exec-enter "${rd}/jail.exec" \
+	    "${JFTEST}" init-contend "${init_tmp}/r1" "${init_tmp}/rstop" &
 	rp1=$!
-	"${JFTEST}" exec-enter "${rd}/jail.exec" /bin/sleep 0.05 &
+	"${JFTEST}" exec-enter "${rd}/jail.exec" \
+	    "${JFTEST}" init-contend "${init_tmp}/r2" "${init_tmp}/rstop" &
 	rp2=$!
-	wait "${rp1}" 2>/dev/null || true
-	wait "${rp2}" 2>/dev/null || true
+	wait_file_nonempty "${init_tmp}/r1"
+	wait_file_nonempty "${init_tmp}/r2"
+	r1=$(cat "${init_tmp}/r1")
+	r2=$(cat "${init_tmp}/r2")
+	roles=$(printf '%s\n%s\n' "${r1}" "${r2}" | sort | tr '\n' ' ' | sed 's/ $//')
+	expect_eq "race ${ri} exactly one init and one worker" "${roles}" "init worker"
+	touch "${init_tmp}/rstop"
+	rc1=0; wait "${rp1}" || rc1=$?
+	rc2=0; wait "${rp2}" || rc2=$?
+	if [ "${r1}" = "init" ]; then
+		expect_eq "race ${ri} init exit 0" "${rc1}" "0"
+		expect_eq "race ${ri} worker SIGKILL" "${rc2}" "137"
+	else
+		expect_eq "race ${ri} worker SIGKILL" "${rc1}" "137"
+		expect_eq "race ${ri} init exit 0" "${rc2}" "0"
+	fi
 	ri=$((ri + 1))
 done
 tries=0

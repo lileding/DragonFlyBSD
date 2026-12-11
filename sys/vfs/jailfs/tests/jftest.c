@@ -91,6 +91,9 @@ usage(void)
 	    "  jftest reap-release\n"
 	    "  jftest reap-acquire-exec <exec_file> <cmd> [args...]\n"
 	    "  jftest init-reap <readyfile> <reapedfile> <stopfile>\n"
+	    "  jftest init-contend <rolefile> <stopfile>\n"
+	    "  jftest reap-fork-exec <exec_file> <cmd> [args...]\n"
+	    "  jftest parent-join-ebusy <exec_file> <readyfile> <stopfile>\n"
 	    "  jftest orphan-spawn <infofile> <expect_ppid> <exit_code>\n");
 	exit(2);
 }
@@ -1780,6 +1783,114 @@ cmd_orphan_spawn(const char *infofile, const char *expstr,
 	_exit(code);
 }
 
+static int
+cmd_init_contend(const char *rolefile, const char *stopfile)
+{
+	struct reaper_status st;
+	const char *role;
+	int fd;
+
+	memset(&st, 0, sizeof(st));
+	if (procctl(P_PID, 0, PROC_REAP_STATUS, &st) < 0)
+		err(1, "PROC_REAP_STATUS");
+	if ((st.flags & (REAPER_STAT_OWNED | REAPER_STAT_NORELEASE)) ==
+	    (REAPER_STAT_OWNED | REAPER_STAT_NORELEASE)) {
+		if (procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) == 0 ||
+		    errno != EPERM)
+			errx(1, "init release expected EPERM, got %d", errno);
+		role = "init\n";
+	} else if (st.flags == 0) {
+		if (procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) == 0 ||
+		    errno != ENOTCONN)
+			errx(1, "worker release expected ENOTCONN, got %d",
+			    errno);
+		role = "worker\n";
+	} else {
+		errx(1, "unexpected reaper flags 0x%x", st.flags);
+	}
+	fd = open(rolefile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		err(1, "open %s", rolefile);
+	if (write_all(fd, role, strlen(role)) < 0)
+		err(1, "write %s", rolefile);
+	close(fd);
+	if (role[0] == 'i') {
+		while (access(stopfile, F_OK) != 0)
+			usleep(10000);
+		return (0);
+	}
+	for (;;)
+		sleep(60);
+}
+
+static int
+cmd_reap_fork_exec(const char *exec_path, char **argv)
+{
+	pid_t pid;
+	int status;
+
+	if (procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL) < 0)
+		err(1, "PROC_REAP_ACQUIRE");
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0)
+		return (cmd_enter_payload(exec_path, "1\n", argv));
+	if (waitpid(pid, &status, 0) < 0)
+		err(1, "waitpid");
+	if (WIFEXITED(status))
+		return (WEXITSTATUS(status));
+	return (1);
+}
+
+static int
+cmd_parent_join_ebusy(const char *exec_path, const char *readyfile,
+    const char *stopfile)
+{
+	pid_t pid;
+	int fd, i, saved, status;
+
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		char *av[6] = {
+			__DECONST(char *, "/root/jftest"),
+			__DECONST(char *, "init-reap"),
+			__DECONST(char *, readyfile),
+			__DECONST(char *, "/dev/null"),
+			__DECONST(char *, stopfile),
+			NULL
+		};
+		return (cmd_enter_payload(exec_path, "1\n", av));
+	}
+	for (i = 0; i < 200 && access(readyfile, F_OK) != 0; ++i)
+		usleep(20000);
+	if (access(readyfile, F_OK) != 0)
+		errx(1, "child init did not become ready");
+
+	fd = open(exec_path, O_WRONLY | O_TRUNC);
+	if (fd < 0)
+		err(1, "open %s", exec_path);
+	if (write_all(fd, "1\n", 2) < 0)
+		err(1, "write %s", exec_path);
+	close(fd);
+
+	execl("/usr/bin/true", "true", (char *)NULL);
+	saved = errno;
+
+	fd = open(stopfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0)
+		close(fd);
+	(void)waitpid(pid, &status, 0);
+	if (saved != EBUSY)
+		errx(1, "parent-join expected EBUSY (%d), got %d", EBUSY,
+		    saved);
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+		errx(1, "child init failed status=0x%x", status);
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1888,6 +1999,12 @@ main(int argc, char **argv)
 		return (cmd_reap_acquire_exec(argv[2], &argv[3]));
 	if (strcmp(argv[1], "init-reap") == 0 && argc == 5)
 		return (cmd_init_reap(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "init-contend") == 0 && argc == 4)
+		return (cmd_init_contend(argv[2], argv[3]));
+	if (strcmp(argv[1], "reap-fork-exec") == 0 && argc >= 4)
+		return (cmd_reap_fork_exec(argv[2], &argv[3]));
+	if (strcmp(argv[1], "parent-join-ebusy") == 0 && argc == 5)
+		return (cmd_parent_join_ebusy(argv[2], argv[3], argv[4]));
 	if (strcmp(argv[1], "orphan-spawn") == 0 && argc == 5)
 		return (cmd_orphan_spawn(argv[2], argv[3], argv[4]));
 	usage();
