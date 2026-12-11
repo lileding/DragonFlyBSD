@@ -536,17 +536,17 @@ exit1(int rv)
 	pp = NULL;
 
 	/*
+	 * Release controlled reaper for exit before tearing down our
+	 * management namespace so any sibling processes killed by an
+	 * exiting init=1 domain cannot reparent orphans back onto us.
+	 */
+	reap = reaper_exit(p);
+
+	/*
 	 * Stop counting as a live member of our management namespace.  The
 	 * reference is kept until the zombie is reaped.
 	 */
 	jailns_proc_exit(p);
-
-	/*
-	 * release controlled reaper for exit if we own it and return the
-	 * remaining reaper (the one for us), which we will drop after we
-	 * are done.
-	 */
-	reap = reaper_exit(p);
 
 	/*
 	 * Reparent all of this process's children to the init process or

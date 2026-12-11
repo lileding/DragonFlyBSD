@@ -108,6 +108,7 @@ union reaper_info {
 
 #define REAPER_STAT_OWNED	0x00000001
 #define REAPER_STAT_REALINIT	0x00000002
+#define REAPER_STAT_NORELEASE	0x00000004
 
 #define REAPER_KILL_CHILDREN	0x00000001 /* kill direct children only */
 

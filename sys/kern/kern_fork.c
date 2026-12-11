@@ -1037,6 +1037,11 @@ release_again:
 		reap = p->p_reaper;
 		KKASSERT(reap != NULL);
 		if (reap->p == p) {
+			if ((reap->flags & REAPER_STAT_NORELEASE) != 0) {
+				error = EPERM;
+				lwkt_reltoken(&p->p_token);
+				break;
+			}
 			reaper_hold(reap);	/* in case of thread race */
 			lockmgr(&reap->lock, LK_EXCLUSIVE);
 			if (reap->p != p) {
@@ -1159,6 +1164,78 @@ reaper_drop(struct sysreaper *next)
 			next = NULL;
 		}
 	}
+}
+
+/*
+ * Allocate an uninitialized sysreaper outside caller locks for jailns init=1.
+ */
+struct sysreaper *
+reaper_alloc(void)
+{
+	return (kmalloc(sizeof(struct sysreaper), M_REAPER,
+	    M_WAITOK | M_ZERO));
+}
+
+void
+reaper_free_unused(struct sysreaper *reap)
+{
+	if (reap != NULL) {
+		KKASSERT(reap->refs == 0 && reap->p == NULL &&
+		    reap->parent == NULL);
+		kfree(reap, M_REAPER);
+	}
+}
+
+/*
+ * Attach a newly allocated non-releasable reaper to process p as the init
+ * process of an isolation domain.  Returns any displaced p_reaper reference
+ * for the caller to drop via reaper_drop() after releasing locks.
+ *
+ * Caller holds p->p_token and guarantees p does not already own a reaper.
+ * On return reap has 2 references: one held by p->p_reaper and one returned
+ * to the caller (jail_ns->init_reaper).
+ */
+struct sysreaper *
+reaper_init_jailns(struct proc *p, struct sysreaper *reap,
+    struct sysreaper *parent)
+{
+	struct sysreaper *old = p->p_reaper;
+
+	KKASSERT(old == NULL || old->p != p);
+	if (parent != NULL) {
+		reaper_hold(parent);
+		reap->parent = parent;
+	} else {
+		reap->parent = old;
+		old = NULL;
+	}
+	reap->p = p;
+	reap->flags = REAPER_STAT_OWNED | REAPER_STAT_NORELEASE;
+	reap->refs = 2;
+	lockinit(&reap->lock, "subrp", 0, 0);
+	cpu_sfence();
+	p->p_reaper = reap;
+	return (old);
+}
+
+/*
+ * Join process p to an existing jailns domain reaper.  Returns any displaced
+ * p_reaper reference for the caller to drop via reaper_drop() outside locks.
+ *
+ * Caller holds p->p_token and guarantees p does not already own a reaper.
+ */
+struct sysreaper *
+reaper_attach_jailns(struct proc *p, struct sysreaper *reap)
+{
+	struct sysreaper *old = p->p_reaper;
+
+	KKASSERT(old == NULL || old->p != p);
+	if (old == reap)
+		return (NULL);
+	reaper_hold(reap);
+	cpu_sfence();
+	p->p_reaper = reap;
+	return (old);
 }
 
 /*
