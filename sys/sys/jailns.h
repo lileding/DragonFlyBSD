@@ -279,6 +279,9 @@ bool		jailns_exec_nosuid(struct proc *, struct jail_ns *);
 int		jailns_proc_exec_commit(struct proc *, struct jail_ns *,
 		    struct jailns_vis *, struct prison *, struct nchandle *);
 
+/* Unified traditional jail_attach(2) entry into a prison-backed namespace. */
+int		jailns_jail_attach(struct prison *, struct jail_ns *);
+
 /* Live direct members' pids; free with jailns_procs_free(). */
 void		jailns_procs_snapshot(struct jail_ns *, pid_t **, u_int *);
 void		jailns_procs_free(pid_t *);
