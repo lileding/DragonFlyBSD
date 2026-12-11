@@ -298,6 +298,7 @@ static const struct {
 	{ "novfs",		SYSCAP_NOVFS },
 	{ "novfs_sensitive",	SYSCAP_NOVFS_SENSITIVE },
 	{ "nomount",		SYSCAP_NOMOUNT },
+	{ "noipc",		SYSCAP_NOIPC },
 	{ "nodriver",		SYSCAP_NODRIVER },
 	{ "novm_mlock",		SYSCAP_NOVM_MLOCK },
 	{ "novm_resident",	SYSCAP_NOVM_RESIDENT },
@@ -319,6 +320,7 @@ static const struct {
 	{ "nosettime",		SYSCAP_NOSETTIME },
 	{ "nosched",		SYSCAP_NOSCHED },
 	{ "nosched_cpuset",	SYSCAP_NOSCHED_CPUSET },
+	{ "novarsym_user",	SYSCAP_NOVARSYM_USER },
 	{ "noexec_suid",	SYSCAP_NOEXEC_SUID },
 	{ "noexec_sgid",	SYSCAP_NOEXEC_SGID },
 	{ "nocred_setuid",	SYSCAP_NOCRED_SETUID },
@@ -362,6 +364,8 @@ static const struct {
 	{ "nomount_umount",	SYSCAP_NOMOUNT_UMOUNT },
 	{ "nomount_fuse",	SYSCAP_NOMOUNT_FUSE },
 	{ "nomount_procfs",	SYSCAP_NOMOUNT_PROCFS },
+	{ "noipc_sysv",		SYSCAP_NOIPC_SYSV },
+	{ "noipc_mqueue",	SYSCAP_NOIPC_MQUEUE },
 };
 
 static int
