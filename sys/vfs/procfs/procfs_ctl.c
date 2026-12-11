@@ -136,7 +136,9 @@ procfs_control(struct proc *curp, struct lwp *lp, int op)
 		if (p->p_flags & P_TRACED)
 			return (EBUSY);
 
-		/* can't trace yourself! */
+		/* can't trace system processes or yourself */
+		if ((p->p_flags & P_SYSTEM) != 0)
+			return (EPERM);
 		if (p->p_pid == curp->p_pid)
 			return (EINVAL);
 
@@ -149,7 +151,6 @@ procfs_control(struct proc *curp, struct lwp *lp, int op)
 		 * Stop the target.
 		 */
 		p->p_flags |= P_TRACED;
-		p->p_xstat = 0;		/* XXX ? */
 		if (p->p_pptr != curp) {
 			pid_t oppid = 0;
 
@@ -159,6 +160,7 @@ procfs_control(struct proc *curp, struct lwp *lp, int op)
 			}
 			p->p_oppid = oppid;
 		}
+		p->p_xstat = 0;		/* XXX ? */
 		proc_stop(p, SSTOP);
 		return (0);
 	}

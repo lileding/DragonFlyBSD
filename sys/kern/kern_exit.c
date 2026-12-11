@@ -1553,6 +1553,8 @@ proc_reparent_locked(struct proc *child, struct proc *parent, pid_t *old_ppidp)
 	PHOLD(parent);
 	for (;;) {
 		opp = child->p_pptr;
+		if (opp == NULL)
+			break;
 		if (opp == parent) {
 			if (old_ppidp != NULL)
 				*old_ppidp = parent->p_pid;
@@ -1591,7 +1593,7 @@ int
 proc_reparent_try(struct proc *child, struct proc *parent, pid_t *old_ppidp)
 {
 	proc_reparent_lock();
-	if (proc_is_ancestor_locked(child, parent)) {
+	if (child->p_pptr == NULL || proc_is_ancestor_locked(child, parent)) {
 		proc_reparent_unlock();
 		return (EINVAL);
 	}

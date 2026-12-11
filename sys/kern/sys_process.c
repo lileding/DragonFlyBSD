@@ -133,7 +133,7 @@ int
 kern_ptrace(struct proc *curp, int req, pid_t pid, void *addr,
 	    int data, int *res)
 {
-	struct proc *p, *pp;
+	struct proc *p;
 	struct lwp *lp;
 	struct iovec iov;
 	struct uio uio;
@@ -190,14 +190,6 @@ kern_ptrace(struct proc *curp, int req, pid_t pid, void *addr,
 			PRELE(p);
 			return EBUSY;
 		}
-
-		if (curp->p_flags & P_TRACED)
-			for (pp = curp->p_pptr; pp != NULL; pp = pp->p_pptr)
-				if (pp == p) {
-					lwkt_reltoken(&p->p_token);
-					PRELE(p);
-					return (EINVAL);
-				}
 
 		/* not owned by you, has done setuid (unless you're root) */
 		if ((p->p_ucred->cr_ruid != curp->p_ucred->cr_ruid) ||
