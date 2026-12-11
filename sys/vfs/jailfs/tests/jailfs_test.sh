@@ -31,6 +31,9 @@ cleanup() {
 	if [ "${showall_saved:-0}" -eq 1 ]; then
 		sysctl "security.ps_showallprocs=${orig_showall}" >/dev/null 2>&1 || true
 	fi
+	if [ "${showthreads_saved:-0}" -eq 1 ]; then
+		sysctl "security.ps_showallthreads=${orig_showthreads}" >/dev/null 2>&1 || true
+	fi
 	if [ "${argsopen_saved:-0}" -eq 1 ]; then
 		sysctl "kern.ps_argsopen=${orig_argsopen}" >/dev/null 2>&1 || true
 	fi
@@ -1940,10 +1943,15 @@ for tpid in "${host_npid}" "${sib_npid}"; do
 	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" readlink "/proc/${tpid}/jail"
 done
 # Verify LWKT kernel threads visible on host, hidden in proc domain.
+orig_showthreads=$(sysctl -n security.ps_showallthreads)
+showthreads_saved=1
+sysctl security.ps_showallthreads=1 >/dev/null
 "${JFTEST}" proc-probe lwkt 0 || fail "host should see LWKT threads"
 expect_error "proc iso hides LWKT kernel threads" "No kernel threads" \
     "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
     "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe lwkt 0
+sysctl "security.ps_showallthreads=${orig_showthreads}" >/dev/null
+showthreads_saved=0
 # Verify kern.proc.args/cwd/pathname also blocked when kern.ps_argsopen=0.
 orig_argsopen=$(sysctl -n kern.ps_argsopen)
 argsopen_saved=1
@@ -1993,6 +2001,7 @@ orig_showall=$(sysctl -n security.ps_showallprocs)
 showall_saved=1
 sysctl security.ps_showallprocs=0 >/dev/null
 "${JFTEST}" readlink "/proc/$$/file" >/dev/null || fail "root warm /proc/self/file failed"
+"${JFTEST}" readlink "/proc/$$/jail" >/dev/null || fail "root warm /proc/self/jail failed"
 expect_error "ps_showallprocs=0 hides warmed /proc/root stat from nobody" \
     "No such file or directory" \
     "${JFTEST}" run-as 65534 65534 /usr/bin/stat "/proc/$$"
