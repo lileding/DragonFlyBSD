@@ -22,9 +22,18 @@ cleanup() {
 		is_mounted "${dir}" || continue
 		"${JFTEST}" write "${dir}/jail.pids" "$$" 2>/dev/null && break
 	done
-	for dir in "${submnt}" "${other}" "${mountpoint}"; do
+	for dir in "${inacc_dir:+${inacc_dir}/sub}" "${submnt}" "${other}" "${mountpoint}"; do
+		[ -n "${dir}" ] || continue
 		is_mounted "${dir}" && umount -f "${dir}" 2>/dev/null || true
 	done
+	[ -n "${inacc_dir:-}" ] && rm -rf "${inacc_dir}" 2>/dev/null || true
+	[ -n "${sigio_dir:-}" ] && rm -rf "${sigio_dir}" 2>/dev/null || true
+	if [ "${showall_saved:-0}" -eq 1 ]; then
+		sysctl "security.ps_showallprocs=${orig_showall}" >/dev/null 2>&1 || true
+	fi
+	if [ "${argsopen_saved:-0}" -eq 1 ]; then
+		sysctl "kern.ps_argsopen=${orig_argsopen}" >/dev/null 2>&1 || true
+	fi
 	for jdir in "${jroot:-}" "${jroot2:-}"; do
 		[ -n "${jdir}" ] || continue
 		for sub in proc bin sbin usr lib libexec root; do
@@ -1708,13 +1717,20 @@ if [ ! -e /proc/curproc ]; then
 	mounted_proc=1
 fi
 
-# Host IPC / varsym baseline.
+# Host IPC / varsym baseline (root + unprivileged nobody for __SYSCAP_NOROOTTEST).
 for kind in shm sem msg; do
 	"${JFTEST}" sysv "${kind}" || fail "host sysv ${kind} failed"
+	"${JFTEST}" run-as 65534 65534 "${JFTEST}" sysv "${kind}" ||
+	    fail "nobody host sysv ${kind} failed"
 done
 "${JFTEST}" mqueue "/jftest_mq_$$" || fail "host mqueue failed"
+"${JFTEST}" run-as 65534 65534 "${JFTEST}" mqueue "/jftest_mq_nb_$$" ||
+    fail "nobody host mqueue failed"
 "${JFTEST}" shm-open "/jftest_shm_$$" || fail "host shm-open failed"
+"${JFTEST}" varsym sys "jf_s_$$" "1" || fail "host varsym sys failed"
 "${JFTEST}" varsym user "jf_u_$$" "1" || fail "host varsym user failed"
+"${JFTEST}" run-as 65534 65534 "${JFTEST}" varsym user "jf_un_$$" "1" ||
+    fail "nobody host varsym user failed"
 "${JFTEST}" varsym proc "jf_p_$$" "1" || fail "host varsym proc failed"
 
 # jail.capability: noipc, noipc_sysv, noipc_mqueue, novarsym_user.
@@ -1738,11 +1754,41 @@ expect_error "noipc_sysv blocks sysv shm" "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" "${JFTEST}" sysv shm
 "${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" \
     "${JFTEST}" mqueue "/jftest_mq_s_$$" || fail "noipc_sysv blocked mqueue"
+# Non-creation SysV ops on fixture-owned objects must also fail EPERM.
+fix_shm=$("${JFTEST}" sysv-mk shm)
+fix_sem=$("${JFTEST}" sysv-mk sem)
+fix_msg=$("${JFTEST}" sysv-mk msg)
+for sop in shmat shmctl rmshm; do
+	expect_error "noipc_sysv blocks ${sop}" "Operation not permitted" \
+	    "${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" \
+	    "${JFTEST}" sysv-op "${sop}" "${fix_shm}"
+done
+for sop in semop semctl rmsem; do
+	expect_error "noipc_sysv blocks ${sop}" "Operation not permitted" \
+	    "${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" \
+	    "${JFTEST}" sysv-op "${sop}" "${fix_sem}"
+done
+for sop in msgsnd msgrcv msgctl rmmsg; do
+	expect_error "noipc_sysv blocks ${sop}" "Operation not permitted" \
+	    "${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" \
+	    "${JFTEST}" sysv-op "${sop}" "${fix_msg}"
+done
+"${JFTEST}" sysv-op rmshm "${fix_shm}"
+"${JFTEST}" sysv-op rmsem "${fix_sem}"
+"${JFTEST}" sysv-op rmmsg "${fix_msg}"
 
 printf 'noipc_mqueue\n' > "${root}/noipc_m/jail.capability"
 expect_error "noipc_mqueue blocks mqueue" "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/noipc_m/jail.exec" \
     "${JFTEST}" mqueue "/jftest_mq_m_$$"
+"${JFTEST}" mqueue-op create "/jftest_mq_fix_$$"
+expect_error "noipc_mqueue blocks open existing" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/noipc_m/jail.exec" \
+    "${JFTEST}" mqueue-op open "/jftest_mq_fix_$$"
+expect_error "noipc_mqueue blocks unlink existing" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/noipc_m/jail.exec" \
+    "${JFTEST}" mqueue-op unlink "/jftest_mq_fix_$$"
+"${JFTEST}" mqueue-op unlink "/jftest_mq_fix_$$"
 "${JFTEST}" exec-enter "${root}/noipc_m/jail.exec" "${JFTEST}" sysv shm ||
     fail "noipc_mqueue blocked sysv shm"
 
@@ -1750,6 +1796,9 @@ printf 'novarsym_user\n' > "${root}/novs/jail.capability"
 expect_error "novarsym_user blocks VARSYM_USER" "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/novs/jail.exec" \
     "${JFTEST}" varsym user "jf_u2_$$" "1"
+"${JFTEST}" exec-enter "${root}/novs/jail.exec" \
+    "${JFTEST}" varsym sys "jf_s2_$$" "1" ||
+    fail "novarsym_user unexpectedly blocked VARSYM_SYS"
 "${JFTEST}" exec-enter "${root}/novs/jail.exec" \
     "${JFTEST}" varsym proc "jf_p2_$$" "1" ||
     fail "novarsym_user blocked VARSYM_PROC"
@@ -1798,6 +1847,10 @@ expect_error "sealed jail.isolation write RO" "Read-only file system" \
     "${JFTEST}" write "${root}/piso/jail.isolation" ""
 expect_error "sealed jail.isolation rm RO" "Read-only file system" \
     rm -f "${root}/piso/jail.isolation"
+# Even root inside proc isolation cannot setaffinity on host PID.
+expect_error "root proc iso blocks lwp_setaffinity on host" "No such process" \
+    "${JFTEST}" exec-enter "${root}/piso/jail.exec" \
+    "${JFTEST}" proc-probe setaff "$$"
 mkdir "${root}/piso/sub"
 expect_absent "${root}/piso/sub/jail.exec"
 "${JFTEST}" exec-enter "${root}/piso/jail.exec" \
@@ -1852,6 +1905,27 @@ for tpid in "${host_npid}" "${sib_npid}"; do
 	expect_error "proc iso blocks sysctl(${tpid})" "No such process" \
 	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
 	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe sysctl "${tpid}"
+	expect_error "proc iso blocks kern.proc.args(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe args "${tpid}"
+	expect_error "proc iso blocks kern.proc.cwd(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe cwd "${tpid}"
+	expect_error "proc iso blocks kern.proc.pathname(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe pathname "${tpid}"
+	expect_error "proc iso blocks getpgid(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe getpgid "${tpid}"
+	expect_error "proc iso blocks getsid(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe getsid "${tpid}"
+	expect_error "proc iso blocks lwp_getaffinity(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe getaff "${tpid}"
+	expect_error "proc iso blocks fsetown(${tpid})" "Operation not permitted" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe fsetown "${tpid}"
 	expect_error "proc iso hides /proc/${tpid} stat" \
 	    "No such file or directory" \
 	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
@@ -1865,6 +1939,71 @@ for tpid in "${host_npid}" "${sib_npid}"; do
 	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
 	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" readlink "/proc/${tpid}/jail"
 done
+# Verify LWKT kernel threads visible on host, hidden in proc domain.
+"${JFTEST}" proc-probe lwkt 0 || fail "host should see LWKT threads"
+expect_error "proc iso hides LWKT kernel threads" "No kernel threads" \
+    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe lwkt 0
+# Verify kern.proc.args/cwd/pathname also blocked when kern.ps_argsopen=0.
+orig_argsopen=$(sysctl -n kern.ps_argsopen)
+argsopen_saved=1
+sysctl kern.ps_argsopen=0 >/dev/null
+expect_error "proc iso blocks args (ps_argsopen=0)" "No such process" \
+    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe args "${host_npid}"
+expect_error "proc iso blocks cwd (ps_argsopen=0)" "No such process" \
+    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe cwd "${host_npid}"
+sysctl "kern.ps_argsopen=${orig_argsopen}" >/dev/null
+argsopen_saved=0
+# Same-pgrp/session SIGIO delivery must not cross proc domain boundary.
+sigio_dir=$(mktemp -d /tmp/jfsigio.XXXXXX)
+chown 65534:65534 "${sigio_dir}"
+sigio_ready="${sigio_dir}/ready"
+sigio_hit="${sigio_dir}/hit"
+"${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
+    "${JFTEST}" sigio-wait "${sigio_ready}" "${sigio_hit}" &
+sigio_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && [ ! -e "${sigio_ready}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_exists "${sigio_ready}"
+my_pgrp=$(ps -o pgid= -p "${sigio_pid}" | tr -d ' ')
+"${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe sigio-pgrp "${my_pgrp}" ||
+    fail "sigio-pgrp inside sub1 failed"
+expect_absent "${sigio_hit}"
+"${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
+    "${JFTEST}" proc-probe sigio-pgrp "${my_pgrp}" ||
+    fail "sigio-pgrp in same domain failed"
+tries=0
+while [ "${tries}" -lt 40 ] && [ ! -e "${sigio_hit}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_exists "${sigio_hit}"
+kill "${sigio_pid}" 2>/dev/null || true
+wait "${sigio_pid}" 2>/dev/null || true
+rm -rf "${sigio_dir}"
+sigio_dir=""
+# Cached procfs access must still respect security.ps_showallprocs=0 across UIDs.
+orig_showall=$(sysctl -n security.ps_showallprocs)
+showall_saved=1
+sysctl security.ps_showallprocs=0 >/dev/null
+"${JFTEST}" readlink "/proc/$$/file" >/dev/null || fail "root warm /proc/self/file failed"
+expect_error "ps_showallprocs=0 hides warmed /proc/root stat from nobody" \
+    "No such file or directory" \
+    "${JFTEST}" run-as 65534 65534 /usr/bin/stat "/proc/$$"
+expect_error "ps_showallprocs=0 hides warmed /proc/root/file from nobody" \
+    "No such file or directory" \
+    "${JFTEST}" run-as 65534 65534 "${JFTEST}" readlink "/proc/$$/file"
+expect_error "ps_showallprocs=0 hides warmed /proc/root/jail from nobody" \
+    "No such file or directory" \
+    "${JFTEST}" run-as 65534 65534 "${JFTEST}" readlink "/proc/$$/jail"
+sysctl "security.ps_showallprocs=${orig_showall}" >/dev/null
+showall_saved=0
 # Outer parent nobody can still inspect and kill child domain process.
 "${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
     "${JFTEST}" proc-probe kill "${sib_npid}" || fail "outer nobody kill child failed"
@@ -1932,10 +2071,18 @@ printf 'allow_sysvipc = 1\n' > "${root}/j3b/jail.conf"
 printf '%s\n' "${jroot}" > "${root}/j3b/jail.root"
 "${JFTEST}" exec-enter "${root}/j3b/jail.exec" /root/jftest sysv shm ||
     fail "traditional jail with allow_sysvipc=1 blocked sysv shm"
-mkdir "${root}/j3b/noipc_c" "${root}/j3b/pchild"
+mkdir "${root}/j3b/noipc_c" "${root}/j3b/novs_c" "${root}/j3b/pchild"
 printf 'noipc\n' > "${root}/j3b/noipc_c/jail.capability"
 expect_error "jail.root + noipc blocks sysv shm" "Operation not permitted" \
     "${JFTEST}" exec-enter "${root}/j3b/noipc_c/jail.exec" /root/jftest sysv shm
+printf 'novarsym_user\n' > "${root}/j3b/novs_c/jail.capability"
+"${JFTEST}" exec-enter "${root}/j3b/novs_c/jail.exec" \
+    /root/jftest varsym prison "jf_pr_$$" "1" ||
+    fail "novarsym_user unexpectedly blocked VARSYM_PRISON in jail"
+expect_error "jail.root + novarsym_user blocks VARSYM_USER" \
+    "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/j3b/novs_c/jail.exec" \
+    /root/jftest varsym user "jf_pu_$$" "1"
 printf 'proc\n' > "${root}/j3b/pchild/jail.isolation"
 "${JFTEST}" exec-enter "${root}/j3b/jail.exec" /bin/sleep 30 &
 j3b_pid=$!
@@ -1954,7 +2101,7 @@ expect_error "jail.root + proc child isolated from parent jail proc" \
 "${JFTEST}" write "${root}/j3b/jail.kill" "1"
 wait "${j3b_pid}" 2>/dev/null || true
 wait_populated "${root}/j3b" 0
-rmdir "${root}/j3b/noipc_c" "${root}/j3b/pchild" "${root}/j3b"
+rmdir "${root}/j3b/noipc_c" "${root}/j3b/novs_c" "${root}/j3b/pchild" "${root}/j3b"
 
 echo "--- 6h. Stage 3B: /proc/<pid>/jail, Codex sandbox, and 3B stress"
 expect_eq "/proc/curproc/jail in root ns" \
