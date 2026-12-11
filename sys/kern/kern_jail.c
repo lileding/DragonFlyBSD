@@ -185,21 +185,48 @@ sys_jail(struct sysmsg *sysmsg, const struct jail_args *uap)
 		s4->sin_len = sizeof(*s4);
 		s4->sin_family = AF_INET;
 		s4->sin_addr.s_addr = htonl(jv0.ip_number);
+		jip = kmalloc(sizeof(*jip), M_PRISON, M_WAITOK | M_ZERO);
+		jip->ip = ips[0];
+		SLIST_INSERT_HEAD(&pr_ips, jip, entries);
 		break;
 	}
 	case 1:
 		error = copyin(uap->jail, &j, sizeof(j));
 		if (error != 0)
 			return (error);
-		if (j.n_ips > 1024)
-			return (EINVAL);
-		nips = j.n_ips;
-		if (nips > 0) {
-			ips = kmalloc(sizeof(*ips) * nips, M_PRISON,
-			    M_WAITOK | M_ZERO);
-			error = copyin(j.ips, ips, sizeof(*ips) * nips);
+		if (j.n_ips > 0) {
+			struct sockaddr_storage *chunk;
+			u_int copied = 0, batch;
+
+			if (j.n_ips > (SIZE_MAX / sizeof(*ips)))
+				return (ENOMEM);
+			chunk = kmalloc(sizeof(*chunk) * 64, M_TEMP, M_WAITOK);
+			while (copied < j.n_ips) {
+				batch = j.n_ips - copied;
+				if (batch > 64)
+					batch = 64;
+				error = copyin(j.ips + copied, chunk,
+				    sizeof(*chunk) * batch);
+				if (error != 0)
+					break;
+				for (i = 0; i < batch; ++i) {
+					jip = kmalloc(sizeof(*jip), M_PRISON,
+					    M_WAITOK | M_ZERO);
+					jip->ip = chunk[i];
+					SLIST_INSERT_HEAD(&pr_ips, jip,
+					    entries);
+				}
+				copied += batch;
+			}
+			kfree(chunk, M_TEMP);
 			if (error != 0)
 				goto out;
+			nips = j.n_ips;
+			ips = kmalloc(sizeof(*ips) * (size_t)nips, M_PRISON,
+			    M_WAITOK);
+			i = nips;
+			SLIST_FOREACH(jip, &pr_ips, entries)
+				ips[--i] = jip->ip;
 		}
 		break;
 	default:
@@ -233,11 +260,6 @@ sys_jail(struct sysmsg *sysmsg, const struct jail_args *uap)
 	error = prison_alloc_unpublished(&root_nch, &pr);
 	if (error != 0)
 		goto out;
-	for (i = 0; i < nips; ++i) {
-		jip = kmalloc(sizeof(*jip), M_PRISON, M_WAITOK | M_ZERO);
-		jip->ip = ips[i];
-		SLIST_INSERT_HEAD(&pr_ips, jip, entries);
-	}
 	prison_config_apply(pr, host, &pr_ips, 0, 0, NULL, NULL);
 
 	error = jailns_jail_create(pr, root_path, host, ips, nips);
@@ -347,7 +369,7 @@ int
 prison_alloc_unpublished(struct nchandle *root, struct prison **prp)
 {
 	struct prison *pr, *tpr;
-	int tryprid, error;
+	int tryprid, startprid, error;
 
 	pr = kmalloc(sizeof(*pr), M_PRISON, M_WAITOK | M_ZERO);
 	SLIST_INIT(&pr->pr_ips);
@@ -360,12 +382,15 @@ prison_alloc_unpublished(struct nchandle *root, struct prison **prp)
 	tryprid = lastprid + 1;
 	if (tryprid >= JAIL_MAX)
 		tryprid = 1;
+	startprid = tryprid;
 next:
 	LIST_FOREACH(tpr, &allprison, pr_list) {
 		if (tpr->pr_id != tryprid)
 			continue;
 		tryprid++;
-		if (tryprid >= JAIL_MAX) {
+		if (tryprid >= JAIL_MAX)
+			tryprid = 1;
+		if (tryprid == startprid) {
 			lockmgr(&jail_lock, LK_RELEASE);
 			varsymset_clean(&pr->pr_varsymset);
 			cache_drop(&pr->pr_root);
@@ -824,8 +849,8 @@ sysctl_jail_list(SYSCTL_HANDLER_ARGS)
 	}
 	if (sbuf_finish(sb) != 0)
 		error = ENOMEM;
-	else
-		error = SYSCTL_OUT(req, sbuf_data(sb), sbuf_len(sb));
+	else if (emitted > 0)
+		error = SYSCTL_OUT(req, sbuf_data(sb), sbuf_len(sb) + 1);
 out:
 	if (sb != NULL)
 		sbuf_delete(sb);
