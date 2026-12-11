@@ -2040,6 +2040,140 @@ rmdir "${root}/jproc"
 unmount_checked "${jroot}/proc"
 rmdir "${jroot}/proc"
 
+# End-to-end unprivileged Codex sandbox via /proc/curproc/jail.
+codex_tmp=$(mktemp -d /tmp/codex_sb.XXXXXX)
+chmod 0755 "${codex_tmp}"
+mkdir -p "${codex_tmp}/ws/.git" "${codex_tmp}/tmp"
+printf 'ok\n' > "${codex_tmp}/ws/ok.txt"
+printf 'ref: refs/heads/main\n' > "${codex_tmp}/ws/.git/HEAD"
+printf 'top-secret\n' > "${codex_tmp}/secret.txt"
+chown -R 65534:65534 "${codex_tmp}"
+mkdir "${root}/codex_u"
+chown 65534:65534 "${root}/codex_u" "${root}/codex_u/jail.pids"
+"${JFTEST}" enter-as 65534 65534 "${root}/codex_u/jail.pids" /bin/sleep 30 &
+outer_npid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && ! grep -qx "${outer_npid}" "${root}/codex_u/jail.pids"; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+cat > "${codex_tmp}/inner.sh" <<IEOF
+#!/bin/sh
+set -eu
+echo edited > '${codex_tmp}/ws/new.txt'
+! /bin/sh -c "echo bad > '${codex_tmp}/ws/.git/HEAD'" 2>/dev/null
+! cat '${codex_tmp}/secret.txt' >/dev/null 2>&1
+! '${JFTEST}' socket inet 2>/dev/null
+! '${JFTEST}' sysv shm 2>/dev/null
+! '${JFTEST}' mqueue "/cx_mq_$$" 2>/dev/null
+! '${JFTEST}' shm-open "/cx_shm_$$" 2>/dev/null
+! '${JFTEST}' varsym user "cx_u_$$" 1 2>/dev/null
+! '${JFTEST}' proc-probe kill '${outer_npid}' 2>/dev/null
+! '${JFTEST}' proc-probe sigcont '${outer_npid}' 2>/dev/null
+! '${JFTEST}' proc-probe ptrace '${outer_npid}' 2>/dev/null
+! '${JFTEST}' proc-probe sysctl '${outer_npid}' 2>/dev/null
+! '${JFTEST}' readlink /proc/curproc/jail >/dev/null 2>&1
+IEOF
+chmod 0755 "${codex_tmp}/inner.sh"
+chown 65534:65534 "${codex_tmp}/inner.sh"
+"${JFTEST}" enter-as 65534 65534 "${root}/codex_u/jail.pids" /bin/sh -e -c "
+	myns=\$('${JFTEST}' readlink /proc/curproc/jail)
+	[ \"\${myns}\" = '${root}/codex_u' ]
+	mkdir \"\${myns}/run1\"
+	printf 'transient = 1\n' > \"\${myns}/run1/jail.conf\"
+	printf 'proc\n' > \"\${myns}/run1/jail.isolation\"
+	printf 'nonet noipc novarsym_user\n' > \"\${myns}/run1/jail.capability\"
+	cat > \"\${myns}/run1/jail.visibility\" <<VEOF
+/bin rx
+/usr/bin rx
+/lib rx
+/usr/lib rx
+/libexec rx
+/root rx
+/proc r
+/dev/null rw
+${codex_tmp}/inner.sh rx
+${codex_tmp}/ws rwc
+${codex_tmp}/ws/.git r
+${codex_tmp}/tmp rwc
+VEOF
+	'${JFTEST}' exec-enter \"\${myns}/run1/jail.exec\" '${codex_tmp}/inner.sh'
+	t=0
+	while [ \"\${t}\" -lt 50 ] && [ -e \"\${myns}/run1\" ]; do
+		sleep 0.05; t=\$((t + 1))
+	done
+	[ ! -e \"\${myns}/run1\" ]
+	mkdir \"\${myns}/run2\"
+	printf 'transient = 1\n' > \"\${myns}/run2/jail.conf\"
+	printf 'proc\n' > \"\${myns}/run2/jail.isolation\"
+	'${JFTEST}' exec-enter \"\${myns}/run2/jail.exec\" /bin/sleep 30 &
+	r2_pid=\$!
+	t=0
+	while [ \"\${t}\" -lt 50 ] && ! grep -qx \"\${r2_pid}\" \"\${myns}/run2/jail.pids\" 2>/dev/null; do
+		sleep 0.05; t=\$((t + 1))
+	done
+	echo 1 > \"\${myns}/run2/jail.kill\"
+	wait \"\${r2_pid}\" 2>/dev/null || true
+	t=0
+	while [ \"\${t}\" -lt 50 ] && [ -e \"\${myns}/run2\" ]; do
+		sleep 0.05; t=\$((t + 1))
+	done
+	[ ! -e \"\${myns}/run2\" ]
+" || fail "unprivileged Codex sandbox workflow failed"
+expect_eq "Codex sandbox allowed workspace write" \
+    "$(cat "${codex_tmp}/ws/new.txt")" "edited"
+expect_eq "Codex sandbox protected .git/HEAD" \
+    "$(cat "${codex_tmp}/ws/.git/HEAD")" "ref: refs/heads/main"
+kill "${outer_npid}" 2>/dev/null || true
+wait "${outer_npid}" 2>/dev/null || true
+wait_populated "${root}/codex_u" 0
+rmdir "${root}/codex_u"
+rm -rf "${codex_tmp}"
+codex_tmp=""
+
+# 2-CPU concurrent Stage 3B stress: proc isolation + /proc/curproc/jail + mount churn.
+mkdir "${root}/stress3b"
+stress3b_worker() {
+	s3_tag=$1
+	s3_i=0
+	while [ "${s3_i}" -lt 15 ]; do
+		s3_d="${root}/stress3b/${s3_tag}_${s3_i}"
+		mkdir "${s3_d}" || return 1
+		printf 'transient = 1\n' > "${s3_d}/jail.conf" || return 1
+		printf 'proc\n' > "${s3_d}/jail.isolation" || return 1
+		"${JFTEST}" exec-enter "${s3_d}/jail.exec" \
+		    "${JFTEST}" readlink /proc/curproc/jail >/dev/null || return 1
+		s3_i=$((s3_i + 1))
+	done
+}
+stress3b_mounter() {
+	s3_m=0
+	while [ "${s3_m}" -lt 15 ]; do
+		mount -t jailfs /stress3b "${submnt}" || return 1
+		umount "${submnt}" || return 1
+		s3_m=$((s3_m + 1))
+	done
+}
+stress3b_worker p1 &
+s3_w1=$!
+stress3b_worker p2 &
+s3_w2=$!
+stress3b_mounter &
+s3_wm=$!
+wait "${s3_w1}" || fail "Stage 3B stress worker 1 failed"
+wait "${s3_w2}" || fail "Stage 3B stress worker 2 failed"
+wait "${s3_wm}" || fail "Stage 3B stress mounter failed"
+tries=0
+while [ "${tries}" -lt 80 ]; do
+	rem=$(ls "${root}/stress3b" | grep -c '^p[12]_' || true)
+	[ "${rem}" -eq 0 ] && break
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_eq "all Stage 3B stress transient nodes evicted" \
+    "$(ls "${root}/stress3b" | grep -c '^p[12]_' || true)" "0"
+rmdir "${root}/stress3b"
+
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
 jroot=""
