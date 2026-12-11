@@ -1120,6 +1120,10 @@ crfree(struct ucred *cr)
 		if (jailed(cr))
 			prison_free(cr->cr_prison);
 		cr->cr_prison = NULL;	/* safety */
+		if (cr->cr_proc_dom != NULL) {
+			jailns_proc_dom_drop(cr->cr_proc_dom);
+			cr->cr_proc_dom = NULL;
+		}
 
 		kfree((caddr_t)cr, M_CRED);
 	}
@@ -1147,6 +1151,7 @@ cratom(struct ucred **pcr)
 	uihold(newcr->cr_ruidinfo);
 	if (jailed(newcr))
 		prison_hold(newcr->cr_prison);
+	jailns_proc_dom_hold(newcr->cr_proc_dom);
 	newcr->cr_ref = 1;
 	crfree(oldcr);
 	*pcr = newcr;
@@ -1179,6 +1184,7 @@ cratom_proc(struct proc *p)
 	uihold(newcr->cr_ruidinfo);
 	if (jailed(newcr))
 		prison_hold(newcr->cr_prison);
+	jailns_proc_dom_hold(newcr->cr_proc_dom);
 	newcr->cr_ref = 1;
 
 	spin_lock(&p->p_spin);
@@ -1203,6 +1209,7 @@ crdup(struct ucred *cr)
 	uihold(newcr->cr_ruidinfo);
 	if (jailed(newcr))
 		prison_hold(newcr->cr_prison);
+	jailns_proc_dom_hold(newcr->cr_proc_dom);
 	newcr->cr_ref = 1;
 
 	return (newcr);
@@ -1221,6 +1228,7 @@ crdup_nocaps(struct ucred *cr)
 	uihold(newcr->cr_uidinfo);
 	uihold(newcr->cr_ruidinfo);
 	newcr->cr_prison = NULL;
+	newcr->cr_proc_dom = NULL;
 	bzero(&newcr->cr_caps, sizeof(newcr->cr_caps));
 	newcr->cr_ref = 1;
 

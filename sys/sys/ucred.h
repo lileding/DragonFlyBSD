@@ -47,6 +47,7 @@
 #include <sys/spinlock.h>
 #endif
 
+struct jailns_proc_dom;
 struct prison;
 
 /*
@@ -71,6 +72,7 @@ struct ucred {
 	struct	uidinfo *cr_uidinfo;	/* per uid resource consumption */
 	struct	uidinfo *cr_ruidinfo;	/* per ruid resource consumption */
 	struct	prison *cr_prison;	/* prison info */
+	struct	jailns_proc_dom *cr_proc_dom;	/* process isolation domain */
 	uid_t   cr_ruid;		/* Real user id. */
 	uid_t   cr_svuid;		/* Saved effective user id. */
 	gid_t   cr_rgid;		/* Real group id. */
@@ -97,6 +99,31 @@ struct xucred {
 #define	XUCRED_VERSION	0
 
 #ifdef _KERNEL
+
+#define JAILNS_PROC_DOM_MAX_DEPTH	32
+
+struct jailns_proc_dom {
+	struct jailns_proc_dom	*parent;	/* held ref, immutable */
+	uint64_t		 id;
+	u_int			 depth;		/* 1..JAILNS_PROC_DOM_MAX_DEPTH */
+	u_int			 refs;
+};
+
+void		jailns_proc_dom_hold(struct jailns_proc_dom *);
+void		jailns_proc_dom_drop(struct jailns_proc_dom *);
+
+static __inline int
+jailns_proc_dom_allows(const struct jailns_proc_dom *viewer,
+    const struct jailns_proc_dom *target)
+{
+	if (viewer == NULL || viewer == target)
+		return (1);
+	if (target == NULL || target->depth < viewer->depth)
+		return (0);
+	while (target != NULL && target->depth > viewer->depth)
+		target = target->parent;
+	return (target == viewer);
+}
 
 struct proc;
 

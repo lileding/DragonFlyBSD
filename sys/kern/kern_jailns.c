@@ -256,6 +256,28 @@ jailns_root(void)
 }
 
 void
+jailns_proc_dom_hold(struct jailns_proc_dom *dom)
+{
+	if (dom != NULL)
+		atomic_add_int(&dom->refs, 1);
+}
+
+void
+jailns_proc_dom_drop(struct jailns_proc_dom *dom)
+{
+	struct jailns_proc_dom *next;
+
+	while (dom != NULL) {
+		KKASSERT(dom->refs > 0);
+		if (atomic_fetchadd_int(&dom->refs, -1) != 1)
+			return;
+		next = dom->parent;
+		kfree(dom, M_JAILNS);
+		dom = next;
+	}
+}
+
+void
 jailns_hold(struct jail_ns *ns)
 {
 	refcount_acquire(&ns->refs);
@@ -1335,6 +1357,7 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 			} else if (jailed(newcr)) {
 				prison_hold(newcr->cr_prison);
 			}
+			jailns_proc_dom_hold(newcr->cr_proc_dom);
 			newcr->cr_ref = 1;
 			newcr->cr_caps = desired_caps;
 		}
@@ -1444,6 +1467,7 @@ jailns_jail_enter_commit_locked(struct proc *p, struct jail_ns *ns,
 	uihold(newcr->cr_ruidinfo);
 	newcr->cr_prison = pr;
 	prison_hold(pr);
+	jailns_proc_dom_hold(newcr->cr_proc_dom);
 	newcr->cr_ref = 1;
 	newcr->cr_caps = desired_caps;
 

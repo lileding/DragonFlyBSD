@@ -46,7 +46,8 @@
 #define	CANSIGNAL(q, sig, initok)				\
 	((!p_trespass(curproc->p_ucred, (q)->p_ucred) &&	\
 	reaper_sigtest(curproc, q, initok)) ||			\
-	((sig) == SIGCONT && (q)->p_session == curproc->p_session))
+	((sig) == SIGCONT && (q)->p_session == curproc->p_session && \
+	PRISON_CHECK(curproc->p_ucred, (q)->p_ucred)))
 
 /*
  * Inline functions:

@@ -467,7 +467,8 @@ MALLOC_DECLARE(M_PARGS);
  * Must be spin-safe.
  */
 #define PRISON_CHECK(cr1, cr2) \
-	((!(cr1)->cr_prison) || (cr1)->cr_prison == (cr2)->cr_prison)
+	(((!(cr1)->cr_prison) || (cr1)->cr_prison == (cr2)->cr_prison) && \
+	 jailns_proc_dom_allows((cr1)->cr_proc_dom, (cr2)->cr_proc_dom))
 
 /*
  * STOPEVENT
