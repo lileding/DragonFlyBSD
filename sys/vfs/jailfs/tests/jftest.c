@@ -6,9 +6,11 @@
 #include <sys/types.h>
 #include <sys/caps.h>
 #include <sys/event.h>
+#include <sys/jail.h>
 #include <sys/lwp.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 
@@ -883,6 +885,92 @@ cmd_rfork_hold(void)
 	return (0);
 }
 
+static int
+cmd_exec_dirfd(const char *exec_path, const char *clo, char **argv)
+{
+	int dfd, flags = O_RDONLY | O_DIRECTORY;
+
+	if (strcmp(clo, "1") == 0)
+		flags |= O_CLOEXEC;
+	else if (strcmp(clo, "0") != 0)
+		usage();
+	dfd = open("/tmp", flags);
+	if (dfd < 0)
+		err(1, "open /tmp");
+	cmd_write(exec_path, "1\n", O_TRUNC);
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
+static int
+cmd_exec_fexec(const char *exec_path, const char *bin_path)
+{
+	char *argv[2];
+	char *envp[1] = { NULL };
+	int fd;
+
+	fd = open(bin_path, O_RDONLY);
+	if (fd < 0)
+		err(1, "open %s", bin_path);
+	cmd_write(exec_path, "1\n", O_TRUNC);
+	argv[0] = (char *)(uintptr_t)bin_path;
+	argv[1] = NULL;
+	fexecve(fd, argv, envp);
+	err(1, "fexecve %s", bin_path);
+}
+
+static int
+cmd_jail_zombie(const char *exec_path, const char *ns_dir, const char *jidstr,
+    const char *cmd)
+{
+	pid_t pid;
+	int jid, status, tries;
+	char listbuf[4096];
+	size_t listlen;
+
+	jid = (int)parse_ulong(jidstr, "jid");
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		cmd_write(exec_path, "1\n", O_TRUNC);
+		execl(cmd, cmd, (char *)NULL);
+		_exit(127);
+	}
+	for (tries = 0; tries < 60; ++tries) {
+		if (access(ns_dir, F_OK) != 0 && errno == ENOENT)
+			break;
+		usleep(50000);
+	}
+	if (access(ns_dir, F_OK) == 0) {
+		waitpid(pid, &status, 0);
+		errx(1, "transient jail dir %s still exists while zombie unreaped",
+		    ns_dir);
+	}
+	if (jail_attach(jid) == 0)
+		errx(1, "jail_attach(%d) unexpectedly succeeded on evicted transient jail",
+		    jid);
+	listlen = sizeof(listbuf) - 1;
+	if (sysctlbyname("jail.list", listbuf, &listlen, NULL, 0) == 0) {
+		char needle[32], *p = listbuf;
+		listbuf[listlen] = '\0';
+		snprintf(needle, sizeof(needle), "%d ", jid);
+		while (p != NULL) {
+			if (strncmp(p, needle, strlen(needle)) == 0) {
+				waitpid(pid, &status, 0);
+				errx(1, "evicted jid %d still in jail.list", jid);
+			}
+			p = strchr(p, '\n');
+			if (p != NULL)
+				++p;
+		}
+	}
+	if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) ||
+	    WEXITSTATUS(status) != 0)
+		errx(1, "transient jail child failed (status=%d)", status);
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -936,5 +1024,11 @@ main(int argc, char **argv)
 		return (cmd_probe_worker(argv[2], argv[3]));
 	if (strcmp(argv[1], "rfork-hold") == 0 && argc == 2)
 		return (cmd_rfork_hold());
+	if (strcmp(argv[1], "exec-dirfd") == 0 && argc >= 5)
+		return (cmd_exec_dirfd(argv[2], argv[3], &argv[4]));
+	if (strcmp(argv[1], "exec-fexec") == 0 && argc == 4)
+		return (cmd_exec_fexec(argv[2], argv[3]));
+	if (strcmp(argv[1], "jail-zombie") == 0 && argc == 6)
+		return (cmd_jail_zombie(argv[2], argv[3], argv[4], argv[5]));
 	usage();
 }
