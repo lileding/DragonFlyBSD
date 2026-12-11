@@ -46,6 +46,7 @@ cleanup() {
 		rm -rf "${jdir}" 2>/dev/null || true
 	done
 	[ -n "${codex_tmp:-}" ] && rm -rf "${codex_tmp}" 2>/dev/null || true
+	[ -n "${init_tmp:-}" ] && rm -rf "${init_tmp}" 2>/dev/null || true
 	if [ "${mounted_proc:-0}" -eq 1 ]; then
 		is_mounted /proc && umount -f /proc 2>/dev/null || true
 	fi
@@ -193,6 +194,7 @@ stop_probe() {
 initial_ns=$(malloc_count_init jailns)
 unmounted_views=$(malloc_count_init jailfs)
 initial_pr=$(malloc_count_init prison)
+initial_reaper=$(malloc_count_init reaper)
 
 echo "--- 1. basic mount and unmount"
 mount -t jailfs / "${mountpoint}"
@@ -2393,6 +2395,224 @@ expect_eq "all Stage 3B stress transient nodes evicted" \
     "$(ls "${root}/stress3b" | grep -c '^p[12]_' || true)" "0"
 rmdir "${root}/stress3b"
 
+echo "--- 6i. init = 1 domain reaper, orphan reparenting, and ESHUTDOWN"
+wait_file_nonempty() {
+	wf_tries=0
+	while [ "${wf_tries}" -lt 80 ] && [ ! -s "$1" ]; do
+		sleep 0.05
+		wf_tries=$((wf_tries + 1))
+	done
+	[ -s "$1" ] || fail "timeout waiting for $1"
+}
+wait_line_in() {
+	wl_tries=0
+	while [ "${wl_tries}" -lt 80 ] && ! grep -qx "$1" "$2" 2>/dev/null; do
+		sleep 0.05
+		wl_tries=$((wl_tries + 1))
+	done
+	grep -qx "$1" "$2" 2>/dev/null || fail "timeout waiting for '$1' in $2"
+}
+
+init_tmp=$(mktemp -d /tmp/jfinit.XXXXXX)
+chmod 0755 "${init_tmp}"
+
+# jail.conf init=0|1 parsing & non-isolation-root rejection (not a boundary).
+mkdir "${root}/init_plain" "${root}/init_cap"
+printf 'init = 0\n' > "${root}/init_plain/jail.conf"
+expect_eq "init=0 omitted on read" "$(cat "${root}/init_plain/jail.conf")" ""
+printf 'init = 1\n' > "${root}/init_plain/jail.conf"
+expect_eq "init=1 read back" "$(cat "${root}/init_plain/jail.conf")" "init = 1"
+expect_error "init=2 rejected" "Invalid argument" \
+    "${JFTEST}" write "${root}/init_plain/jail.conf" "init = 2"
+expect_eq "init=1 preserved after error" "$(cat "${root}/init_plain/jail.conf")" \
+    "init = 1"
+expect_absent "${root}/init_plain/jail.exec"
+expect_error "plain init=1 seal via mkdir EINVAL" "Invalid argument" \
+    mkdir "${root}/init_plain/sub"
+expect_error "plain init=1 seal via pids EINVAL" "Invalid argument" \
+    "${JFTEST}" write "${root}/init_plain/jail.pids" "0"
+rmdir "${root}/init_plain"
+
+printf 'init = 1\n' > "${root}/init_cap/jail.conf"
+printf 'nonet\n' > "${root}/init_cap/jail.capability"
+expect_exists "${root}/init_cap/jail.exec"
+expect_error "cap-only init=1 exec EINVAL" "Invalid argument" \
+    "${JFTEST}" exec-enter "${root}/init_cap/jail.exec" /usr/bin/true
+rm "${root}/init_cap/jail.conf"
+rmdir "${root}/init_cap"
+
+# proc + init=1: init moves outward into capsub, orphan reparents & is reaped,
+# worker exit status preserved, init exit SIGKILLs survivors -> ESHUTDOWN.
+mkdir "${root}/init_p"
+printf 'init = 1\n' > "${root}/init_p/jail.conf"
+printf 'proc\n' > "${root}/init_p/jail.isolation"
+mkdir "${root}/init_p/capsub"
+printf 'nonet\n' > "${root}/init_p/capsub/jail.capability"
+"${JFTEST}" exec-enter "${root}/init_p/jail.exec" \
+    "${JFTEST}" exec-enter "${root}/init_p/capsub/jail.exec" \
+    "${JFTEST}" init-reap "${init_tmp}/a.ready" "${init_tmp}/a.reaped" \
+    "${init_tmp}/a.stop" &
+a_pid=$!
+wait_file_nonempty "${init_tmp}/a.ready"
+expect_eq "init pid matches launcher child" "$(cat "${init_tmp}/a.ready")" "${a_pid}"
+expect_member "${root}/init_p/capsub" "${a_pid}"
+expect_error "existing reaper owner blocked from init=1" \
+    "Operation not permitted" \
+    "${JFTEST}" reap-acquire-exec "${root}/init_p/jail.exec" /usr/bin/true
+
+"${JFTEST}" exec-enter "${root}/init_p/jail.exec" \
+    "${JFTEST}" orphan-spawn "${init_tmp}/c.info" "${a_pid}" 42 &
+b1_pid=$!
+rc=0
+wait "${b1_pid}" || rc=$?
+expect_eq "worker B1 outer waitpid exit status" "${rc}" "42"
+wait_file_nonempty "${init_tmp}/c.info"
+c_pid=$(awk '{print $1}' "${init_tmp}/c.info")
+expect_eq "orphan C reparented to domain init A" \
+    "$(awk '{print $2}' "${init_tmp}/c.info")" "${a_pid}"
+wait_line_in "${c_pid}" "${init_tmp}/a.reaped"
+
+"${JFTEST}" exec-enter "${root}/init_p/jail.exec" \
+    /bin/sh -c 'sleep 60 & exec sleep 60' &
+b2_pid=$!
+wait_line_in "${b2_pid}" "${root}/init_p/jail.pids"
+touch "${init_tmp}/a.stop"
+wait "${a_pid}" || fail "init A exited non-zero"
+rc=0
+wait "${b2_pid}" || rc=$?
+expect_eq "worker B2 SIGKILLed when init A exited" "${rc}" "137"
+wait_populated "${root}/init_p" 0
+expect_error "dead init domain rejects jail.exec ESHUTDOWN" \
+    "Can't send after socket shutdown" \
+    "${JFTEST}" write "${root}/init_p/jail.exec" "1"
+expect_error "dead init domain rejects mkdir ESHUTDOWN" \
+    "Can't send after socket shutdown" \
+    mkdir "${root}/init_p/after_dead"
+rmdir "${root}/init_p/capsub" "${root}/init_p"
+
+# Nested init=1 domains (ni1 -> ni2): skipping unstarted outer fails EINVAL;
+# inner init death kills only inner, outer init death kills outer.
+mkdir "${root}/ni1"
+printf 'init = 1\n' > "${root}/ni1/jail.conf"
+printf 'proc\n' > "${root}/ni1/jail.isolation"
+mkdir "${root}/ni1/ni2"
+printf 'init = 1\n' > "${root}/ni1/ni2/jail.conf"
+printf 'proc\n' > "${root}/ni1/ni2/jail.isolation"
+expect_error "crossing two unstarted init=1 domains EINVAL" "Invalid argument" \
+    "${JFTEST}" exec-enter "${root}/ni1/ni2/jail.exec" /usr/bin/true
+"${JFTEST}" exec-enter "${root}/ni1/jail.exec" \
+    "${JFTEST}" init-reap "${init_tmp}/n1.ready" "${init_tmp}/n1.reaped" \
+    "${init_tmp}/n1.stop" &
+n1_pid=$!
+wait_file_nonempty "${init_tmp}/n1.ready"
+"${JFTEST}" exec-enter "${root}/ni1/jail.exec" /bin/sleep 60 &
+w1_pid=$!
+"${JFTEST}" exec-enter "${root}/ni1/ni2/jail.exec" \
+    "${JFTEST}" init-reap "${init_tmp}/n2.ready" "${init_tmp}/n2.reaped" \
+    "${init_tmp}/n2.stop" &
+n2_pid=$!
+wait_file_nonempty "${init_tmp}/n2.ready"
+"${JFTEST}" exec-enter "${root}/ni1/ni2/jail.exec" /bin/sleep 60 &
+w2_pid=$!
+wait_line_in "${w2_pid}" "${root}/ni1/ni2/jail.pids"
+touch "${init_tmp}/n2.stop"
+wait "${n2_pid}" || fail "nested init A2 failed"
+rc=0
+wait "${w2_pid}" || rc=$?
+expect_eq "nested W2 SIGKILLed on A2 exit" "${rc}" "137"
+wait_populated "${root}/ni1/ni2" 0
+expect_error "dead nested ni2 rejects jail.exec ESHUTDOWN" \
+    "Can't send after socket shutdown" \
+    "${JFTEST}" write "${root}/ni1/ni2/jail.exec" "1"
+kill -0 "${n1_pid}" 2>/dev/null || fail "outer init A1 killed by inner exit"
+kill -0 "${w1_pid}" 2>/dev/null || fail "outer worker W1 killed by inner exit"
+touch "${init_tmp}/n1.stop"
+wait "${n1_pid}" || fail "outer init A1 failed"
+rc=0
+wait "${w1_pid}" || rc=$?
+expect_eq "outer W1 SIGKILLed on A1 exit" "${rc}" "137"
+wait_populated "${root}/ni1" 0
+rmdir "${root}/ni1/ni2" "${root}/ni1"
+
+# Unprivileged (nobody) proc + init=1 + transient=1 auto-evict.
+mkdir "${root}/init_u" "${init_tmp}/u"
+chown 65534:65534 "${root}/init_u" "${init_tmp}/u"
+"${JFTEST}" run-as 65534 65534 /bin/sh -eu -c "
+	mkdir '${root}/init_u/run'
+	printf 'transient = 1\ninit = 1\n' > '${root}/init_u/run/jail.conf'
+	printf 'proc\n' > '${root}/init_u/run/jail.isolation'
+	'${JFTEST}' exec-enter '${root}/init_u/run/jail.exec' \
+	    '${JFTEST}' init-reap '${init_tmp}/u/r' '${init_tmp}/u/rp' \
+	    '${init_tmp}/u/st' &
+	ua=\$!
+	t=0; while [ \"\$t\" -lt 80 ] && [ ! -s '${init_tmp}/u/r' ]; do sleep 0.05; t=\$((t+1)); done
+	[ -s '${init_tmp}/u/r' ]
+	'${JFTEST}' exec-enter '${root}/init_u/run/jail.exec' /bin/sleep 60 &
+	ub=\$!
+	t=0; while [ \"\$t\" -lt 80 ] && ! grep -qx \"\$ub\" '${root}/init_u/run/jail.pids'; do sleep 0.05; t=\$((t+1)); done
+	touch '${init_tmp}/u/st'
+	wait \"\$ua\"
+	rc=0; wait \"\$ub\" || rc=\$?
+	[ \"\$rc\" -eq 137 ]
+" || fail "unprivileged init=1 + transient=1 workflow failed"
+tries=0
+while [ "${tries}" -lt 80 ] && [ -e "${root}/init_u/run" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/init_u/run"
+rmdir "${root}/init_u"
+
+# Traditional jail.root + init=1 via jail-attach (jexec) & first-entry race.
+mkdir "${root}/jinit"
+printf '%s\n' "${jroot}" > "${root}/jinit/jail.root"
+printf 'init = 1\n' > "${root}/jinit/jail.conf"
+ji_jid=$(cat "${root}/jinit/jail.id")
+"${JFTEST}" jail-attach "${ji_jid}" \
+    /root/jftest init-reap /tmp/ji.ready /tmp/ji.reaped /tmp/ji.stop &
+ja_pid=$!
+wait_file_nonempty "${jroot}/tmp/ji.ready"
+"${JFTEST}" jail-attach "${ji_jid}" /bin/sleep 60 &
+jb_pid=$!
+wait_line_in "${jb_pid}" "${root}/jinit/jail.pids"
+touch "${jroot}/tmp/ji.stop"
+wait "${ja_pid}" || fail "jail.root init A failed"
+rc=0
+wait "${jb_pid}" || rc=$?
+expect_eq "jail.root worker B SIGKILLed on init exit" "${rc}" "137"
+wait_populated "${root}/jinit" 0
+expect_error "dead jail.root init rejects jail-attach ESHUTDOWN" \
+    "Can't send after socket shutdown" \
+    "${JFTEST}" jail-attach "${ji_jid}" /bin/sh -c 'exit 0'
+rm -f "${jroot}/tmp/ji.ready" "${jroot}/tmp/ji.reaped" "${jroot}/tmp/ji.stop"
+rmdir "${root}/jinit"
+
+mkdir "${root}/init_race"
+ri=0
+while [ "${ri}" -lt 8 ]; do
+	rd="${root}/init_race/r_${ri}"
+	mkdir "${rd}"
+	printf 'transient = 1\ninit = 1\n' > "${rd}/jail.conf"
+	printf 'proc\n' > "${rd}/jail.isolation"
+	"${JFTEST}" exec-enter "${rd}/jail.exec" /bin/sleep 0.05 &
+	rp1=$!
+	"${JFTEST}" exec-enter "${rd}/jail.exec" /bin/sleep 0.05 &
+	rp2=$!
+	wait "${rp1}" 2>/dev/null || true
+	wait "${rp2}" 2>/dev/null || true
+	ri=$((ri + 1))
+done
+tries=0
+while [ "${tries}" -lt 80 ] && [ "$(ls "${root}/init_race" | grep -c '^r_' || true)" -gt 0 ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_eq "all init_race transient nodes evicted" \
+    "$(ls "${root}/init_race" | grep -c '^r_' || true)" "0"
+rmdir "${root}/init_race"
+rm -rf "${init_tmp}"
+init_tmp=""
+
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
 jroot=""
@@ -2425,6 +2645,7 @@ expect_error "/proc/curproc/jail ENOENT with no mounts" \
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
 expect_eq "jailfs allocs after unmount" "$(malloc_count jailfs)" "${unmounted_views}"
 expect_eq "prison allocs after unmount" "$(malloc_count_init prison)" "${initial_pr}"
+expect_eq "reaper allocs after unmount" "$(malloc_count_init reaper)" "${initial_reaper}"
 
 if [ "${failures}" -ne 0 ]; then
 	echo "jailfs: ${failures} failure(s)"
