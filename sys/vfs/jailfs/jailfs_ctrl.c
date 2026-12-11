@@ -11,6 +11,8 @@
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 
 #include "jailfs.h"
 
@@ -414,6 +416,28 @@ jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
 	return (jailns_cap_set(ns, &caps, ctx->open_gen, ctx->cred));
 }
 
+static void
+jailfs_format_conf_ips(struct sbuf *sb, const struct jailns_conf *conf,
+    sa_family_t af, const char *key)
+{
+	char ipbuf[INET6_ADDRSTRLEN];
+	u_int i;
+	bool first = true;
+
+	for (i = 0; i < conf->nips; ++i) {
+		const struct sockaddr_in *s4;
+
+		if (conf->ips[i].ss_family != af)
+			continue;
+		s4 = (const struct sockaddr_in *)&conf->ips[i];
+		kinet_ntoa(s4->sin_addr, ipbuf);
+		sbuf_printf(sb, "%s%s", first ? key : ", ", ipbuf);
+		first = false;
+	}
+	if (!first)
+		sbuf_putc(sb, '\n');
+}
+
 static int
 jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 {
@@ -425,6 +449,7 @@ jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 		return (error);
 	if ((conf.flags & JAILNS_CONF_F_TRANSIENT) != 0)
 		sbuf_printf(sb, "transient = 1\n");
+	jailfs_format_conf_ips(sb, &conf, AF_INET, "ipv4 = ");
 	jailns_conf_free(&conf);
 	return (0);
 }
@@ -444,15 +469,91 @@ jailfs_trim_span(const char *buf, size_t *startp, size_t *endp)
 }
 
 static int
+jailfs_parse_ipv4(const char *s, size_t len, struct in_addr *out)
+{
+	uint32_t octets[4];
+	size_t p = 0;
+	int i;
+
+	for (i = 0; i < 4; ++i) {
+		uint32_t v = 0;
+		size_t start = p;
+
+		while (p < len && s[p] >= '0' && s[p] <= '9') {
+			v = v * 10 + (uint32_t)(s[p] - '0');
+			if (v > 255)
+				return (EINVAL);
+			++p;
+		}
+		if (p == start || (p - start > 1 && s[start] == '0'))
+			return (EINVAL);
+		octets[i] = v;
+		if (i < 3) {
+			if (p >= len || s[p] != '.')
+				return (EINVAL);
+			++p;
+		}
+	}
+	if (p != len)
+		return (EINVAL);
+	out->s_addr = htonl((octets[0] << 24) | (octets[1] << 16) |
+	    (octets[2] << 8) | octets[3]);
+	return (0);
+}
+
+static int
+jailfs_parse_conf_ips(const char *val, size_t vlen, sa_family_t af,
+    struct sockaddr_storage *ips, u_int *nipsp)
+{
+	u_int i, kept = 0;
+	size_t p = 0;
+
+	for (i = 0; i < *nipsp; ++i) {
+		if (ips[i].ss_family != af)
+			ips[kept++] = ips[i];
+	}
+	*nipsp = kept;
+	if (vlen == 0)
+		return (0);
+	for (;;) {
+		size_t s = p, e;
+		struct sockaddr_storage ss;
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+
+		while (p < vlen && val[p] != ',')
+			++p;
+		e = p;
+		jailfs_trim_span(val, &s, &e);
+		if (s == e || *nipsp >= JAILNS_CONF_MAX_IPS)
+			return (EINVAL);
+		bzero(&ss, sizeof(ss));
+		s4->sin_len = sizeof(*s4);
+		s4->sin_family = AF_INET;
+		if (jailfs_parse_ipv4(val + s, e - s, &s4->sin_addr) != 0)
+			return (EINVAL);
+		ips[(*nipsp)++] = ss;
+		if (p == vlen)
+			break;
+		++p;	/* skip ',' */
+	}
+	return (0);
+}
+
+static int
 jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
     const struct jailfs_store_ctx *ctx)
 {
-	bool transient = false;
+	struct jailns_conf conf;
+	struct sockaddr_storage *ips;
 	size_t pos = 0;
+	int error = 0;
 
-	while (pos < length) {
+	bzero(&conf, sizeof(conf));
+	ips = kmalloc(sizeof(*ips) * JAILNS_CONF_MAX_IPS, M_JAILFS, M_WAITOK);
+	conf.ips = ips;
+	while (pos < length && error == 0) {
 		size_t line_start = pos, line_end, eq;
-		size_t ks, ke, vs, ve;
+		size_t ks, ke, vs, ve, klen, vlen;
 
 		while (pos < length && buffer[pos] != '\n')
 			++pos;
@@ -472,31 +573,40 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 			if (buffer[eq] == '=')
 				break;
 		}
-		if (eq == line_end)
-			return (EINVAL);
+		if (eq == line_end) {
+			error = EINVAL;
+			break;
+		}
 		ks = line_start;
 		ke = eq;
 		vs = eq + 1;
 		ve = line_end;
 		jailfs_trim_span(buffer, &ks, &ke);
 		jailfs_trim_span(buffer, &vs, &ve);
-		if (ke - ks == 9 && bcmp(buffer + ks, "transient", 9) == 0) {
-			if (ve - vs == 1 && buffer[vs] == '0')
-				transient = false;
-			else if (ve - vs == 1 && buffer[vs] == '1')
-				transient = true;
+		klen = ke - ks;
+		vlen = ve - vs;
+		if (klen == 9 && bcmp(buffer + ks, "transient", 9) == 0) {
+			if (vlen == 1 && buffer[vs] == '0')
+				conf.flags &= ~JAILNS_CONF_F_TRANSIENT;
+			else if (vlen == 1 && buffer[vs] == '1')
+				conf.flags |= JAILNS_CONF_F_TRANSIENT;
 			else
-				return (EINVAL);
+				error = EINVAL;
+		} else if (klen == 4 && bcmp(buffer + ks, "ipv4", 4) == 0) {
+			error = jailfs_parse_conf_ips(buffer + vs, vlen,
+			    AF_INET, ips, &conf.nips);
+			if (error == 0)
+				conf.flags = vlen > 0 ?
+				    (conf.flags | JAILNS_CONF_F_IPV4) :
+				    (conf.flags & ~JAILNS_CONF_F_IPV4);
 		} else {
-			return (EINVAL);
+			error = EINVAL;
 		}
 	}
-	struct jailns_conf conf;
-
-	bzero(&conf, sizeof(conf));
-	if (transient)
-		conf.flags |= JAILNS_CONF_F_TRANSIENT;
-	return (jailns_conf_set(ns, &conf, ctx->open_gen, ctx->cred));
+	if (error == 0)
+		error = jailns_conf_set(ns, &conf, ctx->open_gen, ctx->cred);
+	kfree(ips, M_JAILFS);
+	return (error);
 }
 
 static int
