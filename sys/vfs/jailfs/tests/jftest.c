@@ -12,6 +12,7 @@
 #include <sys/lwp.h>
 #include <sys/mman.h>
 #include <sys/msg.h>
+#include <sys/procctl.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/sem.h>
@@ -35,6 +36,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#ifndef REAPER_STAT_NORELEASE
+#define REAPER_STAT_NORELEASE	0x00000004
+#endif
 
 static void
 usage(void)
@@ -81,7 +86,12 @@ usage(void)
 	    "  jftest proc-probe <op> <pid>\n"
 	    "  jftest sigio-wait <readyfile> <hitfile>\n"
 	    "  jftest ppid\n"
-	    "  jftest readlink <path>\n");
+	    "  jftest readlink <path>\n"
+	    "  jftest reap-status\n"
+	    "  jftest reap-release\n"
+	    "  jftest reap-acquire-exec <exec_file> <cmd> [args...]\n"
+	    "  jftest init-reap <readyfile> <reapedfile> <stopfile>\n"
+	    "  jftest orphan-spawn <infofile> <expect_ppid> <exit_code>\n");
 	exit(2);
 }
 
@@ -1657,6 +1667,119 @@ cmd_readlink(const char *path)
 	return (0);
 }
 
+static int
+cmd_reap_status(void)
+{
+	struct reaper_status st;
+
+	memset(&st, 0, sizeof(st));
+	if (procctl(P_PID, 0, PROC_REAP_STATUS, &st) < 0)
+		err(1, "PROC_REAP_STATUS");
+	printf("%u\n", (unsigned)st.flags);
+	return (0);
+}
+
+static int
+cmd_reap_release(void)
+{
+	if (procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) < 0)
+		err(1, "PROC_REAP_RELEASE");
+	return (0);
+}
+
+static int
+cmd_reap_acquire_exec(const char *exec_path, char **argv)
+{
+	if (procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL) < 0)
+		err(1, "PROC_REAP_ACQUIRE");
+	return (cmd_enter_payload(exec_path, "1\n", argv));
+}
+
+static int
+cmd_init_reap(const char *readyfile, const char *reapedfile,
+    const char *stopfile)
+{
+	struct reaper_status st;
+	char buf[32];
+	int fd, status;
+	pid_t pid;
+
+	memset(&st, 0, sizeof(st));
+	if (procctl(P_PID, 0, PROC_REAP_STATUS, &st) < 0)
+		err(1, "PROC_REAP_STATUS");
+	if ((st.flags & (REAPER_STAT_OWNED | REAPER_STAT_NORELEASE)) !=
+	    (REAPER_STAT_OWNED | REAPER_STAT_NORELEASE))
+		errx(1, "expected OWNED|NORELEASE, got 0x%x", st.flags);
+	if (procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) == 0 || errno != EPERM)
+		errx(1, "expected EPERM on PROC_REAP_RELEASE, got %d", errno);
+	if (procctl(P_PID, 0, PROC_REAP_ACQUIRE, NULL) == 0 ||
+	    errno != EALREADY)
+		errx(1, "expected EALREADY on PROC_REAP_ACQUIRE, got %d", errno);
+
+	fd = open(readyfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd < 0)
+		err(1, "open %s", readyfile);
+	snprintf(buf, sizeof(buf), "%d\n", (int)getpid());
+	if (write_all(fd, buf, strlen(buf)) < 0)
+		err(1, "write %s", readyfile);
+	close(fd);
+
+	while (access(stopfile, F_OK) != 0) {
+		while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+			fd = open(reapedfile, O_WRONLY | O_CREAT | O_APPEND,
+			    0644);
+			if (fd >= 0) {
+				snprintf(buf, sizeof(buf), "%d\n", (int)pid);
+				(void)write_all(fd, buf, strlen(buf));
+				close(fd);
+			}
+		}
+		usleep(20000);
+	}
+	return (0);
+}
+
+static int
+cmd_orphan_spawn(const char *infofile, const char *expstr,
+    const char *codestr)
+{
+	struct reaper_status st;
+	pid_t want_ppid, pid, cur_ppid;
+	int code, fd, i;
+	char buf[64];
+
+	want_ppid = (pid_t)parse_ulong(expstr, "expect_ppid");
+	code = (int)parse_ulong(codestr, "exit_code");
+	memset(&st, 0, sizeof(st));
+	if (procctl(P_PID, 0, PROC_REAP_STATUS, &st) < 0)
+		err(1, "PROC_REAP_STATUS");
+	if (st.flags != 0)
+		errx(1, "worker unexpectedly owns reaper flags 0x%x", st.flags);
+	if (procctl(P_PID, 0, PROC_REAP_RELEASE, NULL) == 0 ||
+	    errno != ENOTCONN)
+		errx(1, "expected ENOTCONN on worker release, got %d", errno);
+
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		cur_ppid = getppid();
+		for (i = 0; i < 200 && cur_ppid != want_ppid; ++i) {
+			usleep(10000);
+			cur_ppid = getppid();
+		}
+		fd = open(infofile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd < 0)
+			_exit(2);
+		snprintf(buf, sizeof(buf), "%d %d\n", (int)getpid(),
+		    (int)cur_ppid);
+		(void)write_all(fd, buf, strlen(buf));
+		close(fd);
+		_exit(0);
+	}
+	_exit(code);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1757,5 +1880,15 @@ main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "readlink") == 0 && argc == 3)
 		return (cmd_readlink(argv[2]));
+	if (strcmp(argv[1], "reap-status") == 0 && argc == 2)
+		return (cmd_reap_status());
+	if (strcmp(argv[1], "reap-release") == 0 && argc == 2)
+		return (cmd_reap_release());
+	if (strcmp(argv[1], "reap-acquire-exec") == 0 && argc >= 4)
+		return (cmd_reap_acquire_exec(argv[2], &argv[3]));
+	if (strcmp(argv[1], "init-reap") == 0 && argc == 5)
+		return (cmd_init_reap(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "orphan-spawn") == 0 && argc == 5)
+		return (cmd_orphan_spawn(argv[2], argv[3], argv[4]));
 	usage();
 }
