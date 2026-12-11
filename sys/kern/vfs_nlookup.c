@@ -350,6 +350,7 @@ nlookup_init_root(struct nlookupdata *nd,
 	error = ENOENT;
 
     if (error == 0) {
+	nd->nl_basench = (ncstart == ncroot) ? &nd->nl_rootnch : ncstart;
 	cache_copy(ncstart, &nd->nl_nch);
 	cache_copy(ncroot, &nd->nl_rootnch);
 	cache_copy(ncroot, &nd->nl_jailnch);
@@ -1029,7 +1030,8 @@ nlookup_start:
 	if ((nch.ncp->nc_flag & NCF_ISSYMLINK) &&
 	    (*ptr || (nd->nl_flags & NLC_FOLLOW))
 	) {
-	    if (nd->nl_loopcnt++ >= MAXSYMLINKS) {
+	    if ((nd->nl_flags & NLC_NFS_NOSOFTLINKTRAV) ||
+		nd->nl_loopcnt++ >= MAXSYMLINKS) {
 		error = jailns_vis_check_nch(nd->nl_td, &nch, &nd->nl_rootnch,
 		    last_element, 0) != 0 ? ENOENT : ELOOP;
 		if (last_element)

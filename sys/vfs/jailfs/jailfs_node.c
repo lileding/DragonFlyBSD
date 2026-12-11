@@ -309,17 +309,19 @@ jailfs_cand_heapsort(struct jailfs_path_cand *cands, size_t n)
 
 static bool
 jailfs_path_accessible(const char *path, struct ucred *cred,
-    struct mount *want_mp, struct jail_ns *want_ns)
+    struct nchandle *rdir, struct mount *want_mp, struct jail_ns *want_ns)
 {
 	struct nlookupdata nd;
 	struct vnode *vp = NULL;
 	struct jailfs_entry *entry;
+	struct ucred *lcred = (cred != NULL) ? cred : curthread->td_ucred;
 	bool ok = false;
 
-	if (nlookup_init(&nd, path, UIO_SYSSPACE, NLC_SHAREDLOCK) != 0)
+	if (lcred == NULL || rdir == NULL || rdir->ncp == NULL)
 		return (false);
-	if (cred != NULL)
-		nd.nl_cred = cred;
+	if (nlookup_init_root(&nd, path, UIO_SYSSPACE,
+	    NLC_SHAREDLOCK | NLC_NFS_NOSOFTLINKTRAV, lcred, rdir, rdir) != 0)
+		return (false);
 	if (nlookup(&nd) == 0 &&
 	    nd.nl_nch.mount == want_mp &&
 	    cache_vref(&nd.nl_nch, nd.nl_cred, &vp) == 0) {
@@ -492,8 +494,8 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 		if (!jailns_vis_path_visible(curthread, buf, outlen,
 		    JAILNS_VIS_R))
 			continue;
-		if (!jailfs_path_accessible(buf, cred, cands[i].mntpt.mount,
-		    ns))
+		if (!jailfs_path_accessible(buf, cred, &rdir,
+		    cands[i].mntpt.mount, ns))
 			continue;
 		error = 0;
 		break;
