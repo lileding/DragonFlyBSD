@@ -1379,30 +1379,18 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 	return (error);
 }
 
-int
-jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
+static int
+jailns_jail_enter_prep(struct prison *pr, struct nchandle *root_nch,
+    struct jailns_fd_root *newfr)
 {
 	struct thread *td = curthread;
 	struct proc *p = td->td_proc;
-	struct jailns_notify notify;
-	struct jailns_fd_root newfr, oldfr;
-	struct nchandle root_nch;
-	struct jail_ns *old_ns = NULL, *old_exec = NULL;
-	struct jailns_vis *vis, *old_vis = NULL;
-	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
-	__syscaps_t desired_caps;
-	int error;
+	int error = 0;
 
-	if (p == NULL)
-		return (EPERM);
-	if ((error = caps_priv_check_td(td, SYSCAP_NOJAIL_ATTACH)) != 0 ||
-	    (error = caps_priv_check_td(td, SYSCAP_NOVFS_CHROOT)) != 0)
-		return (error);
-	if (jailns_vis_active(td))
+	if (p == NULL || jailns_vis_active(td))
 		return (EPERM);
 	if (p->p_nthreads > 1)
 		return (EINVAL);
-
 	lwkt_gettoken(&p->p_token);
 	if (p->p_fd->fd_refcnt > 1) {
 		struct filedesc *fds;
@@ -1414,20 +1402,91 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	lwkt_reltoken(&p->p_token);
 	if (error != 0)
 		return (error);
-
 	error = kern_chroot_check_vdir_fds(td, false, false);
 	if (error != 0)
 		return (error);
+	prison_copy_root(pr, root_nch);
+	error = jailns_fd_root_prep(root_nch, td->td_ucred, false, newfr);
+	if (error != 0)
+		cache_drop(root_nch);
+	return (error);
+}
 
+static void
+jailns_jail_enter_commit_locked(struct proc *p, struct jail_ns *ns,
+    struct prison *pr, struct jailns_fd_root *newfr,
+    struct jailns_fd_root *oldfr, struct ucred **newcrp,
+    struct ucred **oldcrp, struct ucred **old_tdcrp,
+    struct jailns_vis **old_visp, struct jail_ns **old_nsp,
+    struct jail_ns **old_execp, struct jailns_notify *notify)
+{
+	struct ucred *newcr = *newcrp;
+	struct jailns_vis *vis = ns->eff_vis;
+	__syscaps_t desired_caps;
+
+	jailns_apply_caps(&p->p_ucred->cr_caps, &ns->eff_caps, &desired_caps);
+	desired_caps.caps[0] |= (__syscapelm_t)__SYSCAP_ALL <<
+	    __SYSCAP_SHIFT(SYSCAP_ANY);
+	desired_caps.caps[__SYSCAP_INDEX(SYSCAP_RESTRICTEDROOT)] |=
+	    (__syscapelm_t)__SYSCAP_ALL <<
+	    __SYSCAP_SHIFT(SYSCAP_RESTRICTEDROOT);
+	*newcr = *p->p_ucred;
+	uihold(newcr->cr_uidinfo);
+	uihold(newcr->cr_ruidinfo);
+	newcr->cr_prison = pr;
+	prison_hold(pr);
+	newcr->cr_ref = 1;
+	newcr->cr_caps = desired_caps;
+
+	jailns_fd_root_swap_locked(p, newfr, oldfr);
+	p->p_flags |= P_JAILED;
+	if (vis != NULL)
+		jailns_vis_hold(vis);
+	spin_lock(&p->p_spin);
+	*oldcrp = p->p_ucred;
+	p->p_ucred = newcr;
+	*old_tdcrp = curthread->td_ucred;
+	curthread->td_ucred = crhold(newcr);
+	*newcrp = NULL;
+	*old_visp = p->p_vis;
+	p->p_vis = vis;
+	spin_unlock(&p->p_spin);
+
+	ns->flags |= JAILNS_F_SEALED;
+	if (p->p_ns != ns) {
+		*old_nsp = p->p_ns;
+		LIST_REMOVE(p, p_nslink);
+		LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
+		jailns_hold(ns);
+		p->p_ns = ns;
+		jailns_nlive_add(ns, *old_nsp, notify);
+	}
+	*old_execp = p->p_exec_ns;
+	p->p_exec_ns = NULL;
+}
+
+int
+jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
+{
+	struct thread *td = curthread;
+	struct proc *p = td->td_proc;
+	struct jailns_notify notify;
+	struct jailns_fd_root newfr, oldfr;
+	struct nchandle root_nch;
+	struct jail_ns *old_ns = NULL, *old_exec = NULL;
+	struct jailns_vis *old_vis = NULL;
+	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
+	int error;
+
+	if ((error = caps_priv_check_td(td, SYSCAP_NOJAIL_ATTACH)) != 0 ||
+	    (error = caps_priv_check_td(td, SYSCAP_NOVFS_CHROOT)) != 0)
+		return (error);
 	bzero(&root_nch, sizeof(root_nch));
 	bzero(&newfr, sizeof(newfr));
 	bzero(&oldfr, sizeof(oldfr));
-	prison_copy_root(pr, &root_nch);
-	error = jailns_fd_root_prep(&root_nch, td->td_ucred, false, &newfr);
-	if (error != 0) {
-		cache_drop(&root_nch);
+	error = jailns_jail_enter_prep(pr, &root_nch, &newfr);
+	if (error != 0)
 		return (error);
-	}
 
 	jailns_notify_init(&notify);
 	jailns_notify_reserve(&notify, jailns_depth(ns));
@@ -1435,60 +1494,21 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	jailns_lock_exclusive();
 	lwkt_gettoken(&p->p_token);
 	if (ns->dead || ns->eff_prison != pr ||
-	    !prison_root_matches(pr, &root_nch)) {
+	    !prison_root_matches(pr, &root_nch))
 		error = EINVAL;
-	} else if (p->p_ns == NULL || (p->p_flags & P_WEXIT) != 0) {
+	else if (p->p_ns == NULL || (p->p_flags & P_WEXIT) != 0)
 		error = ESRCH;
-	} else if (p->p_nthreads > 1 || p->p_fd->fd_refcnt > 1) {
+	else if (p->p_nthreads > 1 || p->p_fd->fd_refcnt > 1)
 		error = EBUSY;
-	} else if (p->p_ucred->cr_prison != NULL ||
-	    !jailns_is_within(ns, p->p_ns)) {
+	else if (p->p_ucred->cr_prison != NULL ||
+	    !jailns_is_within(ns, p->p_ns))
 		error = EPERM;
-	} else if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns)) {
+	else if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns))
 		error = EBUSY;
-	} else if ((error = jailns_seal_validate_locked(ns)) == 0) {
-		jailns_apply_caps(&p->p_ucred->cr_caps, &ns->eff_caps,
-		    &desired_caps);
-		desired_caps.caps[0] |= (__syscapelm_t)__SYSCAP_ALL <<
-		    __SYSCAP_SHIFT(SYSCAP_ANY);
-		desired_caps.caps[__SYSCAP_INDEX(SYSCAP_RESTRICTEDROOT)] |=
-		    (__syscapelm_t)__SYSCAP_ALL <<
-		    __SYSCAP_SHIFT(SYSCAP_RESTRICTEDROOT);
-		*newcr = *p->p_ucred;
-		uihold(newcr->cr_uidinfo);
-		uihold(newcr->cr_ruidinfo);
-		newcr->cr_prison = pr;
-		prison_hold(pr);
-		newcr->cr_ref = 1;
-		newcr->cr_caps = desired_caps;
-
-		jailns_fd_root_swap_locked(p, &newfr, &oldfr);
-		p->p_flags |= P_JAILED;
-		vis = ns->eff_vis;
-		if (vis != NULL)
-			jailns_vis_hold(vis);
-		spin_lock(&p->p_spin);
-		oldcr = p->p_ucred;
-		p->p_ucred = newcr;
-		old_tdcr = td->td_ucred;
-		td->td_ucred = crhold(newcr);
-		newcr = NULL;
-		old_vis = p->p_vis;
-		p->p_vis = vis;
-		spin_unlock(&p->p_spin);
-
-		ns->flags |= JAILNS_F_SEALED;
-		if (p->p_ns != ns) {
-			old_ns = p->p_ns;
-			LIST_REMOVE(p, p_nslink);
-			LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
-			jailns_hold(ns);
-			p->p_ns = ns;
-			jailns_nlive_add(ns, old_ns, &notify);
-		}
-		old_exec = p->p_exec_ns;
-		p->p_exec_ns = NULL;
-	}
+	else if ((error = jailns_seal_validate_locked(ns)) == 0)
+		jailns_jail_enter_commit_locked(p, ns, pr, &newfr, &oldfr,
+		    &newcr, &oldcr, &old_tdcr, &old_vis, &old_ns, &old_exec,
+		    &notify);
 	lwkt_reltoken(&p->p_token);
 	jailns_unlock();
 
