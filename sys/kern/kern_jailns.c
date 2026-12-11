@@ -1096,15 +1096,21 @@ jailns_exec_validate_locked(struct proc *p, struct jail_ns *ns)
 }
 
 int
-jailns_exec_prepare(struct proc *p, struct jail_ns **exec_nsp,
-    struct jailns_vis **exec_visp)
+jailns_exec_prepare(struct proc *p, bool is_fexec, struct jail_ns **exec_nsp,
+    struct jailns_vis **exec_visp, struct prison **exec_prp,
+    struct nchandle *exec_rootp)
 {
+	struct thread *td = curthread;
 	struct jail_ns *ns;
 	struct jailns_vis *vis = NULL;
+	struct prison *pr = NULL;
+	struct vnode *vp;
 	int error;
 
 	*exec_nsp = NULL;
 	*exec_visp = NULL;
+	*exec_prp = NULL;
+	bzero(exec_rootp, sizeof(*exec_rootp));
 	jailns_lock_shared();
 	ns = p->p_exec_ns;
 	if (ns == NULL) {
@@ -1117,18 +1123,54 @@ jailns_exec_prepare(struct proc *p, struct jail_ns **exec_nsp,
 		vis = ns->eff_vis;
 		if (vis != NULL)
 			jailns_vis_hold(vis);
-		*exec_nsp = ns;
-		*exec_visp = vis;
+		pr = ns->eff_prison;
+		if (pr != NULL)
+			prison_hold(pr);
 	}
 	jailns_unlock();
-	return (error);
+	if (error != 0)
+		return (error);
+
+	if (pr != NULL && pr != td->td_ucred->cr_prison) {
+		if (is_fexec || jailns_vis_active(td)) {
+			error = EPERM;
+		} else if ((error = caps_priv_check_td(td,
+		    SYSCAP_NOJAIL_ATTACH)) == 0 &&
+		    (error = caps_priv_check_td(td,
+		    SYSCAP_NOVFS_CHROOT)) == 0 &&
+		    (error = kern_chroot_check_vdir_fds(td, true, true)) == 0) {
+			prison_copy_root(pr, exec_rootp);
+			error = kern_chroot_getvp(exec_rootp, td->td_ucred,
+			    &vp);
+			if (error == 0)
+				vrele(vp);
+		}
+		if (error != 0) {
+			if (exec_rootp->ncp != NULL)
+				cache_drop(exec_rootp);
+			prison_free(pr);
+			jailns_vis_drop(vis);
+			jailns_drop(ns);
+			return (error);
+		}
+	}
+	*exec_nsp = ns;
+	*exec_visp = vis;
+	*exec_prp = pr;
+	return (0);
 }
 
 void
 jailns_exec_cleanup(struct lwp *lp, struct jail_ns *exec_ns,
-    struct jailns_vis *exec_vis)
+    struct jailns_vis *exec_vis, struct prison *exec_pr,
+    struct nchandle *exec_root)
 {
 	lp->lwp_exec_vis = NULL;
+	lp->lwp_exec_root = NULL;
+	if (exec_root->ncp != NULL)
+		cache_drop(exec_root);
+	if (exec_pr != NULL)
+		prison_free(exec_pr);
 	jailns_vis_drop(exec_vis);
 	jailns_drop(exec_ns);
 }
@@ -1152,13 +1194,16 @@ jailns_exec_nosuid(struct proc *p, struct jail_ns *exec_ns)
 
 int
 jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
-    struct jailns_vis *exec_vis)
+    struct jailns_vis *exec_vis, struct prison *exec_pr,
+    struct nchandle *exec_root)
 {
 	struct jailns_notify notify;
+	struct jailns_fd_root newfr, oldfr;
 	struct jail_ns *old_ns = NULL, *old_exec = NULL;
 	struct jailns_vis *old_vis = NULL;
 	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
 	__syscaps_t desired_caps;
+	bool entering_jail = (exec_root->ncp != NULL);
 	bool need_cred;
 	int error;
 
@@ -1166,27 +1211,58 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 	if (exec_ns == NULL)
 		return (p->p_exec_ns != NULL ? EAGAIN : 0);
 
+	bzero(&newfr, sizeof(newfr));
+	bzero(&oldfr, sizeof(oldfr));
+	if (entering_jail) {
+		error = kern_chroot_check_vdir_fds(curthread, false, true);
+		if (error != 0)
+			return (error);
+		error = jailns_fd_root_prep(exec_root, curthread->td_ucred,
+		    true, &newfr);
+		if (error != 0)
+			return (error);
+	}
+
 	jailns_notify_init(&notify);
 	jailns_notify_reserve(&notify, jailns_depth(exec_ns));
 	newcr = crget();
 	jailns_lock_exclusive();
-	if (p->p_exec_ns != exec_ns || exec_ns->eff_vis != exec_vis)
+	if (p->p_exec_ns != exec_ns || exec_ns->eff_vis != exec_vis ||
+	    exec_ns->eff_prison != exec_pr ||
+	    (entering_jail && (exec_pr == NULL ||
+	    p->p_ucred->cr_prison != NULL ||
+	    !prison_root_matches(exec_pr, exec_root))))
 		error = EAGAIN;
 	else
 		error = jailns_exec_validate_locked(p, exec_ns);
 	if (error == 0) {
 		jailns_apply_caps(&p->p_ucred->cr_caps, &exec_ns->eff_caps,
 		    &desired_caps);
-		need_cred = (bcmp(&p->p_ucred->cr_caps, &desired_caps,
-		    sizeof(desired_caps)) != 0);
+		if (entering_jail) {
+			desired_caps.caps[0] |= (__syscapelm_t)__SYSCAP_ALL <<
+			    __SYSCAP_SHIFT(SYSCAP_ANY);
+			desired_caps.caps[__SYSCAP_INDEX(SYSCAP_RESTRICTEDROOT)]
+			    |= (__syscapelm_t)__SYSCAP_ALL <<
+			    __SYSCAP_SHIFT(SYSCAP_RESTRICTEDROOT);
+		}
+		need_cred = entering_jail || (bcmp(&p->p_ucred->cr_caps,
+		    &desired_caps, sizeof(desired_caps)) != 0);
 		if (need_cred) {
 			*newcr = *p->p_ucred;
 			uihold(newcr->cr_uidinfo);
 			uihold(newcr->cr_ruidinfo);
-			if (jailed(newcr))
+			if (entering_jail) {
+				newcr->cr_prison = exec_pr;
+				prison_hold(exec_pr);
+			} else if (jailed(newcr)) {
 				prison_hold(newcr->cr_prison);
+			}
 			newcr->cr_ref = 1;
 			newcr->cr_caps = desired_caps;
+		}
+		if (entering_jail) {
+			jailns_fd_root_swap_locked(p, &newfr, &oldfr);
+			p->p_flags |= P_JAILED;
 		}
 		if (need_cred || p->p_vis != exec_vis) {
 			if (p->p_vis != exec_vis && exec_vis != NULL)
@@ -1219,6 +1295,8 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 	}
 	jailns_unlock();
 
+	jailns_fd_root_drop(&newfr);
+	jailns_fd_root_drop(&oldfr);
 	if (newcr != NULL)
 		crfree(newcr);
 	if (oldcr != NULL)

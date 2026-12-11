@@ -217,6 +217,8 @@ kern_execve(struct nlookupdata *nd, struct file *fp, char fileflags,
 	struct vattr_lite lva;
 	struct jail_ns *exec_ns;
 	struct jailns_vis *exec_vis;
+	struct prison *exec_pr;
+	struct nchandle exec_root;
 	int error, len, i;
 	int (*img_first) (struct image_params *);
 
@@ -226,10 +228,15 @@ kern_execve(struct nlookupdata *nd, struct file *fp, char fileflags,
 	}
 
 	KKASSERT(p);
-	error = jailns_exec_prepare(p, &exec_ns, &exec_vis);
+	error = jailns_exec_prepare(p, nd == NULL, &exec_ns, &exec_vis,
+	    &exec_pr, &exec_root);
 	if (error != 0)
 		return (error);
 	lp->lwp_exec_vis = exec_vis;
+	if (exec_root.ncp != NULL) {
+		lp->lwp_exec_root = &exec_root;
+		nlookup_reroot(nd, &exec_root);
+	}
 	lwkt_gettoken(&p->p_token);
 	imgp = &image_params;
 
@@ -379,12 +386,18 @@ interpret:
 	/*
 	 * Do the best to calculate the full path to the image file
 	 */
-	if (imgp->auxargs != NULL &&
-	    ((args->fname != NULL && args->fname[0] == '/') ||
-	     vn_fullpath(imgp->proc, imgp->vp, &imgp->execpath,
-			 &imgp->freepath, 0) != 0))
-	{
-		imgp->execpath = args->fname;
+	if (imgp->auxargs != NULL) {
+		if (args->fname != NULL && args->fname[0] == '/') {
+			imgp->execpath = args->fname;
+		} else if (lp->lwp_exec_root != NULL) {
+			if (cache_fullpath_refd(imgp->proc, nch,
+			    lp->lwp_exec_root, &imgp->execpath,
+			    &imgp->freepath, 0) != 0)
+				imgp->execpath = args->fname;
+		} else if (vn_fullpath(imgp->proc, imgp->vp, &imgp->execpath,
+			   &imgp->freepath, 0) != 0) {
+			imgp->execpath = args->fname;
+		}
 	}
 
 	/*
@@ -569,7 +582,8 @@ interpret:
 	 */
 	caps_exec(p);
 
-	error = jailns_proc_exec_commit(p, exec_ns, exec_vis);
+	error = jailns_proc_exec_commit(p, exec_ns, exec_vis, exec_pr,
+	    &exec_root);
 	if (error != 0)
 		goto failed;
 
@@ -626,7 +640,7 @@ interpret:
 
 failed:
 
-	jailns_exec_cleanup(lp, exec_ns, exec_vis);
+	jailns_exec_cleanup(lp, exec_ns, exec_vis, exec_pr, &exec_root);
 
 	/*
 	 * free various allocated resources
