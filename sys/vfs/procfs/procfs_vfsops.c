@@ -76,7 +76,7 @@ procfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 	}
 
 	mp->mnt_flag |= MNT_LOCAL;
-	mp->mnt_kern_flag |= MNTK_NOSTKMNT;
+	mp->mnt_kern_flag |= MNTK_NOSTKMNT | MNTK_NOWXOK;
 	mp->mnt_kern_flag |= MNTK_QUICKHALT;   /* no teardown needed on halt */
 	mp->mnt_data = NULL;
 	vfs_getnewfsid(mp);
@@ -144,12 +144,21 @@ procfs_statfs(struct mount *mp, struct statfs *sbp, struct ucred *cred)
 	return (0);
 }
 
+static int
+procfs_ncpgen_test(struct mount *mp, struct namecache *ncp)
+{
+	(void)mp;
+	(void)ncp;
+	return (1);
+}
+
 static struct vfsops procfs_vfsops = {
 	.vfs_flags =		0,
 	.vfs_mount =		procfs_mount,
 	.vfs_unmount =		procfs_unmount,
 	.vfs_root =		procfs_root,
 	.vfs_statfs =		procfs_statfs,
+	.vfs_ncpgen_test =	procfs_ncpgen_test,
 };
 
 VFS_SET(procfs_vfsops, procfs, VFCF_SYNTHETIC | VFCF_MPSAFE);

@@ -540,7 +540,9 @@ procfs_getattr(struct vop_getattr_args *ap)
 		break;
 	default:
 		procp = pfs_pfind(pfs->pfs_pid);
-		if (procp == NULL || procp->p_ucred == NULL) {
+		if (procp == NULL || procp->p_ucred == NULL ||
+		    (curthread->td_ucred != NULL &&
+		    !PRISON_CHECK(curthread->td_ucred, procp->p_ucred))) {
 			error = ENOENT;
 			goto done;
 		}
@@ -767,9 +769,20 @@ procfs_setattr(struct vop_setattr_args *ap)
 static int
 procfs_access(struct vop_access_args *ap)
 {
+	struct pfsnode *pfs = VTOPFS(ap->a_vp);
 	struct vattr vattr;
 	int error;
 
+	if (pfs->pfs_type != Proot && pfs->pfs_type != Pcurproc) {
+		struct proc *procp = pfs_pfind(pfs->pfs_pid);
+
+		if (procp == NULL || procp->p_ucred == NULL ||
+		    !PRISON_CHECK(ap->a_cred, procp->p_ucred)) {
+			pfs_pdone(procp);
+			return (ENOENT);
+		}
+		pfs_pdone(procp);
+	}
 	error = VOP_GETATTR(ap->a_vp, &vattr);
 	if (!error)
 		error = vop_helper_access(ap, vattr.va_uid, vattr.va_gid,
@@ -1171,6 +1184,10 @@ procfs_readlink(struct vop_readlink_args *ap)
 			pfs_pdone(procp);
 			return (uiomove("unknown", sizeof("unknown") - 1,
 					ap->a_uio));
+		}
+		if (!PRISON_CHECK(ap->a_cred, procp->p_ucred)) {
+			pfs_pdone(procp);
+			return (ENOENT);
 		}
 		if (procp->p_textnch.ncp) {
 			struct nchandle *rdir;

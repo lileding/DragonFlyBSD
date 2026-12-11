@@ -3113,6 +3113,9 @@ retry:
 			}
 			return(error);
 		}
+	} else if (vp->v_mount != NULL &&
+	    (vp->v_mount->mnt_kern_flag & MNTK_NOWXOK) != 0) {
+		error = VOP_ACCESS_FLAGS(vp, 0, flags, nd->nl_cred);
 	}
 	vput(vp);
 	return (error);
