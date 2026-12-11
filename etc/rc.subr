@@ -701,8 +701,122 @@ dummy_rc_command()
 	return 0
 }
 
+# rc_jailfs_pid_in pids_file
+#	Return 0 if the current shell process is listed in pids_file.
+rc_jailfs_pid_in()
+{
+	local _file _pid _jpid
+
+	_file=$1
+	[ -r "${_file}" ] || return 1
+	_pid=$(/bin/sh -c 'echo $PPID')
+	while read _jpid; do
+		[ "$_jpid" = "$_pid" ] && return 0
+	done < "${_file}"
+	return 1
+}
+
+# rc_jailfs_valid_name name
+rc_jailfs_valid_name()
+{
+	case "$1" in
+	""|"."|".."|*/*|service.*) return 1 ;;
+	esac
+	return 0
+}
+
+# rc_jailfs_is_populated nsdir
+#	Returns 0 if confirmed populated (> 0), 1 if confirmed empty (0),
+#	or 2 if jail.events is unreadable or malformed.
+rc_jailfs_is_populated()
+{
+	local _k _v
+
+	[ -r "$1/jail.events" ] || return 2
+	while read _k _v; do
+		if [ "$_k" = "populated" ]; then
+			case "$_v" in
+			0) return 1 ;;
+			[1-9]*)
+				[ "$_v" -gt 0 ] 2>/dev/null && return 0
+				return 2
+				;;
+			*) return 2 ;;
+			esac
+		fi
+	done < "$1/jail.events"
+	return 2
+}
+
+# rc_jailfs_run_start cmd
+#	Run cmd inside /var/run/jailfs/services/${name} when enabled and
+#	jailfs is mounted.  Degrades with a warning when invoked from a
+#	non-root orbit, and fails closed if root-orbit setup/migration fails.
+rc_jailfs_run_start()
+{
+	local _rcmd _jdir
+
+	_rcmd=$1
+	if [ ! -r /var/run/jailfs/jail.pids ]; then
+		eval "${_rcmd}"
+		return $?
+	fi
+	if ! rc_jailfs_valid_name "${name}"; then
+		warn "${name}: invalid jailfs service name; aborting start."
+		return 1
+	fi
+	if ! rc_jailfs_pid_in /var/run/jailfs/jail.pids; then
+		warn "${name}: not in root jailfs orbit; starting in current namespace."
+		eval "${_rcmd}"
+		return $?
+	fi
+	if [ ! -w /var/run/jailfs/services/jail.pids ]; then
+		warn "${name}: /var/run/jailfs/services is unavailable; aborting start."
+		return 1
+	fi
+	_jdir="/var/run/jailfs/services/${name}"
+	if [ -L "${_jdir}" ]; then
+		warn "${name}: ${_jdir} is a symlink; refusing jailfs entry."
+		return 1
+	fi
+	if [ ! -d "${_jdir}" ]; then
+		if ! mkdir -m 0755 "${_jdir}" 2>/dev/null && [ ! -d "${_jdir}" ]; then
+			warn "${name}: unable to create ${_jdir}; aborting start."
+			return 1
+		fi
+		chmod 0755 "${_jdir}" 2>/dev/null || true
+	fi
+	( echo 0 > "${_jdir}/jail.pids" 2>/dev/null
+	  if ! rc_jailfs_pid_in "${_jdir}/jail.pids"; then
+		warn "${name}: failed to enter ${_jdir}; aborting start."
+		exit 1
+	  fi
+	  eval "${_rcmd}" )
+}
+
+# rc_jailfs_kill_service
+#	If ${name}_jailfs_kill is enabled, write 1 to jail.kill using /bin/dd
+#	so close-to-commit errors are detected.
+rc_jailfs_kill_service()
+{
+	local _jdir
+
+	[ -n "$_jailfs_kill" ] && checkyesno _jailfs_kill || return 0
+	rc_jailfs_valid_name "${name}" || return 0
+	_jdir="/var/run/jailfs/services/${name}"
+	[ -d "${_jdir}" ] && [ ! -L "${_jdir}" ] || return 0
+	[ -w "${_jdir}/jail.kill" ] || return 0
+	if ! printf '1\n' | /bin/dd of="${_jdir}/jail.kill" status=none 2>/dev/null; then
+		warn "${name}: unable to write ${_jdir}/jail.kill."
+		return 1
+	fi
+	return 0
+}
+
 run_rc_command()
 {
+	local _jailfs _jailfs_kill _use_jailfs _jailfs_stop_only
+
 	_return=0
 	rc_arg=$1
 	if [ -z "$name" ]; then
@@ -775,7 +889,8 @@ run_rc_command()
 	eval _chdir=\$${name}_chdir	_chroot=\$${name}_chroot \
 	    _nice=\$${name}_nice	_user=\$${name}_user \
 	    _group=\$${name}_group	_groups=\$${name}_groups \
-	    _env=\$${name}_env 		_prepend=\$${name}_prepend
+	    _env=\$${name}_env 		_prepend=\$${name}_prepend \
+	    _jailfs=\$${name}_jailfs	_jailfs_kill=\$${name}_jailfs_kill
 
 	if [ -n "$_user" ]; then	# unset $_user if running as that user
 		if [ "$_user" = "$(id -un)" ]; then
@@ -821,9 +936,20 @@ run_rc_command()
 
 			if [ -n "$_cmd" ]; then
 				debug "run_rc_command: evaluating ${_cmd}()."
-				eval $_cmd $rc_extra_args
+				if [ "$rc_arg" = "start" ] &&
+				    [ -n "$_jailfs" ] && checkyesno _jailfs; then
+					rc_jailfs_run_start "${_cmd} ${rc_extra_args}"
+				else
+					eval $_cmd $rc_extra_args
+				fi
 				_return=$?
 				check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
+				if [ "$rc_arg" = "stop" ]; then
+					if ! rc_jailfs_kill_service; then
+						_return=1
+						check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
+					fi
+				fi
 			fi
 
 			if [ -n "$_postcmd" ]; then
@@ -947,8 +1073,18 @@ $command $rc_flags $command_args"
 					# if the cmd failed and force
 					# isn't set, exit
 					#
+			_use_jailfs=NO
+			if [ -n "$_jailfs" ]; then
+				checkyesno _jailfs && _use_jailfs=YES
+			elif [ -n "$rc_jailfs_enable" ]; then
+				checkyesno rc_jailfs_enable && _use_jailfs=YES
+			fi
 			debug "run_rc_command: _doit: $_doit"
-			eval $_doit
+			if [ "$_use_jailfs" = "YES" ]; then
+				rc_jailfs_run_start "$_doit"
+			else
+				eval $_doit
+			fi
 			_return=$?
 			check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
 					# finally, run postcmd
@@ -960,15 +1096,22 @@ $command $rc_flags $command_args"
 			;;
 
 		stop)
+			_jailfs_stop_only=NO
 			if [ -z "$rc_pid" ]; then
-				if [ -n "$pidfile" ]; then
-					echo \
-				    "${name} not running? (check $pidfile)."
+				if [ -n "$_jailfs_kill" ] && checkyesno _jailfs_kill &&
+				    rc_jailfs_valid_name "${name}" &&
+				    rc_jailfs_is_populated "/var/run/jailfs/services/${name}"; then
+					_jailfs_stop_only=YES
 				else
-					echo "${name} not running?"
+					if [ -n "$pidfile" ]; then
+						echo \
+					    "${name} not running? (check $pidfile)."
+					else
+						echo "${name} not running?"
+					fi
+					set_provide_list $rc_arg $RC_STOPPED
+					exit 1
 				fi
-				set_provide_list $rc_arg $RC_STOPPED
-				exit 1
 			fi
 
 					# if the precmd failed and force
@@ -983,21 +1126,31 @@ $command $rc_flags $command_args"
 					# send the signal to stop
 					#
 			echo "Stopping ${name}."
-			_doit="kill -${sig_stop:-TERM} $rc_pid"
-			if [ -n "$_user" ]; then
-				_doit="su -m $_user -c 'sh -c \"$_doit\"'"
-			fi
+			if [ "$_jailfs_stop_only" = "YES" ]; then
+				rc_jailfs_kill_service
+				_return=$?
+				check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
+			else
+				_doit="kill -${sig_stop:-TERM} $rc_pid"
+				if [ -n "$_user" ]; then
+					_doit="su -m $_user -c 'sh -c \"$_doit\"'"
+				fi
 
 					# if the stop cmd failed and force
 					# isn't set, exit
 					#
-			eval $_doit
-			_return=$?
-			check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
+				eval $_doit
+				_return=$?
+				check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
 					# wait for the command to exit,
 					# and run postcmd.
-			sleep 0.1
-			wait_for_pids $rc_pid
+				sleep 0.1
+				wait_for_pids $rc_pid
+				if ! rc_jailfs_kill_service; then
+					_return=1
+					check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
+				fi
+			fi
 			if [ -n "$_postcmd" ]; then
 				eval $_postcmd
 				_return=$?

@@ -28,4 +28,5 @@ sshd_precmd()
 }
 
 load_rc_config $name
+: ${sshd_jailfs:="NO"}
 run_rc_command "$1"

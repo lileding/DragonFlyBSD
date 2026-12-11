@@ -12,7 +12,7 @@ FILES=	DAEMON FILESYSTEMS LOGIN NETWORKING SERVERS \
 	devd devfs dhclient dhcp_client dhcpcd diskless dmesg dntpd dumpon \
 	fixbootfile fsck ftpd hostname hotplugd \
 	inetd initdiskless initrandom ip6addrctl ip6fw ipfw ipfw3 \
-	jail keyserv \
+	jail jailfs keyserv \
 	ldconfig local localdaemons lockd lpd lvm \
 	mixer modules motd mountcritlocal mountcritremote mountd mounttmpfs \
 	moused msgs \

@@ -1,0 +1,55 @@
+#!/bin/sh
+#
+# Mount the kernel management namespace view (jailfs) at /var/run/jailfs
+# and populate the standard top-level /services and /users directories.
+#
+
+# PROVIDE: jailfs
+# REQUIRE: cleanvar mounttmpfs
+# BEFORE:  FILESYSTEMS
+# KEYWORD: nojail
+
+. /etc/rc.subr
+
+name="jailfs"
+rcvar="jailfs_enable"
+start_cmd="jailfs_start"
+stop_cmd=":"
+
+jailfs_mounted()
+{
+	mount -p | awk -v mp="$1" \
+	    '$1 ~ /^\/+$/ && $2 == mp && $3 == "jailfs" { ok = 1 } END { exit !ok }'
+}
+
+jailfs_start()
+{
+	local mp="/var/run/jailfs"
+
+	if ! jailfs_mounted "${mp}"; then
+		if mount -p | awk -v mp="${mp}" \
+		    '$2 == mp && $3 == "jailfs" { bad = 1 } END { exit !bad }'; then
+			warn "Non-root jailfs mount already present at ${mp}"
+			return 1
+		fi
+		mkdir -p -m 0755 "${mp}"
+		if ! mount -t jailfs / "${mp}"; then
+			warn "Unable to mount jailfs at ${mp}"
+			return 1
+		fi
+	fi
+
+	for sub in services users; do
+		if [ ! -d "${mp}/${sub}" ]; then
+			if ! mkdir -m 0755 "${mp}/${sub}"; then
+				warn "Unable to create ${mp}/${sub}"
+				return 1
+			fi
+		fi
+		chmod 0755 "${mp}/${sub}" || return 1
+	done
+	return 0
+}
+
+load_rc_config $name
+run_rc_command "$1"

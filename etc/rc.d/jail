@@ -344,6 +344,7 @@ jail_stop()
 }
 
 load_rc_config $name
+: ${jail_jailfs:="NO"}
 cmd="$1"
 if [ $# -gt 0 ]; then
 	shift
