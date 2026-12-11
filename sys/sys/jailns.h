@@ -103,8 +103,17 @@ bool		jailns_is_sealed(const struct jail_ns *);
  */
 typedef void (*jailns_evict_hook_t)(struct jail_ns *);
 typedef void (*jailns_appear_hook_t)(void);
+typedef int (*jailns_path_hook_t)(struct jail_ns *, struct proc *,
+		    struct ucred *, char *, size_t);
 void		jailns_set_evict_hook(jailns_evict_hook_t);
 void		jailns_set_appear_hook(jailns_appear_hook_t);
+void		jailns_set_path_hook(jailns_path_hook_t);
+struct jail_ns	*jailns_proc_ns(struct proc *);
+int		jailns_ns_path(struct jail_ns *, struct proc *,
+		    struct ucred *, char *, size_t);
+u_int		jailns_depth_locked(const struct jail_ns *);
+int		jailns_relpath(struct jail_ns *, struct jail_ns *,
+		    char *, size_t);
 
 /* Caller holds the hierarchy lock; results are valid until released. */
 const char	*jailns_name(const struct jail_ns *);
@@ -265,6 +274,8 @@ int		jailns_vis_vnode_backing_mount(struct vnode *,
 		    struct mount **);
 bool		jailns_vis_hide_eacces(struct thread *, struct nchandle *,
 		    struct nchandle *, int);
+bool		jailns_vis_path_visible(struct thread *, const char *,
+		    size_t, uint8_t);
 
 /*
  * jail.events.  A namespace is populated while it or a descendant has a

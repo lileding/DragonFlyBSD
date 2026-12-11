@@ -105,8 +105,11 @@ static struct lock jailns_hierarchy_lock =
 
 static struct lock jailns_evict_lock =
     LOCK_INITIALIZER("jnsevict", 0, 0);
+static struct lock jailns_path_hook_lock =
+    LOCK_INITIALIZER("jnspath", 0, 0);
 static jailns_evict_hook_t jailns_evict_hook;
 static jailns_appear_hook_t jailns_appear_hook;
+static jailns_path_hook_t jailns_path_hook;
 
 static struct lock jailns_legacy_lock =
     LOCK_INITIALIZER("jnsleg", 0, 0);
@@ -384,6 +387,23 @@ jailns_intersect_ns(struct jail_ns *a, struct jail_ns *b)
 }
 
 struct jail_ns *
+jailns_proc_ns(struct proc *p)
+{
+	struct jail_ns *ns;
+
+	if (p == NULL)
+		return (NULL);
+	jailns_lock_shared();
+	ns = p->p_ns;
+	if (ns != NULL && !ns->dead)
+		jailns_hold(ns);
+	else
+		ns = NULL;
+	jailns_unlock();
+	return (ns);
+}
+
+struct jail_ns *
 jailns_curproc_ns(void)
 {
 	struct proc *p = curproc;
@@ -424,6 +444,87 @@ jailns_set_appear_hook(jailns_appear_hook_t fn)
 	lockmgr(&jailns_evict_lock, LK_EXCLUSIVE);
 	jailns_appear_hook = fn;
 	lockmgr(&jailns_evict_lock, LK_RELEASE);
+}
+
+void
+jailns_set_path_hook(jailns_path_hook_t fn)
+{
+	lockmgr(&jailns_path_hook_lock, LK_EXCLUSIVE);
+	jailns_path_hook = fn;
+	lockmgr(&jailns_path_hook_lock, LK_RELEASE);
+}
+
+int
+jailns_ns_path(struct jail_ns *ns, struct proc *caller, struct ucred *cred,
+    char *buf, size_t bufsz)
+{
+	int error = ENOENT;
+
+	if (ns == NULL || caller == NULL || bufsz == 0)
+		return (ENOENT);
+	lockmgr(&jailns_path_hook_lock, LK_SHARED);
+	if (jailns_path_hook != NULL)
+		error = jailns_path_hook(ns, caller, cred, buf, bufsz);
+	lockmgr(&jailns_path_hook_lock, LK_RELEASE);
+	return (error);
+}
+
+u_int
+jailns_depth_locked(const struct jail_ns *ns)
+{
+	u_int depth = 0;
+
+	while (ns != NULL) {
+		++depth;
+		ns = ns->parent;
+	}
+	return (depth);
+}
+
+int
+jailns_relpath(struct jail_ns *ns, struct jail_ns *ancestor, char *buf,
+    size_t bufsz)
+{
+	const struct jail_ns *cur;
+	size_t total = 0, pos;
+	int error = 0;
+
+	if (bufsz == 0)
+		return (ENAMETOOLONG);
+	jailns_lock_shared();
+	if (ns->dead || ancestor->dead) {
+		error = ENOENT;
+		goto out;
+	}
+	if (ns == ancestor) {
+		buf[0] = '\0';
+		goto out;
+	}
+	for (cur = ns; cur != NULL && cur != ancestor; cur = cur->parent) {
+		size_t nlen = strlen(cur->name);
+
+		if (nlen + 1 > bufsz - 1 - total) {
+			error = ENAMETOOLONG;
+			goto out;
+		}
+		total += nlen + 1;
+	}
+	if (cur != ancestor) {
+		error = ENOENT;
+		goto out;
+	}
+	pos = total;
+	buf[pos] = '\0';
+	for (cur = ns; cur != ancestor; cur = cur->parent) {
+		size_t nlen = strlen(cur->name);
+
+		pos -= nlen;
+		bcopy(cur->name, buf + pos, nlen);
+		buf[--pos] = '/';
+	}
+out:
+	jailns_unlock();
+	return (error);
 }
 
 static void
@@ -3123,6 +3224,38 @@ jailns_vis_check_nch(struct thread *td, struct nchandle *nch,
 		kfree(heapbuf, M_TEMP);
 	jailns_vis_drop(vis);
 	return (error);
+}
+
+bool
+jailns_vis_path_visible(struct thread *td, const char *path, size_t pathlen,
+    uint8_t req)
+{
+	struct jailns_vis *vis;
+	const struct jailns_vis *v;
+	bool ok = true;
+
+	vis = jailns_vis_get_proc(td);
+	if (vis == NULL)
+		return (true);
+	for (v = vis; v != NULL; v = v->parent) {
+		uint16_t best_len = 0;
+		uint8_t best_perms = 0;
+		u_int i;
+
+		for (i = 0; i < v->nrules; ++i) {
+			if (jailns_vis_rule_matches(&v->rules[i], path,
+			    pathlen) && v->rules[i].pathlen > best_len) {
+				best_len = v->rules[i].pathlen;
+				best_perms = v->rules[i].perms;
+			}
+		}
+		if (best_len == 0 || (best_perms & req) != req) {
+			ok = false;
+			break;
+		}
+	}
+	jailns_vis_drop(vis);
+	return (ok);
 }
 
 int
