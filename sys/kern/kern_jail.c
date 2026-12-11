@@ -233,9 +233,9 @@ sys_jail(struct sysmsg *sysmsg, const struct jail_args *uap)
 	error = prison_alloc_unpublished(&root_nch, &pr);
 	if (error != 0)
 		goto out;
-	for (i = nips; i > 0; --i) {
+	for (i = 0; i < nips; ++i) {
 		jip = kmalloc(sizeof(*jip), M_PRISON, M_WAITOK | M_ZERO);
-		jip->ip = ips[i - 1];
+		jip->ip = ips[i];
 		SLIST_INSERT_HEAD(&pr_ips, jip, entries);
 	}
 	prison_config_apply(pr, host, &pr_ips, 0, 0, NULL, NULL);
@@ -1072,7 +1072,7 @@ prison_sysctl_create(struct prison *pr)
 {
 	char id_str[7];
 
-	ksnprintf(id_str, 6, "%d", pr->pr_id);
+	ksnprintf(id_str, sizeof(id_str), "%d", pr->pr_id);
 
 	pr->pr_sysctl_ctx = (struct sysctl_ctx_list *) kmalloc(
 		sizeof(struct sysctl_ctx_list), M_PRISON, M_WAITOK | M_ZERO);
@@ -1084,63 +1084,73 @@ prison_sysctl_create(struct prison *pr)
 	    SYSCTL_STATIC_CHILDREN(_jail),
 	    OID_AUTO, id_str, CTLFLAG_RD, 0,
 	    "Jail specific settings");
+	if (pr->pr_sysctl_tree == NULL)
+		goto fail;
 
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "sys_set_hostname", CTLFLAG_RW,
+	if (SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "sys_set_hostname", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_SYS_SET_HOSTNAME,
-	    "Processes in jail can set their hostnames");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "sys_sysvipc", CTLFLAG_RW,
+	    "Processes in jail can set their hostnames") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "sys_sysvipc", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_SYS_SYSVIPC,
-	    "Processes in jail can use System V IPC primitives");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "net_unixiproute", CTLFLAG_RW,
+	    "Processes in jail can use System V IPC primitives") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "net_unixiproute", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_NET_UNIXIPROUTE,
-	    "Processes in jail are limited to creating UNIX/IPv[46]/route sockets only");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "net_raw_sockets", CTLFLAG_RW,
+	    "Processes in jail are limited to creating UNIX/IPv[46]/route sockets only") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "net_raw_sockets", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_NET_RAW_SOCKETS,
-	    "Process in jail can create raw sockets");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "allow_listen_override", CTLFLAG_RW,
+	    "Process in jail can create raw sockets") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "allow_listen_override", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_NET_LISTEN_OVERRIDE,
-	    "Process in jail can create raw sockets");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "vfs_chflags", CTLFLAG_RW,
+	    "Process in jail can create raw sockets") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "vfs_chflags", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_VFS_CHFLAGS,
-	    "Process in jail can override host wildcard listen");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "vfs_mount_nullfs", CTLFLAG_RW,
+	    "Process in jail can override host wildcard listen") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "vfs_mount_nullfs", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_VFS_MOUNT_NULLFS,
-	    "Processes in jail can mount nullfs(5) filesystems");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "vfs_mount_tmpfs", CTLFLAG_RW,
+	    "Processes in jail can mount nullfs(5) filesystems") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "vfs_mount_tmpfs", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_VFS_MOUNT_TMPFS,
-	    "Processes in jail can mount tmpfs(5) filesystems");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "vfs_mount_devfs", CTLFLAG_RW,
+	    "Processes in jail can mount tmpfs(5) filesystems") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "vfs_mount_devfs", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_VFS_MOUNT_DEVFS,
-	    "Processes in jail can mount devfs(5) filesystems");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "vfs_mount_procfs", CTLFLAG_RW,
+	    "Processes in jail can mount devfs(5) filesystems") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "vfs_mount_procfs", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_VFS_MOUNT_PROCFS,
-	    "Processes in jail can mount procfs(5) filesystems");
-
-	SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx, SYSCTL_CHILDREN(pr->pr_sysctl_tree),
-	    OID_AUTO, "vfs_mount_fusefs", CTLFLAG_RW,
+	    "Processes in jail can mount procfs(5) filesystems") == NULL ||
+	    SYSCTL_ADD_BIT64(pr->pr_sysctl_ctx,
+	    SYSCTL_CHILDREN(pr->pr_sysctl_tree), OID_AUTO,
+	    "vfs_mount_fusefs", CTLFLAG_RW,
 	    &pr->pr_caps, 0, PRISON_CAP_VFS_MOUNT_FUSEFS,
-	    "Processes in jail can mount fuse filesystems");
+	    "Processes in jail can mount fuse filesystems") == NULL)
+		goto fail;
 
-	return 0;
+	return (0);
+fail:
+	sysctl_ctx_free(pr->pr_sysctl_ctx);
+	kfree(pr->pr_sysctl_ctx, M_PRISON);
+	pr->pr_sysctl_ctx = NULL;
+	pr->pr_sysctl_tree = NULL;
+	return (ENOMEM);
 }
 
 int
