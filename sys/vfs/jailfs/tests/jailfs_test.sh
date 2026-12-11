@@ -1289,7 +1289,145 @@ printf 'allow_set_hostname = 1\n' >> "${root}/j1/jail.conf"
 expect_eq "cap set_hostname updated=1" \
     "$(sysctl -n jail.${jid1}.sys_set_hostname)" "1"
 
-rmdir "${root}/j1"
+# jail.pids cannot cross into jail.root; jail.exec enters atomically.
+expect_error "jail.pids cannot cross into jail.root" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/j1/jail.pids" /usr/bin/true
+chmod 0666 "${root}/j1/jail.exec"
+expect_error "nobody cannot cross jail.root via jail.exec" \
+    "Operation not permitted" \
+    su -m nobody -c "echo 1 > '${root}/j1/jail.exec' && exec /bin/cat /marker"
+chmod 0644 "${root}/j1/jail.exec"
+
+expect_eq "jail.exec jailed=1" \
+    "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /sbin/sysctl -n jail.jailed)" "1"
+expect_eq "jail.exec hostname" \
+    "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /bin/hostname)" "web01.test"
+expect_eq "jail.exec root marker" \
+    "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /bin/cat /marker)" "in-jroot-1"
+expect_eq "jail.exec cwd switched to /" \
+    "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /bin/pwd)" "/"
+expect_eq "jail.exec dotdot confined" \
+    "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /bin/cat /../../marker)" "in-jroot-1"
+expect_eq "jail.exec shebang script in jail" \
+    "$("${JFTEST}" exec-enter "${root}/j1/jail.exec" /tmp/jscript)" "in-jroot-1"
+"${JFTEST}" exec-enter "${root}/j1/jail.exec" /root/jftest bind inet 127.0.0.1 ||
+    fail "jail ipv4 bind 127.0.0.1 failed"
+expect_error "jail ipv4 bind disallowed ip" "Invalid argument" \
+    "${JFTEST}" exec-enter "${root}/j1/jail.exec" /root/jftest bind inet 127.0.0.2
+"${JFTEST}" exec-enter "${root}/j1/jail.exec" /root/jftest bind inet6 ::1 ||
+    fail "jail ipv6 bind ::1 failed"
+
+# Security hardening on jail.exec crossing jail.root.
+expect_error "jail.exec rejects fexecve across jail.root" \
+    "Operation not permitted" \
+    "${JFTEST}" exec-fexec "${root}/j1/jail.exec" /usr/bin/true
+expect_error "jail.exec rejects non-CLOEXEC dir fd" \
+    "Operation not permitted" \
+    "${JFTEST}" exec-dirfd "${root}/j1/jail.exec" 0 /bin/cat /marker
+expect_eq "jail.exec allows O_CLOEXEC dir fd" \
+    "$("${JFTEST}" exec-dirfd "${root}/j1/jail.exec" 1 /bin/cat /marker)" \
+    "in-jroot-1"
+
+# Sealed jail.root / jail.conf are read-only.
+expect_error "sealed jail.root RO" "Read-only file system" \
+    "${JFTEST}" write "${root}/j1/jail.root" "${jroot2}"
+expect_error "sealed jail.root rm RO" "Read-only file system" \
+    rm -f "${root}/j1/jail.root"
+
+# Single-level enforcement + inherited jail.id + persistent re-entry via jexec.
+mkdir "${root}/j1/sub"
+expect_exists "${root}/j1/sub/jail.id"
+expect_eq "inherited child jail.id" "$(cat "${root}/j1/sub/jail.id")" "${jid1}"
+expect_absent "${root}/j1/sub/jail.exec"
+expect_error "nested jail.root rejected" "Operation not supported" \
+    touch "${root}/j1/sub/jail.root"
+expect_error "host jail.pids into j1/sub denied" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/j1/sub/jail.pids" /usr/bin/true
+expect_error "multi-threaded jail_attach returns EINVAL" "Invalid argument" \
+    "${JFTEST}" jail-attach-mt "${jid1}"
+# Descendant of jail.root can add jail.visibility relative to jail.root.
+mkdir "${root}/j1/vis_sub"
+cat > "${root}/j1/vis_sub/jail.visibility" <<EOF
+/bin rx
+/lib rx
+/libexec rx
+/marker r
+EOF
+expect_exists "${root}/j1/vis_sub/jail.id"
+expect_exists "${root}/j1/vis_sub/jail.exec"
+expect_eq "j1/vis_sub reads /marker relative to jail.root" \
+    "$("${JFTEST}" exec-enter "${root}/j1/vis_sub/jail.exec" /bin/cat /marker)" \
+    "in-jroot-1"
+expect_error "j1/vis_sub hides /tmp relative to jail.root" \
+    "No such file or directory" \
+    "${JFTEST}" exec-enter "${root}/j1/vis_sub/jail.exec" /bin/ls /tmp
+rmdir "${root}/j1/vis_sub"
+# Persistent jail stays alive after all members exit; jexec re-enters cleanly.
+wait_populated "${root}/j1" 0
+jls | grep -q "^ *${jid1} " || fail "persistent jid ${jid1} vanished after exit"
+expect_eq "jexec re-enter persistent jail" \
+    "$(/usr/sbin/jexec "${jid1}" /bin/cat /marker)" "in-jroot-1"
+# Move jailed worker outward into j1/sub via host supervisor jail.pids.
+/usr/sbin/jexec "${jid1}" /bin/sleep 30 &
+jw_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && ! grep -qx "${jw_pid}" "${root}/j1/jail.pids"; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_member "${root}/j1" "${jw_pid}"
+"${JFTEST}" write "${root}/j1/sub/jail.pids" "${jw_pid}" ||
+    fail "supervisor outward jail.pids inside same jail failed"
+expect_member "${root}/j1/sub" "${jw_pid}"
+"${JFTEST}" write "${root}/j1/jail.kill" "1"
+wait "${jw_pid}" 2>/dev/null || true
+wait_populated "${root}/j1" 0
+rmdir "${root}/j1/sub" "${root}/j1"
+! jls | grep -q "^ *${jid1} " || fail "rmdir j1 did not destroy jid ${jid1}"
+
+# Traditional 0-IP jail + allow_set_hostname = 0.
+mkdir "${root}/j0ip"
+printf 'allow_set_hostname = 0\n' > "${root}/j0ip/jail.conf"
+printf '%s\n' "${jroot}" > "${root}/j0ip/jail.root"
+expect_error "0-IP jail denies AF_INET bind" \
+    "Address family not supported by protocol family" \
+    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /root/jftest bind inet 127.0.0.1
+expect_error "0-IP jail denies AF_INET6 bind" \
+    "Address family not supported by protocol family" \
+    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /root/jftest bind inet6 ::1
+"${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /root/jftest socket local ||
+    fail "0-IP jail unexpectedly blocked AF_LOCAL"
+expect_error "allow_set_hostname=0 denies sethostname" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/j0ip/jail.exec" /bin/hostname forbidden.host
+rmdir "${root}/j0ip"
+
+# Ancestor jail.visibility forbids child jail.root; same-node combo works!
+mkdir "${root}/vpar"
+printf '/bin rx\n' > "${root}/vpar/jail.visibility"
+mkdir "${root}/vpar/ch"
+expect_error "jail.root under ancestor vis denied" "Operation not permitted" \
+    touch "${root}/vpar/ch/jail.root"
+rmdir "${root}/vpar/ch" "${root}/vpar"
+
+mkdir "${root}/jcombo"
+printf '%s\n' "${jroot}" > "${root}/jcombo/jail.root"
+printf 'nonet\n' > "${root}/jcombo/jail.capability"
+cat > "${root}/jcombo/jail.visibility" <<EOF
+/bin rx
+/lib rx
+/usr/lib rx
+/libexec rx
+/root rx
+/marker r
+EOF
+expect_eq "jcombo reads exposed /marker" \
+    "$("${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /bin/cat /marker)" "in-jroot-1"
+expect_error "jcombo hides /tmp relative to jail.root" \
+    "No such file or directory" \
+    "${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /bin/ls /tmp
+expect_error "jcombo enforces nonet" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/jcombo/jail.exec" /root/jftest socket inet
+rmdir "${root}/jcombo"
 
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
