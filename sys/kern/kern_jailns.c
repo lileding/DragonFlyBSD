@@ -1380,9 +1380,26 @@ jailns_init_check_path_locked(struct proc *p, struct jail_ns *target,
 	}
 	if (become != NULL)
 		join = NULL;
-	if ((become != NULL || join != NULL) &&
-	    p->p_reaper != NULL && p->p_reaper->p == p)
-		return (EPERM);
+	if (become != NULL || join != NULL) {
+		struct sysreaper *target_reap = NULL;
+
+		if (p->p_reaper != NULL && p->p_reaper->p == p)
+			return (EPERM);
+		if (become != NULL) {
+			struct jail_ns *pinit = become->parent != NULL ?
+			    become->parent->eff_init_ns : NULL;
+			if (pinit != NULL)
+				target_reap = pinit->init_reaper;
+		} else {
+			target_reap = join->init_reaper;
+		}
+		if (target_reap != NULL && target_reap != p->p_reaper) {
+			if (!LIST_EMPTY(&p->p_children))
+				return (EBUSY);
+			if (!reaper_is_descendant(target_reap, p))
+				return (EPERM);
+		}
+	}
 	if (become_nsp != NULL)
 		*become_nsp = become;
 	if (join_nsp != NULL)
@@ -1926,7 +1943,9 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	struct nchandle root_nch = { 0 };
 	struct jail_ns *parent = NULL, *child = NULL;
 	struct jail_ns *old_ns = NULL, *old_exec = NULL;
+	struct jail_ns *become_ns = NULL, *join_ns = NULL;
 	struct jailns_vis *old_vis = NULL;
+	struct sysreaper *new_reap = NULL, *old_reap = NULL;
 	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
 	char jid_name[16];
 	size_t jid_len, rlen;
@@ -1982,6 +2001,7 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	jailns_notify_init(&notify);
 	jailns_notify_reserve(&notify, jailns_depth(parent) + 1);
 	newcr = crget();
+retry:
 	jailns_lock_exclusive();
 	lwkt_gettoken(&p->p_token);
 	if (p->p_ns == NULL || (p->p_flags & P_WEXIT) != 0)
@@ -2002,7 +2022,17 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	else if (jailns_child_find(parent, jid_name, jid_len) != NULL ||
 	    jailns_ctrl_name_present_locked(parent, jid_name, jid_len))
 		error = EEXIST;
-	else if ((error = jailns_seal_validate_locked(parent)) == 0) {
+	else if ((error = jailns_seal_validate_locked(parent)) == 0 &&
+	    (error = jailns_init_check_path_locked(p, parent, &become_ns,
+	    &join_ns)) == 0) {
+		if (become_ns != NULL && new_reap == NULL) {
+			lwkt_reltoken(&p->p_token);
+			jailns_unlock();
+			new_reap = reaper_alloc();
+			goto retry;
+		}
+		jailns_init_apply_locked(p, become_ns, join_ns, &new_reap,
+		    &old_reap);
 		child->id = jailns_next_id++;
 		child->parent = parent;
 		jailns_hold(parent);
@@ -2028,6 +2058,9 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	lwkt_reltoken(&p->p_token);
 	jailns_unlock();
 
+	reaper_free_unused(new_reap);
+	if (old_reap != NULL)
+		reaper_drop(old_reap);
 	if (newcr != NULL)
 		crfree(newcr);
 	if (oldcr != NULL)
