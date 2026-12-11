@@ -6,12 +6,20 @@
 #include <sys/types.h>
 #include <sys/caps.h>
 #include <sys/event.h>
+#include <sys/ipc.h>
 #include <sys/jail.h>
 #include <sys/lwp.h>
 #include <sys/mman.h>
+#include <sys/msg.h>
+#include <sys/ptrace.h>
+#include <sys/resource.h>
+#include <sys/sem.h>
+#include <sys/shm.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/varsym.h>
 #include <sys/wait.h>
 
 #include <arpa/inet.h>
@@ -60,7 +68,14 @@ usage(void)
 	    "  jftest jail-zombie <exec_file> <ns_dir> <jid> <cmd>\n"
 	    "  jftest bind <inet|inet6> <ip>\n"
 	    "  jftest jail-call <v0|v1> <root> <host> <ip|none> <cmd> [args...]\n"
-	    "  jftest jail-attach <jid> <cmd> [args...]\n");
+	    "  jftest jail-attach <jid> <cmd> [args...]\n"
+	    "  jftest run-as <uid> <gid> <cmd> [args...]\n"
+	    "  jftest sysv <shm|sem|msg>\n"
+	    "  jftest mqueue <name>\n"
+	    "  jftest shm-open <name>\n"
+	    "  jftest varsym <user|proc> <name> <val>\n"
+	    "  jftest proc-probe <kill|sigcont|ptrace|prio|kqueue|sysctl> <pid>\n"
+	    "  jftest readlink <path>\n");
 	exit(2);
 }
 
@@ -1228,6 +1243,172 @@ cmd_jail_attach(const char *jidstr, char **argv)
 	err(1, "execv %s", argv[0]);
 }
 
+static int
+cmd_run_as(const char *uidstr, const char *gidstr, char **argv)
+{
+	uid_t uid = (uid_t)parse_ulong(uidstr, "uid");
+	gid_t gid = (gid_t)parse_ulong(gidstr, "gid");
+
+	if (setgroups(1, &gid) < 0)
+		err(1, "setgroups");
+	if (setgid(gid) < 0)
+		err(1, "setgid");
+	if (setuid(uid) < 0)
+		err(1, "setuid");
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
+static int
+cmd_sysv(const char *kind)
+{
+	int id;
+
+	if (strcmp(kind, "shm") == 0) {
+		id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
+		if (id < 0)
+			err(1, "shmget");
+		shmctl(id, IPC_RMID, NULL);
+		return (0);
+	}
+	if (strcmp(kind, "sem") == 0) {
+		id = semget(IPC_PRIVATE, 1, IPC_CREAT | 0600);
+		if (id < 0)
+			err(1, "semget");
+		semctl(id, 0, IPC_RMID);
+		return (0);
+	}
+	if (strcmp(kind, "msg") == 0) {
+		id = msgget(IPC_PRIVATE, IPC_CREAT | 0600);
+		if (id < 0)
+			err(1, "msgget");
+		msgctl(id, IPC_RMID, NULL);
+		return (0);
+	}
+	usage();
+	return (2);
+}
+
+static int
+cmd_mqueue(const char *name)
+{
+	int fd;
+
+	fd = (int)syscall(SYS_mq_open, name, O_CREAT | O_RDWR, 0600, NULL);
+	if (fd < 0)
+		err(1, "mq_open %s", name);
+	syscall(SYS_mq_close, fd);
+	syscall(SYS_mq_unlink, name);
+	return (0);
+}
+
+static int
+cmd_shm_open(const char *name)
+{
+	int fd;
+
+	fd = shm_open(name, O_CREAT | O_RDWR, 0600);
+	if (fd < 0)
+		err(1, "shm_open %s", name);
+	close(fd);
+	shm_unlink(name);
+	return (0);
+}
+
+static int
+cmd_varsym(const char *scope, const char *name, const char *val)
+{
+	int level;
+
+	if (strcmp(scope, "user") == 0)
+		level = VARSYM_USER;
+	else if (strcmp(scope, "proc") == 0)
+		level = VARSYM_PROC;
+	else
+		usage();
+	if (varsym_set(level, name, val) < 0)
+		err(1, "varsym_set %s", scope);
+	varsym_set(level, name, NULL);
+	return (0);
+}
+
+static int
+cmd_proc_probe(const char *op, const char *pidstr)
+{
+	pid_t pid = (pid_t)parse_ulong(pidstr, "pid");
+
+	if (strcmp(op, "kill") == 0) {
+		if (kill(pid, 0) < 0)
+			err(1, "kill 0 %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "sigcont") == 0) {
+		if (kill(pid, SIGCONT) < 0)
+			err(1, "kill SIGCONT %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "ptrace") == 0) {
+		int status;
+		if (ptrace(PT_ATTACH, pid, 0, 0) < 0)
+			err(1, "ptrace %d", (int)pid);
+		waitpid(pid, &status, 0);
+		ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+		return (0);
+	}
+	if (strcmp(op, "prio") == 0) {
+		errno = 0;
+		if (getpriority(PRIO_PROCESS, (id_t)pid) == -1 && errno != 0)
+			err(1, "getpriority %d", (int)pid);
+		return (0);
+	}
+	if (strcmp(op, "kqueue") == 0) {
+		struct kevent ev, out;
+		struct timespec ts = { 0, 0 };
+		int kq, n;
+
+		kq = kqueue();
+		if (kq < 0)
+			err(1, "kqueue");
+		EV_SET(&ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT,
+		    NOTE_EXIT, 0, NULL);
+		n = kevent(kq, &ev, 1, &out, 1, &ts);
+		close(kq);
+		if (n < 0)
+			err(1, "kevent %d", (int)pid);
+		if (n > 0 && (out.flags & EV_ERROR) && out.data != 0) {
+			errno = (int)out.data;
+			err(1, "kevent proc %d", (int)pid);
+		}
+		return (0);
+	}
+	if (strcmp(op, "sysctl") == 0) {
+		int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+		size_t len = 0;
+
+		if (sysctl(mib, 4, NULL, &len, NULL, 0) < 0)
+			err(1, "sysctl %d", (int)pid);
+		if (len == 0)
+			errx(1, "sysctl %d: No such process", (int)pid);
+		return (0);
+	}
+	usage();
+	return (2);
+}
+
+static int
+cmd_readlink(const char *path)
+{
+	char buf[MAXPATHLEN];
+	ssize_t n;
+
+	n = readlink(path, buf, sizeof(buf) - 1);
+	if (n < 0)
+		err(1, "readlink %s", path);
+	buf[n] = '\0';
+	printf("%s\n", buf);
+	return (0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1302,5 +1483,19 @@ main(int argc, char **argv)
 		return (cmd_jail_list_nul());
 	if (strcmp(argv[1], "jail-manyip") == 0 && argc >= 5)
 		return (cmd_jail_manyip(argv[2], argv[3], &argv[4]));
+	if (strcmp(argv[1], "run-as") == 0 && argc >= 5)
+		return (cmd_run_as(argv[2], argv[3], &argv[4]));
+	if (strcmp(argv[1], "sysv") == 0 && argc == 3)
+		return (cmd_sysv(argv[2]));
+	if (strcmp(argv[1], "mqueue") == 0 && argc == 3)
+		return (cmd_mqueue(argv[2]));
+	if (strcmp(argv[1], "shm-open") == 0 && argc == 3)
+		return (cmd_shm_open(argv[2]));
+	if (strcmp(argv[1], "varsym") == 0 && argc == 5)
+		return (cmd_varsym(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "proc-probe") == 0 && argc == 4)
+		return (cmd_proc_probe(argv[2], argv[3]));
+	if (strcmp(argv[1], "readlink") == 0 && argc == 3)
+		return (cmd_readlink(argv[2]));
 	usage();
 }
