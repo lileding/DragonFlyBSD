@@ -1090,6 +1090,62 @@ cmd_jail_call(const char *ver, const char *root, const char *host,
 }
 
 static int
+cmd_jail_list_nul(void)
+{
+	char *buf;
+	size_t len = 0;
+
+	if (sysctlbyname("jail.list", NULL, &len, NULL, 0) < 0)
+		err(1, "sysctlbyname jail.list size");
+	if (len == 0)
+		errx(1, "jail.list unexpectedly empty");
+	buf = malloc(len);
+	if (buf == NULL)
+		err(1, "malloc");
+	memset(buf, 0x5a, len);
+	if (sysctlbyname("jail.list", buf, &len, NULL, 0) < 0)
+		err(1, "sysctlbyname jail.list");
+	if (len == 0 || buf[len - 1] != '\0')
+		errx(1, "jail.list not NUL-terminated (len=%zu, last=0x%02x)",
+		    len, len > 0 ? (unsigned char)buf[len - 1] : 0);
+	free(buf);
+	return (0);
+}
+
+static int
+cmd_jail_manyip(const char *root, const char *countstr, char **argv)
+{
+	struct sockaddr_storage *ips;
+	struct jail j1;
+	u_int nips, i;
+	int jid;
+
+	nips = (u_int)parse_ulong(countstr, "count");
+	ips = calloc(nips, sizeof(*ips));
+	if (ips == NULL)
+		err(1, "calloc");
+	for (i = 0; i < nips; ++i) {
+		struct sockaddr_in *s4 = (struct sockaddr_in *)&ips[i];
+
+		s4->sin_len = sizeof(*s4);
+		s4->sin_family = AF_INET;
+		s4->sin_addr.s_addr = htonl(0x0a000001U + i);
+	}
+	memset(&j1, 0, sizeof(j1));
+	j1.version = 1;
+	j1.path = (char *)(uintptr_t)root;
+	j1.hostname = (char *)(uintptr_t)"manyip.test";
+	j1.n_ips = nips;
+	j1.ips = ips;
+	jid = jail(&j1);
+	free(ips);
+	if (jid < 0)
+		err(1, "jail manyip");
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
+static int
 cmd_jail_dirfd(const char *mode, const char *target, const char *clo)
 {
 	int dfd, flags = O_RDONLY | O_DIRECTORY;
@@ -1242,5 +1298,9 @@ main(int argc, char **argv)
 		return (cmd_jail_attach_mt(argv[2]));
 	if (strcmp(argv[1], "jail-dirfd") == 0 && argc == 5)
 		return (cmd_jail_dirfd(argv[2], argv[3], argv[4]));
+	if (strcmp(argv[1], "jail-list-nul") == 0 && argc == 2)
+		return (cmd_jail_list_nul());
+	if (strcmp(argv[1], "jail-manyip") == 0 && argc >= 5)
+		return (cmd_jail_manyip(argv[2], argv[3], &argv[4]));
 	usage();
 }

@@ -1214,6 +1214,7 @@ expect_error "write jail.id denied" "Operation not permitted" \
     "${JFTEST}" write "${root}/j1/jail.id" "99"
 jls | grep -q "^ *${jid1} .*j1 .*${jroot} " ||
     fail "jls missing early jid ${jid1}: $(jls)"
+"${JFTEST}" jail-list-nul || fail "jail.list missing terminating NUL"
 
 # Rewriting jail.root before seal keeps same JID and updates root.
 printf '%s\n' "${jroot2}" > "${root}/j1/jail.root"
@@ -1461,6 +1462,8 @@ rmdir "${root}/junsealed"
 # non-root orbit placement, jail.kill, and sideways jexec rejection.
 orig_legacy_parent=$(sysctl -n kern.jailns.legacy_parent)
 legacy_parent_saved=1
+had_legacy=0
+[ -d "${root}/legacy" ] && had_legacy=1
 sysctl kern.jailns.legacy_parent=/legacy >/dev/null
 expect_error "jail(2) rejects open dirfd" "Operation not permitted" \
     "${JFTEST}" jail-dirfd call "${jroot}" 0
@@ -1530,15 +1533,63 @@ while [ "${tries}" -lt 50 ] && [ -e "${root}/legacy/${leg_jid}" ]; do
 done
 expect_absent "${root}/legacy/${leg_jid}"
 
-# jail(2) v0 + custom kern.jailns.legacy_parent.
-sysctl kern.jailns.legacy_parent=/customleg >/dev/null
+# jail(2) v1 with >1024 IPs (1025 addresses) succeeds via batched copyin.
+expect_eq "jail(2) v1 accepts 1025 IPs" \
+    "$("${JFTEST}" jail-manyip "${jroot}" 1025 /bin/cat /marker)" "in-jroot-1"
+# Reversible escaping for hostnames containing '#', newline, and backslash.
+special_host=$(printf 'foo#bar\ntransient = 0\\end')
+"${JFTEST}" jail-call v1 "${jroot}" "${special_host}" "none" /bin/sleep 30 &
+sh_pid=$!
+tries=0
+sh_jid=""
+while [ "${tries}" -lt 50 ]; do
+	for d in "${root}/legacy/"*; do
+		[ -d "${d}" ] || continue
+		if grep -qx "${sh_pid}" "${d}/jail.pids" 2>/dev/null; then
+			sh_jid=$(cat "${d}/jail.id")
+			break
+		fi
+	done
+	[ -n "${sh_jid}" ] && break
+	sleep 0.05
+	tries=$((tries + 1))
+done
+[ -n "${sh_jid}" ] || fail "special-hostname legacy jail did not appear"
+expect_eq "escaped special hostname in jail.conf" \
+    "$(grep '^hostname = ' "${root}/legacy/${sh_jid}/jail.conf")" \
+    'hostname = foo\x23bar\x0atransient\x20=\x200\\end'
+# Round-trip escaped hostname back into a fresh jail.conf.
+mkdir "${root}/jhost_rt"
+grep '^hostname = ' "${root}/legacy/${sh_jid}/jail.conf" \
+    > "${root}/jhost_rt/jail.conf"
+printf '%s\n' "${jroot}" > "${root}/jhost_rt/jail.root"
+expect_eq "round-tripped escaped hostname in jail.conf" \
+    "$(cat "${root}/jhost_rt/jail.conf")" \
+    'hostname = foo\x23bar\x0atransient\x20=\x200\\end'
+expect_eq "round-tripped hostname inside jail" \
+    "$("${JFTEST}" exec-enter "${root}/jhost_rt/jail.exec" /bin/hostname)" \
+    "${special_host}"
+rmdir "${root}/jhost_rt"
+"${JFTEST}" write "${root}/legacy/${sh_jid}/jail.kill" "1"
+wait "${sh_pid}" 2>/dev/null || true
+tries=0
+while [ "${tries}" -lt 50 ] && [ -e "${root}/legacy/${sh_jid}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_absent "${root}/legacy/${sh_jid}"
+
+# jail(2) v0 + custom kern.jailns.legacy_parent (unique names).
+cleg="customleg_$$"
+rleg="raceleg_$$"
+sysctl "kern.jailns.legacy_parent=/${cleg}" >/dev/null
 expect_eq "jail(2) v0 under custom legacy_parent" \
     "$("${JFTEST}" jail-call v0 "${jroot}" "legv0.test" "127.0.0.1" /bin/cat /marker)" \
     "in-jroot-1"
-expect_exists "${root}/customleg"
-rmdir "${root}/customleg"
+expect_exists "${root}/${cleg}"
+rmdir "${root}/${cleg}"
 # Concurrent first-use race on a brand-new legacy_parent path.
-sysctl kern.jailns.legacy_parent=/raceleg >/dev/null
+sysctl "kern.jailns.legacy_parent=/${rleg}" >/dev/null
 "${JFTEST}" jail-call v1 "${jroot}" "race1.test" "none" /bin/cat /marker >/dev/null &
 rp1=$!
 "${JFTEST}" jail-call v1 "${jroot}" "race2.test" "none" /bin/cat /marker >/dev/null &
@@ -1552,11 +1603,11 @@ wait "${rp2}" || fail "concurrent legacy_parent jail 2 failed"
 wait "${rp3}" || fail "concurrent legacy_parent jail 3 failed"
 wait "${rp4}" || fail "concurrent legacy_parent jail 4 failed"
 tries=0
-while [ "${tries}" -lt 50 ] && [ -n "$(ls "${root}/raceleg" | grep -v '^jail\.')" ]; do
+while [ "${tries}" -lt 50 ] && [ -n "$(ls "${root}/${rleg}" | grep -v '^jail\.')" ]; do
 	sleep 0.05
 	tries=$((tries + 1))
 done
-rmdir "${root}/raceleg"
+rmdir "${root}/${rleg}"
 sysctl kern.jailns.legacy_parent=/legacy >/dev/null
 
 # jail(2) from non-root management orbit /orb lands in /orb/<jid>;
@@ -1591,7 +1642,7 @@ while [ "${tries}" -lt 50 ] && [ -e "${root}/orb/${orb_jid}" ]; do
 done
 expect_absent "${root}/orb/${orb_jid}"
 rmdir "${root}/orb" "${root}/orb2/j" "${root}/orb2"
-[ -d "${root}/legacy" ] && rmdir "${root}/legacy"
+[ "${had_legacy}" -eq 0 ] && [ -d "${root}/legacy" ] && rmdir "${root}/legacy"
 
 # 2-CPU concurrent jail.root / jail.conf / jail.exec / jls churn stress.
 stress_worker() {
