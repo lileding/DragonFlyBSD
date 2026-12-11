@@ -1411,11 +1411,11 @@ jailns_jail_enter_prep(struct prison *pr, struct nchandle *root_nch,
 	lwkt_reltoken(&p->p_token);
 	if (error != 0)
 		return (error);
-	error = kern_chroot_check_vdir_fds(td, false, false);
+	error = kern_chroot_check_vdir_fds(td, false, true);
 	if (error != 0)
 		return (error);
 	prison_copy_root(pr, root_nch);
-	error = jailns_fd_root_prep(root_nch, td->td_ucred, false, newfr);
+	error = jailns_fd_root_prep(root_nch, td->td_ucred, true, newfr);
 	if (error != 0)
 		cache_drop(root_nch);
 	return (error);
@@ -1584,8 +1584,10 @@ jailns_resolve_legacy_parent(struct proc *p, struct jail_ns **parentp,
 			if (next != NULL)
 				jailns_hold(next);
 			jailns_unlock();
-			if (next != NULL)
+			if (next != NULL) {
+				error = 0;
 				break;
+			}
 			error = jailns_create(cur, s, clen, 0, 0, 0755, &next);
 			if (error == 0) {
 				*createdp = true;
@@ -1714,8 +1716,10 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	jailns_drop(old_ns);
 	jailns_drop(old_exec);
 	if (child != NULL) {
-		kfree(child->local_root_path, M_JAILNS);
-		kfree(child->conf_ips, M_JAILNS);
+		if (child->local_root_path != NULL)
+			kfree(child->local_root_path, M_JAILNS);
+		if (child->conf_ips != NULL)
+			kfree(child->conf_ips, M_JAILNS);
 		kfree(child, M_JAILNS);
 	}
 out:
