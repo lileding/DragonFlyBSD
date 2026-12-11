@@ -96,12 +96,22 @@ SYSCTL_INT(_kern, KERN_LOGSIGEXIT, logsigexit, CTLFLAG_RW,
 /*
  * Policy -- Can real uid ruid with ucred uc send a signal to process q?
  */
-#define	CANSIGIO(ruid, uc, q) \
-	((uc)->cr_uid == 0 || \
-	    (ruid) == (q)->p_ucred->cr_ruid || \
-	    (uc)->cr_uid == (q)->p_ucred->cr_ruid || \
-	    (ruid) == (q)->p_ucred->cr_uid || \
-	    (uc)->cr_uid == (q)->p_ucred->cr_uid)
+static int
+cansigio(uid_t ruid, struct ucred *uc, struct proc *q)
+{
+	int ok;
+
+	spin_lock_shared(&q->p_spin);
+	ok = (q->p_ucred != NULL &&
+	    PRISON_CHECK(uc, q->p_ucred) &&
+	    (uc->cr_uid == 0 ||
+	     ruid == q->p_ucred->cr_ruid ||
+	     uc->cr_uid == q->p_ucred->cr_ruid ||
+	     ruid == q->p_ucred->cr_uid ||
+	     uc->cr_uid == q->p_ucred->cr_uid));
+	spin_unlock_shared(&q->p_spin);
+	return (ok);
+}
 
 int
 cansignal(struct proc *curp, struct proc *q, int sig, int initok)
@@ -2664,7 +2674,7 @@ pgsigio(struct sigio *sigio, int sig, int checkctty)
 		return;
 
 	if (sigio->sio_pgid > 0) {
-		if (CANSIGIO(sigio->sio_ruid, sigio->sio_ucred,
+		if (cansigio(sigio->sio_ruid, sigio->sio_ucred,
 			     sigio->sio_proc))
 			ksignal(sigio->sio_proc, sig);
 	} else if (sigio->sio_pgid < 0) {
@@ -2677,7 +2687,7 @@ pgsigio(struct sigio *sigio, int sig, int checkctty)
 		pgref(pg);
 		lockmgr(&pg->pg_lock, LK_EXCLUSIVE);
 		LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-			if (CANSIGIO(sigio->sio_ruid, sigio->sio_ucred, p) &&
+			if (cansigio(sigio->sio_ruid, sigio->sio_ucred, p) &&
 			    (checkctty == 0 || (p->p_flags & P_CONTROLT)))
 				ksignal(p, sig);
 		}

@@ -122,7 +122,11 @@ sys_getpgid(struct sysmsg *sysmsg, const struct getpgid_args *uap)
 	}
 	if (error == 0) {
 		lwkt_gettoken_shared(&pt->p_token);
-		sysmsg->sysmsg_result = pt->p_pgrp->pg_id;
+		if (uap->pid != 0 &&
+		    !proc_prison_check(curthread->td_ucred, pt))
+			error = ESRCH;
+		else
+			sysmsg->sysmsg_result = pt->p_pgrp->pg_id;
 		lwkt_reltoken(&pt->p_token);
 	}
 	if (pt)
@@ -150,8 +154,15 @@ sys_getsid(struct sysmsg *sysmsg, const struct getsid_args *uap)
 		if (pt == NULL)
 			error = ESRCH;
 	}
-	if (error == 0)
-		sysmsg->sysmsg_result = pt->p_session->s_sid;
+	if (error == 0) {
+		lwkt_gettoken_shared(&pt->p_token);
+		if (uap->pid != 0 &&
+		    !proc_prison_check(curthread->td_ucred, pt))
+			error = ESRCH;
+		else
+			sysmsg->sysmsg_result = pt->p_session->s_sid;
+		lwkt_reltoken(&pt->p_token);
+	}
 	if (pt)
 		PRELE(pt);
 	return (error);

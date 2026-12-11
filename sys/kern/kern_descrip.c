@@ -1320,7 +1320,8 @@ fsetown(pid_t pgid, struct sigio **sigiop)
 		 * restrict FSETOWN to the current process or process
 		 * group for maximum safety.
 		 */
-		if (proc->p_session != curproc->p_session) {
+		if (proc->p_session != curproc->p_session ||
+		    !proc_prison_check(curthread->td_ucred, proc)) {
 			error = EPERM;
 			goto done;
 		}

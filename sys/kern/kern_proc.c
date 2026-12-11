@@ -1786,7 +1786,7 @@ sysctl_kern_proc(SYSCTL_HANDLER_ARGS)
 	 * cpu.
 	 */
 	origcpu = mycpu->gd_cpuid;
-	if (!ps_showallthreads || jailed(cr1))
+	if (!ps_showallthreads || jailed(cr1) || cr1->cr_proc_dom != NULL)
 		goto post_threads;
 
 	marker = kmalloc(sizeof(struct thread), M_TEMP, M_WAITOK|M_ZERO);
@@ -1894,8 +1894,15 @@ sysctl_kern_proc_args(SYSCTL_HANDLER_ARGS)
 		lp = NULL;
 	}
 
-	if ((!ps_argsopen) && p_trespass(cr1, p->p_ucred))
-		goto done;
+	{
+		struct ucred *cr2 = proc_ucred_hold(p);
+		int deny = (cr2 == NULL || !PRISON_CHECK(cr1, cr2) ||
+		    ((!ps_argsopen) && p_trespass(cr1, cr2)));
+		if (cr2 != NULL)
+			crfree(cr2);
+		if (deny)
+			goto done;
+	}
 
 	if (req->newptr && curproc != p) {
 		error = EPERM;
@@ -2049,8 +2056,15 @@ sysctl_kern_proc_cwd(SYSCTL_HANDLER_ARGS)
 	 * If we are not allowed to see other args, we certainly shouldn't
 	 * get the cwd either. Also check the usual trespassing.
 	 */
-	if ((!ps_argsopen) && p_trespass(cr1, p->p_ucred))
-		goto done;
+	{
+		struct ucred *cr2 = proc_ucred_hold(p);
+		int deny = (cr2 == NULL || !PRISON_CHECK(cr1, cr2) ||
+		    ((!ps_argsopen) && p_trespass(cr1, cr2)));
+		if (cr2 != NULL)
+			crfree(cr2);
+		if (deny)
+			goto done;
+	}
 
 	if (p->p_fd != NULL && p->p_fd->fd_ncdir.ncp) {
 		error = cache_fullpath(p, &p->p_fd->fd_ncdir, NULL,
@@ -2092,6 +2106,11 @@ sysctl_kern_proc_pathname(SYSCTL_HANDLER_ARGS)
 			return (ESRCH);
 	}
 	lwkt_gettoken_shared(&p->p_token);	/* deal with exit race */
+	if (*pidp != -1 && !proc_prison_check(curthread->td_ucred, p)) {
+		lwkt_reltoken(&p->p_token);
+		error = ESRCH;
+		goto done;
+	}
 	if (p->p_textnch.ncp) {
 		error = cache_fullpath(p, &p->p_textnch, NULL, &retbuf, &freebuf, 0);
 	} else {

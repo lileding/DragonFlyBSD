@@ -380,6 +380,11 @@ sys_lwp_getaffinity(struct sysmsg *sysmsg,
 			return (ESRCH);
 	}
 	lwkt_gettoken(&p->p_token);
+	if (uap->pid != 0 && !proc_prison_check(curthread->td_ucred, p)) {
+		lwkt_reltoken(&p->p_token);
+		PRELE(p);
+		return (ESRCH);
+	}
 
 	if (uap->tid < 0) {
 		lp = RB_FIRST(lwp_rb_tree, &p->p_lwp_tree);
@@ -448,6 +453,11 @@ sys_lwp_setaffinity(struct sysmsg *sysmsg,
 			return (ESRCH);
 	}
 	lwkt_gettoken(&p->p_token);
+	if (uap->pid != 0 && !proc_prison_check(curthread->td_ucred, p)) {
+		lwkt_reltoken(&p->p_token);
+		PRELE(p);
+		return (ESRCH);
+	}
 
 	if (uap->tid < 0) {
 		FOREACH_LWP_IN_PROC(lp, p) {
