@@ -154,6 +154,22 @@ static const int nproc_targets = NELEM(proc_targets);
 
 static pid_t atopid (const char *, u_int);
 
+static int
+procfs_proc_visible(struct ucred *cred, struct proc *p)
+{
+	int ok;
+
+	if (cred == NULL || p == NULL)
+		return (0);
+	spin_lock_shared(&p->p_spin);
+	ok = (p->p_ucred != NULL &&
+	    PRISON_CHECK(cred, p->p_ucred) &&
+	    (ps_showallprocs != 0 || cred->cr_uid == 0 ||
+	     cred->cr_uid == p->p_ucred->cr_uid));
+	spin_unlock_shared(&p->p_spin);
+	return (ok);
+}
+
 /*
  * set things up for doing i/o on
  * the pfsnode (vp).  (vp) is locked
@@ -178,7 +194,8 @@ procfs_open(struct vop_open_args *ap)
 	p2 = pfs_pfind(pfs->pfs_pid);
 	if (p2 == NULL)
 		return (ENOENT);
-	if (pfs->pfs_pid && !PRISON_CHECK(ap->a_cred, p2->p_ucred)) {
+	if (pfs->pfs_type != Proot && pfs->pfs_type != Pcurproc &&
+	    !procfs_proc_visible(ap->a_cred, p2)) {
 		error = ENOENT;
 		goto done;
 	}
@@ -542,7 +559,7 @@ procfs_getattr(struct vop_getattr_args *ap)
 		procp = pfs_pfind(pfs->pfs_pid);
 		if (procp == NULL || procp->p_ucred == NULL ||
 		    (curthread->td_ucred != NULL &&
-		    !PRISON_CHECK(curthread->td_ucred, procp->p_ucred))) {
+		    !procfs_proc_visible(curthread->td_ucred, procp))) {
 			error = ENOENT;
 			goto done;
 		}
@@ -675,8 +692,7 @@ procfs_getattr(struct vop_getattr_args *ap)
 		struct jail_ns *ns;
 		char *pathbuf;
 
-		if (curthread->td_ucred == NULL ||
-		    !PRISON_CHECK(curthread->td_ucred, procp->p_ucred)) {
+		if (curthread->td_ucred == NULL) {
 			error = ENOENT;
 			break;
 		}
@@ -776,8 +792,7 @@ procfs_access(struct vop_access_args *ap)
 	if (pfs->pfs_type != Proot && pfs->pfs_type != Pcurproc) {
 		struct proc *procp = pfs_pfind(pfs->pfs_pid);
 
-		if (procp == NULL || procp->p_ucred == NULL ||
-		    !PRISON_CHECK(ap->a_cred, procp->p_ucred)) {
+		if (!procfs_proc_visible(ap->a_cred, procp)) {
 			pfs_pdone(procp);
 			return (ENOENT);
 		}
@@ -845,11 +860,7 @@ procfs_lookup(struct vop_old_lookup_args *ap)
 		if (p == NULL)
 			break;
 
-		if (!PRISON_CHECK(ap->a_cnp->cn_cred, p->p_ucred))
-			break;
-
-		if (ps_showallprocs == 0 && ap->a_cnp->cn_cred->cr_uid != 0 &&
-		    ap->a_cnp->cn_cred->cr_uid != p->p_ucred->cr_uid)
+		if (!procfs_proc_visible(ap->a_cnp->cn_cred, p))
 			break;
 
 		error = procfs_allocvp(dvp->v_mount, vpp, pid, Pproc);
@@ -869,11 +880,7 @@ procfs_lookup(struct vop_old_lookup_args *ap)
 		if (lp == NULL)
 			break;
 
-		if (!PRISON_CHECK(ap->a_cnp->cn_cred, p->p_ucred))
-			break;
-
-		if (ps_showallprocs == 0 && ap->a_cnp->cn_cred->cr_uid != 0 &&
-		    ap->a_cnp->cn_cred->cr_uid != p->p_ucred->cr_uid)
+		if (!procfs_proc_visible(ap->a_cnp->cn_cred, p))
 			break;
 
 		for (pt = proc_targets, i = 0; i < nproc_targets; pt++, i++) {
@@ -984,7 +991,7 @@ procfs_readdir_proc(struct vop_readdir_args *ap)
 	p = pfs_pfind(pfs->pfs_pid);
 	if (p == NULL)
 		return(0);
-	if (!PRISON_CHECK(ap->a_cred, p->p_ucred)) {
+	if (!procfs_proc_visible(ap->a_cred, p)) {
 		error = 0;
 		goto done;
 	}
@@ -1106,13 +1113,8 @@ procfs_readdir_root_callback(struct proc *p, void *data)
 		break;
 
 	default:
-		if (!PRISON_CHECK(info->cred, p->p_ucred))
+		if (!procfs_proc_visible(info->cred, p))
 			return(0);
-		if (ps_showallprocs == 0 &&
-		    info->cred->cr_uid != 0 &&
-		    info->cred->cr_uid != p->p_ucred->cr_uid) {
-			return(0);
-		}
 
 		/*
 		 * Skip entries we have already returned (optimization)
@@ -1185,7 +1187,7 @@ procfs_readlink(struct vop_readlink_args *ap)
 			return (uiomove("unknown", sizeof("unknown") - 1,
 					ap->a_uio));
 		}
-		if (!PRISON_CHECK(ap->a_cred, procp->p_ucred)) {
+		if (!procfs_proc_visible(ap->a_cred, procp)) {
 			pfs_pdone(procp);
 			return (ENOENT);
 		}
@@ -1213,8 +1215,7 @@ procfs_readlink(struct vop_readlink_args *ap)
 		char *pathbuf;
 
 		procp = pfs_pfind(pfs->pfs_pid);
-		if (procp == NULL || procp->p_ucred == NULL ||
-		    !PRISON_CHECK(ap->a_cred, procp->p_ucred)) {
+		if (!procfs_proc_visible(ap->a_cred, procp)) {
 			pfs_pdone(procp);
 			return (ENOENT);
 		}
