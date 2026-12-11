@@ -907,15 +907,17 @@ dounmount(struct mount *mp, int flags, int halting)
 		 * Clear pcpu caches
 		 */
 		cache_unmounting(mp);
-		if (mp->mnt_refs != 1)
+		ncp = (mp->mnt_kern_flag & MNTK_NCALIASED) ?
+		      NULL : mp->mnt_ncmountpt.ncp;
+		if (mp->mnt_refs != 1 ||
+		    (ncp != NULL && (ncp->nc_refs != 1 ||
+				     TAILQ_FIRST(&ncp->nc_list) != NULL)))
 			cache_clearmntcache(mp);
 
 		/*
 		 * Break out if we are good.  Don't count ncp refs if the
 		 * mount is aliased.
 		 */
-		ncp = (mp->mnt_kern_flag & MNTK_NCALIASED) ?
-		      NULL : mp->mnt_ncmountpt.ncp;
 		if (mp->mnt_refs == 1 &&
 		    (ncp == NULL || (ncp->nc_refs == 1 &&
 				     TAILQ_FIRST(&ncp->nc_list) == NULL))) {
