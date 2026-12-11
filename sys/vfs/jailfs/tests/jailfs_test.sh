@@ -17,7 +17,7 @@ is_mounted() {
 }
 
 cleanup() {
-	exec 3<&- 4<&- 5<&- 6<&- 2>/dev/null || true
+	exec 3<&- 4<&- 5<&- 6<&- || true
 	for dir in "${mountpoint}" "${other}"; do
 		is_mounted "${dir}" || continue
 		"${JFTEST}" write "${dir}/jail.pids" "$$" 2>/dev/null && break
@@ -25,6 +25,15 @@ cleanup() {
 	for dir in "${submnt}" "${other}" "${mountpoint}"; do
 		is_mounted "${dir}" && umount -f "${dir}" 2>/dev/null || true
 	done
+	for jdir in "${jroot:-}" "${jroot2:-}"; do
+		[ -n "${jdir}" ] || continue
+		for sub in bin sbin usr lib libexec root; do
+			is_mounted "${jdir}/${sub}" &&
+			    umount -f "${jdir}/${sub}" 2>/dev/null || true
+		done
+		rm -rf "${jdir}" 2>/dev/null || true
+	done
+	sysctl kern.jailns.legacy_parent=/legacy >/dev/null 2>&1 || true
 	if mount -t jailfs / "${mountpoint}" 2>/dev/null; then
 		"${JFTEST}" write "${mountpoint}/jail.pids" "$$" 2>/dev/null || true
 		for ns in a/b a/c a/z a b c del/sub del d e svc/w svc x y z; do
@@ -156,13 +165,14 @@ probe_cmd() {
 stop_probe() {
 	printf 'quit\n' >&5 2>/dev/null || true
 	IFS= read -r _ <&6 2>/dev/null || true
-	exec 5>&- 6<&- 2>/dev/null || true
+	exec 5>&- 6<&- || true
 	wait "${pw_pid}" 2>/dev/null || true
 	rm -f "${pw_in}" "${pw_out}" "${pw_err}"
 }
 
 initial_ns=$(malloc_count_init jailns)
 unmounted_views=$(malloc_count_init jailfs)
+initial_pr=$(malloc_count_init prison)
 
 echo "--- 1. basic mount and unmount"
 mount -t jailfs / "${mountpoint}"
@@ -1131,6 +1141,161 @@ unmount_checked "${vws_nm}"
 rm -rf "${vws_nb}" "${vws_nm}"
 rmdir "${root}/vis_null"
 
+echo "--- 6f. Stage 3A: jail.root, jail.conf, jail.id, and jail(2)/jexec"
+setup_jroot() {
+	sr_dir=$1
+	sr_mark=$2
+	mkdir -p "${sr_dir}/bin" "${sr_dir}/sbin" "${sr_dir}/usr" \
+	    "${sr_dir}/lib" "${sr_dir}/libexec" "${sr_dir}/root" \
+	    "${sr_dir}/tmp" "${sr_dir}/etc" "${sr_dir}/dev"
+	chmod 1777 "${sr_dir}/tmp"
+	for sub in bin sbin usr lib libexec root; do
+		mount -t null -o ro "/${sub}" "${sr_dir}/${sub}"
+	done
+	printf '%s\n' "${sr_mark}" > "${sr_dir}/marker"
+	printf '#!/bin/sh\ncat /marker\n' > "${sr_dir}/tmp/jscript"
+	chmod 0755 "${sr_dir}/tmp/jscript"
+}
+
+teardown_jroot() {
+	tr_dir=$1
+	for sub in bin sbin usr lib libexec root; do
+		unmount_checked "${tr_dir}/${sub}"
+	done
+	rm -rf "${tr_dir}"
+}
+
+jroot=$(mktemp -d /tmp/jroot1.XXXXXX)
+jroot2=$(mktemp -d /tmp/jroot2.XXXXXX)
+chmod 0755 "${jroot}" "${jroot2}"
+setup_jroot "${jroot}" "in-jroot-1"
+setup_jroot "${jroot2}" "in-jroot-2"
+
+# Early JID lifecycle: touch -> write -> rewrite -> clear -> rm.
+expect_error "jail.root on root" "Operation not supported" \
+    touch "${root}/jail.root"
+expect_error "jail.id on root" "Operation not supported" \
+    touch "${root}/jail.id"
+mount -t jailfs / "${other}"
+mkdir "${root}/j1"
+expect_error "touch jail.id denied" "Operation not supported" \
+    touch "${root}/j1/jail.id"
+chmod 0777 "${root}/j1"
+expect_error "nobody touch jail.root denied" "Operation not permitted" \
+    su -m nobody -c "touch '${root}/j1/jail.root'"
+chmod 0755 "${root}/j1"
+touch "${root}/j1/jail.root"
+expect_exists "${root}/j1/jail.root"
+expect_eq "empty jail.root read" "$(cat "${root}/j1/jail.root")" ""
+expect_absent "${root}/j1/jail.id"
+expect_absent "${root}/j1/jail.exec"
+expect_error "seal empty jail.root via mkdir denied" "Invalid argument" \
+    mkdir "${root}/j1/bad"
+expect_error "seal empty jail.root via jail.pids denied" "Invalid argument" \
+    "${JFTEST}" enter "${root}/j1/jail.pids" /usr/bin/true
+expect_error "relative jail.root rejected" "Invalid argument" \
+    "${JFTEST}" write "${root}/j1/jail.root" "tmp/nope"
+expect_error "file jail.root rejected" "Not a directory" \
+    "${JFTEST}" write "${root}/j1/jail.root" "${jroot}/marker"
+
+printf '%s\n' "${jroot}" > "${root}/j1/jail.root"
+expect_eq "jail.root read" "$(cat "${root}/j1/jail.root")" "${jroot}"
+expect_exists "${root}/j1/jail.id"
+expect_exists "${other}/j1/jail.id"
+expect_exists "${root}/j1/jail.exec"
+expect_exists "${other}/j1/jail.exec"
+jid1=$(cat "${root}/j1/jail.id")
+expect_error "rm jail.id unsupported" "Operation not supported" \
+    rm "${root}/j1/jail.id"
+expect_error "write jail.id denied" "Operation not permitted" \
+    "${JFTEST}" write "${root}/j1/jail.id" "99"
+jls | grep -q "^ *${jid1} .*j1 .*${jroot} " ||
+    fail "jls missing early jid ${jid1}: $(jls)"
+
+# Rewriting jail.root before seal keeps same JID and updates root.
+printf '%s\n' "${jroot2}" > "${root}/j1/jail.root"
+expect_eq "rewritten jail.root keeps jid" "$(cat "${root}/j1/jail.id")" "${jid1}"
+jls | grep -q "^ *${jid1} .*j1 .*${jroot2} " ||
+    fail "jls did not update rewritten root: $(jls)"
+
+# Clearing jail.root before seal reclaims prison and hides jail.id/jail.exec.
+printf '\n' > "${root}/j1/jail.root"
+expect_absent "${root}/j1/jail.id"
+expect_absent "${other}/j1/jail.id"
+expect_absent "${root}/j1/jail.exec"
+expect_absent "${other}/j1/jail.exec"
+! jls | grep -q "^ *${jid1} " || fail "cleared jid ${jid1} still in jls"
+
+# Removing jail.root before seal also reclaims prison.
+printf '%s\n' "${jroot}" > "${root}/j1/jail.root"
+jid1b=$(cat "${root}/j1/jail.id")
+rm "${root}/j1/jail.root"
+expect_absent "${root}/j1/jail.root"
+expect_absent "${root}/j1/jail.id"
+expect_absent "${root}/j1/jail.exec"
+! jls | grep -q "^ *${jid1b} " || fail "removed jid ${jid1b} still in jls"
+unmount_checked "${other}"
+
+# Stage jail.conf BEFORE jail.root; sealing without jail.root fails EINVAL.
+cat > "${root}/j1/jail.conf" <<EOF
+hostname = web01.test
+ipv4 = 127.0.0.1
+ipv6 = ::1
+allow_set_hostname = 0
+allow_sysvipc = 1
+allow_raw_sockets = 1
+allow_listen_override = 1
+allow_chflags = 1
+allow_mount_nullfs = 1
+allow_mount_tmpfs = 1
+allow_mount_devfs = 1
+allow_mount_procfs = 1
+allow_mount_fusefs = 1
+socket_unixiproute_only = 1
+EOF
+expect_error "seal staged jail.conf without jail.root via mkdir" \
+    "Invalid argument" mkdir "${root}/j1/bad"
+expect_error "seal staged jail.conf without jail.root via pids" \
+    "Invalid argument" "${JFTEST}" enter "${root}/j1/jail.pids" /usr/bin/true
+expect_error "bad hostname space" "Invalid argument" \
+    "${JFTEST}" write "${root}/j1/jail.conf" "hostname = bad host"
+expect_error "bad ipv4 octet" "Invalid argument" \
+    "${JFTEST}" write "${root}/j1/jail.conf" "ipv4 = 999.1.1.1"
+expect_error "bad ipv4 leading zero" "Invalid argument" \
+    "${JFTEST}" write "${root}/j1/jail.conf" "ipv4 = 01.2.3.4"
+expect_error "bad ipv6 triple colon" "Invalid argument" \
+    "${JFTEST}" write "${root}/j1/jail.conf" "ipv6 = 1:::2"
+expect_error "bad cap bool" "Invalid argument" \
+    "${JFTEST}" write "${root}/j1/jail.conf" "allow_raw_sockets = 2"
+
+printf '%s\n' "${jroot}" > "${root}/j1/jail.root"
+jid1=$(cat "${root}/j1/jail.id")
+jls | grep -q "^ *${jid1} .*web01\.test .*${jroot} .*127\.0\.0\.1" ||
+    fail "jls missing staged conf for jid ${jid1}: $(jls)"
+expect_eq "cap set_hostname=0" "$(sysctl -n jail.${jid1}.sys_set_hostname)" "0"
+expect_eq "cap sysvipc=1" "$(sysctl -n jail.${jid1}.sys_sysvipc)" "1"
+expect_eq "cap raw_sockets=1" "$(sysctl -n jail.${jid1}.net_raw_sockets)" "1"
+expect_eq "cap listen_override=1" "$(sysctl -n jail.${jid1}.allow_listen_override)" "1"
+expect_eq "cap chflags=1" "$(sysctl -n jail.${jid1}.vfs_chflags)" "1"
+expect_eq "cap mount_nullfs=1" "$(sysctl -n jail.${jid1}.vfs_mount_nullfs)" "1"
+expect_eq "cap mount_tmpfs=1" "$(sysctl -n jail.${jid1}.vfs_mount_tmpfs)" "1"
+expect_eq "cap mount_devfs=1" "$(sysctl -n jail.${jid1}.vfs_mount_devfs)" "1"
+expect_eq "cap mount_procfs=1" "$(sysctl -n jail.${jid1}.vfs_mount_procfs)" "1"
+expect_eq "cap mount_fusefs=1" "$(sysctl -n jail.${jid1}.vfs_mount_fusefs)" "1"
+expect_eq "cap unixiproute=1" "$(sysctl -n jail.${jid1}.net_unixiproute)" "1"
+
+# Unsealed append to jail.conf syncs live prison caps immediately.
+printf 'allow_set_hostname = 1\n' >> "${root}/j1/jail.conf"
+expect_eq "cap set_hostname updated=1" \
+    "$(sysctl -n jail.${jid1}.sys_set_hostname)" "1"
+
+rmdir "${root}/j1"
+
+teardown_jroot "${jroot}"
+teardown_jroot "${jroot2}"
+jroot=""
+jroot2=""
+
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
 baseline_fs=$(malloc_count jailfs)
@@ -1154,6 +1319,7 @@ echo "--- 8. unmount"
 unmount_checked "${root}"
 expect_eq "jailns allocs after unmount" "$(malloc_count jailns)" "${initial_ns}"
 expect_eq "jailfs allocs after unmount" "$(malloc_count jailfs)" "${unmounted_views}"
+expect_eq "prison allocs after unmount" "$(malloc_count_init prison)" "${initial_pr}"
 
 if [ "${failures}" -ne 0 ]; then
 	echo "jailfs: ${failures} failure(s)"
