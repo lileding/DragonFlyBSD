@@ -680,6 +680,8 @@ jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 		return (error);
 	if ((conf.flags & JAILNS_CONF_F_TRANSIENT) != 0)
 		sbuf_printf(sb, "transient = 1\n");
+	if ((conf.flags & JAILNS_CONF_F_INIT) != 0)
+		sbuf_printf(sb, "init = 1\n");
 	if ((conf.flags & JAILNS_CONF_F_HOST) != 0 && conf.host[0] != '\0')
 		jailfs_format_conf_host(sb, conf.host);
 	jailfs_format_conf_ips(sb, &conf, AF_INET, "ipv4 = ");
@@ -924,6 +926,13 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 				conf.flags &= ~JAILNS_CONF_F_TRANSIENT;
 			else if (vlen == 1 && buffer[vs] == '1')
 				conf.flags |= JAILNS_CONF_F_TRANSIENT;
+			else
+				error = EINVAL;
+		} else if (klen == 4 && bcmp(buffer + ks, "init", 4) == 0) {
+			if (vlen == 1 && buffer[vs] == '0')
+				conf.flags &= ~JAILNS_CONF_F_INIT;
+			else if (vlen == 1 && buffer[vs] == '1')
+				conf.flags |= JAILNS_CONF_F_INIT;
 			else
 				error = EINVAL;
 		} else if (klen == 8 && bcmp(buffer + ks, "hostname", 8) == 0) {
