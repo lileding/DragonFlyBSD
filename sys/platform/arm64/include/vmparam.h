@@ -103,7 +103,7 @@
 #define	PHYS_TO_DMAP(pa)	(((vm_offset_t)(pa) - dmap_phys_base) + DMAP_MIN_ADDRESS)
 #define	DMAP_TO_PHYS(va)	(((vm_paddr_t)(va) - DMAP_MIN_ADDRESS) + dmap_phys_base)
 
-#ifndef LOCORE
+#if defined(_KERNEL) && !defined(LOCORE)
 extern vm_paddr_t dmap_phys_base;	/* Lowest physical address in DMAP */
 extern vm_paddr_t dmap_phys_max;	/* Highest physical address + 1 */
 extern vm_offset_t dmap_max_addr;	/* Highest virtual address in DMAP */
