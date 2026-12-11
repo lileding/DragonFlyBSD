@@ -160,7 +160,7 @@ sys_varsym_set(struct sysmsg *sysmsg, const struct varsym_set_args *uap)
 	{
 	    break;
 	}
-	/* fall through */
+	goto domake;
     case VARSYM_USER:
 	if (lp != NULL &&
 	    (error = caps_priv_check_td(td,
@@ -169,8 +169,9 @@ sys_varsym_set(struct sysmsg *sysmsg, const struct varsym_set_args *uap)
 	    break;
 	}
 	/* XXX check jail / implement per-jail user */
-	/* fall through */
+	goto domake;
     case VARSYM_PROC:
+    domake:
 	if (uap->data) {
 	    (void)varsymmake(level, name, NULL);
 	    error = varsymmake(level, name, buf);
