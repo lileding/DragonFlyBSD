@@ -53,6 +53,7 @@
 #include <sys/caps.h>
 #include <sys/jail.h>
 #include <sys/jailns.h>
+#include <sys/sbuf.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/kern_syscall.h>
@@ -705,94 +706,133 @@ prison_if(struct ucred *cred, struct sockaddr *sa)
 	return(1);
 }
 
+struct jail_list_snap {
+	int			pr_id;
+	char			pr_host[MAXHOSTNAMELEN];
+	struct nchandle		pr_root;
+	u_int			ip_off;
+	u_int			ip_cnt;
+};
+
 static int
 sysctl_jail_list(SYSCTL_HANDLER_ARGS)
 {
 	struct thread *td = curthread;
 	struct jail_ip_storage *jip;
+	struct jail_list_snap *snaps = NULL;
+	struct sockaddr_storage *ips = NULL;
 	struct sockaddr *jsa;
-	struct lwp *lp;
+	struct sbuf *sb = NULL;
+	struct lwp *lp = td->td_lwp;
 	struct prison *pr;
-	unsigned int jlssize, jlsused;
-	int count, error;
-	char *jls; /* Jail list */
+	u_int cap_pr = 0, cap_ips = 0, want_pr, want_ips;
+	u_int npr = 0, nips = 0, emitted = 0, i, j;
+	int error = 0;
 	char *fullpath, *freepath;
 	char ipbuf[INET6_ADDRSTRLEN];
-
-	lp = td->td_lwp;
-	jlsused = 0;
 
 	if (jailed(td->td_ucred))
 		return (0);
 
-retry:
-	count = prisoncount;
-	if (count == 0)
-		return (0);
-
-	/*
-	 * The format is:
-	 * pr_id <SPC> hostname1 <SPC> PATH1 <SPC> IP1 <SPC> IP2\npr_id...
-	 */
-	jlssize = (count * 1024);
-	jls = kmalloc(jlssize + 1, M_TEMP, M_WAITOK | M_ZERO);
-	if (count < prisoncount) {
-		kfree(jls, M_TEMP);
-		goto retry;
+	for (;;) {
+		lockmgr(&jail_lock, LK_EXCLUSIVE);
+		want_pr = 0;
+		want_ips = 0;
+		LIST_FOREACH(pr, &allprison, pr_list) {
+			if ((pr->pr_flags & PRISON_F_PUBLISHED) == 0)
+				continue;
+			++want_pr;
+			SLIST_FOREACH(jip, &pr->pr_ips, entries)
+				++want_ips;
+		}
+		if (want_pr == 0) {
+			lockmgr(&jail_lock, LK_RELEASE);
+			goto out;
+		}
+		if (want_pr > cap_pr || want_ips > cap_ips) {
+			lockmgr(&jail_lock, LK_RELEASE);
+			if (want_pr > cap_pr) {
+				if (snaps != NULL)
+					kfree(snaps, M_TEMP);
+				cap_pr = want_pr + 8;
+				snaps = kmalloc(sizeof(*snaps) * cap_pr,
+				    M_TEMP, M_WAITOK);
+			}
+			if (want_ips > cap_ips) {
+				if (ips != NULL)
+					kfree(ips, M_TEMP);
+				cap_ips = want_ips + 16;
+				ips = kmalloc(sizeof(*ips) * cap_ips,
+				    M_TEMP, M_WAITOK);
+			}
+			continue;
+		}
+		npr = 0;
+		nips = 0;
+		LIST_FOREACH(pr, &allprison, pr_list) {
+			if ((pr->pr_flags & PRISON_F_PUBLISHED) == 0)
+				continue;
+			snaps[npr].pr_id = pr->pr_id;
+			strlcpy(snaps[npr].pr_host, pr->pr_host,
+			    sizeof(snaps[npr].pr_host));
+			cache_copy(&pr->pr_root, &snaps[npr].pr_root);
+			snaps[npr].ip_off = nips;
+			snaps[npr].ip_cnt = 0;
+			SLIST_FOREACH(jip, &pr->pr_ips, entries) {
+				ips[nips++] = jip->ip;
+				++snaps[npr].ip_cnt;
+			}
+			++npr;
+		}
+		lockmgr(&jail_lock, LK_RELEASE);
+		break;
 	}
 
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-	LIST_FOREACH(pr, &allprison, pr_list) {
-		if ((pr->pr_flags & PRISON_F_PUBLISHED) == 0)
-			continue;
-		error = cache_fullpath_refd(lp->lwp_proc, &pr->pr_root, NULL,
-				       &fullpath, &freepath, 0);
-		if (error)
-			continue;
-		if (jlsused > 0 && jlsused < jlssize)
-			jls[jlsused++] = '\n';
-		count = ksnprintf(jls + jlsused, (jlssize - jlsused),
-				  "%d %s %s", pr->pr_id, pr->pr_host, fullpath);
-		kfree(freepath, M_TEMP);
-		if (jlsused + count >= jlssize) {
-			error = ERANGE;
-			goto end;
-		}
-		jlsused += count;
-
-		/* Copy the IPs */
-		SLIST_FOREACH(jip, &pr->pr_ips, entries) {
-			jsa = (struct sockaddr *)&jip->ip;
-			switch (jsa->sa_family) {
-			case AF_INET:
-				kinet_ntoa(satosin(jsa)->sin_addr, ipbuf);
-				break;
+	sb = sbuf_new_auto();
+	for (i = 0; i < npr; ++i) {
+		if (cache_fullpath_refd(lp->lwp_proc, &snaps[i].pr_root, NULL,
+		    &fullpath, &freepath, 0) == 0) {
+			if (emitted > 0)
+				sbuf_putc(sb, '\n');
+			sbuf_printf(sb, "%d %s %s", snaps[i].pr_id,
+			    snaps[i].pr_host, fullpath);
+			kfree(freepath, M_TEMP);
+			for (j = 0; j < snaps[i].ip_cnt; ++j) {
+				jsa = (struct sockaddr *)
+				    &ips[snaps[i].ip_off + j];
+				switch (jsa->sa_family) {
+				case AF_INET:
+					kinet_ntoa(satosin(jsa)->sin_addr,
+					    ipbuf);
+					break;
 #ifdef INET6
-			case AF_INET6:
-				ip6_sprintf(ipbuf, &satosin6(jsa)->sin6_addr);
-				break;
+				case AF_INET6:
+					ip6_sprintf(ipbuf,
+					    &satosin6(jsa)->sin6_addr);
+					break;
 #endif
-			default:
-				strlcpy(ipbuf, "?family?", sizeof(ipbuf));
-				break;
+				default:
+					strlcpy(ipbuf, "?family?",
+					    sizeof(ipbuf));
+					break;
+				}
+				sbuf_printf(sb, " %s", ipbuf);
 			}
-
-			count = ksnprintf(jls + jlsused, (jlssize - jlsused),
-					  " %s", ipbuf);
-			if (jlsused + count >= jlssize) {
-				error = ERANGE;
-				goto end;
-			}
-			jlsused += count;
+			++emitted;
 		}
+		cache_drop(&snaps[i].pr_root);
 	}
-
-	error = SYSCTL_OUT(req, jls, jlsused);
-
-end:
-	lockmgr(&jail_lock, LK_RELEASE);
-	kfree(jls, M_TEMP);
-
+	if (sbuf_finish(sb) != 0)
+		error = ENOMEM;
+	else
+		error = SYSCTL_OUT(req, sbuf_data(sb), sbuf_len(sb));
+out:
+	if (sb != NULL)
+		sbuf_delete(sb);
+	if (snaps != NULL)
+		kfree(snaps, M_TEMP);
+	if (ips != NULL)
+		kfree(ips, M_TEMP);
 	return (error);
 }
 
