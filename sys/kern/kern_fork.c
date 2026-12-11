@@ -1393,7 +1393,7 @@ reaper_kill(struct sysreaper *reap, struct reaper_kill *rk)
 			if (cur->p_reaptid != tid) {
 				cur->p_reaptid = tid;
 				any_signaled = true;
-				if (CANSIGNAL(starting, rk->signal, 0)) {
+				if (CANSIGNAL(cur, rk->signal, 0)) {
 					ksignal(cur, rk->signal);
 					rk->killed++;
 				} else if (rk->pid_failed == 0) {

@@ -1666,7 +1666,7 @@ sysctl_kern_proc(SYSCTL_HANDLER_ARGS)
 	int error = 0;
 	int n;
 	int origcpu;
-	struct ucred *cr1 = curproc->p_ucred;
+	struct ucred *cr1 = req->td->td_ucred;
 	struct ucred *crcache = NULL;
 
 	flags = oid & KERN_PROC_FLAGMASK;
@@ -1687,7 +1687,7 @@ sysctl_kern_proc(SYSCTL_HANDLER_ARGS)
 		p = pfind((pid_t)name[0]);
 		if (p) {
 			crcache = pcredcache(crcache, p);
-			if (PRISON_CHECK(cr1, crcache))
+			if (crcache != NULL && PRISON_CHECK(cr1, crcache))
 				error = sysctl_out_proc(p, req, flags);
 			PRELE(p);
 		}
@@ -1765,7 +1765,7 @@ sysctl_kern_proc(SYSCTL_HANDLER_ARGS)
 			}
 
 			crcache = pcredcache(crcache, p);
-			if (!PRISON_CHECK(cr1, crcache))
+			if (crcache == NULL || !PRISON_CHECK(cr1, crcache))
 				continue;
 			PHOLD(p);
 			error = sysctl_out_proc(p, req, flags);
@@ -1875,7 +1875,7 @@ sysctl_kern_proc_args(SYSCTL_HANDLER_ARGS)
 #endif
 	struct pargs *pa;
 	int error = 0;
-	struct ucred *cr1 = curproc->p_ucred;
+	struct ucred *cr1 = req->td->td_ucred;
 
 	if (namelen != 1 && namelen != 2)
 		return (EINVAL);
@@ -2042,7 +2042,7 @@ sysctl_kern_proc_cwd(SYSCTL_HANDLER_ARGS)
 	struct proc *p;
 	int error = 0;
 	char *fullpath, *freepath;
-	struct ucred *cr1 = curproc->p_ucred;
+	struct ucred *cr1 = req->td->td_ucred;
 
 	if (namelen != 1) 
 		return (EINVAL);
