@@ -417,14 +417,15 @@ jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
 static int
 jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 {
-	bool transient;
+	struct jailns_conf conf;
 	int error;
 
-	error = jailns_conf_get_transient(ns, &transient);
+	error = jailns_conf_get(ns, &conf);
 	if (error != 0)
 		return (error);
-	if (transient)
+	if ((conf.flags & JAILNS_CONF_F_TRANSIENT) != 0)
 		sbuf_printf(sb, "transient = 1\n");
+	jailns_conf_free(&conf);
 	return (0);
 }
 
@@ -490,8 +491,12 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 			return (EINVAL);
 		}
 	}
-	return (jailns_conf_set_transient(ns, transient, ctx->open_gen,
-	    ctx->cred));
+	struct jailns_conf conf;
+
+	bzero(&conf, sizeof(conf));
+	if (transient)
+		conf.flags |= JAILNS_CONF_F_TRANSIENT;
+	return (jailns_conf_set(ns, &conf, ctx->open_gen, ctx->cred));
 }
 
 static int

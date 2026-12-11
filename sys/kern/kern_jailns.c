@@ -19,6 +19,7 @@
 #include <sys/refcount.h>
 #include <sys/sbuf.h>
 #include <sys/signalvar.h>
+#include <sys/socket.h>
 #include <sys/spinlock2.h>
 #include <sys/stat.h>
 #include <sys/tree.h>
@@ -76,7 +77,13 @@ struct jail_ns {
 	__syscaps_t		eff_caps;
 	struct jailns_vis	*local_vis;
 	struct jailns_vis	*eff_vis;
-	uint64_t		id;
+	uint32_t		 conf_flags;
+	uint64_t		 conf_caps_mask;
+	uint64_t		 conf_caps_val;
+	struct sockaddr_storage	*conf_ips;
+	u_int			 conf_nips;
+	char			 conf_host[MAXHOSTNAMELEN];
+	uint64_t		 id;
 	char			name[NAME_MAX + 1];
 };
 
@@ -205,6 +212,8 @@ jailns_drop(struct jail_ns *ns)
 		KKASSERT(SLIST_EMPTY(&ns->events.ki_note));
 		jailns_vis_drop(ns->local_vis);
 		jailns_vis_drop(ns->eff_vis);
+		if (ns->conf_ips != NULL)
+			kfree(ns->conf_ips, M_JAILNS);
 		parent = ns->parent;
 		kfree(ns, M_JAILNS);
 		ns = parent;
@@ -344,6 +353,17 @@ jailns_child_next(struct jail_ns *parent, struct jail_ns *child)
 	return (RB_NEXT(jailns_children, &parent->children, child));
 }
 
+static int
+jailns_seal_validate_locked(const struct jail_ns *ns)
+{
+	if ((ns->flags & JAILNS_F_SEALED) != 0)
+		return (0);
+	if ((ns->conf_flags & (JAILNS_CONF_F_HOST | JAILNS_CONF_F_IPV4 |
+	    JAILNS_CONF_F_IPV6)) != 0 || ns->conf_caps_mask != 0)
+		return (EINVAL);
+	return (0);
+}
+
 static bool
 jailns_ctrl_name_present_locked(const struct jail_ns *ns, const char *name,
     size_t namelen)
@@ -392,6 +412,8 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 	} else if (jailns_child_find(parent, name, namelen) != NULL ||
 	    jailns_ctrl_name_present_locked(parent, name, namelen)) {
 		error = EEXIST;
+	} else if ((error = jailns_seal_validate_locked(parent)) != 0) {
+		/* invalid staged jail.conf or empty jail.root on parent */
 	} else {
 		child->id = jailns_next_id++;
 		child->parent = parent;
@@ -950,7 +972,7 @@ jailns_exec_validate_locked(struct proc *p, struct jail_ns *ns)
 		return (EPERM);
 	if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns))
 		return (EBUSY);
-	return (0);
+	return (jailns_seal_validate_locked(ns));
 }
 
 int
@@ -1175,6 +1197,8 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 				    !jailns_attr_can_write(
 				    &p->p_ns->attrs[JAILNS_ATTR_PIDS], cred)) {
 					error = EPERM;
+				} else {
+					error = jailns_seal_validate_locked(ns);
 				}
 			}
 			if (error == 0 && p->p_ns != ns) {
@@ -1368,6 +1392,7 @@ jailns_conf_create(struct jail_ns *ns, struct ucred *cred)
 int
 jailns_conf_remove(struct jail_ns *ns, struct ucred *cred)
 {
+	struct sockaddr_storage *old_ips = NULL;
 	int error;
 
 	jailns_lock_exclusive();
@@ -1379,34 +1404,92 @@ jailns_conf_remove(struct jail_ns *ns, struct ucred *cred)
 		error = EACCES;
 	} else {
 		ns->flags &= ~(JAILNS_F_HAS_CONF | JAILNS_F_TRANSIENT);
+		ns->conf_flags = 0;
+		ns->conf_caps_mask = 0;
+		ns->conf_caps_val = 0;
+		ns->conf_host[0] = '\0';
+		old_ips = ns->conf_ips;
+		ns->conf_ips = NULL;
+		ns->conf_nips = 0;
 		++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		error = 0;
 	}
 	jailns_unlock();
+	if (old_ips != NULL)
+		kfree(old_ips, M_JAILNS);
 	return (error);
 }
 
-int
-jailns_conf_get_transient(struct jail_ns *ns, bool *transientp)
+void
+jailns_conf_free(struct jailns_conf *confp)
 {
+	if (confp->ips != NULL) {
+		kfree(confp->ips, M_JAILNS);
+		confp->ips = NULL;
+	}
+	confp->nips = 0;
+}
+
+int
+jailns_conf_get(struct jail_ns *ns, struct jailns_conf *confp)
+{
+	struct sockaddr_storage *ips = NULL;
+	u_int cap = 0, need;
 	int error;
 
-	jailns_lock_shared();
-	if (ns->dead || (ns->flags & JAILNS_F_HAS_CONF) == 0) {
-		error = ENOENT;
-	} else {
-		*transientp = (ns->flags & JAILNS_F_TRANSIENT) != 0;
+	bzero(confp, sizeof(*confp));
+	for (;;) {
+		jailns_lock_shared();
+		if (ns->dead || (ns->flags & JAILNS_F_HAS_CONF) == 0) {
+			error = ENOENT;
+			jailns_unlock();
+			break;
+		}
+		need = ns->conf_nips;
+		if (need > cap) {
+			jailns_unlock();
+			if (ips != NULL)
+				kfree(ips, M_JAILNS);
+			cap = need;
+			ips = kmalloc(sizeof(*ips) * cap, M_JAILNS, M_WAITOK);
+			continue;
+		}
+		confp->flags = ns->conf_flags |
+		    ((ns->flags & JAILNS_F_TRANSIENT) ?
+		    JAILNS_CONF_F_TRANSIENT : 0);
+		confp->caps_mask = ns->conf_caps_mask;
+		confp->caps_val = ns->conf_caps_val;
+		strlcpy(confp->host, ns->conf_host, sizeof(confp->host));
+		confp->nips = need;
+		if (need > 0)
+			bcopy(ns->conf_ips, ips, sizeof(*ips) * need);
+		jailns_unlock();
 		error = 0;
+		break;
 	}
-	jailns_unlock();
+	if (error == 0 && confp->nips > 0)
+		confp->ips = ips;
+	else if (ips != NULL)
+		kfree(ips, M_JAILNS);
 	return (error);
 }
 
 int
-jailns_conf_set_transient(struct jail_ns *ns, bool transient,
+jailns_conf_set(struct jail_ns *ns, const struct jailns_conf *conf,
     uint64_t expected_gen, struct ucred *cred)
 {
+	struct sockaddr_storage *new_ips = NULL, *old_ips = NULL;
 	int error;
+
+	if (conf->nips > JAILNS_CONF_MAX_IPS ||
+	    (conf->nips > 0 && conf->ips == NULL) ||
+	    ((conf->flags & JAILNS_CONF_F_HOST) != 0 && conf->host[0] == '\0'))
+		return (EINVAL);
+	if (conf->nips > 0) {
+		new_ips = kmalloc(sizeof(*new_ips) * conf->nips, M_JAILNS,
+		    M_WAITOK);
+		bcopy(conf->ips, new_ips, sizeof(*new_ips) * conf->nips);
+	}
 
 	jailns_lock_exclusive();
 	if (ns->dead || (ns->flags & JAILNS_F_HAS_CONF) == 0) {
@@ -1419,14 +1502,27 @@ jailns_conf_set_transient(struct jail_ns *ns, bool transient,
 	    ns->ctrl_gen[JAILNS_ATTR_CONF] != expected_gen) {
 		error = EAGAIN;
 	} else {
-		if (transient)
-			ns->flags |= JAILNS_F_TRANSIENT;
-		else
-			ns->flags &= ~JAILNS_F_TRANSIENT;
+		ns->flags = (conf->flags & JAILNS_CONF_F_TRANSIENT) ?
+		    (ns->flags | JAILNS_F_TRANSIENT) :
+		    (ns->flags & ~JAILNS_F_TRANSIENT);
+		ns->conf_flags = conf->flags & ~JAILNS_CONF_F_TRANSIENT;
+		ns->conf_caps_mask = conf->caps_mask;
+		ns->conf_caps_val = conf->caps_val & conf->caps_mask;
+		strlcpy(ns->conf_host, (conf->flags & JAILNS_CONF_F_HOST) ?
+		    conf->host : "", sizeof(ns->conf_host));
+		old_ips = ns->conf_ips;
+		ns->conf_ips = new_ips;
+		ns->conf_nips = conf->nips;
+		new_ips = NULL;
 		++ns->ctrl_gen[JAILNS_ATTR_CONF];
 		error = 0;
 	}
 	jailns_unlock();
+
+	if (new_ips != NULL)
+		kfree(new_ips, M_JAILNS);
+	if (old_ips != NULL)
+		kfree(old_ips, M_JAILNS);
 	return (error);
 }
 

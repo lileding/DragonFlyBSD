@@ -13,6 +13,7 @@
 #endif
 
 #include <sys/types.h>
+#include <sys/param.h>
 
 struct jail_ns;
 struct jailns_vis;
@@ -20,8 +21,10 @@ struct knote;
 struct lwp;
 struct mount;
 struct nchandle;
+struct prison;
 struct proc;
 struct sbuf;
+struct sockaddr_storage;
 struct syscaps;
 struct thread;
 struct ucred;
@@ -139,12 +142,28 @@ int		jailns_kill(struct jail_ns *);
 /*
  * jail.conf static configuration (optional, sealed on first use).
  */
+#define JAILNS_CONF_MAX_IPS	64
+#define JAILNS_CONF_F_TRANSIENT	0x0001
+#define JAILNS_CONF_F_HOST	0x0002
+#define JAILNS_CONF_F_IPV4	0x0004
+#define JAILNS_CONF_F_IPV6	0x0008
+
+struct jailns_conf {
+	uint32_t		 flags;
+	uint64_t		 caps_mask;
+	uint64_t		 caps_val;
+	u_int			 nips;
+	struct sockaddr_storage	*ips;
+	char			 host[MAXHOSTNAMELEN];
+};
+
 bool		jailns_conf_present(const struct jail_ns *);
 int		jailns_conf_create(struct jail_ns *, struct ucred *);
 int		jailns_conf_remove(struct jail_ns *, struct ucred *);
-int		jailns_conf_get_transient(struct jail_ns *, bool *);
-int		jailns_conf_set_transient(struct jail_ns *, bool, uint64_t,
-		    struct ucred *);
+int		jailns_conf_get(struct jail_ns *, struct jailns_conf *);
+void		jailns_conf_free(struct jailns_conf *);
+int		jailns_conf_set(struct jail_ns *, const struct jailns_conf *,
+		    uint64_t, struct ucred *);
 
 /*
  * jail.capability static restrictions (optional, sealed on first use).
