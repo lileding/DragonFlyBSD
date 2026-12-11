@@ -2138,6 +2138,21 @@ unmount_checked "${submnt}"
 expect_eq "unmount deeper mount reverts to root mount" \
     "$("${JFTEST}" enter "${root}/pns/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
     "${root}/pns"
+# Deeper mount behind 0700 dir wins for root, falls back to shallower for nobody.
+inacc_dir=$(mktemp -d /tmp/jfinacc.XXXXXX)
+chmod 0700 "${inacc_dir}"
+mkdir "${inacc_dir}/sub"
+mount -t jailfs /pns "${inacc_dir}/sub"
+chown 65534:65534 "${root}/pns" "${root}/pns/jail.pids"
+expect_eq "deeper mount in 0700 dir wins for root" \
+    "$("${JFTEST}" enter "${root}/pns/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${inacc_dir}/sub"
+expect_eq "deeper mount in 0700 dir falls back for nobody" \
+    "$("${JFTEST}" enter-as 65534 65534 "${root}/pns/jail.pids" "${JFTEST}" readlink /proc/curproc/jail)" \
+    "${root}/pns"
+unmount_checked "${inacc_dir}/sub"
+rm -rf "${inacc_dir}"
+inacc_dir=""
 rmdir "${root}/pns/deep" "${root}/pns"
 
 # /proc/<pid>/jail respects jail.visibility on target path.
@@ -2207,19 +2222,53 @@ done
 cat > "${codex_tmp}/inner.sh" <<IEOF
 #!/bin/sh
 set -eu
+must_fail() {
+	mf_desc=\$1
+	mf_want=\$2
+	shift 2
+	mf_err='${codex_tmp}/tmp/err.txt'
+	if "\$@" 2>"\${mf_err}"; then
+		echo "FAIL: \${mf_desc}: unexpectedly succeeded" >&2
+		exit 1
+	fi
+	if ! grep -q "\${mf_want}" "\${mf_err}"; then
+		echo "FAIL: \${mf_desc}: expected '\${mf_want}', got '\$(cat "\${mf_err}")'" >&2
+		exit 1
+	fi
+}
 echo edited > '${codex_tmp}/ws/new.txt'
-! /bin/sh -c "echo bad > '${codex_tmp}/ws/.git/HEAD'" 2>/dev/null
-! cat '${codex_tmp}/secret.txt' >/dev/null 2>&1
-! '${JFTEST}' socket inet 2>/dev/null
-! '${JFTEST}' sysv shm 2>/dev/null
-! '${JFTEST}' mqueue "/cx_mq_$$" 2>/dev/null
-! '${JFTEST}' shm-open "/cx_shm_$$" 2>/dev/null
-! '${JFTEST}' varsym user "cx_u_$$" 1 2>/dev/null
-! '${JFTEST}' proc-probe kill '${outer_npid}' 2>/dev/null
-! '${JFTEST}' proc-probe sigcont '${outer_npid}' 2>/dev/null
-! '${JFTEST}' proc-probe ptrace '${outer_npid}' 2>/dev/null
-! '${JFTEST}' proc-probe sysctl '${outer_npid}' 2>/dev/null
-! '${JFTEST}' readlink /proc/curproc/jail >/dev/null 2>&1
+must_fail "codex .git/HEAD RO" "Permission denied" \
+    /bin/sh -c "echo bad > '${codex_tmp}/ws/.git/HEAD'"
+must_fail "codex secret hidden" "No such file or directory" \
+    /bin/cat '${codex_tmp}/secret.txt'
+must_fail "codex nonet" "Operation not permitted" \
+    '${JFTEST}' socket inet
+must_fail "codex noipc sysv" "Operation not permitted" \
+    '${JFTEST}' sysv shm
+must_fail "codex noipc mqueue" "Operation not permitted" \
+    '${JFTEST}' mqueue "/cx_mq_$$"
+must_fail "codex shm_open hidden" "No such file or directory" \
+    '${JFTEST}' shm-open "/cx_shm_$$"
+must_fail "codex novarsym_user" "Operation not permitted" \
+    '${JFTEST}' varsym user "cx_u_$$" 1
+must_fail "codex proc kill" "Operation not permitted" \
+    '${JFTEST}' proc-probe kill '${outer_npid}'
+must_fail "codex proc sigcont" "Operation not permitted" \
+    '${JFTEST}' proc-probe sigcont '${outer_npid}'
+must_fail "codex proc ptrace" "No such process" \
+    '${JFTEST}' proc-probe ptrace '${outer_npid}'
+must_fail "codex proc sysctl" "No such process" \
+    '${JFTEST}' proc-probe sysctl '${outer_npid}'
+must_fail "codex proc args" "No such process" \
+    '${JFTEST}' proc-probe args '${outer_npid}'
+must_fail "codex proc pathname" "No such process" \
+    '${JFTEST}' proc-probe pathname '${outer_npid}'
+must_fail "codex proc getaff" "No such process" \
+    '${JFTEST}' proc-probe getaff '${outer_npid}'
+must_fail "codex proc fsetown" "Operation not permitted" \
+    '${JFTEST}' proc-probe fsetown '${outer_npid}'
+must_fail "codex /proc/curproc/jail hidden" "No such file or directory" \
+    '${JFTEST}' readlink /proc/curproc/jail
 IEOF
 chmod 0755 "${codex_tmp}/inner.sh"
 chown 65534:65534 "${codex_tmp}/inner.sh"
