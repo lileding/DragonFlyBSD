@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <sys/spinlock2.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/tree.h>
 #include <sys/vnode.h>
 
@@ -101,6 +102,73 @@ static struct lock jailns_evict_lock =
     LOCK_INITIALIZER("jnsevict", 0, 0);
 static jailns_evict_hook_t jailns_evict_hook;
 static jailns_appear_hook_t jailns_appear_hook;
+
+static struct lock jailns_legacy_lock =
+    LOCK_INITIALIZER("jnsleg", 0, 0);
+static char jailns_legacy_parent[MAXPATHLEN] = "/legacy";
+
+SYSCTL_NODE(_kern, OID_AUTO, jailns, CTLFLAG_RW, 0,
+    "Jail management namespaces");
+
+static int
+jailns_validate_path_buf(char *buf)
+{
+	size_t len, clen;
+	const char *p, *end;
+
+	len = strlen(buf);
+	if (len == 0 || len >= MAXPATHLEN || buf[0] != '/')
+		return (EINVAL);
+	p = buf;
+	while (*p != '\0') {
+		while (*p == '/')
+			++p;
+		if (*p == '\0')
+			break;
+		end = p;
+		while (*end != '\0' && *end != '/')
+			++end;
+		clen = (size_t)(end - p);
+		if (clen > NAME_MAX || (clen == 1 && p[0] == '.') ||
+		    (clen == 2 && p[0] == '.' && p[1] == '.'))
+			return (EINVAL);
+		p = end;
+	}
+	while (len > 1 && buf[len - 1] == '/')
+		buf[--len] = '\0';
+	return (0);
+}
+
+static int
+sysctl_jailns_legacy_parent(SYSCTL_HANDLER_ARGS)
+{
+	char *buf;
+	int error;
+
+	if (req->newptr != NULL && jailed(req->td->td_ucred))
+		return (EPERM);
+	buf = kmalloc(MAXPATHLEN, M_JAILNS, M_WAITOK);
+	lockmgr(&jailns_legacy_lock, LK_SHARED);
+	strlcpy(buf, jailns_legacy_parent, MAXPATHLEN);
+	lockmgr(&jailns_legacy_lock, LK_RELEASE);
+
+	error = sysctl_handle_string(oidp, buf, MAXPATHLEN, req);
+	if (error == 0 && req->newptr != NULL) {
+		error = jailns_validate_path_buf(buf);
+		if (error == 0) {
+			lockmgr(&jailns_legacy_lock, LK_EXCLUSIVE);
+			strlcpy(jailns_legacy_parent, buf,
+			    sizeof(jailns_legacy_parent));
+			lockmgr(&jailns_legacy_lock, LK_RELEASE);
+		}
+	}
+	kfree(buf, M_JAILNS);
+	return (error);
+}
+
+SYSCTL_PROC(_kern_jailns, OID_AUTO, legacy_parent,
+    CTLTYPE_STRING | CTLFLAG_RW, NULL, 0, sysctl_jailns_legacy_parent, "A",
+    "Default jailfs parent namespace for legacy jail(2) calls");
 
 static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_DIR] =	0755,
