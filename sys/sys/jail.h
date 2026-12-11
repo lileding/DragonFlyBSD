@@ -107,8 +107,11 @@ struct jail_ip_storage {
  * ucred's of the inmates.  pr_ref keeps track of them and is used to
  * delete the struture when the last inmate is dead.
  */
+struct jail_ns;
 struct sysctl_ctx_list;
 struct sysctl_oid;
+
+#define PRISON_F_PUBLISHED	0x01	/* visible to jls/jail_attach */
 
 struct prison {
 	LIST_ENTRY(prison) pr_list;			/* all prisons */
@@ -129,6 +132,8 @@ struct prison {
 	struct sysctl_oid *pr_sysctl_tree;
 
 	prison_cap_t	pr_caps;			/* Prison capabilities */
+	struct jail_ns	*pr_ns;				/* weak backpointer (jail_lock) */
+	uint32_t	pr_flags;			/* PRISON_F_* (jail_lock) */
 };
 
 /*
@@ -148,6 +153,15 @@ int	prison_local_ip(struct thread *td, struct sockaddr *ip);
 int	prison_replace_wildcards(struct thread *td, struct sockaddr *ip);
 int	prison_sysctl_create(struct prison *);
 int	prison_sysctl_done(struct prison *);
+prison_cap_t prison_get_default_caps(void);
+void	prison_ip_list_free(struct iplist *);
+int	prison_alloc_unpublished(struct nchandle *, struct prison **);
+void	prison_config_apply(struct prison *, const char *, struct iplist *,
+	    prison_cap_t, prison_cap_t, struct jail_ns *, struct iplist *);
+void	prison_swap_root(struct prison *, struct nchandle *,
+	    struct nchandle *);
+void	prison_detach_ns(struct prison *);
+struct prison *prison_find_hold_ns(int, struct jail_ns **);
 
 /*
  * Return 1 if the passed credential is in a jail, otherwise 0.

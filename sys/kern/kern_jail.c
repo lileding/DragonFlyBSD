@@ -52,6 +52,7 @@
 #include <sys/proc.h>
 #include <sys/caps.h>
 #include <sys/jail.h>
+#include <sys/jailns.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <sys/kern_syscall.h>
@@ -61,6 +62,7 @@
 
 static struct prison	*prison_find(int);
 static void		prison_ipcache_init(struct prison *);
+static void		prison_ipcache_init_locked(struct prison *);
 
 __read_mostly static prison_cap_t	prison_default_caps;
 
@@ -216,6 +218,7 @@ kern_jail(struct prison *pr, struct jail *j)
 	}
 
 	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	pr->pr_flags |= PRISON_F_PUBLISHED;
 	LIST_INSERT_HEAD(&allprison, pr, pr_list);
 	++prisoncount;
 	lockmgr(&jail_lock, LK_RELEASE);
@@ -372,13 +375,16 @@ sys_jail_attach(struct sysmsg *sysmsg, const struct jail_attach_args *uap)
 }
 
 static void
-prison_ipcache_init(struct prison *pr)
+prison_ipcache_init_locked(struct prison *pr)
 {
 	struct jail_ip_storage *jis;
 	struct sockaddr_in *ip4;
 	struct sockaddr_in6 *ip6;
 
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	pr->local_ip4 = NULL;
+	pr->nonlocal_ip4 = NULL;
+	pr->local_ip6 = NULL;
+	pr->nonlocal_ip6 = NULL;
 	SLIST_FOREACH(jis, &pr->pr_ips, entries) {
 		switch (jis->ip.ss_family) {
 		case AF_INET:
@@ -409,7 +415,148 @@ prison_ipcache_init(struct prison *pr)
 			break;
 		}
 	}
+}
+
+static void
+prison_ipcache_init(struct prison *pr)
+{
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	prison_ipcache_init_locked(pr);
 	lockmgr(&jail_lock, LK_RELEASE);
+}
+
+prison_cap_t
+prison_get_default_caps(void)
+{
+	return (prison_default_caps);
+}
+
+void
+prison_ip_list_free(struct iplist *ips)
+{
+	struct jail_ip_storage *jip;
+
+	while (!SLIST_EMPTY(ips)) {
+		jip = SLIST_FIRST(ips);
+		SLIST_REMOVE_HEAD(ips, entries);
+		kfree(jip, M_PRISON);
+	}
+}
+
+int
+prison_alloc_unpublished(struct nchandle *root, struct prison **prp)
+{
+	struct prison *pr, *tpr;
+	int tryprid, error;
+
+	pr = kmalloc(sizeof(*pr), M_PRISON, M_WAITOK | M_ZERO);
+	SLIST_INIT(&pr->pr_ips);
+	pr->pr_ref = 1;
+	pr->pr_caps = prison_default_caps;
+	cache_copy(root, &pr->pr_root);
+	varsymset_init(&pr->pr_varsymset, NULL);
+
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	tryprid = lastprid + 1;
+	if (tryprid >= JAIL_MAX)
+		tryprid = 1;
+next:
+	LIST_FOREACH(tpr, &allprison, pr_list) {
+		if (tpr->pr_id != tryprid)
+			continue;
+		tryprid++;
+		if (tryprid >= JAIL_MAX) {
+			lockmgr(&jail_lock, LK_RELEASE);
+			varsymset_clean(&pr->pr_varsymset);
+			cache_drop(&pr->pr_root);
+			kfree(pr, M_PRISON);
+			return (ERANGE);
+		}
+		goto next;
+	}
+	pr->pr_id = lastprid = tryprid;
+	LIST_INSERT_HEAD(&allprison, pr, pr_list);
+	++prisoncount;
+	lockmgr(&jail_lock, LK_RELEASE);
+
+	error = prison_sysctl_create(pr);
+	if (error != 0) {
+		prison_free(pr);
+		return (error);
+	}
+	*prp = pr;
+	return (0);
+}
+
+void
+prison_config_apply(struct prison *pr, const char *host,
+    struct iplist *new_ips, prison_cap_t caps_mask, prison_cap_t caps_val,
+    struct jail_ns *publish_ns, struct iplist *old_ips)
+{
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	if (host != NULL)
+		strlcpy(pr->pr_host, host, sizeof(pr->pr_host));
+	if (new_ips != NULL) {
+		if (old_ips != NULL) {
+			SLIST_INIT(old_ips);
+			SLIST_FIRST(old_ips) = SLIST_FIRST(&pr->pr_ips);
+		} else {
+			KKASSERT(SLIST_EMPTY(&pr->pr_ips));
+		}
+		SLIST_FIRST(&pr->pr_ips) = SLIST_FIRST(new_ips);
+		SLIST_INIT(new_ips);
+		prison_ipcache_init_locked(pr);
+	}
+	pr->pr_caps = (prison_default_caps & ~caps_mask) |
+	    (caps_val & caps_mask);
+	if (publish_ns != NULL) {
+		pr->pr_ns = publish_ns;
+		pr->pr_flags |= PRISON_F_PUBLISHED;
+	}
+	lockmgr(&jail_lock, LK_RELEASE);
+}
+
+void
+prison_swap_root(struct prison *pr, struct nchandle *new_root,
+    struct nchandle *old_root)
+{
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	*old_root = pr->pr_root;
+	pr->pr_root = *new_root;
+	lockmgr(&jail_lock, LK_RELEASE);
+}
+
+void
+prison_detach_ns(struct prison *pr)
+{
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	pr->pr_ns = NULL;
+	pr->pr_flags &= ~PRISON_F_PUBLISHED;
+	lockmgr(&jail_lock, LK_RELEASE);
+}
+
+struct prison *
+prison_find_hold_ns(int jid, struct jail_ns **nsp)
+{
+	struct prison *pr;
+	struct jail_ns *ns = NULL;
+
+	lockmgr(&jail_lock, LK_EXCLUSIVE);
+	LIST_FOREACH(pr, &allprison, pr_list) {
+		if (pr->pr_id == jid)
+			break;
+	}
+	if (pr != NULL && (pr->pr_flags & PRISON_F_PUBLISHED) != 0 &&
+	    pr->pr_ns != NULL) {
+		prison_hold(pr);
+		ns = pr->pr_ns;
+		jailns_hold(ns);
+	} else {
+		pr = NULL;
+	}
+	lockmgr(&jail_lock, LK_RELEASE);
+	*nsp = ns;
+	return (pr);
 }
 
 /* 
@@ -695,6 +842,8 @@ retry:
 
 	lockmgr(&jail_lock, LK_EXCLUSIVE);
 	LIST_FOREACH(pr, &allprison, pr_list) {
+		if ((pr->pr_flags & PRISON_F_PUBLISHED) == 0)
+			continue;
 		error = cache_fullpath_refd(lp->lwp_proc, &pr->pr_root, NULL,
 				       &fullpath, &freepath, 0);
 		if (error)
