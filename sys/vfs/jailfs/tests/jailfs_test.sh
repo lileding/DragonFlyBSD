@@ -2022,6 +2022,20 @@ expect_eq "outer nobody reads child /proc/pid/jail" \
     "$("${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
        "${JFTEST}" readlink "/proc/${sib_npid}/jail")" \
     "${root}/uproc/sub2"
+# Invisible parent PID is masked to 0 in getppid(), ps/kinfo_proc, and /proc/status.
+expect_eq "proc iso masks outer getppid() to 0" \
+    "$("${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+       "${root}/uproc/sub1/jail.exec" "${JFTEST}" ppid)" "0"
+expect_eq "proc iso masks outer ps ppid and /proc/status ppid to 0" \
+    "$("${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+       "${root}/uproc/sub1/jail.exec" /bin/sh -c \
+       'p1=$(ps -o ppid= -p $$ | tr -d " "); p2=$(awk "{print \$3}" /proc/$$/status); c1=$('"'${JFTEST}'"' ppid); [ "$c1" = "$$" ] && echo "$p1:$p2:child-ok"')" \
+    "0:0:child-ok"
+# Outer domain still sees real non-zero ppid of child domain process.
+sib_outer_ppid=$(ps -o ppid= -p "${sib_npid}" | tr -d ' ')
+sib_status_ppid=$(awk '{print $3}' "/proc/${sib_npid}/status")
+[ "${sib_outer_ppid}" -gt 0 ] || fail "outer ps ppid for sub2 should be >0, got '${sib_outer_ppid}'"
+expect_eq "outer /proc/status ppid matches ps" "${sib_status_ppid}" "${sib_outer_ppid}"
 "${JFTEST}" run-as 65534 65534 "${JFTEST}" write "${root}/uproc/sub2/jail.kill" "1"
 kill "${host_npid}" 2>/dev/null || true
 wait "${sib_npid}" "${host_npid}" 2>/dev/null || true

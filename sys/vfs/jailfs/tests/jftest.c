@@ -80,6 +80,7 @@ usage(void)
 	    "  jftest varsym <sys|prison|user|proc> <name> <val>\n"
 	    "  jftest proc-probe <op> <pid>\n"
 	    "  jftest sigio-wait <readyfile> <hitfile>\n"
+	    "  jftest ppid\n"
 	    "  jftest readlink <path>\n");
 	exit(2);
 }
@@ -1750,6 +1751,10 @@ main(int argc, char **argv)
 		return (cmd_proc_probe(argv[2], argv[3]));
 	if (strcmp(argv[1], "sigio-wait") == 0 && argc == 4)
 		return (cmd_sigio_wait(argv[2], argv[3]));
+	if (strcmp(argv[1], "ppid") == 0 && argc == 2) {
+		printf("%d\n", (int)getppid());
+		return (0);
+	}
 	if (strcmp(argv[1], "readlink") == 0 && argc == 3)
 		return (cmd_readlink(argv[2]));
 	usage();
