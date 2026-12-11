@@ -7,7 +7,23 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 
 echo "=== jailfs harness start ==="
-if /root/jailfs_test.sh; then
+s4_status=0
+if [ -r /root/stage4_test.sh ]; then
+	if /bin/sh /root/stage4_test.sh 2>&1; then
+		s4_status=0
+	else
+		s4_status=1
+	fi
+	echo "RESULT stage4: ${s4_status}"
+	/etc/rc.d/dntpd stop >/dev/null 2>&1 || true
+	/etc/rc.d/devd stop >/dev/null 2>&1 || true
+	for d in /var/run/jailfs/services/*; do
+		[ -d "${d}" ] && rmdir "${d}" 2>/dev/null || true
+	done
+	rmdir /var/run/jailfs/services /var/run/jailfs/users 2>/dev/null || true
+	umount /var/run/jailfs 2>/dev/null || true
+fi
+if /root/jailfs_test.sh 2>&1; then
 	status=0
 else
 	status=1
@@ -16,4 +32,4 @@ echo "RESULT jailfs: ${status}"
 echo "=== jailfs harness done ==="
 sync
 halt -p
-exit "${status}"
+exit "$((s4_status | status))"

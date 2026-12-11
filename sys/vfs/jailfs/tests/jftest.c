@@ -89,6 +89,7 @@ usage(void)
 	    "  jftest readlink <path>\n"
 	    "  jftest reap-status\n"
 	    "  jftest reap-release\n"
+	    "  jftest reap-acquire <cmd> [args...]\n"
 	    "  jftest reap-acquire-exec <exec_file> <cmd> [args...]\n"
 	    "  jftest init-reap <readyfile> <reapedfile> <stopfile>\n"
 	    "  jftest init-contend <rolefile> <stopfile>\n"
@@ -1996,6 +1997,12 @@ main(int argc, char **argv)
 		return (cmd_reap_status());
 	if (strcmp(argv[1], "reap-release") == 0 && argc == 2)
 		return (cmd_reap_release());
+	if (strcmp(argv[1], "reap-acquire") == 0 && argc >= 3) {
+		if (procctl(P_PID, getpid(), PROC_REAP_ACQUIRE, NULL) != 0)
+			err(1, "PROC_REAP_ACQUIRE");
+		execvp(argv[2], &argv[2]);
+		err(127, "execvp(%s)", argv[2]);
+	}
 	if (strcmp(argv[1], "reap-acquire-exec") == 0 && argc >= 4)
 		return (cmd_reap_acquire_exec(argv[2], &argv[3]));
 	if (strcmp(argv[1], "init-reap") == 0 && argc == 5)
