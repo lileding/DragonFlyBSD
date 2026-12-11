@@ -30,6 +30,7 @@ struct jailns_attr;
 struct knote;
 struct mount;
 struct nchandle;
+struct proc;
 struct sbuf;
 struct ucred;
 struct uio;
@@ -45,6 +46,7 @@ struct jailfs_mount {
 	struct vnode			*root_vnode;
 	struct spinlock			entry_spin;
 	struct jailfs_entry_tree	entries;
+	uint64_t			mount_seq;
 	LIST_ENTRY(jailfs_mount)	entry;
 };
 
@@ -56,6 +58,8 @@ int	jailfs_view_attach(struct jailfs_mount *);
 void	jailfs_view_detach(struct jailfs_mount *);
 void	jailfs_ns_evicted(struct jail_ns *);
 void	jailfs_ns_appeared(void);
+int	jailfs_resolve_ns_path(struct jail_ns *, struct proc *,
+	    struct ucred *, char *, size_t);
 
 /* Unified entry VOP back ends (directories and controller files). */
 ino_t	jailfs_entry_inode(const struct jailfs_entry *);

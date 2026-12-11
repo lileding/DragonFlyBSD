@@ -169,6 +169,7 @@ jailfs_init(struct vfsconf *vfsp)
 	(void)vfsp;
 	jailns_set_evict_hook(jailfs_ns_evicted);
 	jailns_set_appear_hook(jailfs_ns_appeared);
+	jailns_set_path_hook(jailfs_resolve_ns_path);
 	return (0);
 }
 
@@ -176,6 +177,7 @@ static int
 jailfs_uninit(struct vfsconf *vfsp)
 {
 	(void)vfsp;
+	jailns_set_path_hook(NULL);
 	jailns_set_appear_hook(NULL);
 	jailns_set_evict_hook(NULL);
 	return (0);

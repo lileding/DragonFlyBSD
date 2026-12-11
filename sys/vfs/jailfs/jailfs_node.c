@@ -83,6 +83,7 @@ static struct lock jailfs_mounts_lock =
     LOCK_INITIALIZER("jailfsmnt", 0, 0);
 static LIST_HEAD(, jailfs_mount) jailfs_mounts =
     LIST_HEAD_INITIALIZER(jailfs_mounts);
+static uint64_t jailfs_next_mount_seq = 1;
 
 static int
 jailfs_entry_compare(struct jailfs_entry *left, struct jailfs_entry *right)
@@ -225,9 +226,189 @@ jailfs_view_attach(struct jailfs_mount *kmp)
 	vsetflags(vp, VROOT);
 	kmp->root_vnode = vp;
 	lockmgr(&jailfs_mounts_lock, LK_EXCLUSIVE);
+	kmp->mount_seq = jailfs_next_mount_seq++;
 	LIST_INSERT_HEAD(&jailfs_mounts, kmp, entry);
 	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
 	return (0);
+}
+
+struct jailfs_path_cand {
+	struct jail_ns	*view_root;
+	struct nchandle	 mnton;
+	uint64_t	 seq;
+	u_int		 depth;
+	bool		 is_rdir;
+	bool		 match;
+};
+
+int
+jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
+    struct ucred *cred, char *buf, size_t bufsz)
+{
+	struct jailfs_path_cand *cands = NULL;
+	struct jailfs_mount *kmp;
+	struct nchandle rdir;
+	char *relbuf = NULL;
+	size_t cap = 0, want, count = 0, i, j;
+	int error = ENOENT;
+
+	(void)cred;
+	if (ns == NULL || caller == NULL || bufsz == 0)
+		return (ENOENT);
+	bzero(&rdir, sizeof(rdir));
+	lwkt_gettoken(&caller->p_token);
+	if (caller->p_fd != NULL && caller->p_fd->fd_nrdir.ncp != NULL)
+		cache_copy(&caller->p_fd->fd_nrdir, &rdir);
+	lwkt_reltoken(&caller->p_token);
+	if (rdir.ncp == NULL)
+		return (ENOENT);
+
+	for (;;) {
+		lockmgr(&jailfs_mounts_lock, LK_SHARED);
+		want = 0;
+		LIST_FOREACH(kmp, &jailfs_mounts, entry)
+			++want;
+		if (want == 0) {
+			lockmgr(&jailfs_mounts_lock, LK_RELEASE);
+			goto out;
+		}
+		if (want > cap) {
+			lockmgr(&jailfs_mounts_lock, LK_RELEASE);
+			if (want > (SIZE_MAX / sizeof(*cands)) - 4) {
+				error = ENOMEM;
+				goto out;
+			}
+			if (cands != NULL) {
+				kfree(cands, M_JAILFS);
+				cands = NULL;
+			}
+			cap = want + 4;
+			cands = kmalloc(sizeof(*cands) * cap, M_JAILFS,
+			    M_WAITOK | M_NULLOK);
+			if (cands == NULL) {
+				error = ENOMEM;
+				goto out;
+			}
+			continue;
+		}
+		count = 0;
+		LIST_FOREACH(kmp, &jailfs_mounts, entry) {
+			struct mount *mp = kmp->mount;
+
+			if ((mp->mnt_kern_flag &
+			    (MNTK_UNMOUNT | MNTK_UNMOUNTF)) != 0 ||
+			    mp->mnt_ncmountpt.ncp == NULL ||
+			    mp->mnt_ncmounton.ncp == NULL)
+				continue;
+			cands[count].view_root = kmp->view_root;
+			jailns_hold(kmp->view_root);
+			bzero(&cands[count].mnton, sizeof(cands[count].mnton));
+			cands[count].is_rdir =
+			    (mp->mnt_ncmountpt.ncp == rdir.ncp &&
+			    mp->mnt_ncmountpt.mount == rdir.mount);
+			if (!cands[count].is_rdir)
+				cache_copy(&mp->mnt_ncmounton,
+				    &cands[count].mnton);
+			cands[count].seq = kmp->mount_seq;
+			cands[count].depth = 0;
+			cands[count].match = false;
+			++count;
+		}
+		lockmgr(&jailfs_mounts_lock, LK_RELEASE);
+		break;
+	}
+
+	if (count == 0)
+		goto out;
+	jailns_lock_shared();
+	if (!jailns_is_dead(ns)) {
+		for (i = 0; i < count; ++i) {
+			if (!jailns_is_dead(cands[i].view_root) &&
+			    jailns_is_within(ns, cands[i].view_root)) {
+				cands[i].depth =
+				    jailns_depth_locked(cands[i].view_root);
+				cands[i].match = true;
+			}
+		}
+	}
+	jailns_unlock();
+
+	/* Deepest view_root first; oldest mount (lowest seq) wins ties. */
+	for (i = 1; i < count; ++i) {
+		struct jailfs_path_cand key = cands[i];
+
+		for (j = i; j > 0; --j) {
+			const struct jailfs_path_cand *prev = &cands[j - 1];
+			bool after = false;
+
+			if (key.match != prev->match)
+				after = key.match;
+			else if (key.depth != prev->depth)
+				after = (key.depth > prev->depth);
+			else
+				after = (key.seq < prev->seq);
+			if (!after)
+				break;
+			cands[j] = cands[j - 1];
+		}
+		cands[j] = key;
+	}
+
+	relbuf = kmalloc(MAXPATHLEN, M_JAILFS, M_WAITOK);
+	for (i = 0; i < count && cands[i].match; ++i) {
+		char *mpath = NULL, *freepath = NULL;
+		const char *base;
+		size_t blen, rlen, outlen;
+
+		if (cands[i].is_rdir) {
+			base = "/";
+		} else {
+			if (cache_fullpath(caller, &cands[i].mnton, &rdir,
+			    &mpath, &freepath, 0) != 0)
+				continue;
+			base = mpath;
+		}
+		if (jailns_relpath(ns, cands[i].view_root, relbuf,
+		    MAXPATHLEN) != 0) {
+			if (freepath != NULL)
+				kfree(freepath, M_TEMP);
+			continue;
+		}
+		blen = strlen(base);
+		rlen = strlen(relbuf);
+		if (blen == 1 && base[0] == '/' && rlen > 0) {
+			outlen = rlen;
+			if (outlen < bufsz)
+				bcopy(relbuf, buf, rlen + 1);
+		} else {
+			outlen = blen + rlen;
+			if (outlen < bufsz) {
+				bcopy(base, buf, blen);
+				bcopy(relbuf, buf + blen, rlen + 1);
+			}
+		}
+		if (freepath != NULL)
+			kfree(freepath, M_TEMP);
+		if (outlen >= bufsz)
+			continue;
+		if (!jailns_vis_path_visible(curthread, buf, outlen,
+		    JAILNS_VIS_R))
+			continue;
+		error = 0;
+		break;
+	}
+out:
+	if (relbuf != NULL)
+		kfree(relbuf, M_JAILFS);
+	for (i = 0; i < count; ++i) {
+		if (cands[i].mnton.ncp != NULL)
+			cache_drop(&cands[i].mnton);
+		jailns_drop(cands[i].view_root);
+	}
+	if (cands != NULL)
+		kfree(cands, M_JAILFS);
+	cache_drop(&rdir);
+	return (error);
 }
 
 void
