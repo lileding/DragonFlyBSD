@@ -33,7 +33,10 @@ cleanup() {
 		done
 		rm -rf "${jdir}" 2>/dev/null || true
 	done
-	sysctl kern.jailns.legacy_parent=/legacy >/dev/null 2>&1 || true
+	if [ "${legacy_parent_saved:-0}" -eq 1 ]; then
+		sysctl "kern.jailns.legacy_parent=${orig_legacy_parent}" \
+		    >/dev/null 2>&1 || true
+	fi
 	if mount -t jailfs / "${mountpoint}" 2>/dev/null; then
 		"${JFTEST}" write "${mountpoint}/jail.pids" "$$" 2>/dev/null || true
 		for ns in a/b a/c a/z a b c del/sub del d e svc/w svc x y z; do
@@ -1345,6 +1348,12 @@ expect_error "host jail.pids into j1/sub denied" "Operation not permitted" \
     "${JFTEST}" enter "${root}/j1/sub/jail.pids" /usr/bin/true
 expect_error "multi-threaded jail_attach returns EINVAL" "Invalid argument" \
     "${JFTEST}" jail-attach-mt "${jid1}"
+expect_error "jail_attach rejects open dirfd" "Operation not permitted" \
+    "${JFTEST}" jail-dirfd attach "${jid1}" 0
+expect_error "jail_attach rejects O_CLOEXEC dirfd" "Operation not permitted" \
+    "${JFTEST}" jail-dirfd attach "${jid1}" 1
+expect_eq "jail_attach switches cwd atomically" \
+    "$("${JFTEST}" jail-attach "${jid1}" /bin/pwd)" "/"
 # Descendant of jail.root can add jail.visibility relative to jail.root.
 mkdir "${root}/j1/vis_sub"
 cat > "${root}/j1/vis_sub/jail.visibility" <<EOF
@@ -1450,6 +1459,46 @@ rmdir "${root}/junsealed"
 
 # Bidirectional jail(2): default /legacy/<jid>, custom legacy_parent,
 # non-root orbit placement, jail.kill, and sideways jexec rejection.
+orig_legacy_parent=$(sysctl -n kern.jailns.legacy_parent)
+legacy_parent_saved=1
+sysctl kern.jailns.legacy_parent=/legacy >/dev/null
+expect_error "jail(2) rejects open dirfd" "Operation not permitted" \
+    "${JFTEST}" jail-dirfd call "${jroot}" 0
+expect_error "jail(2) rejects O_CLOEXEC dirfd" "Operation not permitted" \
+    "${JFTEST}" jail-dirfd call "${jroot}" 1
+# Failed 0-IP v1 jail(2) with vis-bearing legacy_parent exercises child!=NULL,
+# conf_ips==NULL cleanup path (must return EPERM without kfree(NULL) panic).
+mkdir "${root}/vfail"
+printf '/bin rx\n' > "${root}/vfail/jail.visibility"
+sysctl kern.jailns.legacy_parent=/vfail >/dev/null
+expect_error "0-IP v1 jail(2) under vis parent fails EPERM cleanly" \
+    "Operation not permitted" \
+    "${JFTEST}" jail-call v1 "${jroot}" "fail0.test" "none" /usr/bin/true
+sysctl kern.jailns.legacy_parent=/legacy >/dev/null
+rmdir "${root}/vfail"
+# Multi-IP v1 jail(2) preserves legacy SLIST_INSERT_HEAD ordering.
+"${JFTEST}" jail-call v1 "${jroot}" "multiip.test" "10.20.30.1,10.20.30.2" \
+    /bin/sleep 30 &
+mip_pid=$!
+tries=0
+mip_line=""
+while [ "${tries}" -lt 50 ]; do
+	mip_line=$(jls | awk '$2 == "multiip.test" { print; exit }')
+	[ -n "${mip_line}" ] && break
+	sleep 0.05
+	tries=$((tries + 1))
+done
+printf '%s\n' "${mip_line}" | grep -q "10\.20\.30\.2 10\.20\.30\.1" ||
+    fail "v1 multi-IP order mismatch: '${mip_line}'"
+mip_jid=$(printf '%s\n' "${mip_line}" | awk '{ print $1 }')
+[ -n "${mip_jid}" ] && "${JFTEST}" write "${root}/legacy/${mip_jid}/jail.kill" "1"
+wait "${mip_pid}" 2>/dev/null || true
+tries=0
+while [ "${tries}" -lt 50 ] && [ -n "${mip_jid}" ] && \
+    [ -e "${root}/legacy/${mip_jid}" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
 "${JFTEST}" jail-call v1 "${jroot}" "legv1.test" "127.0.0.1" \
     /bin/sleep 30 &
 leg_pid=$!
@@ -1488,6 +1537,26 @@ expect_eq "jail(2) v0 under custom legacy_parent" \
     "in-jroot-1"
 expect_exists "${root}/customleg"
 rmdir "${root}/customleg"
+# Concurrent first-use race on a brand-new legacy_parent path.
+sysctl kern.jailns.legacy_parent=/raceleg >/dev/null
+"${JFTEST}" jail-call v1 "${jroot}" "race1.test" "none" /bin/cat /marker >/dev/null &
+rp1=$!
+"${JFTEST}" jail-call v1 "${jroot}" "race2.test" "none" /bin/cat /marker >/dev/null &
+rp2=$!
+"${JFTEST}" jail-call v1 "${jroot}" "race3.test" "none" /bin/cat /marker >/dev/null &
+rp3=$!
+"${JFTEST}" jail-call v1 "${jroot}" "race4.test" "none" /bin/cat /marker >/dev/null &
+rp4=$!
+wait "${rp1}" || fail "concurrent legacy_parent jail 1 failed"
+wait "${rp2}" || fail "concurrent legacy_parent jail 2 failed"
+wait "${rp3}" || fail "concurrent legacy_parent jail 3 failed"
+wait "${rp4}" || fail "concurrent legacy_parent jail 4 failed"
+tries=0
+while [ "${tries}" -lt 50 ] && [ -n "$(ls "${root}/raceleg" | grep -v '^jail\.')" ]; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+rmdir "${root}/raceleg"
 sysctl kern.jailns.legacy_parent=/legacy >/dev/null
 
 # jail(2) from non-root management orbit /orb lands in /orb/<jid>;

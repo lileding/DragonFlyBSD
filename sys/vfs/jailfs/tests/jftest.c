@@ -1029,9 +1029,12 @@ static int
 cmd_jail_call(const char *ver, const char *root, const char *host,
     const char *ipstr, char **argv)
 {
-	struct sockaddr_storage ss;
+	struct sockaddr_storage ips[4];
+	char cwd[MAXPATHLEN];
 	int jid;
 
+	if (chdir("/etc") < 0)
+		err(1, "chdir /etc");
 	if (strcmp(ver, "v0") == 0) {
 		struct jail_v0 j0;
 		struct in_addr in;
@@ -1045,15 +1048,32 @@ cmd_jail_call(const char *ver, const char *root, const char *host,
 		jid = jail((struct jail *)&j0);
 	} else if (strcmp(ver, "v1") == 0) {
 		struct jail j1;
+		u_int nips = 0;
 
 		memset(&j1, 0, sizeof(j1));
 		j1.version = 1;
 		j1.path = (char *)(uintptr_t)root;
 		j1.hostname = (char *)(uintptr_t)host;
 		if (strcmp(ipstr, "none") != 0) {
-			(void)fill_sockaddr(ipstr, &ss);
-			j1.n_ips = 1;
-			j1.ips = &ss;
+			const char *p = ipstr, *c;
+			char tok[64];
+
+			while (*p != '\0') {
+				size_t len;
+
+				if (nips >= 4)
+					errx(2, "too many ips");
+				c = strchr(p, ',');
+				len = c != NULL ? (size_t)(c - p) : strlen(p);
+				if (len == 0 || len >= sizeof(tok))
+					errx(2, "bad ip token");
+				memcpy(tok, p, len);
+				tok[len] = '\0';
+				(void)fill_sockaddr(tok, &ips[nips++]);
+				p = c != NULL ? c + 1 : p + len;
+			}
+			j1.n_ips = nips;
+			j1.ips = ips;
 		}
 		jid = jail(&j1);
 	} else {
@@ -1061,10 +1081,44 @@ cmd_jail_call(const char *ver, const char *root, const char *host,
 	}
 	if (jid < 0)
 		err(1, "jail");
-	if (chdir("/") < 0)
-		err(1, "chdir /");
+	if (getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, "/") != 0)
+		errx(1, "jail did not switch cwd to / (got '%s')", cwd);
+	if (access("marker", R_OK) != 0)
+		err(1, "relative marker lookup after jail failed");
 	execv(argv[0], argv);
 	err(1, "execv %s", argv[0]);
+}
+
+static int
+cmd_jail_dirfd(const char *mode, const char *target, const char *clo)
+{
+	int dfd, flags = O_RDONLY | O_DIRECTORY;
+
+	if (strcmp(clo, "1") == 0)
+		flags |= O_CLOEXEC;
+	else if (strcmp(clo, "0") != 0)
+		usage();
+	dfd = open("/etc", flags);
+	if (dfd < 0)
+		err(1, "open /etc");
+	if (strcmp(mode, "attach") == 0) {
+		int jid = (int)parse_ulong(target, "jid");
+		if (jail_attach(jid) == 0)
+			errx(1, "jail_attach(%d) unexpectedly allowed dirfd",
+			    jid);
+		err(1, "jail_attach %d", jid);
+	} else if (strcmp(mode, "call") == 0) {
+		struct jail j1;
+		memset(&j1, 0, sizeof(j1));
+		j1.version = 1;
+		j1.path = (char *)(uintptr_t)target;
+		j1.hostname = (char *)(uintptr_t)"dirfd.test";
+		if (jail(&j1) >= 0)
+			errx(1, "jail() unexpectedly allowed dirfd");
+		err(1, "jail");
+	}
+	usage();
+	return (2);
 }
 
 static void *
@@ -1103,12 +1157,17 @@ cmd_jail_attach_mt(const char *jidstr)
 static int
 cmd_jail_attach(const char *jidstr, char **argv)
 {
+	char cwd[MAXPATHLEN];
 	int jid = (int)parse_ulong(jidstr, "jid");
 
+	if (chdir("/etc") < 0)
+		err(1, "chdir /etc");
 	if (jail_attach(jid) < 0)
 		err(1, "jail_attach %d", jid);
-	if (chdir("/") < 0)
-		err(1, "chdir /");
+	if (getcwd(cwd, sizeof(cwd)) == NULL || strcmp(cwd, "/") != 0)
+		errx(1, "jail_attach did not switch cwd to / (got '%s')", cwd);
+	if (access("marker", R_OK) != 0)
+		err(1, "relative marker lookup after jail_attach failed");
 	execv(argv[0], argv);
 	err(1, "execv %s", argv[0]);
 }
@@ -1181,5 +1240,7 @@ main(int argc, char **argv)
 		return (cmd_jail_attach(argv[2], &argv[3]));
 	if (strcmp(argv[1], "jail-attach-mt") == 0 && argc == 3)
 		return (cmd_jail_attach_mt(argv[2]));
+	if (strcmp(argv[1], "jail-dirfd") == 0 && argc == 5)
+		return (cmd_jail_dirfd(argv[2], argv[3], argv[4]));
 	usage();
 }
