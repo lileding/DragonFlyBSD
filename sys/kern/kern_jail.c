@@ -211,11 +211,17 @@ sys_jail(struct sysmsg *sysmsg, const struct jail_args *uap)
 					break;
 				for (i = 0; i < batch; ++i) {
 					jip = kmalloc(sizeof(*jip), M_PRISON,
-					    M_WAITOK | M_ZERO);
+					    M_WAITOK | M_ZERO | M_NULLOK);
+					if (jip == NULL) {
+						error = ENOMEM;
+						break;
+					}
 					jip->ip = chunk[i];
 					SLIST_INSERT_HEAD(&pr_ips, jip,
 					    entries);
 				}
+				if (error != 0)
+					break;
 				copied += batch;
 			}
 			kfree(chunk, M_TEMP);
@@ -223,7 +229,11 @@ sys_jail(struct sysmsg *sysmsg, const struct jail_args *uap)
 				goto out;
 			nips = j.n_ips;
 			ips = kmalloc(sizeof(*ips) * (size_t)nips, M_PRISON,
-			    M_WAITOK);
+			    M_WAITOK | M_NULLOK);
+			if (ips == NULL) {
+				error = ENOMEM;
+				goto out;
+			}
 			i = nips;
 			SLIST_FOREACH(jip, &pr_ips, entries)
 				ips[--i] = jip->ip;
@@ -735,8 +745,8 @@ struct jail_list_snap {
 	int			pr_id;
 	char			pr_host[MAXHOSTNAMELEN];
 	struct nchandle		pr_root;
-	u_int			ip_off;
-	u_int			ip_cnt;
+	size_t			ip_off;
+	size_t			ip_cnt;
 };
 
 static int
@@ -750,8 +760,8 @@ sysctl_jail_list(SYSCTL_HANDLER_ARGS)
 	struct sbuf *sb = NULL;
 	struct lwp *lp = td->td_lwp;
 	struct prison *pr;
-	u_int cap_pr = 0, cap_ips = 0, want_pr, want_ips;
-	u_int npr = 0, nips = 0, emitted = 0, i, j;
+	size_t cap_pr = 0, cap_ips = 0, want_pr, want_ips;
+	size_t npr = 0, nips = 0, emitted = 0, i, j;
 	int error = 0;
 	char *fullpath, *freepath;
 	char ipbuf[INET6_ADDRSTRLEN];
@@ -766,29 +776,66 @@ sysctl_jail_list(SYSCTL_HANDLER_ARGS)
 		LIST_FOREACH(pr, &allprison, pr_list) {
 			if ((pr->pr_flags & PRISON_F_PUBLISHED) == 0)
 				continue;
+			if (want_pr == SIZE_MAX) {
+				error = ENOMEM;
+				break;
+			}
 			++want_pr;
-			SLIST_FOREACH(jip, &pr->pr_ips, entries)
+			SLIST_FOREACH(jip, &pr->pr_ips, entries) {
+				if (want_ips == SIZE_MAX) {
+					error = ENOMEM;
+					break;
+				}
 				++want_ips;
+			}
+			if (error != 0)
+				break;
 		}
-		if (want_pr == 0) {
+		if (error != 0 || want_pr == 0) {
 			lockmgr(&jail_lock, LK_RELEASE);
 			goto out;
 		}
 		if (want_pr > cap_pr || want_ips > cap_ips) {
 			lockmgr(&jail_lock, LK_RELEASE);
 			if (want_pr > cap_pr) {
-				if (snaps != NULL)
+				size_t max_pr = SIZE_MAX / sizeof(*snaps);
+
+				if (want_pr > max_pr) {
+					error = ENOMEM;
+					goto out;
+				}
+				if (snaps != NULL) {
 					kfree(snaps, M_TEMP);
-				cap_pr = want_pr + 8;
+					snaps = NULL;
+				}
+				cap_pr = (max_pr - want_pr >= 8) ?
+				    want_pr + 8 : max_pr;
 				snaps = kmalloc(sizeof(*snaps) * cap_pr,
-				    M_TEMP, M_WAITOK);
+				    M_TEMP, M_WAITOK | M_NULLOK);
+				if (snaps == NULL) {
+					error = ENOMEM;
+					goto out;
+				}
 			}
 			if (want_ips > cap_ips) {
-				if (ips != NULL)
+				size_t max_ips = SIZE_MAX / sizeof(*ips);
+
+				if (want_ips > max_ips) {
+					error = ENOMEM;
+					goto out;
+				}
+				if (ips != NULL) {
 					kfree(ips, M_TEMP);
-				cap_ips = want_ips + 16;
+					ips = NULL;
+				}
+				cap_ips = (max_ips - want_ips >= 16) ?
+				    want_ips + 16 : max_ips;
 				ips = kmalloc(sizeof(*ips) * cap_ips,
-				    M_TEMP, M_WAITOK);
+				    M_TEMP, M_WAITOK | M_NULLOK);
+				if (ips == NULL) {
+					error = ENOMEM;
+					goto out;
+				}
 			}
 			continue;
 		}

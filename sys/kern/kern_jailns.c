@@ -1652,9 +1652,17 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 		child->conf_flags |= JAILNS_CONF_F_HOST;
 	}
 	if (nips > 0 && ips != NULL) {
-		child->conf_ips = kmalloc(sizeof(*ips) * nips, M_JAILNS,
-		    M_WAITOK);
-		bcopy(ips, child->conf_ips, sizeof(*ips) * nips);
+		if ((size_t)nips > SIZE_MAX / sizeof(*ips)) {
+			error = ENOMEM;
+			goto out_child;
+		}
+		child->conf_ips = kmalloc(sizeof(*ips) * (size_t)nips,
+		    M_JAILNS, M_WAITOK | M_NULLOK);
+		if (child->conf_ips == NULL) {
+			error = ENOMEM;
+			goto out_child;
+		}
+		bcopy(ips, child->conf_ips, sizeof(*ips) * (size_t)nips);
 		child->conf_nips = nips;
 		for (i = 0; i < nips; ++i) {
 			if (ips[i].ss_family == AF_INET)
@@ -1715,6 +1723,7 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	jailns_notify_flush(&notify);
 	jailns_drop(old_ns);
 	jailns_drop(old_exec);
+out_child:
 	if (child != NULL) {
 		if (child->local_root_path != NULL)
 			kfree(child->local_root_path, M_JAILNS);
