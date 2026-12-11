@@ -145,7 +145,18 @@ nlookup_init(struct nlookupdata *nd,
 
     if (error == 0) {
 	if (p && p->p_fd) {
-	    if (nd->nl_path[0] == '/') {
+	    if (td->td_lwp != NULL && td->td_lwp->lwp_exec_root != NULL) {
+		    struct nchandle *eroot = td->td_lwp->lwp_exec_root;
+
+		    if ((flags & NLC_NLNCH_NOINIT) == 0) {
+			    nd->nl_basench = eroot;
+			    cache_copy(eroot, &nd->nl_nch);
+		    }
+		    cache_copy(eroot, &nd->nl_rootnch);
+		    cache_copy(eroot, &nd->nl_jailnch);
+		    nd->nl_cred = td->td_ucred;
+		    nd->nl_flags |= NLC_BORROWCRED;
+	    } else if (nd->nl_path[0] == '/') {
 		    if ((flags & NLC_NLNCH_NOINIT) == 0) {
 			    nd->nl_basench = &p->p_fd->fd_nrdir;
 			    cache_copy(nd->nl_basench, &nd->nl_nch);
@@ -182,6 +193,22 @@ nlookup_init(struct nlookupdata *nd,
 	nlookup_done(nd);
     }
     return(error);
+}
+
+void
+nlookup_reroot(struct nlookupdata *nd, struct nchandle *rootnch)
+{
+	KKASSERT((nd->nl_flags & NLC_NCPISLOCKED) == 0);
+	if (nd->nl_nch.ncp != NULL)
+		cache_drop(&nd->nl_nch);
+	if (nd->nl_rootnch.ncp != NULL)
+		cache_drop(&nd->nl_rootnch);
+	if (nd->nl_jailnch.ncp != NULL)
+		cache_drop(&nd->nl_jailnch);
+	nd->nl_basench = rootnch;
+	cache_copy(rootnch, &nd->nl_nch);
+	cache_copy(rootnch, &nd->nl_rootnch);
+	cache_copy(rootnch, &nd->nl_jailnch);
 }
 
 

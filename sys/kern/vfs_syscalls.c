@@ -2020,6 +2020,67 @@ static int chroot_allow_open_directories = 1;
 SYSCTL_INT(_kern, OID_AUTO, chroot_allow_open_directories, CTLFLAG_RW,
      &chroot_allow_open_directories, 0, "");
 
+int
+kern_chroot_check_vdir_fds(struct thread *td, bool ignore_cloexec,
+    bool enforce_always)
+{
+	struct filedesc *fdp = td->td_proc->p_fd;
+	struct vnode *vp;
+	struct file *fp;
+	char fileflags;
+	int fd;
+
+	if (!enforce_always && !(chroot_allow_open_directories == 0 ||
+	    (chroot_allow_open_directories == 1 && fdp->fd_rdir != rootvnode)))
+		return (0);
+	for (fd = 0; fd < fdp->fd_nfiles; fd++) {
+		if (holdvnode2(td, fd, &fp, &fileflags) != 0)
+			continue;
+		if (ignore_cloexec && (fileflags & UF_EXCLOSE) != 0) {
+			fdrop(fp);
+			continue;
+		}
+		vp = (struct vnode *)fp->f_data;
+		if (vp->v_type != VDIR) {
+			fdrop(fp);
+			continue;
+		}
+		fdrop(fp);
+		return (EPERM);
+	}
+	return (0);
+}
+
+int
+kern_chroot_getvp(struct nchandle *nch, struct ucred *cred, struct vnode **vpp)
+{
+	struct vnode *vp;
+	int error;
+
+	cache_lock(nch);
+	if ((vp = nch->ncp->nc_vp) == NULL) {
+		cache_unlock(nch);
+		return (ENOENT);
+	}
+	vhold(vp);
+	cache_unlock(nch);
+	error = vget(vp, LK_SHARED);
+	vdrop(vp);
+	if (error != 0)
+		return (error);
+	if (vp->v_type != VDIR)
+		error = ENOTDIR;
+	else
+		error = VOP_EACCESS(vp, VEXEC, cred);
+	vn_unlock(vp);
+	if (error != 0) {
+		vrele(vp);
+		return (error);
+	}
+	*vpp = vp;
+	return (0);
+}
+
 /*
  * chroot to the specified namecache entry.  We obtain the vp from the
  * namecache data.  The passed ncp must be locked and referenced and will

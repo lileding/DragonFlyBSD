@@ -139,6 +139,10 @@ int kern_chdir(struct nlookupdata *nd);
 int kern_chmod(struct nlookupdata *nd, int mode);
 int kern_chown(struct nlookupdata *nd, int uid, int gid);
 int kern_chroot(struct nchandle *nch);
+int kern_chroot_getvp(struct nchandle *nch, struct ucred *cred,
+		      struct vnode **vpp);
+int kern_chroot_check_vdir_fds(struct thread *td, bool ignore_cloexec,
+			       bool enforce_always);
 int kern_fstatfs(int fd, struct statfs *buf);
 int kern_fstatvfs(int fd, struct statvfs *buf);
 int kern_ftruncate(int fd, off_t length);

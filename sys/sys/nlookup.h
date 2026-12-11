@@ -162,6 +162,7 @@ int	nlookup_init_raw(struct nlookupdata *, const char *, enum uio_seg,
 	    int, struct ucred *, struct nchandle *);
 int	nlookup_init_root(struct nlookupdata *, const char *, enum uio_seg,
 	    int, struct ucred *, struct nchandle *, struct nchandle *);
+void	nlookup_reroot(struct nlookupdata *, struct nchandle *);
 int	nlookup_mp(struct mount *mp, struct nchandle *nch);
 struct nchandle nlookup_simple(const char *str, enum uio_seg seg,
 	    int niflags, int *error);
