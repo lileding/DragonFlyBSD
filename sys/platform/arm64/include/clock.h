@@ -47,6 +47,7 @@
  * the same purpose - a monotonically increasing counter.
  */
 typedef uint64_t tsc_uclock_t;
+typedef int64_t tsc_sclock_t;
 
 #ifdef _KERNEL
 

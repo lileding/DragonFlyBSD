@@ -196,8 +196,8 @@ native_syscall_entry(struct trussinfo *trussinfo, int nargs) {
   register_t stack = regs.sp;
 #elif defined(__aarch64__)
   for (i = 0; i < nargs && reg < 8; i++, reg++)
-    fsc.args[i] = regs.r_x[reg];
-  register_t stack = regs.r_sp;
+    fsc.args[i] = regs.x[reg];
+  register_t stack = regs.sp;
 #else
   for (i = 0; i < nargs && reg < 6; i++, reg++) {
     switch (reg) {
@@ -316,7 +316,7 @@ native_syscall_exit(struct trussinfo *trussinfo, int syscall_num __unused) {
   retval = regs.a[0];
   errorp = syscall_failed(&regs);
 #elif defined(__aarch64__)
-  retval = regs.r_x[0];
+  retval = regs.x[0];
   errorp = syscall_failed(&regs);
 #else
   retval = regs.r_rax;

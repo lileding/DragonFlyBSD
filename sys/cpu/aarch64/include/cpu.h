@@ -28,7 +28,10 @@
 #ifndef _CPU_CPU_H_
 #define	_CPU_CPU_H_
 
-/* Placeholder for arm64 cpu definitions. */
+/* Keep the machdep clock selectors consistent with x86_64. */
+#define	CPU_ADJKERNTZ	2
+#define	CPU_DISRTCSET	3
+#define	CPU_WALLCLOCK	5
 
 #ifndef _CPU_FRAME_H_
 #include <machine/frame.h>

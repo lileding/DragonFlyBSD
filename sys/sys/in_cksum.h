@@ -103,7 +103,7 @@ in_pseudo(u_int sum, u_int b, u_int c)
 	sum -= 0xffff;
     return (sum);
 }
-#elif defined(__aarch64__)
+#else
 static __inline u_short
 in_addword(u_short sum, u_short b)
 {
@@ -123,8 +123,6 @@ in_pseudo(u_int sum, u_int b, u_int c)
 	t -= 0xffff;
     return ((u_short)t);
 }
-#else
-#error "Unsupported architecture for in_cksum"
 #endif
 
 #endif /* _MACHINE_IN_CKSUM_H_ */
