@@ -417,6 +417,42 @@ jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
 }
 
 static void
+jailfs_format_ipv6(const struct in6_addr *addr, char *buf, size_t bufsz)
+{
+	uint16_t w[8];
+	int i, best_s = -1, best_len = 0, cur_s = -1, cur_len = 0;
+	size_t off = 0;
+
+	for (i = 0; i < 8; ++i) {
+		w[i] = ((uint16_t)addr->s6_addr[2 * i] << 8) |
+		    addr->s6_addr[2 * i + 1];
+		if (w[i] == 0) {
+			if (cur_s < 0)
+				cur_s = i;
+			if (++cur_len > best_len) {
+				best_s = cur_s;
+				best_len = cur_len;
+			}
+		} else {
+			cur_s = -1;
+			cur_len = 0;
+		}
+	}
+	if (best_len < 2)
+		best_s = -1;
+	for (i = 0; i < 8 && off < bufsz; ++i) {
+		if (i == best_s) {
+			off += ksnprintf(buf + off, bufsz - off, "::");
+			i += best_len - 1;
+			continue;
+		}
+		if (i > 0 && !(best_s >= 0 && i == best_s + best_len))
+			off += ksnprintf(buf + off, bufsz - off, ":");
+		off += ksnprintf(buf + off, bufsz - off, "%x", w[i]);
+	}
+}
+
+static void
 jailfs_format_conf_ips(struct sbuf *sb, const struct jailns_conf *conf,
     sa_family_t af, const char *key)
 {
@@ -425,12 +461,18 @@ jailfs_format_conf_ips(struct sbuf *sb, const struct jailns_conf *conf,
 	bool first = true;
 
 	for (i = 0; i < conf->nips; ++i) {
-		const struct sockaddr_in *s4;
-
 		if (conf->ips[i].ss_family != af)
 			continue;
-		s4 = (const struct sockaddr_in *)&conf->ips[i];
-		kinet_ntoa(s4->sin_addr, ipbuf);
+		if (af == AF_INET) {
+			const struct sockaddr_in *s4 =
+			    (const struct sockaddr_in *)&conf->ips[i];
+			kinet_ntoa(s4->sin_addr, ipbuf);
+		} else {
+			const struct sockaddr_in6 *s6 =
+			    (const struct sockaddr_in6 *)&conf->ips[i];
+			jailfs_format_ipv6(&s6->sin6_addr, ipbuf,
+			    sizeof(ipbuf));
+		}
 		sbuf_printf(sb, "%s%s", first ? key : ", ", ipbuf);
 		first = false;
 	}
@@ -450,6 +492,7 @@ jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 	if ((conf.flags & JAILNS_CONF_F_TRANSIENT) != 0)
 		sbuf_printf(sb, "transient = 1\n");
 	jailfs_format_conf_ips(sb, &conf, AF_INET, "ipv4 = ");
+	jailfs_format_conf_ips(sb, &conf, AF_INET6, "ipv6 = ");
 	jailns_conf_free(&conf);
 	return (0);
 }
@@ -502,6 +545,88 @@ jailfs_parse_ipv4(const char *s, size_t len, struct in_addr *out)
 }
 
 static int
+jailfs_parse_ipv6(const char *s, size_t len, struct in6_addr *out)
+{
+	uint16_t words[8];
+	int nwords = 0, colonp = -1, i;
+	size_t p = 0;
+
+	if (len < 2)
+		return (EINVAL);
+	if (s[0] == ':') {
+		if (s[1] != ':')
+			return (EINVAL);
+		colonp = 0;
+		p = 2;
+	}
+	while (p < len) {
+		struct in_addr v4;
+		size_t start = p;
+		uint32_t val = 0;
+
+		if (nwords >= 8)
+			return (EINVAL);
+		while (p < len && s[p] != ':' && s[p] != '.') {
+			char c = s[p];
+			uint32_t d;
+
+			if (c >= '0' && c <= '9')
+				d = (uint32_t)(c - '0');
+			else if (c >= 'a' && c <= 'f')
+				d = (uint32_t)(c - 'a' + 10);
+			else if (c >= 'A' && c <= 'F')
+				d = (uint32_t)(c - 'A' + 10);
+			else
+				return (EINVAL);
+			if (p - start >= 4)
+				return (EINVAL);
+			val = (val << 4) | d;
+			++p;
+		}
+		if (p < len && s[p] == '.') {
+			if (nwords > 6 ||
+			    jailfs_parse_ipv4(s + start, len - start, &v4) != 0)
+				return (EINVAL);
+			words[nwords++] = ntohl(v4.s_addr) >> 16;
+			words[nwords++] = ntohl(v4.s_addr) & 0xffff;
+			p = len;
+			break;
+		}
+		if (p == start)
+			return (EINVAL);
+		words[nwords++] = (uint16_t)val;
+		if (p == len)
+			break;
+		++p;	/* skip ':' */
+		if (p == len)
+			return (EINVAL);
+		if (s[p] == ':') {
+			if (colonp >= 0)
+				return (EINVAL);
+			colonp = nwords;
+			++p;
+		}
+	}
+	if (colonp >= 0) {
+		int fill = 8 - nwords;
+
+		if (fill <= 0)
+			return (EINVAL);
+		for (i = nwords - 1; i >= colonp; --i)
+			words[i + fill] = words[i];
+		for (i = 0; i < fill; ++i)
+			words[colonp + i] = 0;
+	} else if (nwords != 8) {
+		return (EINVAL);
+	}
+	for (i = 0; i < 8; ++i) {
+		out->s6_addr[2 * i] = (uint8_t)(words[i] >> 8);
+		out->s6_addr[2 * i + 1] = (uint8_t)(words[i] & 0xff);
+	}
+	return (0);
+}
+
+static int
 jailfs_parse_conf_ips(const char *val, size_t vlen, sa_family_t af,
     struct sockaddr_storage *ips, u_int *nipsp)
 {
@@ -518,7 +643,6 @@ jailfs_parse_conf_ips(const char *val, size_t vlen, sa_family_t af,
 	for (;;) {
 		size_t s = p, e;
 		struct sockaddr_storage ss;
-		struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
 
 		while (p < vlen && val[p] != ',')
 			++p;
@@ -527,10 +651,21 @@ jailfs_parse_conf_ips(const char *val, size_t vlen, sa_family_t af,
 		if (s == e || *nipsp >= JAILNS_CONF_MAX_IPS)
 			return (EINVAL);
 		bzero(&ss, sizeof(ss));
-		s4->sin_len = sizeof(*s4);
-		s4->sin_family = AF_INET;
-		if (jailfs_parse_ipv4(val + s, e - s, &s4->sin_addr) != 0)
-			return (EINVAL);
+		if (af == AF_INET) {
+			struct sockaddr_in *s4 = (struct sockaddr_in *)&ss;
+			s4->sin_len = sizeof(*s4);
+			s4->sin_family = AF_INET;
+			if (jailfs_parse_ipv4(val + s, e - s,
+			    &s4->sin_addr) != 0)
+				return (EINVAL);
+		} else {
+			struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&ss;
+			s6->sin6_len = sizeof(*s6);
+			s6->sin6_family = AF_INET6;
+			if (jailfs_parse_ipv6(val + s, e - s,
+			    &s6->sin6_addr) != 0)
+				return (EINVAL);
+		}
 		ips[(*nipsp)++] = ss;
 		if (p == vlen)
 			break;
@@ -599,6 +734,13 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 				conf.flags = vlen > 0 ?
 				    (conf.flags | JAILNS_CONF_F_IPV4) :
 				    (conf.flags & ~JAILNS_CONF_F_IPV4);
+		} else if (klen == 4 && bcmp(buffer + ks, "ipv6", 4) == 0) {
+			error = jailfs_parse_conf_ips(buffer + vs, vlen,
+			    AF_INET6, ips, &conf.nips);
+			if (error == 0)
+				conf.flags = vlen > 0 ?
+				    (conf.flags | JAILNS_CONF_F_IPV6) :
+				    (conf.flags & ~JAILNS_CONF_F_IPV6);
 		} else {
 			error = EINVAL;
 		}
