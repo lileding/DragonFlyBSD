@@ -76,8 +76,16 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 	vfs_getnewfsid(mp);
 
 	bzero(mp->mnt_stat.f_mntfromname, sizeof(mp->mnt_stat.f_mntfromname));
-	strlcpy(mp->mnt_stat.f_mntfromname, source,
-	    sizeof(mp->mnt_stat.f_mntfromname));
+	if (jailns_is_root(view_root)) {
+		strlcpy(mp->mnt_stat.f_mntfromname, "/",
+		    sizeof(mp->mnt_stat.f_mntfromname));
+	} else if (jailns_relpath(view_root, jailns_root(),
+	    mp->mnt_stat.f_mntfromname,
+	    sizeof(mp->mnt_stat.f_mntfromname)) != 0 ||
+	    mp->mnt_stat.f_mntfromname[0] == '\0') {
+		strlcpy(mp->mnt_stat.f_mntfromname, "/...",
+		    sizeof(mp->mnt_stat.f_mntfromname));
+	}
 	kfree(source, M_JAILFS);
 	bzero(mp->mnt_stat.f_mntonname, sizeof(mp->mnt_stat.f_mntonname));
 	error = copyinstr(path, mp->mnt_stat.f_mntonname,
