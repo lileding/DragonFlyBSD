@@ -14,10 +14,13 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,7 +54,13 @@ usage(void)
 	    "  jftest exec-passed-fd <exec_file>\n"
 	    "  jftest exec-self-nonet <exec_file> <cmd> [args...]\n"
 	    "  jftest probe-worker <nthreads> <self_cap>\n"
-	    "  jftest rfork-hold\n");
+	    "  jftest rfork-hold\n"
+	    "  jftest exec-dirfd <exec_file> <cloexec:0|1> <cmd> [args...]\n"
+	    "  jftest exec-fexec <exec_file> <bin_path>\n"
+	    "  jftest jail-zombie <exec_file> <ns_dir> <jid> <cmd>\n"
+	    "  jftest bind <inet|inet6> <ip>\n"
+	    "  jftest jail-call <v0|v1> <root> <host> <ip|none> <cmd> [args...]\n"
+	    "  jftest jail-attach <jid> <cmd> [args...]\n");
 	exit(2);
 }
 
@@ -971,6 +980,139 @@ cmd_jail_zombie(const char *exec_path, const char *ns_dir, const char *jidstr,
 	return (0);
 }
 
+static socklen_t
+fill_sockaddr(const char *ipstr, struct sockaddr_storage *ss)
+{
+	memset(ss, 0, sizeof(*ss));
+	if (strchr(ipstr, ':') != NULL) {
+		struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)ss;
+		s6->sin6_len = sizeof(*s6);
+		s6->sin6_family = AF_INET6;
+		if (inet_pton(AF_INET6, ipstr, &s6->sin6_addr) != 1)
+			errx(2, "bad ipv6: %s", ipstr);
+		return (sizeof(*s6));
+	} else {
+		struct sockaddr_in *s4 = (struct sockaddr_in *)ss;
+		s4->sin_len = sizeof(*s4);
+		s4->sin_family = AF_INET;
+		if (inet_pton(AF_INET, ipstr, &s4->sin_addr) != 1)
+			errx(2, "bad ipv4: %s", ipstr);
+		return (sizeof(*s4));
+	}
+}
+
+static int
+cmd_bind(const char *fam, const char *ipstr)
+{
+	struct sockaddr_storage ss;
+	socklen_t slen = fill_sockaddr(ipstr, &ss);
+	int af = strcmp(fam, "inet") == 0 ? AF_INET :
+	    strcmp(fam, "inet6") == 0 ? AF_INET6 : -1;
+	int fd;
+
+	if (af < 0 || ss.ss_family != af)
+		usage();
+	fd = socket(af, SOCK_STREAM, 0);
+	if (fd < 0)
+		err(1, "socket %s", fam);
+	if (bind(fd, (struct sockaddr *)&ss, slen) < 0) {
+		int saved = errno;
+		close(fd);
+		errno = saved;
+		err(1, "bind %s", ipstr);
+	}
+	close(fd);
+	return (0);
+}
+
+static int
+cmd_jail_call(const char *ver, const char *root, const char *host,
+    const char *ipstr, char **argv)
+{
+	struct sockaddr_storage ss;
+	int jid;
+
+	if (strcmp(ver, "v0") == 0) {
+		struct jail_v0 j0;
+		struct in_addr in;
+
+		if (inet_pton(AF_INET, ipstr, &in) != 1)
+			errx(2, "bad ipv4: %s", ipstr);
+		j0.version = 0;
+		j0.path = (char *)(uintptr_t)root;
+		j0.hostname = (char *)(uintptr_t)host;
+		j0.ip_number = ntohl(in.s_addr);
+		jid = jail((struct jail *)&j0);
+	} else if (strcmp(ver, "v1") == 0) {
+		struct jail j1;
+
+		memset(&j1, 0, sizeof(j1));
+		j1.version = 1;
+		j1.path = (char *)(uintptr_t)root;
+		j1.hostname = (char *)(uintptr_t)host;
+		if (strcmp(ipstr, "none") != 0) {
+			(void)fill_sockaddr(ipstr, &ss);
+			j1.n_ips = 1;
+			j1.ips = &ss;
+		}
+		jid = jail(&j1);
+	} else {
+		usage();
+	}
+	if (jid < 0)
+		err(1, "jail");
+	if (chdir("/") < 0)
+		err(1, "chdir /");
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
+static void *
+mt_sleep_thread(void *arg)
+{
+	int fd = *(int *)arg;
+	char ch;
+
+	(void)read(fd, &ch, 1);
+	return (NULL);
+}
+
+static int
+cmd_jail_attach_mt(const char *jidstr)
+{
+	int jid = (int)parse_ulong(jidstr, "jid");
+	int pfd[2], rc, saved;
+	pthread_t th;
+
+	if (pipe(pfd) < 0)
+		err(1, "pipe");
+	if ((rc = pthread_create(&th, NULL, mt_sleep_thread, &pfd[0])) != 0)
+		errc(1, rc, "pthread_create");
+	rc = jail_attach(jid);
+	saved = errno;
+	close(pfd[1]);
+	pthread_join(th, NULL);
+	close(pfd[0]);
+	if (rc == 0)
+		errx(1, "multi-threaded jail_attach(%d) unexpectedly succeeded",
+		    jid);
+	errno = saved;
+	err(1, "jail_attach %d", jid);
+}
+
+static int
+cmd_jail_attach(const char *jidstr, char **argv)
+{
+	int jid = (int)parse_ulong(jidstr, "jid");
+
+	if (jail_attach(jid) < 0)
+		err(1, "jail_attach %d", jid);
+	if (chdir("/") < 0)
+		err(1, "chdir /");
+	execv(argv[0], argv);
+	err(1, "execv %s", argv[0]);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -1030,5 +1172,14 @@ main(int argc, char **argv)
 		return (cmd_exec_fexec(argv[2], argv[3]));
 	if (strcmp(argv[1], "jail-zombie") == 0 && argc == 6)
 		return (cmd_jail_zombie(argv[2], argv[3], argv[4], argv[5]));
+	if (strcmp(argv[1], "bind") == 0 && argc == 4)
+		return (cmd_bind(argv[2], argv[3]));
+	if (strcmp(argv[1], "jail-call") == 0 && argc >= 7)
+		return (cmd_jail_call(argv[2], argv[3], argv[4], argv[5],
+		    &argv[6]));
+	if (strcmp(argv[1], "jail-attach") == 0 && argc >= 4)
+		return (cmd_jail_attach(argv[2], &argv[3]));
+	if (strcmp(argv[1], "jail-attach-mt") == 0 && argc == 3)
+		return (cmd_jail_attach_mt(argv[2]));
 	usage();
 }
