@@ -72,7 +72,9 @@ sys_getppid(struct sysmsg *sysmsg, const struct getppid_args *uap)
 {
 	struct proc *p = curproc;
 
-	sysmsg->sysmsg_result = p->p_ppid;
+	lwkt_gettoken_shared(&p->p_token);
+	sysmsg->sysmsg_result = proc_visible_ppid(curthread->td_ucred, p);
+	lwkt_reltoken(&p->p_token);
 
 	return (0);
 }
@@ -1051,6 +1053,22 @@ proc_prison_check(struct ucred *cr1, struct proc *p)
 	ok = (p->p_ucred != NULL && PRISON_CHECK(cr1, p->p_ucred));
 	spin_unlock_shared(&p->p_spin);
 	return (ok);
+}
+
+/*
+ * Return p's parent PID visible to viewer, or 0 if the parent is hidden
+ * by prison or proc-domain isolation.  Caller must hold p->p_token.
+ */
+pid_t
+proc_visible_ppid(struct ucred *viewer, struct proc *p)
+{
+	struct proc *pp = p->p_pptr;
+
+	if (pp == NULL)
+		return (0);
+	if (viewer != NULL && !proc_prison_check(viewer, pp))
+		return (0);
+	return (pp->p_pid);
 }
 
 int

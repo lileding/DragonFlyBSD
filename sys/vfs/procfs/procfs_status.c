@@ -79,8 +79,10 @@ procfs_dostatus(struct proc *curp, struct lwp *lp, struct pfsnode *pfs,
 	if (uio->uio_rw != UIO_READ)
 		return (EOPNOTSUPP);
 
+	lwkt_gettoken_shared(&p->p_token);
 	pid = p->p_pid;
-	ppid = p->p_pptr ? p->p_pptr->p_pid : 0;
+	ppid = proc_visible_ppid(curthread->td_ucred, p);
+	lwkt_reltoken(&p->p_token);
 	pgid = p->p_pgrp->pg_id;
 	sess = p->p_pgrp->pg_session;
 	sid = sess->s_leader ? sess->s_leader->p_pid : 0;

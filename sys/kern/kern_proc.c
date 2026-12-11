@@ -1594,13 +1594,33 @@ sysctl_out_proc(struct proc *p, struct sysctl_req *req, int flags)
 {
 	struct kinfo_proc ki;
 	struct lwp *lp;
+	struct ucred *viewer = (req->td != NULL) ? req->td->td_ucred : NULL;
+	pid_t oppid;
+	bool oppid_vis = true;
 	int skip_lwp = 0;
 	int had_output = 0;
 	int error;
 
+	oppid = p->p_oppid;
+	if (oppid != 0 && viewer != NULL &&
+	    (viewer->cr_prison != NULL || viewer->cr_proc_dom != NULL)) {
+		struct proc *op = pfind(oppid);
+		oppid_vis = (op != NULL && proc_prison_check(viewer, op));
+		if (op != NULL)
+			PRELE(op);
+	}
 	bzero(&ki, sizeof(ki));
 	lwkt_gettoken_shared(&p->p_token);
 	fill_kinfo_proc(p, &ki);
+	if (viewer != NULL &&
+	    (viewer->cr_prison != NULL || viewer->cr_proc_dom != NULL)) {
+		if (p->p_oppid != 0) {
+			if (p->p_oppid != oppid || !oppid_vis)
+				ki.kp_ppid = 0;
+		} else if (p->p_pptr != NULL) {
+			ki.kp_ppid = proc_visible_ppid(viewer, p);
+		}
+	}
 	if ((flags & KERN_PROC_FLAG_LWP) == 0)
 		skip_lwp = 1;
 	error = 0;

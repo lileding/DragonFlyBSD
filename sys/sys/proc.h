@@ -472,6 +472,7 @@ MALLOC_DECLARE(M_PARGS);
 
 struct ucred *proc_ucred_hold(struct proc *p);
 int	proc_prison_check(struct ucred *cr1, struct proc *p);
+pid_t	proc_visible_ppid(struct ucred *viewer, struct proc *p);
 
 /*
  * STOPEVENT
