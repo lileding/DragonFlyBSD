@@ -198,8 +198,63 @@ or
 .Ar restart .
 .It Fl j Ar directory
 Create a jail and operate in a manner similar to a chroot.
+When jailfs (see
+.Xr mount_jailfs 8 )
+is active,
+.Nm
+stages the jail via
+.Pa jail.root
+and
+.Pa jail.conf
+in a transient per-run namespace.
 .It Fl k Ar jail-spec
 Additional specification for the jail.  See below.
+.It Fl J Ar path | none
+Specify an explicit, non-existent jailfs
+namespace directory for exclusive ownership by the service, or
+.Ar none
+to disable jailfs
+integration (see
+.Xr mount_jailfs 8 ) .
+Explicit paths placed directly under
+.Pa /var/run/jailfs/services
+must use a
+.Pa service.<name>
+leaf to stay disjoint from
+.Xr rc.subr 8
+service namespaces.
+By default, root processes on the root orbit create
+.Pa /var/run/jailfs/services/service.<label> ,
+and unprivileged callers inside a writable session namespace discovered via
+.Pa /proc/curproc/jail
+create
+.Pa <session>/<label> .
+.It Fl C Ar cap Ns Op ,...
+Repeatable.
+Restrict system capabilities via
+.Pa jail.capability
+(for example,
+.Fl C Ar nonet,noipc ) .
+.It Fl V Ar path : Ns Ar perms
+Repeatable.
+Restrict filesystem visibility via
+.Pa jail.visibility
+(for example,
+.Fl V Ar /bin:rx Fl V Ar /var/app:rwc ) .
+.It Fl I Ar dim Ns Op ,...
+Repeatable.
+Enable namespace isolation dimensions via
+.Pa jail.isolation
+(for example,
+.Fl I Ar proc ) .
+.It Fl O Ar key = Ns Ar val
+Repeatable.
+Set
+.Pa jail.conf
+parameters (for example,
+.Fl O Ar init=1 ,
+.Fl O Ar hostname=web01 ,
+.Fl O Ar ipv4=10.0.0.10 ) .
 .It Fl T Ar title
 Tell
 .Nm
@@ -420,15 +475,42 @@ system call.
 .Sh JAIL-SPECIFICATIONS
 A simple jail just chroots into a directory, possibly mounts /dev, and
 allows all current IP bindings to be used.
-The service demon itself does not run in the jail, but will keep the
-jail intact across
-.Ar stop
+The service demon itself stays outside the jail.
+When jailfs (see
+.Xr mount_jailfs 8 )
+is active, each
+.Ar start
+or
+.Ar restart
+allocates a new transient per-run namespace
+.Pa run-N
+under the service's namespace directory and stages the jail via
+.Pa jail.root
 and
-.Ar start/restart
-operations by leaving a forked process intact inside.
-If the jail is destroyed, the service demon will re-create it if necessary
-on a
-.Ar start/restart .
+.Pa jail.conf ,
+giving each run a fresh jail identity.
+The kernel tears down that jail and evicts
+.Pa run-N
+once it has no remaining processes, child namespaces, or mount pins
+(for example, after
+.Ar stopall ,
+.Ar kill ,
+or default
+.Ar stop
+when unpinned, or once remaining indirect descendants exit after a
+.Fl r
+main-process-only
+.Ar stop ) .
+When jailfs is disabled (via
+.Fl J Ar none
+or when jailfs is not mounted), each
+.Ar start
+or
+.Ar restart
+calls
+.Xr jail 2
+directly in the newly forked service child, and the kernel destroys that
+jail once its last process exits.
 .Fl k
 option may be used to specify additional parameters.
 Parameters are comma-delimited with no spaces.
@@ -441,8 +523,9 @@ The jail is handed a clean environment, similar to what
 .Xr jail 8
 does.
 .It Ar ip=addr
-The jail is allowed to bind to the specified IP address.  This option may
-be specified multiple times.
+The jail is allowed to bind to the specified IP address (requires an
+active jailfs namespace).
+This option may be specified multiple times.
 .El
 .Sh SIGNALS
 Generally speaking signals should not be sent to a service demon.

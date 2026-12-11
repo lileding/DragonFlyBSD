@@ -36,6 +36,9 @@
  */
 
 #include "svc.h"
+#include <paths.h>
+
+extern char **environ;
 
 pthread_mutex_t serial_mtx;
 time_t LastStart;	/* uptime */
@@ -44,6 +47,10 @@ pid_t DirectPid = -1;
 runstate_t RunState = RS_STOPPED;
 command_t *InitCmd;
 int RestartCounter;
+static int StopActive;
+static int StopKillAll;
+static int StopTimo;
+static time_t StopDeadline;
 
 static void *logger_thread(void *arg);
 static void setstate_stopped(command_t *cmd, struct timespec *ts);
@@ -61,7 +68,6 @@ execute_init(command_t *cmd)
         pid_t pid;
 	pid_t stoppingpid = -1;
 	pthread_t logtd;
-	time_t nextstop = 0;
 	int lfd;	/* unix domain listen socket */
 	int pfd;	/* pid file */
 	int xfd;
@@ -86,8 +92,32 @@ execute_init(command_t *cmd)
 	 * pidfile.
 	 */
 	rc = setup_pid_and_socket(cmd, &lfd, &pfd);
-	if (rc)
+	if (rc) {
+		close(xfd);
 		return rc;
+	}
+	if (cmd->termkill_timo < 0)
+		cmd->termkill_timo = 10;
+	if (jailfs_init_ns(cmd) != 0) {
+		remove_pid_and_socket(cmd, cmd->label);
+		close(lfd);
+		close(pfd);
+		close(xfd);
+		return 1;
+	}
+	if (cmd->jailfs_path == NULL &&
+	    (cmd->jailfs_caps != NULL || cmd->jailfs_vis != NULL ||
+	     cmd->jailfs_iso != NULL || cmd->jailfs_conf != NULL ||
+	     cmd->jailfs_ipv4 != NULL || cmd->jailfs_ipv6 != NULL)) {
+		fprintf(cmd->fp,
+			"svc %s: -C/-V/-I/-O and -k ip= require an active jailfs namespace\n",
+			cmd->label);
+		remove_pid_and_socket(cmd, cmd->label);
+		close(lfd);
+		close(pfd);
+		close(xfd);
+		return 1;
+	}
 
 	/*
 	 * Detach the service
@@ -103,9 +133,11 @@ execute_init(command_t *cmd)
 		if (pipe(fds) < 0) {
 			fprintf(cmd->fp, "Unable to create pipe: %s\n",
 				strerror(errno));
+			jailfs_cleanup_ns(cmd);
+			remove_pid_and_socket(cmd, cmd->label);
 			close(lfd);
 			close(pfd);
-			remove_pid_and_socket(cmd, cmd->label);
+			close(xfd);
 			return 1;
 		}
 		pid = fork();
@@ -118,11 +150,12 @@ execute_init(command_t *cmd)
 		close(fds[1]);
                 if (pid < 0) {
                         fprintf(cmd->fp, "fork failed: %s\n", strerror(errno));
+			jailfs_cleanup_ns(cmd);
+			remove_pid_and_socket(cmd, cmd->label);
 			close(lfd);
 			close(pfd);
 			close(fds[0]);
-			close(fds[1]);
-			remove_pid_and_socket(cmd, cmd->label);
+			close(xfd);
 			return 1;
                 } else {
 			/*
@@ -251,6 +284,8 @@ execute_init(command_t *cmd)
 		struct timespec ts;
 		int status;
 		int dt;
+		int jpop;
+		int kill_all;
 		pid_t usepid;
 
 		/*
@@ -275,7 +310,8 @@ execute_init(command_t *cmd)
 					cmd->label, pid);
 				fflush(cmd->fp);
 				DirectPid = -1;
-				if (cmd->restart_some) {
+				if (cmd->restart_some &&
+				    !(StopActive && StopKillAll)) {
 					setstate_stopped(cmd, &ts);
 				} /* else still considered normal run state */
 			} else if (cmd->debug) {
@@ -295,9 +331,11 @@ execute_init(command_t *cmd)
 		 * Calculate the pid to potentially act on and/or
 		 * determine if any children still exist.
 		 */
+		kill_all = StopActive ? StopKillAll : !cmd->restart_some;
 		if (DirectPid >= 0) {
 			usepid = DirectPid;
-		} else if (procctl(P_PID, getpid(),
+		} else if (kill_all &&
+			   procctl(P_PID, getpid(),
 				   PROC_REAP_STATUS, &info) == 0) {
 			usepid = info.status.pid_head;
 		} else {
@@ -310,10 +348,11 @@ execute_init(command_t *cmd)
 		}
 
 		/*
-		 * If stoppingpid changes we have to reset the TERM->KILL
-		 * timer.
+		 * Check whether any namespace descendants remain.
 		 */
-		if (usepid < 0) {
+		jpop = (kill_all && cmd->jailfs_path != NULL) ?
+		    jailfs_is_populated(cmd->jailfs_path) : 0;
+		if (usepid < 0 && jpop == 0) {
 			setstate_stopped(cmd, &ts);
 		} else if (stoppingpid != usepid &&
 			   (RunState == RS_STOPPING2 ||
@@ -327,8 +366,13 @@ execute_init(command_t *cmd)
 		 */
 		switch(RunState) {
 		case RS_STARTED:
-			if (usepid < 0)
+			if (usepid < 0 && jpop == 0) {
 				setstate_stopped(cmd, &ts);
+			} else if (pid < 0 && jpop != 0) {
+				pthread_mutex_unlock(&serial_mtx);
+				usleep(100000);
+				pthread_mutex_lock(&serial_mtx);
+			}
 			break;
 		case RS_STOPPED:
 			dt = (int)(ts.tv_sec - LastStop);
@@ -336,8 +380,25 @@ execute_init(command_t *cmd)
 			if (cmd->exit_mode) {
 				/*
 				 * Service demon was told to exit on service
-				 * stop (-x passed to init).
+				 * stop (-x passed to init).  Ensure all
+				 * remaining descendants are stopped before
+				 * tearing down the supervisor.
 				 */
+				int live = (DirectPid > 0) ||
+				    (procctl(P_PID, getpid(),
+				        PROC_REAP_STATUS, &info) == 0 &&
+				        info.status.pid_head > 0) ||
+				    (cmd->jailfs_path != NULL &&
+				        jailfs_is_populated(cmd->jailfs_path) != 0);
+				if (live) {
+					StopActive = 1;
+					StopKillAll = 1;
+					StopTimo = (cmd->termkill_timo >= 0) ?
+					    cmd->termkill_timo : 10;
+					StopDeadline = ts.tv_sec + StopTimo;
+					RunState = RS_STOPPING1;
+					break;
+				}
 				fprintf(cmd->fp,
 					"svc %s: service demon exiting\n",
 					cmd->label);
@@ -381,35 +442,52 @@ execute_init(command_t *cmd)
 			}
 			break;
 		case RS_STOPPING1:
-			/*
-			 * Reset TERM->KILL timer
-			 */
-			nextstop = ts.tv_sec;
+			if (!StopActive) {
+				StopActive = 1;
+				StopKillAll = !cmd->restart_some;
+				StopTimo = (cmd->termkill_timo >= 0) ?
+				    cmd->termkill_timo : 10;
+				StopDeadline = ts.tv_sec + StopTimo;
+			}
 			RunState = RS_STOPPING2;
 			/* fall through */
 		case RS_STOPPING2:
-			if (cmd->termkill_timo == 0) {
-				nextstop = ts.tv_sec - 1;
-			} else {
-				kill(stoppingpid, SIGTERM);
-				fprintf(cmd->fp, "svc %s: sigterm %d\n",
-					cmd->label, stoppingpid);
+			if (StopTimo != 0 && ts.tv_sec <= StopDeadline) {
+				if (stoppingpid > 0) {
+					kill(stoppingpid, SIGTERM);
+					fprintf(cmd->fp, "svc %s: sigterm %d\n",
+						cmd->label, stoppingpid);
+				}
+				RunState = RS_STOPPING3;
+				pthread_mutex_unlock(&serial_mtx);
 				sleep(1);
+				pthread_mutex_lock(&serial_mtx);
+				break;
 			}
 			RunState = RS_STOPPING3;
 			/* fall through */
 		case RS_STOPPING3:
-			dt = (int)(ts.tv_sec - nextstop);
-			if (dt > cmd->termkill_timo) {
-				fprintf(cmd->fp, "svc %s: sigkill %d\n",
-					cmd->label, stoppingpid);
-				kill(stoppingpid, SIGKILL);
+			if (StopTimo == 0 || ts.tv_sec > StopDeadline) {
+				if (StopKillAll && cmd->jailfs_path != NULL) {
+					fprintf(cmd->fp,
+						"svc %s: jail.kill %s\n",
+						cmd->label, cmd->jailfs_path);
+					jailfs_kill_ns(cmd->jailfs_path);
+				}
+				if (stoppingpid > 0) {
+					fprintf(cmd->fp, "svc %s: sigkill %d\n",
+						cmd->label, stoppingpid);
+					kill(stoppingpid, SIGKILL);
+				}
 			}
+			pthread_mutex_unlock(&serial_mtx);
 			sleep(1);
+			pthread_mutex_lock(&serial_mtx);
 			break;
 		}
 	}
 exitloop:
+	jailfs_cleanup_ns(cmd);
 	pthread_mutex_unlock(&serial_mtx);
 	if (cmd->mountdev) {
 		if (cmd->jaildir)
@@ -425,11 +503,23 @@ int
 execute_start(command_t *cmd)
 {
 	struct timespec ts;
-	int maxwait = 60;
+	time_t wait_limit;
 
+	clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+	wait_limit = StopActive ? (StopDeadline + 60) : (ts.tv_sec + 60);
 	while (RunState == RS_STOPPING1 ||
 	       RunState == RS_STOPPING2 ||
 	       RunState == RS_STOPPING3) {
+		clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+		if (StopActive && StopDeadline + 60 > wait_limit)
+			wait_limit = StopDeadline + 60;
+		if (ts.tv_sec > wait_limit) {
+			fprintf(cmd->fp,
+				"svc %s: Giving up waiting for action\n",
+				cmd->label);
+			fflush(cmd->fp);
+			return 1;
+		}
 		fprintf(cmd->fp,
 			"svc %s: Waiting for previous action to complete\n",
 			cmd->label);
@@ -437,13 +527,6 @@ execute_start(command_t *cmd)
 		pthread_mutex_unlock(&serial_mtx);
 		sleep(1);
 		pthread_mutex_lock(&serial_mtx);
-		if (--maxwait == 0) {
-			fprintf(cmd->fp,
-				"svc %s: Giving up waiting for action\n",
-				cmd->label);
-			fflush(cmd->fp);
-			break;
-		}
 	}
 	if (RunState == RS_STARTED) {
 		fprintf(cmd->fp, "svc %s: Already started pid %d\n",
@@ -451,30 +534,77 @@ execute_start(command_t *cmd)
 		fflush(cmd->fp);
 		return 0;
 	}
+	if (RunState != RS_STOPPED)
+		return 1;
 
 	clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+	if (InitCmd->jailfs_path != NULL && jailfs_has_boundary(InitCmd)) {
+		if (jailfs_prepare_run(InitCmd, cmd->fp) != 0 ||
+		    InitCmd->jailfs_active == NULL ||
+		    strcmp(InitCmd->jailfs_active, InitCmd->jailfs_path) == 0) {
+			fflush(cmd->fp);
+			setstate_stopped(InitCmd, &ts);
+			LastStop = ts.tv_sec;
+			return 1;
+		}
+	}
 	if ((DirectPid = fork()) == 0) {
+		int sbfd = -1;
+
 		fflush(InitCmd->fp);
 						/* leave stdin /dev/null */
 		dup2(fileno(InitCmd->fp), 1);	/* setup stdout */
 		dup2(fileno(InitCmd->fp), 2);	/* setup stderr */
 		closefrom(3);
 
-		if (cmd->jaildir)		/* jail or chroot */
-			setup_jail(cmd);
-		else if (cmd->rootdir)
-			setup_chroot(cmd);
+		if (InitCmd->jailfs_active != NULL) {
+			if (jailfs_child_enter(InitCmd, &sbfd) != 0) {
+				fprintf(stderr,
+					"unable to enter jailfs \"%s\": %s\n",
+					InitCmd->jailfs_active,
+					strerror(errno));
+				_exit(99);
+			}
+			if (InitCmd->jaildir == NULL &&
+			    InitCmd->rootdir != NULL &&
+			    setup_chroot(InitCmd) != 0)
+				_exit(99);
+		} else if (InitCmd->jaildir) {	/* legacy jail or chroot */
+			if (setup_jail(InitCmd) != 0)
+				_exit(99);
+		} else if (InitCmd->rootdir) {
+			if (setup_chroot(InitCmd) != 0)
+				_exit(99);
+		}
 
-		setup_gid(cmd);
-		setup_uid(cmd);
+		if (InitCmd->jail_clean) {
+			static char *clean_env[] = { NULL };
+			environ = clean_env;
+			setenv("PATH", _PATH_DEFPATH, 1);
+		}
+		if (setup_gid(InitCmd) != 0 || setup_uid(InitCmd) != 0)
+			_exit(99);
+		if (jailfs_child_finish_sb(sbfd) != 0) {
+			fprintf(stderr, "unable to arm jailfs sb: %s\n",
+				strerror(errno));
+			_exit(99);
+		}
 		execvp(InitCmd->ext_av[0], InitCmd->ext_av);
-		exit(99);
+		fprintf(stderr, "unable to exec \"%s\": %s\n",
+			InitCmd->ext_av[0], strerror(errno));
+		_exit(99);
 	}
 	if (DirectPid >= 0) {
 		RunState = RS_STARTED;
 		LastStart = ts.tv_sec;
 	} else {
+		jailfs_abort_run(InitCmd);
 		setstate_stopped(InitCmd, &ts);
+		LastStop = ts.tv_sec;
+		fprintf(cmd->fp, "svc %s: fork failed: %s\n",
+			cmd->label, strerror(errno));
+		fflush(cmd->fp);
+		return 1;
 	}
 	InitCmd->manual_stop = 0;
 	fprintf(cmd->fp, "svc %s: Starting pid %d\n", cmd->label, DirectPid);
@@ -488,7 +618,9 @@ execute_restart(command_t *cmd)
 {
 	int rc;
 
-	rc = execute_stop(cmd) + execute_start(cmd);
+	rc = execute_stop(cmd);
+	if (rc == 0)
+		rc = execute_start(cmd);
 	return rc;
 }
 
@@ -497,34 +629,74 @@ execute_stop(command_t *cmd)
 {
 	union reaper_info info;
 	struct timespec ts;
-	int save_restart_some;
-	int save_restart_all;
-	int maxwait = 60;
+	int req_kill_all;
+	int req_timo;
+	int has_live;
 
-	save_restart_some = InitCmd->restart_some;
-	save_restart_all = InitCmd->restart_all;
 	if (cmd->commanded)
 		InitCmd->manual_stop = 1;
-	if (cmd->commanded && (cmd->restart_some || cmd->restart_all)) {
-		InitCmd->restart_some = cmd->restart_some;
-		InitCmd->restart_all = cmd->restart_all;
-	}
+	if (cmd->commanded && (cmd->restart_some || cmd->restart_all))
+		req_kill_all = !cmd->restart_some;
+	else
+		req_kill_all = !InitCmd->restart_some;
+	if (cmd->commanded && cmd->termkill_timo >= 0)
+		req_timo = cmd->termkill_timo;
+	else
+		req_timo = (InitCmd->termkill_timo >= 0) ?
+		    InitCmd->termkill_timo : 10;
+
 	fprintf(cmd->fp, "svc %s: Stopping\n", cmd->label);
 	fflush(cmd->fp);
+
+	clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+	if (!StopActive) {
+		StopActive = 1;
+		StopKillAll = req_kill_all;
+		StopTimo = req_timo;
+		StopDeadline = ts.tv_sec + req_timo;
+	} else {
+		if (req_kill_all)
+			StopKillAll = 1;
+		if (req_timo < StopTimo)
+			StopTimo = req_timo;
+		if (ts.tv_sec + req_timo < StopDeadline)
+			StopDeadline = ts.tv_sec + req_timo;
+	}
+
+	has_live = (DirectPid > 0);
+	if (!has_live && StopKillAll) {
+		if ((procctl(P_PID, getpid(), PROC_REAP_STATUS, &info) == 0 &&
+		    info.status.pid_head > 0) ||
+		    (InitCmd->jailfs_path != NULL &&
+		    jailfs_is_populated(InitCmd->jailfs_path) != 0))
+			has_live = 1;
+	}
+	if (!has_live && RunState == RS_STOPPED) {
+		StopActive = 0;
+		return 0;
+	}
 
 	/*
 	 * Start the kill chain going so the master loop's wait3 wakes up.
 	 */
-	if (DirectPid >= 0) {
+	if (StopTimo == 0) {
+		if (StopKillAll && InitCmd->jailfs_path != NULL)
+			jailfs_kill_ns(InitCmd->jailfs_path);
+		if (DirectPid > 0)
+			kill(DirectPid, SIGKILL);
+		else if (StopKillAll &&
+		    procctl(P_PID, getpid(), PROC_REAP_STATUS, &info) == 0 &&
+		    info.status.pid_head > 0)
+			kill(info.status.pid_head, SIGKILL);
+	} else if (DirectPid > 0) {
 		kill(DirectPid, SIGTERM);
-	} else {
+	} else if (StopKillAll) {
 		if (procctl(P_PID, getpid(), PROC_REAP_STATUS, &info) == 0 &&
 		    info.status.pid_head > 0) {
 			kill(info.status.pid_head, SIGTERM);
 		}
 	}
 
-	clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
 	LastStop = ts.tv_sec;
 	RunState = RS_STOPPING1;
 
@@ -536,6 +708,25 @@ execute_stop(command_t *cmd)
 		while (RunState == RS_STOPPING1 ||
 		       RunState == RS_STOPPING2 ||
 		       RunState == RS_STOPPING3) {
+			clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+			if (StopTimo == 0 || ts.tv_sec > StopDeadline) {
+				if (StopKillAll && InitCmd->jailfs_path != NULL)
+					jailfs_kill_ns(InitCmd->jailfs_path);
+				if (DirectPid > 0)
+					kill(DirectPid, SIGKILL);
+				else if (StopKillAll &&
+				    procctl(P_PID, getpid(),
+				    PROC_REAP_STATUS, &info) == 0 &&
+				    info.status.pid_head > 0)
+					kill(info.status.pid_head, SIGKILL);
+			}
+			if (ts.tv_sec > StopDeadline + 60) {
+				fprintf(cmd->fp,
+					"svc %s: Giving up waiting for stop\n",
+					cmd->label);
+				fflush(cmd->fp);
+				return 1;
+			}
 			fprintf(cmd->fp,
 				"svc %s: Waiting for service to stop\n",
 				cmd->label);
@@ -543,17 +734,6 @@ execute_stop(command_t *cmd)
 			pthread_mutex_unlock(&serial_mtx);
 			sleep(1);
 			pthread_mutex_lock(&serial_mtx);
-			if (--maxwait == 0) {
-				fprintf(cmd->fp,
-					"svc %s: Giving up waiting for stop\n",
-					cmd->label);
-				fflush(cmd->fp);
-				break;
-			}
-		}
-		if (cmd->restart_some || cmd->restart_all) {
-			InitCmd->restart_some = save_restart_some;
-			InitCmd->restart_all = save_restart_all;
 		}
 	}
 
@@ -571,9 +751,7 @@ execute_exit(command_t *cmd)
 		cmd->exit_mode = 1;
 	}
 	fprintf(cmd->fp, "svc %s: Stopping and Exiting\n", cmd->label);
-	execute_stop(cmd);
-
-	return 0;
+	return execute_stop(cmd);
 }
 
 int
@@ -611,7 +789,18 @@ execute_status(command_t *cmd)
 		break;
 	}
 
-	fprintf(cmd->fp, "%-16s %s\n", cmd->label, state);
+	if (InitCmd && InitCmd->jailfs_active != NULL) {
+		int pop = jailfs_is_populated(InitCmd->jailfs_active);
+		if (pop < 0) {
+			fprintf(cmd->fp, "%-16s %-18s jailfs=%s populated=unknown\n",
+				cmd->label, state, InitCmd->jailfs_active);
+		} else {
+			fprintf(cmd->fp, "%-16s %-18s jailfs=%s populated=%d\n",
+				cmd->label, state, InitCmd->jailfs_active, pop);
+		}
+	} else {
+		fprintf(cmd->fp, "%-16s %s\n", cmd->label, state);
+	}
 
 	return 0;
 }
@@ -808,12 +997,14 @@ static
 void
 setstate_stopped(command_t *cmd, struct timespec *ts)
 {
+	StopActive = 0;
 	if (RunState != RS_STOPPED) {
 		RunState = RS_STOPPED;
 		LastStop = ts->tv_sec;
 		if (cmd->sync_mode)	/* support -s option */
 			sync();
 	}
+	jailfs_finish_run(cmd);
 }
 
 static

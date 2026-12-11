@@ -55,6 +55,21 @@ sreplace(char **strp, const char *orig)
 		*strp = strdup(orig);
 }
 
+int
+sreplace_checked(char **strp, const char *orig)
+{
+	char *dup = NULL;
+
+	if (orig != NULL) {
+		dup = strdup(orig);
+		if (dup == NULL)
+			return (-1);
+	}
+	free(*strp);
+	*strp = dup;
+	return (0);
+}
+
 void
 sdup(char **strp)
 {

@@ -43,6 +43,11 @@
 
 static int execute_remote(command_t *cmd, int (*func)(command_t *cmd));
 static int process_jailspec(command_t *cmd, const char *spec);
+static int append_line(char **strp, const char *line);
+static int append_csv(char **strp, const char *item);
+static int append_tokens(char **strp, const char *spec, FILE *fp, char opt);
+static int append_vis(char **strp, const char *spec, FILE *fp);
+static int append_conf(char **strp, const char *spec, FILE *fp);
 
 int
 main(int ac, char **av)
@@ -65,7 +70,7 @@ main(int ac, char **av)
 int
 process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 {
-	const char *optstr = "dfhp:r:R:xst:u:g:G:l:c:mj:k:T:F:";
+	const char *optstr = "dfhp:r:R:xst:u:g:G:l:c:mj:k:T:F:J:C:V:I:O:";
 	struct group *grent;
 	struct passwd *pwent;
 	char *sub;
@@ -107,11 +112,15 @@ process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 			cmd->restart_some = 1;
 			cmd->restart_all = 0;
 			cmd->restart_timo = strtol(optarg, NULL, 0);
+			if (cmd->restart_timo < 0)
+				cmd->restart_timo = 0;
 			break;
 		case 'R':
 			cmd->restart_some = 0;
 			cmd->restart_all = 1;
 			cmd->restart_timo = strtol(optarg, NULL, 0);
+			if (cmd->restart_timo < 0)
+				cmd->restart_timo = 0;
 			break;
 		case 'x':
 			cmd->exit_mode = 1;
@@ -216,8 +225,38 @@ process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 			sreplace(&cmd->jaildir, optarg);
 			break;
 		case 'k':
-			rc = process_jailspec(cmd, optarg);
-			if (rc)
+			if (process_jailspec(cmd, optarg) != 0)
+				goto failed;
+			break;
+		case 'J':
+			if (strcmp(optarg, "none") == 0) {
+				cmd->jailfs_disabled = 1;
+				cmd->jailfs_explicit = 0;
+				sreplace(&cmd->jailfs_path, NULL);
+			} else {
+				cmd->jailfs_disabled = 0;
+				cmd->jailfs_explicit = 1;
+				if (sreplace_checked(&cmd->jailfs_path,
+				    optarg) != 0) {
+					fprintf(fp, "out of memory\n");
+					goto failed;
+				}
+			}
+			break;
+		case 'C':
+			if (append_tokens(&cmd->jailfs_caps, optarg, fp, 'C') != 0)
+				goto failed;
+			break;
+		case 'V':
+			if (append_vis(&cmd->jailfs_vis, optarg, fp) != 0)
+				goto failed;
+			break;
+		case 'I':
+			if (append_tokens(&cmd->jailfs_iso, optarg, fp, 'I') != 0)
+				goto failed;
+			break;
+		case 'O':
+			if (append_conf(&cmd->jailfs_conf, optarg, fp) != 0)
 				goto failed;
 			break;
 		case 'T':
@@ -447,6 +486,15 @@ free_cmd(command_t *cmd)
 	sfree(&cmd->logfile);
 	sfree(&cmd->rootdir);
 	sfree(&cmd->jaildir);
+	sfree(&cmd->jailfs_path);
+	sfree(&cmd->jailfs_active);
+	sfree(&cmd->jailfs_sb);
+	sfree(&cmd->jailfs_caps);
+	sfree(&cmd->jailfs_vis);
+	sfree(&cmd->jailfs_iso);
+	sfree(&cmd->jailfs_conf);
+	sfree(&cmd->jailfs_ipv4);
+	sfree(&cmd->jailfs_ipv6);
 	sfree(&cmd->proctitle);
 	sfree(&cmd->directive);
 	sfree(&cmd->label);
@@ -458,6 +506,125 @@ free_cmd(command_t *cmd)
 	}
 
 	bzero(cmd, sizeof(*cmd));
+}
+
+static int
+append_line(char **strp, const char *line)
+{
+	char *nstr;
+
+	if (*strp != NULL) {
+		if (asprintf(&nstr, "%s%s\n", *strp, line) < 0)
+			return (1);
+	} else {
+		if (asprintf(&nstr, "%s\n", line) < 0)
+			return (1);
+	}
+	free(*strp);
+	*strp = nstr;
+	return (0);
+}
+
+static int
+append_csv(char **strp, const char *item)
+{
+	char *nstr;
+
+	if (*strp != NULL) {
+		if (asprintf(&nstr, "%s,%s", *strp, item) < 0)
+			return (1);
+	} else {
+		nstr = strdup(item);
+		if (nstr == NULL)
+			return (1);
+	}
+	free(*strp);
+	*strp = nstr;
+	return (0);
+}
+
+static int
+append_tokens(char **strp, const char *spec, FILE *fp, char opt)
+{
+	char *cpy, *tok, *p;
+
+	if (spec == NULL || *spec == '\0') {
+		fprintf(fp, "-%c requires a non-empty value\n", opt);
+		return (1);
+	}
+	cpy = strdup(spec);
+	if (cpy == NULL)
+		return (1);
+	p = cpy;
+	while ((tok = strsep(&p, ",")) != NULL) {
+		if (*tok == '\0' || strpbrk(tok, " \t\r\n") != NULL) {
+			fprintf(fp, "invalid -%c token \"%s\"\n", opt, tok);
+			free(cpy);
+			return (1);
+		}
+		if (append_line(strp, tok) != 0) {
+			free(cpy);
+			return (1);
+		}
+	}
+	free(cpy);
+	return (0);
+}
+
+static int
+append_vis(char **strp, const char *spec, FILE *fp)
+{
+	const char *colon, *perms;
+	char *line;
+	size_t plen;
+
+	colon = (spec != NULL) ? strrchr(spec, ':') : NULL;
+	if (colon == NULL || colon == spec || spec[0] != '/') {
+		fprintf(fp, "-V requires /path:perms (got \"%s\")\n",
+		    spec ? spec : "");
+		return (1);
+	}
+	perms = colon + 1;
+	plen = (size_t)(colon - spec);
+	if (*perms == '\0' || strpbrk(spec, " \t\r\n") != NULL) {
+		fprintf(fp, "invalid -V rule \"%s\"\n", spec);
+		return (1);
+	}
+	if (asprintf(&line, "%.*s %s", (int)plen, spec, perms) < 0)
+		return (1);
+	if (append_line(strp, line) != 0) {
+		free(line);
+		return (1);
+	}
+	free(line);
+	return (0);
+}
+
+static int
+append_conf(char **strp, const char *spec, FILE *fp)
+{
+	const char *eq;
+	size_t klen;
+
+	if (spec != NULL) {
+		while (*spec == ' ' || *spec == '\t')
+			++spec;
+	}
+	eq = (spec != NULL) ? strchr(spec, '=') : NULL;
+	if (eq == NULL || eq == spec || eq[1] == '\0' ||
+	    strpbrk(spec, "\r\n") != NULL) {
+		fprintf(fp, "-O requires key=val (got \"%s\")\n",
+		    spec ? spec : "");
+		return (1);
+	}
+	klen = (size_t)(eq - spec);
+	while (klen > 0 && (spec[klen - 1] == ' ' || spec[klen - 1] == '\t'))
+		--klen;
+	if (klen == 9 && strncmp(spec, "transient", 9) == 0) {
+		fprintf(fp, "-O transient is managed automatically by svc\n");
+		return (1);
+	}
+	return (append_line(strp, spec));
 }
 
 static
@@ -472,8 +639,13 @@ process_jailspec(command_t *cmd, const char *spec)
 	while (ptr) {
 		if (strcmp(ptr, "clean") == 0) {
 			cmd->jail_clean = 1;
-		} else if (strncmp(ptr, "ip=", 3) == 0) {
-			assert(0); /* XXX TODO */
+		} else if (strncmp(ptr, "ip=", 3) == 0 && ptr[3] != '\0') {
+			char **dst = (strchr(ptr + 3, ':') != NULL) ?
+			    &cmd->jailfs_ipv6 : &cmd->jailfs_ipv4;
+			if (append_csv(dst, ptr + 3) != 0) {
+				rc = 1;
+				break;
+			}
 		} else {
 			fprintf(cmd->fp, "jail-spec '%s' not understood\n",
 				ptr);

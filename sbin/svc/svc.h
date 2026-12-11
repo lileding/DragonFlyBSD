@@ -76,10 +76,23 @@ typedef struct SvcCommand {
 	int	empty_label : 1;	/* label not specified (vs 'all') */
 	int	commanded : 1;		/* command by system operator */
 	int	force_remove_files : 1;
+	int	jailfs_disabled : 1;	/* -J none */
+	int	jailfs_explicit : 1;	/* -J <path> */
+	int	jailfs_created : 1;	/* svc created jailfs_path */
 	FILE	*fp;			/* nominal output */
 	char	*piddir;
 	char	*rootdir;
 	char	*jaildir;
+	char	*jailfs_path;
+	char	*jailfs_active;
+	char	*jailfs_sb;
+	char	*jailfs_caps;
+	char	*jailfs_vis;
+	char	*jailfs_iso;
+	char	*jailfs_conf;
+	char	*jailfs_ipv4;
+	char	*jailfs_ipv6;
+	unsigned int jailfs_seq;
 	char	*logfile;
 	char	*proctitle;
 	char	*directive;
@@ -124,6 +137,7 @@ void free_cmd(command_t *cmd);
 
 void sfree(char **strp);
 void sreplace(char **strp, const char *orig);
+int sreplace_checked(char **strp, const char *orig);
 void sdup(char **strp);
 void afree(char ***aryp);
 void adup(char ***aryp);
@@ -144,3 +158,17 @@ int execute_status(command_t *cmd);
 int execute_log(command_t *cmd);
 int execute_logfile(command_t *cmd);
 int execute_help(command_t *cmd);
+
+int jailfs_write_file(const char *dir, const char *name, const char *data);
+int jailfs_init_ns(command_t *cmd);
+void jailfs_cleanup_ns(command_t *cmd);
+int jailfs_is_populated(const char *nsdir);
+int jailfs_kill_ns(const char *nsdir);
+int jailfs_enter_bare(const char *nsdir);
+int jailfs_has_boundary(const command_t *cmd);
+int jailfs_has_exec_boundary(const command_t *cmd);
+int jailfs_prepare_run(command_t *cmd, FILE *fp);
+void jailfs_abort_run(command_t *cmd);
+void jailfs_finish_run(command_t *cmd);
+int jailfs_child_enter(command_t *cmd, int *sbfdp);
+int jailfs_child_finish_sb(int sbfd);
