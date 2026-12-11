@@ -9,11 +9,13 @@
 #include <sys/dirent.h>
 #include <sys/event.h>
 #include <sys/file.h>
+#include <sys/filedesc.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
+#include <sys/nlookup.h>
 #include <sys/proc.h>
 #include <sys/sbuf.h>
 #include <sys/spinlock2.h>
@@ -81,8 +83,8 @@ struct jailfs_open {
 
 static struct lock jailfs_mounts_lock =
     LOCK_INITIALIZER("jailfsmnt", 0, 0);
-static LIST_HEAD(, jailfs_mount) jailfs_mounts =
-    LIST_HEAD_INITIALIZER(jailfs_mounts);
+static TAILQ_HEAD(, jailfs_mount) jailfs_mounts =
+    TAILQ_HEAD_INITIALIZER(jailfs_mounts);
 static uint64_t jailfs_next_mount_seq = 1;
 
 static int
@@ -227,7 +229,7 @@ jailfs_view_attach(struct jailfs_mount *kmp)
 	kmp->root_vnode = vp;
 	lockmgr(&jailfs_mounts_lock, LK_EXCLUSIVE);
 	kmp->mount_seq = jailfs_next_mount_seq++;
-	LIST_INSERT_HEAD(&jailfs_mounts, kmp, entry);
+	TAILQ_INSERT_TAIL(&jailfs_mounts, kmp, entry);
 	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
 	return (0);
 }
@@ -235,11 +237,104 @@ jailfs_view_attach(struct jailfs_mount *kmp)
 struct jailfs_path_cand {
 	struct jail_ns	*view_root;
 	struct nchandle	 mnton;
+	struct nchandle	 mntpt;
 	uint64_t	 seq;
 	u_int		 depth;
 	bool		 is_rdir;
 	bool		 match;
 };
+
+static void
+jailfs_path_cand_drop(struct jailfs_path_cand *cand)
+{
+	if (cand->mnton.ncp != NULL)
+		cache_drop(&cand->mnton);
+	if (cand->mntpt.ncp != NULL)
+		cache_drop(&cand->mntpt);
+	if (cand->view_root != NULL) {
+		jailns_drop(cand->view_root);
+		cand->view_root = NULL;
+	}
+}
+
+/* Returns true if a should come after b (max-heap order for heapsort). */
+static bool
+jailfs_cand_worse(const struct jailfs_path_cand *a,
+    const struct jailfs_path_cand *b)
+{
+	if (a->depth != b->depth)
+		return (a->depth < b->depth);
+	return (a->seq > b->seq);
+}
+
+static void
+jailfs_cand_sift(struct jailfs_path_cand *cands, size_t n, size_t root)
+{
+	for (;;) {
+		size_t left = root * 2 + 1;
+		size_t best = root;
+
+		if (left < n && jailfs_cand_worse(&cands[left], &cands[best]))
+			best = left;
+		if (left + 1 < n &&
+		    jailfs_cand_worse(&cands[left + 1], &cands[best]))
+			best = left + 1;
+		if (best == root)
+			break;
+		{
+			struct jailfs_path_cand tmp = cands[root];
+			cands[root] = cands[best];
+			cands[best] = tmp;
+		}
+		root = best;
+	}
+}
+
+static void
+jailfs_cand_heapsort(struct jailfs_path_cand *cands, size_t n)
+{
+	size_t i;
+
+	if (n < 2)
+		return;
+	for (i = n / 2; i > 0; --i)
+		jailfs_cand_sift(cands, n, i - 1);
+	for (i = n - 1; i > 0; --i) {
+		struct jailfs_path_cand tmp = cands[0];
+		cands[0] = cands[i];
+		cands[i] = tmp;
+		jailfs_cand_sift(cands, i, 0);
+	}
+}
+
+static bool
+jailfs_path_accessible(const char *path, struct ucred *cred,
+    struct mount *want_mp, struct jail_ns *want_ns)
+{
+	struct nlookupdata nd;
+	struct vnode *vp = NULL;
+	struct jailfs_entry *entry;
+	bool ok = false;
+
+	if (nlookup_init(&nd, path, UIO_SYSSPACE, NLC_SHAREDLOCK) != 0)
+		return (false);
+	if (cred != NULL)
+		nd.nl_cred = cred;
+	if (nlookup(&nd) == 0 &&
+	    nd.nl_nch.mount == want_mp &&
+	    cache_vref(&nd.nl_nch, nd.nl_cred, &vp) == 0) {
+		if (vp->v_type == VDIR && vp->v_mount == want_mp &&
+		    vp->v_data != NULL) {
+			entry = vp->v_data;
+			if (entry->slot == JAILFS_SLOT_DIR &&
+			    entry->ns == want_ns)
+				ok = true;
+		}
+		vrele(vp);
+	}
+	nlookup_done(&nd);
+	return (ok);
+}
 
 int
 jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
@@ -249,16 +344,21 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 	struct jailfs_mount *kmp;
 	struct nchandle rdir;
 	char *relbuf = NULL;
-	size_t cap = 0, want, count = 0, i, j;
+	size_t cap = 0, want, count = 0, nmatch = 0, i;
 	int error = ENOENT;
 
-	(void)cred;
 	if (ns == NULL || caller == NULL || bufsz == 0)
 		return (ENOENT);
 	bzero(&rdir, sizeof(rdir));
-	lwkt_gettoken(&caller->p_token);
-	if (caller->p_fd != NULL && caller->p_fd->fd_nrdir.ncp != NULL)
-		cache_copy(&caller->p_fd->fd_nrdir, &rdir);
+	lwkt_gettoken_shared(&caller->p_token);
+	if (caller->p_fd != NULL) {
+		struct filedesc *fdp = caller->p_fd;
+
+		spin_lock_shared(&fdp->fd_spin);
+		if (fdp->fd_nrdir.ncp != NULL)
+			cache_copy(&fdp->fd_nrdir, &rdir);
+		spin_unlock_shared(&fdp->fd_spin);
+	}
 	lwkt_reltoken(&caller->p_token);
 	if (rdir.ncp == NULL)
 		return (ENOENT);
@@ -266,7 +366,7 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 	for (;;) {
 		lockmgr(&jailfs_mounts_lock, LK_SHARED);
 		want = 0;
-		LIST_FOREACH(kmp, &jailfs_mounts, entry)
+		TAILQ_FOREACH(kmp, &jailfs_mounts, entry)
 			++want;
 		if (want == 0) {
 			lockmgr(&jailfs_mounts_lock, LK_RELEASE);
@@ -292,7 +392,7 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 			continue;
 		}
 		count = 0;
-		LIST_FOREACH(kmp, &jailfs_mounts, entry) {
+		TAILQ_FOREACH(kmp, &jailfs_mounts, entry) {
 			struct mount *mp = kmp->mount;
 
 			if ((mp->mnt_kern_flag &
@@ -303,6 +403,8 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 			cands[count].view_root = kmp->view_root;
 			jailns_hold(kmp->view_root);
 			bzero(&cands[count].mnton, sizeof(cands[count].mnton));
+			bzero(&cands[count].mntpt, sizeof(cands[count].mntpt));
+			cache_copy(&mp->mnt_ncmountpt, &cands[count].mntpt);
 			cands[count].is_rdir =
 			    (mp->mnt_ncmountpt.ncp == rdir.ncp &&
 			    mp->mnt_ncmountpt.mount == rdir.mount);
@@ -333,29 +435,25 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 	}
 	jailns_unlock();
 
-	/* Deepest view_root first; oldest mount (lowest seq) wins ties. */
-	for (i = 1; i < count; ++i) {
-		struct jailfs_path_cand key = cands[i];
-
-		for (j = i; j > 0; --j) {
-			const struct jailfs_path_cand *prev = &cands[j - 1];
-			bool after = false;
-
-			if (key.match != prev->match)
-				after = key.match;
-			else if (key.depth != prev->depth)
-				after = (key.depth > prev->depth);
-			else
-				after = (key.seq < prev->seq);
-			if (!after)
-				break;
-			cands[j] = cands[j - 1];
+	/* Compact matches and release non-matching mount refs immediately. */
+	for (i = 0; i < count; ++i) {
+		if (!cands[i].match) {
+			jailfs_path_cand_drop(&cands[i]);
+			continue;
 		}
-		cands[j] = key;
+		if (nmatch != i)
+			cands[nmatch] = cands[i];
+		++nmatch;
 	}
+	count = nmatch;
+	if (count == 0)
+		goto out;
+
+	/* Deepest view_root first; oldest mount (lowest seq) wins ties. */
+	jailfs_cand_heapsort(cands, count);
 
 	relbuf = kmalloc(MAXPATHLEN, M_JAILFS, M_WAITOK);
-	for (i = 0; i < count && cands[i].match; ++i) {
+	for (i = 0; i < count; ++i) {
 		char *mpath = NULL, *freepath = NULL;
 		const char *base;
 		size_t blen, rlen, outlen;
@@ -394,17 +492,17 @@ jailfs_resolve_ns_path(struct jail_ns *ns, struct proc *caller,
 		if (!jailns_vis_path_visible(curthread, buf, outlen,
 		    JAILNS_VIS_R))
 			continue;
+		if (!jailfs_path_accessible(buf, cred, cands[i].mntpt.mount,
+		    ns))
+			continue;
 		error = 0;
 		break;
 	}
 out:
 	if (relbuf != NULL)
 		kfree(relbuf, M_JAILFS);
-	for (i = 0; i < count; ++i) {
-		if (cands[i].mnton.ncp != NULL)
-			cache_drop(&cands[i].mnton);
-		jailns_drop(cands[i].view_root);
-	}
+	for (i = 0; i < count; ++i)
+		jailfs_path_cand_drop(&cands[i]);
 	if (cands != NULL)
 		kfree(cands, M_JAILFS);
 	cache_drop(&rdir);
@@ -415,7 +513,7 @@ void
 jailfs_view_detach(struct jailfs_mount *kmp)
 {
 	lockmgr(&jailfs_mounts_lock, LK_EXCLUSIVE);
-	LIST_REMOVE(kmp, entry);
+	TAILQ_REMOVE(&jailfs_mounts, kmp, entry);
 	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
 	KKASSERT(RB_EMPTY(&kmp->entries));
 	kmp->root_vnode = NULL;
@@ -428,7 +526,7 @@ jailfs_views_names_appeared(void)
 	struct jailfs_mount *kmp;
 
 	lockmgr(&jailfs_mounts_lock, LK_SHARED);
-	LIST_FOREACH(kmp, &jailfs_mounts, entry)
+	TAILQ_FOREACH(kmp, &jailfs_mounts, entry)
 		atomic_add_int(&kmp->mount->mnt_namecache_gen, 1);
 	lockmgr(&jailfs_mounts_lock, LK_RELEASE);
 }
@@ -453,11 +551,11 @@ jailfs_views_collect_vnodes(struct jail_ns *ns, int slot_filter, u_int *countp)
 	}
 
 	lockmgr(&jailfs_mounts_lock, LK_SHARED);
-	LIST_FOREACH(kmp, &jailfs_mounts, entry)
+	TAILQ_FOREACH(kmp, &jailfs_mounts, entry)
 		++nmounts;
 	held = kmalloc(sizeof(*held) * (nmounts * per_mount + 1),
 	    M_JAILFS, M_WAITOK);
-	LIST_FOREACH(kmp, &jailfs_mounts, entry) {
+	TAILQ_FOREACH(kmp, &jailfs_mounts, entry) {
 		spin_lock(&kmp->entry_spin);
 		for (slot = first; slot <= last; ++slot) {
 			entry = jailfs_entry_find_locked(kmp, ns_id, slot);

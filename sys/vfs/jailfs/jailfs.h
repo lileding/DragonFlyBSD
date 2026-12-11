@@ -47,7 +47,7 @@ struct jailfs_mount {
 	struct spinlock			entry_spin;
 	struct jailfs_entry_tree	entries;
 	uint64_t			mount_seq;
-	LIST_ENTRY(jailfs_mount)	entry;
+	TAILQ_ENTRY(jailfs_mount)	entry;
 };
 
 MALLOC_DECLARE(M_JAILFS);

@@ -13,6 +13,7 @@
 #include <sys/mount.h>
 #include <sys/namecache.h>
 #include <sys/proc.h>
+#include <sys/spinlock2.h>
 #include <sys/vnode.h>
 
 void
@@ -235,6 +236,7 @@ jailns_fd_root_swap_locked(struct proc *p, struct jailns_fd_root *newfr,
 	struct filedesc *fdp = p->p_fd;
 
 	bzero(oldfr, sizeof(*oldfr));
+	spin_lock(&fdp->fd_spin);
 	oldfr->rdir = fdp->fd_rdir;
 	oldfr->nrdir = fdp->fd_nrdir;
 	fdp->fd_rdir = newfr->rdir;
@@ -257,6 +259,7 @@ jailns_fd_root_swap_locked(struct proc *p, struct jailns_fd_root *newfr,
 		newfr->cdir = NULL;
 		bzero(&newfr->ncdir, sizeof(newfr->ncdir));
 	}
+	spin_unlock(&fdp->fd_spin);
 	if ((p->p_flags & P_DIDCHROOT) == 0) {
 		p->p_flags |= P_DIDCHROOT;
 		if (p->p_depth <= 65535 - 32)
