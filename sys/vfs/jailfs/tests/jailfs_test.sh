@@ -1805,6 +1805,157 @@ expect_absent "${root}/piso/sub/jail.exec"
     fail "outward jail.pids within same proc domain failed"
 rmdir "${root}/piso/sub" "${root}/piso"
 
+# Unprivileged nobody proc isolation: same-UID & same-session SIGCONT isolation.
+mkdir "${root}/uproc"
+chown 65534:65534 "${root}/uproc" "${root}/uproc/jail.pids"
+"${JFTEST}" run-as 65534 65534 /bin/sh -e -c "
+	mkdir '${root}/uproc/sub1' '${root}/uproc/sub2'
+	printf 'proc\n' > '${root}/uproc/sub1/jail.isolation'
+	printf 'proc\n' > '${root}/uproc/sub2/jail.isolation'
+" || fail "nobody failed to create jail.isolation = proc children"
+expect_exists "${root}/uproc/sub1/jail.exec"
+"${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" /bin/sleep 30 &
+host_npid=$!
+"${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+    "${root}/uproc/sub2/jail.exec" /bin/sleep 30 &
+sib_npid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && \
+    ! { grep -qx "${host_npid}" "${root}/uproc/jail.pids" && \
+        grep -qx "${sib_npid}" "${root}/uproc/sub2/jail.pids"; }; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_member "${root}/uproc" "${host_npid}"
+expect_member "${root}/uproc/sub2" "${sib_npid}"
+# Warm positive procfs namecache for host_npid; sub1 must still get ENOENT.
+"${JFTEST}" readlink "/proc/${host_npid}/file" >/dev/null ||
+    fail "warm /proc/host_npid/file failed"
+
+for tpid in "${host_npid}" "${sib_npid}"; do
+	expect_error "proc iso blocks kill(${tpid})" "Operation not permitted" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe kill "${tpid}"
+	expect_error "proc iso blocks same-session SIGCONT(${tpid})" \
+	    "Operation not permitted" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe sigcont "${tpid}"
+	expect_error "proc iso blocks ptrace(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe ptrace "${tpid}"
+	expect_error "proc iso blocks getpriority(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe prio "${tpid}"
+	expect_error "proc iso blocks EVFILT_PROC(${tpid})" "Permission denied" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe kqueue "${tpid}"
+	expect_error "proc iso blocks sysctl(${tpid})" "No such process" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" proc-probe sysctl "${tpid}"
+	expect_error "proc iso hides /proc/${tpid} stat" \
+	    "No such file or directory" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" /usr/bin/stat "/proc/${tpid}"
+	expect_error "proc iso hides /proc/${tpid}/file" \
+	    "No such file or directory" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" readlink "/proc/${tpid}/file"
+	expect_error "proc iso hides /proc/${tpid}/jail" \
+	    "No such file or directory" \
+	    "${JFTEST}" run-as 65534 65534 "${JFTEST}" exec-enter \
+	    "${root}/uproc/sub1/jail.exec" "${JFTEST}" readlink "/proc/${tpid}/jail"
+done
+# Outer parent nobody can still inspect and kill child domain process.
+"${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
+    "${JFTEST}" proc-probe kill "${sib_npid}" || fail "outer nobody kill child failed"
+"${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
+    "${JFTEST}" proc-probe sysctl "${sib_npid}" || fail "outer nobody sysctl child failed"
+expect_eq "outer nobody reads child /proc/pid/jail" \
+    "$("${JFTEST}" enter-as 65534 65534 "${root}/uproc/jail.pids" \
+       "${JFTEST}" readlink "/proc/${sib_npid}/jail")" \
+    "${root}/uproc/sub2"
+"${JFTEST}" run-as 65534 65534 "${JFTEST}" write "${root}/uproc/sub2/jail.kill" "1"
+kill "${host_npid}" 2>/dev/null || true
+wait "${sib_npid}" "${host_npid}" 2>/dev/null || true
+wait_populated "${root}/uproc" 0
+rmdir "${root}/uproc/sub1" "${root}/uproc/sub2" "${root}/uproc"
+
+# Multi-level proc nesting & max depth 32 (33rd returns ELOOP).
+mkdir "${root}/dp"
+dp_cur="${root}/dp"
+i=1
+while [ "${i}" -le 32 ]; do
+	dp_cur="${dp_cur}/l${i}"
+	mkdir "${dp_cur}"
+	printf 'proc\n' > "${dp_cur}/jail.isolation"
+	i=$((i + 1))
+done
+"${JFTEST}" exec-enter "${dp_cur}/jail.exec" /usr/bin/true ||
+    fail "32-level nested proc domain failed"
+mkdir "${dp_cur}/l33"
+touch "${dp_cur}/l33/jail.isolation"
+expect_error "33-level proc domain returns ELOOP" \
+    "Too many levels of symbolic links" \
+    "${JFTEST}" write "${dp_cur}/l33/jail.isolation" "proc"
+# Verify l1 sees l2 sleeper while l2 cannot see l1 sleeper.
+"${JFTEST}" exec-enter "${root}/dp/l1/jail.exec" /bin/sleep 30 &
+d1_pid=$!
+"${JFTEST}" exec-enter "${root}/dp/l1/l2/jail.exec" /bin/sleep 30 &
+d2_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && \
+    ! { grep -qx "${d1_pid}" "${root}/dp/l1/jail.pids" && \
+        grep -qx "${d2_pid}" "${root}/dp/l1/l2/jail.pids"; }; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+"${JFTEST}" exec-enter "${root}/dp/l1/jail.exec" \
+    "${JFTEST}" proc-probe sysctl "${d2_pid}" || fail "l1 could not see child l2"
+expect_error "l2 cannot see ancestor l1" "No such process" \
+    "${JFTEST}" exec-enter "${root}/dp/l1/l2/jail.exec" \
+    "${JFTEST}" proc-probe sysctl "${d1_pid}"
+"${JFTEST}" write "${root}/dp/jail.kill" "1"
+wait "${d1_pid}" "${d2_pid}" 2>/dev/null || true
+wait_populated "${root}/dp" 0
+rmdir "${dp_cur}/l33"
+i=32
+while [ "${i}" -ge 1 ]; do
+	rmdir "${dp_cur}"
+	dp_cur="${dp_cur%/l${i}}"
+	i=$((i - 1))
+done
+rmdir "${root}/dp"
+
+# Composition with jail.root: allow_sysvipc preserved unless noipc; + proc child.
+mkdir "${root}/j3b"
+printf 'allow_sysvipc = 1\n' > "${root}/j3b/jail.conf"
+printf '%s\n' "${jroot}" > "${root}/j3b/jail.root"
+"${JFTEST}" exec-enter "${root}/j3b/jail.exec" /root/jftest sysv shm ||
+    fail "traditional jail with allow_sysvipc=1 blocked sysv shm"
+mkdir "${root}/j3b/noipc_c" "${root}/j3b/pchild"
+printf 'noipc\n' > "${root}/j3b/noipc_c/jail.capability"
+expect_error "jail.root + noipc blocks sysv shm" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/j3b/noipc_c/jail.exec" /root/jftest sysv shm
+printf 'proc\n' > "${root}/j3b/pchild/jail.isolation"
+"${JFTEST}" exec-enter "${root}/j3b/jail.exec" /bin/sleep 30 &
+j3b_pid=$!
+tries=0
+while [ "${tries}" -lt 50 ] && ! grep -qx "${j3b_pid}" "${root}/j3b/jail.pids"; do
+	sleep 0.05
+	tries=$((tries + 1))
+done
+expect_eq "jail.root + proc child sees jail marker" \
+    "$("${JFTEST}" exec-enter "${root}/j3b/pchild/jail.exec" /bin/cat /marker)" \
+    "in-jroot-1"
+expect_error "jail.root + proc child isolated from parent jail proc" \
+    "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/j3b/pchild/jail.exec" \
+    /root/jftest proc-probe kill "${j3b_pid}"
+"${JFTEST}" write "${root}/j3b/jail.kill" "1"
+wait "${j3b_pid}" 2>/dev/null || true
+wait_populated "${root}/j3b" 0
+rmdir "${root}/j3b/noipc_c" "${root}/j3b/pchild" "${root}/j3b"
+
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
 jroot=""
