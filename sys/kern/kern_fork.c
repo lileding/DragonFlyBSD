@@ -1324,9 +1324,43 @@ reaper_exit(struct proc *p)
 }
 
 /*
- * Return a held (PHOLD) process representing the reaper for process (p).
- * NULL should not normally be returned.  Caller should PRELE() the returned
- * reaper process when finished.
+ * Return true if anc equals desc or lies on desc's p_pptr ancestor chain.
+ * Caller must hold a reference (PHOLD) on desc or otherwise keep it alive.
+ */
+bool
+proc_is_ancestor(struct proc *anc, struct proc *desc)
+{
+	struct proc *cur, *next;
+	bool found = false;
+
+	if (anc == NULL || desc == NULL)
+		return (false);
+	cur = desc;
+	PHOLD(cur);
+	while (cur != NULL) {
+		if (cur == anc) {
+			found = true;
+			break;
+		}
+		if (cur == initproc)
+			break;
+		lwkt_gettoken_shared(&cur->p_token);
+		next = cur->p_pptr;
+		if (next != NULL)
+			PHOLD(next);
+		lwkt_reltoken(&cur->p_token);
+		PRELE(cur);
+		cur = next;
+	}
+	if (cur != NULL)
+		PRELE(cur);
+	return (found);
+}
+
+/*
+ * Return a held (PHOLD) process representing the reaper for process (p),
+ * optionally skipping any reaper that lies in avoid's descendant subtree so
+ * reparenting cannot form a p_pptr cycle.
  *
  * Remove dead internal nodes while we are at it.
  *
@@ -1334,7 +1368,7 @@ reaper_exit(struct proc *p)
  * The returned process's token is NOT acquired by this routine.
  */
 struct proc *
-reaper_get(struct sysreaper *reap)
+reaper_get_safe(struct sysreaper *reap, struct proc *avoid)
 {
 	struct sysreaper *next;
 	struct proc *reproc;
@@ -1350,21 +1384,26 @@ reaper_get(struct sysreaper *reap)
 	while (reap) {
 		lockmgr(&reap->lock, LK_SHARED);
 		if (reap->p) {
-			/*
-			 * Probable reaper
-			 */
-			if (reap->p) {
-				reproc = reap->p;
-				PHOLD(reproc);
+			reproc = reap->p;
+			PHOLD(reproc);
+			if (avoid == NULL || reproc == initproc) {
 				lockmgr(&reap->lock, LK_RELEASE);
 				reaper_drop(reap);
 				return reproc;
 			}
-
-			/*
-			 * Raced, try again
-			 */
+			next = reap->parent;
+			if (next != NULL)
+				reaper_hold(next);
 			lockmgr(&reap->lock, LK_RELEASE);
+			if (!proc_is_ancestor(avoid, reproc)) {
+				if (next != NULL)
+					reaper_drop(next);
+				reaper_drop(reap);
+				return reproc;
+			}
+			PRELE(reproc);
+			reaper_drop(reap);
+			reap = next;
 			continue;
 		}
 
@@ -1386,9 +1425,13 @@ reaper_get(struct sysreaper *reap)
 				    next->p == NULL) {
 					/*
 					 * reap->parent inherits ref from next.
+					 * Serialize link rewrite against
+					 * shared reaper_lock topology walks.
 					 */
+					lockmgr(&reaper_lock, LK_EXCLUSIVE);
 					reap->parent = next->parent;
 					next->parent = NULL;
+					lockmgr(&reaper_lock, LK_RELEASE);
 					reaper_drop(next);	/* ours */
 					reaper_drop(next);	/* old parent */
 					next = reap->parent;
@@ -1402,6 +1445,12 @@ reaper_get(struct sysreaper *reap)
 		reap = next;
 	}
 	return NULL;
+}
+
+struct proc *
+reaper_get(struct sysreaper *reap)
+{
+	return (reaper_get_safe(reap, NULL));
 }
 
 /*

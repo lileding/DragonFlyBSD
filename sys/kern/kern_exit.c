@@ -560,7 +560,7 @@ exit1(int rv)
 	reproc = NULL;
 	q = LIST_FIRST(&p->p_children);
 	if (q) {
-		reproc = reaper_get(reap);
+		reproc = reaper_get_safe(reap, p);
 		lwkt_gettoken(&reproc->p_token);
 		while ((q = LIST_FIRST(&p->p_children)) != NULL) {
 			PHOLD(q);
@@ -622,7 +622,7 @@ exit1(int rv)
 	 */
 	if (p->p_pptr->p_sigacts->ps_flag & (PS_NOCLDWAIT | PS_CLDSIGIGN)) {
 		if (reproc == NULL)
-			reproc = reaper_get(reap);
+			reproc = reaper_get_safe(reap, p);
 		proc_reparent(p, reproc);
 	}
 	if (reproc)

@@ -355,7 +355,8 @@ kern_ptrace(struct proc *curp, int req, pid_t pid, void *addr,
 
 				pp = pfind(p->p_oppid);
 				if (pp) {
-					proc_reparent(p, pp);
+					if (!proc_is_ancestor(p, pp))
+						proc_reparent(p, pp);
 					PRELE(pp);
 				}
 			}

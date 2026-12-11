@@ -616,7 +616,9 @@ struct sysreaper *reaper_attach_jailns(struct proc *p, struct sysreaper *reap);
 bool	reaper_is_descendant(struct sysreaper *target, struct proc *p);
 struct sysreaper *reaper_exit(struct proc *p);
 void	reaper_init(struct proc *p, struct sysreaper *reap);
+bool	proc_is_ancestor(struct proc *anc, struct proc *desc);
 struct proc *reaper_get(struct sysreaper *reap);
+struct proc *reaper_get_safe(struct sysreaper *reap, struct proc *avoid);
 int	reaper_kill(struct sysreaper *reap, struct reaper_kill *rk);
 
 u_int32_t	procrunnable (void);

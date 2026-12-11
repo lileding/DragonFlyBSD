@@ -213,7 +213,8 @@ procfs_control(struct proc *curp, struct lwp *lp, int op)
 
 			pp = pfs_pfind(p->p_oppid);
 			if (pp) {
-				proc_reparent(p, pp);
+				if (!proc_is_ancestor(p, pp))
+					proc_reparent(p, pp);
 				pfs_pdone(pp);
 			}
 		}
