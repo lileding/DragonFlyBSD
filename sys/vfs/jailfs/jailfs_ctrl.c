@@ -5,6 +5,7 @@
  */
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/jail.h>
 #include <sys/jailns.h>
 #include <sys/caps.h>
 #include <sys/kernel.h>
@@ -416,6 +417,23 @@ jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
 	return (jailns_cap_set(ns, &caps, ctx->open_gen, ctx->cred));
 }
 
+static const struct {
+	const char	*name;
+	u_int		 bit;
+} jailfs_prison_cap_names[] = {
+	{ "allow_set_hostname",		PRISON_CAP_SYS_SET_HOSTNAME },
+	{ "allow_sysvipc",		PRISON_CAP_SYS_SYSVIPC },
+	{ "allow_raw_sockets",		PRISON_CAP_NET_RAW_SOCKETS },
+	{ "allow_listen_override",	PRISON_CAP_NET_LISTEN_OVERRIDE },
+	{ "allow_chflags",		PRISON_CAP_VFS_CHFLAGS },
+	{ "allow_mount_nullfs",		PRISON_CAP_VFS_MOUNT_NULLFS },
+	{ "allow_mount_tmpfs",		PRISON_CAP_VFS_MOUNT_TMPFS },
+	{ "allow_mount_devfs",		PRISON_CAP_VFS_MOUNT_DEVFS },
+	{ "allow_mount_procfs",		PRISON_CAP_VFS_MOUNT_PROCFS },
+	{ "allow_mount_fusefs",		PRISON_CAP_VFS_MOUNT_FUSEFS },
+	{ "socket_unixiproute_only",	PRISON_CAP_NET_UNIXIPROUTE },
+};
+
 static void
 jailfs_format_ipv6(const struct in6_addr *addr, char *buf, size_t bufsz)
 {
@@ -484,6 +502,7 @@ static int
 jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 {
 	struct jailns_conf conf;
+	u_int i;
 	int error;
 
 	error = jailns_conf_get(ns, &conf);
@@ -491,8 +510,18 @@ jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 		return (error);
 	if ((conf.flags & JAILNS_CONF_F_TRANSIENT) != 0)
 		sbuf_printf(sb, "transient = 1\n");
+	if ((conf.flags & JAILNS_CONF_F_HOST) != 0 && conf.host[0] != '\0')
+		sbuf_printf(sb, "hostname = %s\n", conf.host);
 	jailfs_format_conf_ips(sb, &conf, AF_INET, "ipv4 = ");
 	jailfs_format_conf_ips(sb, &conf, AF_INET6, "ipv6 = ");
+	for (i = 0; i < nitems(jailfs_prison_cap_names); ++i) {
+		uint64_t bit = 1ULL << jailfs_prison_cap_names[i].bit;
+
+		if ((conf.caps_mask & bit) != 0)
+			sbuf_printf(sb, "%s = %d\n",
+			    jailfs_prison_cap_names[i].name,
+			    (conf.caps_val & bit) != 0 ? 1 : 0);
+	}
 	jailns_conf_free(&conf);
 	return (0);
 }
@@ -727,6 +756,25 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 				conf.flags |= JAILNS_CONF_F_TRANSIENT;
 			else
 				error = EINVAL;
+		} else if (klen == 8 && bcmp(buffer + ks, "hostname", 8) == 0) {
+			size_t i;
+
+			if (vlen == 0 || vlen >= MAXHOSTNAMELEN) {
+				error = EINVAL;
+				break;
+			}
+			for (i = vs; i < ve; ++i) {
+				if ((u_char)buffer[i] <= 0x20 ||
+				    (u_char)buffer[i] >= 0x7f) {
+					error = EINVAL;
+					break;
+				}
+			}
+			if (error == 0) {
+				bcopy(buffer + vs, conf.host, vlen);
+				conf.host[vlen] = '\0';
+				conf.flags |= JAILNS_CONF_F_HOST;
+			}
 		} else if (klen == 4 && bcmp(buffer + ks, "ipv4", 4) == 0) {
 			error = jailfs_parse_conf_ips(buffer + vs, vlen,
 			    AF_INET, ips, &conf.nips);
@@ -742,7 +790,31 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 				    (conf.flags | JAILNS_CONF_F_IPV6) :
 				    (conf.flags & ~JAILNS_CONF_F_IPV6);
 		} else {
-			error = EINVAL;
+			u_int i;
+			bool found = false;
+
+			for (i = 0; i < nitems(jailfs_prison_cap_names); ++i) {
+				const char *nm = jailfs_prison_cap_names[i].name;
+				uint64_t bit =
+				    1ULL << jailfs_prison_cap_names[i].bit;
+
+				if (strlen(nm) != klen ||
+				    bcmp(nm, buffer + ks, klen) != 0)
+					continue;
+				found = true;
+				if (vlen == 1 && buffer[vs] == '0') {
+					conf.caps_mask |= bit;
+					conf.caps_val &= ~bit;
+				} else if (vlen == 1 && buffer[vs] == '1') {
+					conf.caps_mask |= bit;
+					conf.caps_val |= bit;
+				} else {
+					error = EINVAL;
+				}
+				break;
+			}
+			if (!found)
+				error = EINVAL;
 		}
 	}
 	if (error == 0)
