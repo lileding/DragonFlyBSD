@@ -54,6 +54,7 @@ struct jailns_vis {
 #define JAILNS_F_HAS_CAPS	0x0010
 #define JAILNS_F_HAS_VIS	0x0020
 #define JAILNS_F_HAS_ROOT	0x0040
+#define JAILNS_F_HAS_ISO	0x0080
 
 struct jail_ns {
 	struct jail_ns		*parent;
@@ -84,6 +85,10 @@ struct jail_ns {
 	struct jailns_vis	*eff_vis;
 	struct prison		*local_prison;
 	struct prison		*eff_prison;
+	uint32_t		 local_iso;
+	uint32_t		 eff_iso;
+	struct jailns_proc_dom	*local_proc_dom;
+	struct jailns_proc_dom	*eff_proc_dom;
 	char			*local_root_path;
 	uint32_t		 conf_flags;
 	uint64_t		 conf_caps_mask;
@@ -181,6 +186,7 @@ static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_EXEC] =	0644,
 	[JAILNS_ATTR_ROOT] =	0644,
 	[JAILNS_ATTR_ID] =	0444,
+	[JAILNS_ATTR_ISOLATION] = 0644,
 };
 
 static struct jail_ns jailns_root_node = {
@@ -200,11 +206,13 @@ static struct jail_ns jailns_root_node = {
 		[JAILNS_ATTR_EXEC] =	{ 0, 0, 0644 },
 		[JAILNS_ATTR_ROOT] =	{ 0, 0, 0644 },
 		[JAILNS_ATTR_ID] =	{ 0, 0, 0444 },
+		[JAILNS_ATTR_ISOLATION] = { 0, 0, 0644 },
 	},
 };
 
 /* Protected by the exclusive hierarchy lock. */
 static uint64_t jailns_next_id = 1;
+static uint64_t jailns_next_proc_dom_id = 1;
 
 static int
 jailns_name_compare(const char *name, size_t namelen, const char *other)
@@ -315,6 +323,8 @@ jailns_drop(struct jail_ns *ns)
 		KKASSERT(ns->local_prison == NULL && ns->eff_prison == NULL);
 		jailns_vis_drop(ns->local_vis);
 		jailns_vis_drop(ns->eff_vis);
+		jailns_proc_dom_drop(ns->local_proc_dom);
+		jailns_proc_dom_drop(ns->eff_proc_dom);
 		if (ns->conf_ips != NULL)
 			kfree(ns->conf_ips, M_JAILNS);
 		if (ns->local_root_path != NULL)
@@ -575,6 +585,9 @@ jailns_ctrl_name_present_locked(const struct jail_ns *ns, const char *name,
 		    jailns_conf_present(ns)) ||
 		    (bcmp(name, "jail.root", 9) == 0 &&
 		    (ns->flags & JAILNS_F_HAS_ROOT) != 0));
+	if (namelen == 14)
+		return (bcmp(name, "jail.isolation", 14) == 0 &&
+		    jailns_iso_present(ns));
 	if (namelen == 15)
 		return ((bcmp(name, "jail.capability", 15) == 0 &&
 		    jailns_cap_present(ns)) ||
@@ -627,6 +640,11 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 		if (parent->eff_prison != NULL) {
 			prison_hold(parent->eff_prison);
 			child->eff_prison = parent->eff_prison;
+		}
+		child->eff_iso = parent->eff_iso;
+		if (parent->eff_proc_dom != NULL) {
+			jailns_proc_dom_hold(parent->eff_proc_dom);
+			child->eff_proc_dom = parent->eff_proc_dom;
 		}
 		jailns_hold(parent);
 		RB_INSERT(jailns_children, &parent->children, child);
@@ -948,6 +966,8 @@ jailns_env_equal_locked(const struct jail_ns *a, const struct jail_ns *b)
 {
 	return (a->eff_prison == b->eff_prison &&
 	    a->eff_vis == b->eff_vis &&
+	    a->eff_iso == b->eff_iso &&
+	    a->eff_proc_dom == b->eff_proc_dom &&
 	    bcmp(&a->eff_caps, &b->eff_caps, sizeof(a->eff_caps)) == 0);
 }
 
@@ -1106,6 +1126,7 @@ jailns_exec_present(const struct jail_ns *ns)
 	if (ns == &jailns_root_node)
 		return (false);
 	return (ns->local_prison != NULL ||
+	    ns->local_iso != 0 ||
 	    (ns->flags & JAILNS_F_HAS_VIS) != 0 ||
 	    jailns_caps_nonempty(&ns->local_caps));
 }
@@ -1287,6 +1308,7 @@ jailns_exec_nosuid(struct proc *p, struct jail_ns *exec_ns)
 	jailns_lock_shared();
 	restricted = (p->p_ns != NULL &&
 	    (p->p_ns->eff_vis != NULL ||
+	    p->p_ns->eff_iso != 0 ||
 	    jailns_caps_nonempty(&p->p_ns->eff_caps)));
 	jailns_unlock();
 	return (restricted);
@@ -1345,8 +1367,10 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 			    |= (__syscapelm_t)__SYSCAP_ALL <<
 			    __SYSCAP_SHIFT(SYSCAP_RESTRICTEDROOT);
 		}
-		need_cred = entering_jail || (bcmp(&p->p_ucred->cr_caps,
-		    &desired_caps, sizeof(desired_caps)) != 0);
+		need_cred = entering_jail ||
+		    p->p_ucred->cr_proc_dom != exec_ns->eff_proc_dom ||
+		    (bcmp(&p->p_ucred->cr_caps, &desired_caps,
+		    sizeof(desired_caps)) != 0);
 		if (need_cred) {
 			*newcr = *p->p_ucred;
 			uihold(newcr->cr_uidinfo);
@@ -1357,6 +1381,7 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 			} else if (jailed(newcr)) {
 				prison_hold(newcr->cr_prison);
 			}
+			newcr->cr_proc_dom = exec_ns->eff_proc_dom;
 			jailns_proc_dom_hold(newcr->cr_proc_dom);
 			newcr->cr_ref = 1;
 			newcr->cr_caps = desired_caps;
@@ -1467,6 +1492,7 @@ jailns_jail_enter_commit_locked(struct proc *p, struct jail_ns *ns,
 	uihold(newcr->cr_ruidinfo);
 	newcr->cr_prison = pr;
 	prison_hold(pr);
+	newcr->cr_proc_dom = ns->eff_proc_dom;
 	jailns_proc_dom_hold(newcr->cr_proc_dom);
 	newcr->cr_ref = 1;
 	newcr->cr_caps = desired_caps;
@@ -1722,6 +1748,11 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 		child->parent = parent;
 		jailns_hold(parent);
 		child->eff_caps = parent->eff_caps;
+		child->eff_iso = parent->eff_iso;
+		if (parent->eff_proc_dom != NULL) {
+			jailns_proc_dom_hold(parent->eff_proc_dom);
+			child->eff_proc_dom = parent->eff_proc_dom;
+		}
 		prison_hold(pr);
 		child->local_prison = pr;
 		child->eff_prison = pr;
@@ -2498,6 +2529,159 @@ jailns_id_get(struct jail_ns *ns, int *jidp)
 		error = 0;
 	}
 	jailns_unlock();
+	return (error);
+}
+
+bool
+jailns_iso_present(const struct jail_ns *ns)
+{
+	return ((ns->flags & JAILNS_F_HAS_ISO) != 0);
+}
+
+int
+jailns_iso_create(struct jail_ns *ns, struct ucred *cred)
+{
+	int error;
+
+	if (ns == &jailns_root_node)
+		return (EOPNOTSUPP);
+	jailns_lock_exclusive();
+	if (ns->dead) {
+		error = ENOENT;
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		if ((ns->flags & JAILNS_F_HAS_ISO) == 0) {
+			jailns_static_attr_init_locked(ns,
+			    JAILNS_ATTR_ISOLATION);
+			ns->flags |= JAILNS_F_HAS_ISO;
+			++ns->ctrl_gen[JAILNS_ATTR_ISOLATION];
+		}
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_iso_remove(struct jail_ns *ns, struct ucred *cred)
+{
+	struct jailns_proc_dom *old_local = NULL, *old_eff = NULL;
+	bool was_exec;
+	int error;
+
+	jailns_lock_exclusive();
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_ISO) == 0) {
+		error = ENOENT;
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_DIR], cred)) {
+		error = EACCES;
+	} else {
+		was_exec = jailns_exec_present(ns);
+		ns->flags &= ~JAILNS_F_HAS_ISO;
+		ns->local_iso = 0;
+		ns->eff_iso = ns->parent->eff_iso;
+		old_local = ns->local_proc_dom;
+		old_eff = ns->eff_proc_dom;
+		ns->local_proc_dom = NULL;
+		ns->eff_proc_dom = ns->parent->eff_proc_dom;
+		jailns_proc_dom_hold(ns->eff_proc_dom);
+		jailns_exec_sync_locked(ns, was_exec);
+		++ns->ctrl_gen[JAILNS_ATTR_ISOLATION];
+		error = 0;
+	}
+	jailns_unlock();
+	jailns_proc_dom_drop(old_local);
+	jailns_proc_dom_drop(old_eff);
+	return (error);
+}
+
+int
+jailns_iso_get(struct jail_ns *ns, uint32_t *flagsp)
+{
+	int error;
+
+	jailns_lock_shared();
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_ISO) == 0) {
+		error = ENOENT;
+	} else {
+		*flagsp = ns->local_iso;
+		error = 0;
+	}
+	jailns_unlock();
+	return (error);
+}
+
+int
+jailns_iso_set(struct jail_ns *ns, uint32_t flags, uint64_t expected_gen,
+    struct ucred *cred)
+{
+	struct jailns_proc_dom *new_dom = NULL;
+	struct jailns_proc_dom *old_local = NULL, *old_eff = NULL;
+	bool was_exec;
+	int error;
+
+	if ((flags & ~JAILNS_ISO_VALID) != 0)
+		return (EINVAL);
+	if ((flags & JAILNS_ISO_PROC) != 0)
+		new_dom = kmalloc(sizeof(*new_dom), M_JAILNS,
+		    M_WAITOK | M_ZERO);
+
+	jailns_lock_exclusive();
+	if (ns->dead || (ns->flags & JAILNS_F_HAS_ISO) == 0) {
+		error = ENOENT;
+	} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
+		error = EROFS;
+	} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_ISOLATION],
+	    cred)) {
+		error = EACCES;
+	} else if (expected_gen != 0 &&
+	    ns->ctrl_gen[JAILNS_ATTR_ISOLATION] != expected_gen) {
+		error = EAGAIN;
+	} else if ((flags & JAILNS_ISO_PROC) != 0 &&
+	    ns->local_proc_dom == NULL && ns->parent->eff_proc_dom != NULL &&
+	    ns->parent->eff_proc_dom->depth >= JAILNS_PROC_DOM_MAX_DEPTH) {
+		error = ELOOP;
+	} else {
+		was_exec = jailns_exec_present(ns);
+		if ((flags & JAILNS_ISO_PROC) != 0) {
+			if (ns->local_proc_dom == NULL) {
+				struct jailns_proc_dom *pdom =
+				    ns->parent->eff_proc_dom;
+
+				new_dom->parent = pdom;
+				jailns_proc_dom_hold(pdom);
+				new_dom->depth = pdom != NULL ?
+				    pdom->depth + 1 : 1;
+				new_dom->id = jailns_next_proc_dom_id++;
+				new_dom->refs = 2; /* local + eff */
+				old_eff = ns->eff_proc_dom;
+				ns->local_proc_dom = new_dom;
+				ns->eff_proc_dom = new_dom;
+				new_dom = NULL;
+			}
+		} else if (ns->local_proc_dom != NULL) {
+			old_local = ns->local_proc_dom;
+			old_eff = ns->eff_proc_dom;
+			ns->local_proc_dom = NULL;
+			ns->eff_proc_dom = ns->parent->eff_proc_dom;
+			jailns_proc_dom_hold(ns->eff_proc_dom);
+		}
+		ns->local_iso = flags;
+		ns->eff_iso = ns->parent->eff_iso | flags;
+		jailns_exec_sync_locked(ns, was_exec);
+		++ns->ctrl_gen[JAILNS_ATTR_ISOLATION];
+		error = 0;
+	}
+	jailns_unlock();
+
+	if (new_dom != NULL)
+		kfree(new_dom, M_JAILNS);
+	jailns_proc_dom_drop(old_local);
+	jailns_proc_dom_drop(old_eff);
 	return (error);
 }
 

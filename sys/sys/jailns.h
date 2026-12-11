@@ -42,7 +42,12 @@ struct vnode;
 #define JAILNS_ATTR_EXEC	7
 #define JAILNS_ATTR_ROOT	8
 #define JAILNS_ATTR_ID		9
-#define JAILNS_ATTR_COUNT	10
+#define JAILNS_ATTR_ISOLATION	10
+#define JAILNS_ATTR_COUNT	11
+
+/* Isolation dimension flags for jail.isolation (sealed on first use). */
+#define JAILNS_ISO_PROC		0x0001U
+#define JAILNS_ISO_VALID	JAILNS_ISO_PROC
 
 /* Visibility permission bits for jail.visibility rules. */
 #define JAILNS_VIS_R		0x01
@@ -200,6 +205,14 @@ int		jailns_root_set(struct jail_ns *, const char *, size_t,
  */
 bool		jailns_id_present(const struct jail_ns *);
 int		jailns_id_get(struct jail_ns *, int *);
+
+/* jail.isolation: per-dimension isolation flags (optional, sealed on first use). */
+bool		jailns_iso_present(const struct jail_ns *);
+int		jailns_iso_create(struct jail_ns *, struct ucred *);
+int		jailns_iso_remove(struct jail_ns *, struct ucred *);
+int		jailns_iso_get(struct jail_ns *, uint32_t *);
+int		jailns_iso_set(struct jail_ns *, uint32_t, uint64_t,
+		    struct ucred *);
 
 /*
  * jail.capability static restrictions (optional, sealed on first use).
