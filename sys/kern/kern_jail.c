@@ -60,8 +60,6 @@
 #include <netinet/in.h>
 #include <netinet6/in6_var.h>
 
-static struct prison	*prison_find(int);
-static void		prison_ipcache_init(struct prison *);
 static void		prison_ipcache_init_locked(struct prison *);
 
 __read_mostly static prison_cap_t	prison_default_caps;
@@ -134,243 +132,152 @@ static struct lock jail_lock =
 LIST_HEAD(prisonlist, prison);
 static struct prisonlist allprison = LIST_HEAD_INITIALIZER(&allprison);
 
-static int
-kern_jail_attach(int jid)
-{
-	struct proc *p = curthread->td_proc;
-	struct prison *pr;
-	struct ucred *cr;
-	int error;
-
-	pr = prison_find(jid);
-	if (pr == NULL)
-		return(EINVAL);
-
-	error = kern_chroot(&pr->pr_root);
-	if (error)
-		return(error);
-
-	prison_hold(pr);
-	lwkt_gettoken(&p->p_token);
-	cr = cratom_proc(p);
-	cr->cr_prison = pr;
-	p->p_flags |= P_JAILED;
-	caps_set_locked(p, SYSCAP_RESTRICTEDROOT, __SYSCAP_ALL);
-	lwkt_reltoken(&p->p_token);
-
-	return(0);
-}
-
-static int
-assign_prison_id(struct prison *pr)
-{
-	int tryprid;
-	struct prison *tpr;
-
-	tryprid = lastprid + 1;
-	if (tryprid == JAIL_MAX)
-		tryprid = 1;
-
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-next:
-	LIST_FOREACH(tpr, &allprison, pr_list) {
-		if (tpr->pr_id != tryprid)
-			continue;
-		tryprid++;
-		if (tryprid == JAIL_MAX) {
-			lockmgr(&jail_lock, LK_RELEASE);
-			return (ERANGE);
-		}
-		goto next;
-	}
-	pr->pr_id = lastprid = tryprid;
-	lockmgr(&jail_lock, LK_RELEASE);
-
-	return (0);
-}
-
-static int
-kern_jail(struct prison *pr, struct jail *j)
-{
-	int error;
-	struct nlookupdata nd;
-
-	error = nlookup_init(&nd, j->path, UIO_USERSPACE, NLC_FOLLOW);
-	if (error) {
-		nlookup_done(&nd);
-		return (error);
-	}
-	error = nlookup(&nd);
-	if (error) {
-		nlookup_done(&nd);
-		return (error);
-	}
-	cache_copy(&nd.nl_nch, &pr->pr_root);
-
-	varsymset_init(&pr->pr_varsymset, NULL);
-	prison_ipcache_init(pr);
-
-	error = assign_prison_id(pr);
-	if (error) {
-		varsymset_clean(&pr->pr_varsymset);
-		nlookup_done(&nd);
-		return (error);
-	}
-
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-	pr->pr_flags |= PRISON_F_PUBLISHED;
-	LIST_INSERT_HEAD(&allprison, pr, pr_list);
-	++prisoncount;
-	lockmgr(&jail_lock, LK_RELEASE);
-
-	error = prison_sysctl_create(pr);
-	if (error)
-		goto out;
-
-	error = kern_jail_attach(pr->pr_id);
-	if (error)
-		goto out2;
-
-	nlookup_done(&nd);
-	return 0;
-
-out2:
-	prison_sysctl_done(pr);
-
-out:
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-	LIST_REMOVE(pr, pr_list);
-	--prisoncount;
-	lockmgr(&jail_lock, LK_RELEASE);
-	varsymset_clean(&pr->pr_varsymset);
-	nlookup_done(&nd);
-	return (error);
-}
-
 /*
  * jail()
  *
  * jail_args(syscallarg(struct jail *) jail)
  *
- * MPALMOSTSAFE
+ * MPSAFE
  */
 int
 sys_jail(struct sysmsg *sysmsg, const struct jail_args *uap)
 {
-	struct prison *pr;
+	struct prison *pr = NULL;
 	struct jail_ip_storage *jip;
+	struct sockaddr_storage *ips = NULL;
+	struct iplist pr_ips;
+	struct nlookupdata nd;
+	struct nchandle root_nch;
 	struct jail j;
-	int error;
+	char host[MAXHOSTNAMELEN];
+	char *fullpath = NULL, *freepath = NULL, *pathbuf = NULL;
+	const char *root_path;
 	uint32_t jversion;
+	u_int nips = 0, i;
+	int error;
 
 	sysmsg->sysmsg_result = -1;
+	bzero(&root_nch, sizeof(root_nch));
+	SLIST_INIT(&pr_ips);
 
-	error = caps_priv_check_self(SYSCAP_NOJAIL_CREATE);
-	if (error)
+	if ((error = caps_priv_check_self(SYSCAP_NOJAIL_CREATE)) != 0 ||
+	    (error = caps_priv_check_self(SYSCAP_NOVFS_CHROOT)) != 0)
 		return (error);
 
 	error = copyin(uap->jail, &jversion, sizeof(jversion));
-	if (error)
+	if (error != 0)
 		return (error);
 
-	pr = kmalloc(sizeof(*pr), M_PRISON, M_WAITOK | M_ZERO);
-	SLIST_INIT(&pr->pr_ips);
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-
 	switch (jversion) {
-	case 0:
-		/* Single IPv4 jails. */
-		{
+	case 0: {
 		struct jail_v0 jv0;
-		struct sockaddr_in ip4addr;
+		struct sockaddr_in *s4;
 
 		error = copyin(uap->jail, &jv0, sizeof(jv0));
-		if (error)
-			goto out;
-
+		if (error != 0)
+			return (error);
 		j.path = jv0.path;
-		j.hostname = jv0.hostname; 
-
-		jip = kmalloc(sizeof(*jip),  M_PRISON, M_WAITOK | M_ZERO);
-		ip4addr.sin_family = AF_INET;
-		ip4addr.sin_addr.s_addr = htonl(jv0.ip_number);
-		memcpy(&jip->ip, &ip4addr, sizeof(ip4addr));
-		SLIST_INSERT_HEAD(&pr->pr_ips, jip, entries);
+		j.hostname = jv0.hostname;
+		nips = 1;
+		ips = kmalloc(sizeof(*ips), M_PRISON, M_WAITOK | M_ZERO);
+		s4 = (struct sockaddr_in *)&ips[0];
+		s4->sin_len = sizeof(*s4);
+		s4->sin_family = AF_INET;
+		s4->sin_addr.s_addr = htonl(jv0.ip_number);
 		break;
-		}
-
+	}
 	case 1:
-		/*
-		 * DragonFly multi noIP/IPv4/IPv6 jails
-		 *
-		 * NOTE: This version is unsupported by FreeBSD
-		 * (which uses version 2 instead).
-		 */
-
 		error = copyin(uap->jail, &j, sizeof(j));
-		if (error)
-			goto out;
-
-		for (int i = 0; i < j.n_ips; i++) {
-			jip = kmalloc(sizeof(*jip), M_PRISON,
-				      M_WAITOK | M_ZERO);
-			SLIST_INSERT_HEAD(&pr->pr_ips, jip, entries);
-			error = copyin(&j.ips[i], &jip->ip,
-					sizeof(struct sockaddr_storage));
-			if (error)
+		if (error != 0)
+			return (error);
+		if (j.n_ips > 1024)
+			return (EINVAL);
+		nips = j.n_ips;
+		if (nips > 0) {
+			ips = kmalloc(sizeof(*ips) * nips, M_PRISON,
+			    M_WAITOK | M_ZERO);
+			error = copyin(j.ips, ips, sizeof(*ips) * nips);
+			if (error != 0)
 				goto out;
 		}
 		break;
 	default:
-		error = EINVAL;
-		goto out;
+		return (EINVAL);
 	}
 
-	error = copyinstr(j.hostname, &pr->pr_host, sizeof(pr->pr_host), 0);
-	if (error)
+	error = copyinstr(j.hostname, host, sizeof(host), NULL);
+	if (error != 0)
 		goto out;
 
-	/* Use default capabilities as a template */
-	pr->pr_caps = prison_default_caps;
-
-	error = kern_jail(pr, &j);
-	if (error)
+	error = nlookup_init(&nd, j.path, UIO_USERSPACE, NLC_FOLLOW);
+	if (error == 0)
+		error = nlookup(&nd);
+	if (error == 0)
+		cache_copy(&nd.nl_nch, &root_nch);
+	nlookup_done(&nd);
+	if (error != 0)
 		goto out;
 
-	sysmsg->sysmsg_result = pr->pr_id;
-	lockmgr(&jail_lock, LK_RELEASE);
+	if (cache_fullpath_refd(curproc, &root_nch, NULL, &fullpath,
+	    &freepath, 0) == 0) {
+		root_path = fullpath;
+	} else {
+		pathbuf = kmalloc(MAXPATHLEN, M_TEMP, M_WAITOK);
+		error = copyinstr(j.path, pathbuf, MAXPATHLEN, NULL);
+		if (error != 0)
+			goto out;
+		root_path = pathbuf;
+	}
 
-	return (0);
+	error = prison_alloc_unpublished(&root_nch, &pr);
+	if (error != 0)
+		goto out;
+	for (i = nips; i > 0; --i) {
+		jip = kmalloc(sizeof(*jip), M_PRISON, M_WAITOK | M_ZERO);
+		jip->ip = ips[i - 1];
+		SLIST_INSERT_HEAD(&pr_ips, jip, entries);
+	}
+	prison_config_apply(pr, host, &pr_ips, 0, 0, NULL, NULL);
 
+	error = jailns_jail_create(pr, root_path, host, ips, nips);
+	if (error == 0)
+		sysmsg->sysmsg_result = pr->pr_id;
 out:
-	/* Delete all ips */
-	while (!SLIST_EMPTY(&pr->pr_ips)) {
-		jip = SLIST_FIRST(&pr->pr_ips);
-		SLIST_REMOVE_HEAD(&pr->pr_ips, entries);
-		kfree(jip, M_PRISON);
-	}
-	lockmgr(&jail_lock, LK_RELEASE);
-	kfree(pr, M_PRISON);
-
+	if (pr != NULL)
+		prison_free(pr);
+	prison_ip_list_free(&pr_ips);
+	if (root_nch.ncp != NULL)
+		cache_drop(&root_nch);
+	if (freepath != NULL)
+		kfree(freepath, M_TEMP);
+	if (pathbuf != NULL)
+		kfree(pathbuf, M_TEMP);
+	if (ips != NULL)
+		kfree(ips, M_PRISON);
 	return (error);
 }
 
 /*
  * int jail_attach(int jid);
  *
- * MPALMOSTSAFE
+ * MPSAFE
  */
 int
 sys_jail_attach(struct sysmsg *sysmsg, const struct jail_attach_args *uap)
 {
+	struct prison *pr;
+	struct jail_ns *ns;
 	int error;
 
 	error = caps_priv_check_self(SYSCAP_NOJAIL_ATTACH);
-	if (error)
-		return(error);
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-	error = kern_jail_attach(uap->jid);
-	lockmgr(&jail_lock, LK_RELEASE);
+	if (error != 0)
+		return (error);
+	pr = prison_find_hold_ns(uap->jid, &ns);
+	if (pr == NULL)
+		return (EINVAL);
+	error = jailns_jail_attach(pr, ns);
+	jailns_drop(ns);
+	prison_free(pr);
 	return (error);
 }
 
@@ -415,14 +322,6 @@ prison_ipcache_init_locked(struct prison *pr)
 			break;
 		}
 	}
-}
-
-static void
-prison_ipcache_init(struct prison *pr)
-{
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-	prison_ipcache_init_locked(pr);
-	lockmgr(&jail_lock, LK_RELEASE);
 }
 
 prison_cap_t
@@ -804,24 +703,6 @@ prison_if(struct ucred *cred, struct sockaddr *sa)
 	else if (jailed_ip(pr, sa))
 		return(0);
 	return(1);
-}
-
-/*
- * Returns a prison instance, or NULL on failure.
- */
-static struct prison *
-prison_find(int prid)
-{
-	struct prison *pr;
-
-	lockmgr(&jail_lock, LK_EXCLUSIVE);
-	LIST_FOREACH(pr, &allprison, pr_list) {
-		if (pr->pr_id == prid)
-			break;
-	}
-	lockmgr(&jail_lock, LK_RELEASE);
-
-	return(pr);
 }
 
 static int
