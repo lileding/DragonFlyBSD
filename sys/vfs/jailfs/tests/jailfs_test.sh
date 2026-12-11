@@ -27,12 +27,16 @@ cleanup() {
 	done
 	for jdir in "${jroot:-}" "${jroot2:-}"; do
 		[ -n "${jdir}" ] || continue
-		for sub in bin sbin usr lib libexec root; do
+		for sub in proc bin sbin usr lib libexec root; do
 			is_mounted "${jdir}/${sub}" &&
 			    umount -f "${jdir}/${sub}" 2>/dev/null || true
 		done
 		rm -rf "${jdir}" 2>/dev/null || true
 	done
+	[ -n "${codex_tmp:-}" ] && rm -rf "${codex_tmp}" 2>/dev/null || true
+	if [ "${mounted_proc:-0}" -eq 1 ]; then
+		is_mounted /proc && umount -f /proc 2>/dev/null || true
+	fi
 	if [ "${legacy_parent_saved:-0}" -eq 1 ]; then
 		sysctl "kern.jailns.legacy_parent=${orig_legacy_parent}" \
 		    >/dev/null 2>&1 || true
@@ -1696,6 +1700,110 @@ while [ "${tries}" -lt 80 ]; do
 done
 expect_eq "all transient stress jails evicted" \
     "$(ls "${root}" | grep -c '^s[12]_' || true)" "0"
+
+echo "--- 6g. Stage 3B: noipc, novarsym_user, and jail.isolation = proc"
+mounted_proc=0
+if [ ! -e /proc/curproc ]; then
+	mount -t procfs procfs /proc
+	mounted_proc=1
+fi
+
+# Host IPC / varsym baseline.
+for kind in shm sem msg; do
+	"${JFTEST}" sysv "${kind}" || fail "host sysv ${kind} failed"
+done
+"${JFTEST}" mqueue "/jftest_mq_$$" || fail "host mqueue failed"
+"${JFTEST}" shm-open "/jftest_shm_$$" || fail "host shm-open failed"
+"${JFTEST}" varsym user "jf_u_$$" "1" || fail "host varsym user failed"
+"${JFTEST}" varsym proc "jf_p_$$" "1" || fail "host varsym proc failed"
+
+# jail.capability: noipc, noipc_sysv, noipc_mqueue, novarsym_user.
+mkdir "${root}/noipc_all" "${root}/noipc_s" "${root}/noipc_m" "${root}/novs"
+printf 'noipc\n' > "${root}/noipc_all/jail.capability"
+expect_eq "noipc readback" "$(cat "${root}/noipc_all/jail.capability")" "noipc"
+for kind in shm sem msg; do
+	expect_error "noipc blocks sysv ${kind}" "Operation not permitted" \
+	    "${JFTEST}" exec-enter "${root}/noipc_all/jail.exec" \
+	    "${JFTEST}" sysv "${kind}"
+done
+expect_error "noipc blocks mqueue" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/noipc_all/jail.exec" \
+    "${JFTEST}" mqueue "/jftest_mq_no_$$"
+"${JFTEST}" exec-enter "${root}/noipc_all/jail.exec" \
+    "${JFTEST}" shm-open "/jftest_shm_ok_$$" ||
+    fail "noipc unexpectedly blocked filesystem-backed shm_open"
+
+printf 'noipc_sysv\n' > "${root}/noipc_s/jail.capability"
+expect_error "noipc_sysv blocks sysv shm" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" "${JFTEST}" sysv shm
+"${JFTEST}" exec-enter "${root}/noipc_s/jail.exec" \
+    "${JFTEST}" mqueue "/jftest_mq_s_$$" || fail "noipc_sysv blocked mqueue"
+
+printf 'noipc_mqueue\n' > "${root}/noipc_m/jail.capability"
+expect_error "noipc_mqueue blocks mqueue" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/noipc_m/jail.exec" \
+    "${JFTEST}" mqueue "/jftest_mq_m_$$"
+"${JFTEST}" exec-enter "${root}/noipc_m/jail.exec" "${JFTEST}" sysv shm ||
+    fail "noipc_mqueue blocked sysv shm"
+
+printf 'novarsym_user\n' > "${root}/novs/jail.capability"
+expect_error "novarsym_user blocks VARSYM_USER" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/novs/jail.exec" \
+    "${JFTEST}" varsym user "jf_u2_$$" "1"
+"${JFTEST}" exec-enter "${root}/novs/jail.exec" \
+    "${JFTEST}" varsym proc "jf_p2_$$" "1" ||
+    fail "novarsym_user blocked VARSYM_PROC"
+
+mkdir "${root}/noipc_vis"
+printf 'noipc\n' > "${root}/noipc_vis/jail.capability"
+printf '/bin rx\n/lib rx\n/usr/lib rx\n/libexec rx\n/root rx\n' \
+    > "${root}/noipc_vis/jail.visibility"
+expect_error "vis hiding /var/run/shm blocks shm_open" \
+    "No such file or directory" \
+    "${JFTEST}" exec-enter "${root}/noipc_vis/jail.exec" \
+    "${JFTEST}" shm-open "/jftest_shm_hid_$$"
+rmdir "${root}/noipc_all" "${root}/noipc_s" "${root}/noipc_m" \
+    "${root}/novs" "${root}/noipc_vis"
+
+# jail.isolation = proc lifecycle & seal semantics.
+expect_error "jail.isolation on root" "Operation not supported" \
+    touch "${root}/jail.isolation"
+mount -t jailfs / "${other}"
+mkdir "${root}/piso"
+touch "${root}/piso/jail.isolation"
+expect_absent "${root}/piso/jail.exec"
+expect_error "invalid isolation token foo" "Invalid argument" \
+    "${JFTEST}" write "${root}/piso/jail.isolation" "foo"
+expect_error "unsupported isolation token uts" "Invalid argument" \
+    "${JFTEST}" write "${root}/piso/jail.isolation" "uts"
+printf 'proc\n' > "${root}/piso/jail.isolation"
+expect_eq "isolation readback" "$(cat "${root}/piso/jail.isolation")" "proc"
+expect_exists "${root}/piso/jail.exec"
+expect_exists "${other}/piso/jail.exec"
+printf '\n' > "${root}/piso/jail.isolation"
+expect_absent "${root}/piso/jail.exec"
+expect_absent "${other}/piso/jail.exec"
+printf 'proc\n' > "${root}/piso/jail.isolation"
+rm "${root}/piso/jail.isolation"
+expect_absent "${root}/piso/jail.isolation"
+expect_absent "${root}/piso/jail.exec"
+unmount_checked "${other}"
+
+printf 'proc\n' > "${root}/piso/jail.isolation"
+expect_error "jail.pids cannot cross proc isolation" "Operation not permitted" \
+    "${JFTEST}" enter "${root}/piso/jail.pids" /usr/bin/true
+"${JFTEST}" exec-enter "${root}/piso/jail.exec" /usr/bin/true ||
+    fail "jail.exec into proc isolation failed"
+expect_error "sealed jail.isolation write RO" "Read-only file system" \
+    "${JFTEST}" write "${root}/piso/jail.isolation" ""
+expect_error "sealed jail.isolation rm RO" "Read-only file system" \
+    rm -f "${root}/piso/jail.isolation"
+mkdir "${root}/piso/sub"
+expect_absent "${root}/piso/sub/jail.exec"
+"${JFTEST}" exec-enter "${root}/piso/jail.exec" \
+    "${JFTEST}" enter "${root}/piso/sub/jail.pids" /usr/bin/true ||
+    fail "outward jail.pids within same proc domain failed"
+rmdir "${root}/piso/sub" "${root}/piso"
 
 teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
