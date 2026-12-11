@@ -522,6 +522,78 @@ jailfs_format_conf_ips(struct sbuf *sb, const struct jailns_conf *conf,
 		sbuf_putc(sb, '\n');
 }
 
+static void
+jailfs_format_conf_host(struct sbuf *sb, const char *host)
+{
+	const u_char *p;
+
+	sbuf_cat(sb, "hostname = ");
+	for (p = (const u_char *)host; *p != '\0'; ++p) {
+		if (*p == '\\')
+			sbuf_cat(sb, "\\\\");
+		else if (*p <= 0x20 || *p >= 0x7f || *p == '#')
+			sbuf_printf(sb, "\\x%02x", *p);
+		else
+			sbuf_putc(sb, (int)*p);
+	}
+	sbuf_putc(sb, '\n');
+}
+
+static int
+jailfs_hex_digit(char c)
+{
+	if (c >= '0' && c <= '9')
+		return (c - '0');
+	if (c >= 'a' && c <= 'f')
+		return (c - 'a' + 10);
+	if (c >= 'A' && c <= 'F')
+		return (c - 'A' + 10);
+	return (-1);
+}
+
+static int
+jailfs_parse_conf_host(const char *s, size_t len, char *out, size_t outsz)
+{
+	size_t i = 0, o = 0;
+
+	if (len == 0)
+		return (EINVAL);
+	while (i < len) {
+		u_char ch = (u_char)s[i++];
+
+		if (o + 1 >= outsz)
+			return (EINVAL);
+		if (ch == '\\') {
+			if (i >= len)
+				return (EINVAL);
+			if (s[i] == '\\') {
+				++i;
+				out[o++] = '\\';
+			} else if (s[i] == 'x' && i + 2 < len) {
+				int hi = jailfs_hex_digit(s[i + 1]);
+				int lo = jailfs_hex_digit(s[i + 2]);
+				int val;
+
+				if (hi < 0 || lo < 0)
+					return (EINVAL);
+				val = (hi << 4) | lo;
+				if (val == 0)
+					return (EINVAL);
+				out[o++] = (char)(u_char)val;
+				i += 3;
+			} else {
+				return (EINVAL);
+			}
+		} else if (ch <= 0x20 || ch >= 0x7f || ch == '#') {
+			return (EINVAL);
+		} else {
+			out[o++] = (char)ch;
+		}
+	}
+	out[o] = '\0';
+	return (o > 0 ? 0 : EINVAL);
+}
+
 static int
 jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 {
@@ -535,7 +607,7 @@ jailfs_load_conf(struct jail_ns *ns, struct sbuf *sb)
 	if ((conf.flags & JAILNS_CONF_F_TRANSIENT) != 0)
 		sbuf_printf(sb, "transient = 1\n");
 	if ((conf.flags & JAILNS_CONF_F_HOST) != 0 && conf.host[0] != '\0')
-		sbuf_printf(sb, "hostname = %s\n", conf.host);
+		jailfs_format_conf_host(sb, conf.host);
 	jailfs_format_conf_ips(sb, &conf, AF_INET, "ipv4 = ");
 	jailfs_format_conf_ips(sb, &conf, AF_INET6, "ipv6 = ");
 	for (i = 0; i < nitems(jailfs_prison_cap_names); ++i) {
@@ -781,24 +853,10 @@ jailfs_store_conf(struct jail_ns *ns, const char *buffer, size_t length,
 			else
 				error = EINVAL;
 		} else if (klen == 8 && bcmp(buffer + ks, "hostname", 8) == 0) {
-			size_t i;
-
-			if (vlen == 0 || vlen >= MAXHOSTNAMELEN) {
-				error = EINVAL;
-				break;
-			}
-			for (i = vs; i < ve; ++i) {
-				if ((u_char)buffer[i] <= 0x20 ||
-				    (u_char)buffer[i] >= 0x7f) {
-					error = EINVAL;
-					break;
-				}
-			}
-			if (error == 0) {
-				bcopy(buffer + vs, conf.host, vlen);
-				conf.host[vlen] = '\0';
+			error = jailfs_parse_conf_host(buffer + vs, vlen,
+			    conf.host, sizeof(conf.host));
+			if (error == 0)
 				conf.flags |= JAILNS_CONF_F_HOST;
-			}
 		} else if (klen == 4 && bcmp(buffer + ks, "ipv4", 4) == 0) {
 			error = jailfs_parse_conf_ips(buffer + vs, vlen,
 			    AF_INET, ips, &conf.nips);
