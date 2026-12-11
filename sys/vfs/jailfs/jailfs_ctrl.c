@@ -50,8 +50,12 @@ static int jailfs_load_events(struct jail_ns *, struct sbuf *);
 static int jailfs_load_exec(struct jail_ns *, struct sbuf *);
 static int jailfs_store_exec(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
+static int jailfs_load_id(struct jail_ns *, struct sbuf *);
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
+	const struct jailfs_store_ctx *);
+static int jailfs_load_root(struct jail_ns *, struct sbuf *);
+static int jailfs_store_root(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
 static int jailfs_store_kill(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
@@ -102,6 +106,14 @@ static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 		.store = jailfs_store_exec,
 	},
 	{
+		.name = "jail.id",
+		.attr_slot = JAILNS_ATTR_ID,
+		.store_limit = 0,
+		.nonroot = true,
+		.present = jailns_id_present,
+		.load = jailfs_load_id,
+	},
+	{
 		.name = "jail.kill",
 		.attr_slot = JAILNS_ATTR_KILL,
 		.store_limit = 128,
@@ -115,6 +127,18 @@ static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 		.nonroot = false,
 		.load = jailfs_load_pids,
 		.store = jailfs_store_pids,
+	},
+	{
+		.name = "jail.root",
+		.attr_slot = JAILNS_ATTR_ROOT,
+		.store_limit = MAXPATHLEN,
+		.nonroot = true,
+		.is_static = true,
+		.present = jailns_root_present,
+		.create = jailns_root_create,
+		.remove = jailns_root_remove,
+		.load = jailfs_load_root,
+		.store = jailfs_store_root,
 	},
 	{
 		.name = "jail.visibility",
@@ -836,6 +860,53 @@ jailfs_load_exec(struct jail_ns *ns, struct sbuf *sb)
 {
 	sbuf_printf(sb, "%d\n", jailns_exec_is_armed(ns) ? 1 : 0);
 	return (0);
+}
+
+static int
+jailfs_load_id(struct jail_ns *ns, struct sbuf *sb)
+{
+	int jid, error;
+
+	error = jailns_id_get(ns, &jid);
+	if (error != 0)
+		return (error);
+	sbuf_printf(sb, "%d\n", jid);
+	return (0);
+}
+
+static int
+jailfs_load_root(struct jail_ns *ns, struct sbuf *sb)
+{
+	char *buf;
+	int error;
+
+	buf = kmalloc(MAXPATHLEN, M_JAILFS, M_WAITOK);
+	error = jailns_root_get(ns, buf, MAXPATHLEN);
+	if (error == 0 && buf[0] != '\0')
+		sbuf_printf(sb, "%s\n", buf);
+	kfree(buf, M_JAILFS);
+	return (error);
+}
+
+static int
+jailfs_store_root(struct jail_ns *ns, const char *buffer, size_t length,
+    const struct jailfs_store_ctx *ctx)
+{
+	size_t s = 0, e = length, i;
+
+	while (s < e && (buffer[s] == ' ' || buffer[s] == '\t' ||
+	    buffer[s] == '\n' || buffer[s] == '\r'))
+		++s;
+	while (e > s && (buffer[e - 1] == ' ' || buffer[e - 1] == '\t' ||
+	    buffer[e - 1] == '\n' || buffer[e - 1] == '\r'))
+		--e;
+	for (i = s; i < e; ++i) {
+		if (buffer[i] == '\n' || buffer[i] == '\r' ||
+		    buffer[i] == '\0')
+			return (EINVAL);
+	}
+	return (jailns_root_set(ns, buffer + s, e - s, ctx->open_gen,
+	    ctx->cred));
 }
 
 static bool

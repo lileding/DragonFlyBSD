@@ -55,6 +55,7 @@ extern struct vop_ops jailfs_vnode_vops;
 int	jailfs_view_attach(struct jailfs_mount *);
 void	jailfs_view_detach(struct jailfs_mount *);
 void	jailfs_ns_evicted(struct jail_ns *);
+void	jailfs_ns_appeared(void);
 
 /* Unified entry VOP back ends (directories and controller files). */
 ino_t	jailfs_entry_inode(const struct jailfs_entry *);
@@ -90,7 +91,8 @@ int	jailfs_entry_kqfilter(struct jailfs_entry *, struct knote *);
 
 /* Controller interface table (jailfs_ctrl.c). */
 #define JAILFS_CTRL_EXEC	3
-#define JAILFS_CTRL_COUNT	7
+#define JAILFS_CTRL_ID		4
+#define JAILFS_CTRL_COUNT	9
 #define JAILFS_STORE_LIMIT_MAX	(64 * 1024)
 
 struct jailfs_store_ctx {

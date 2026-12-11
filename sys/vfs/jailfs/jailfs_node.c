@@ -323,20 +323,29 @@ jailfs_ns_evicted(struct jail_ns *ns)
 	jailfs_views_invalidate(ns, JAILFS_SLOT_ALL, NULL, CINV_DESTROY);
 }
 
-static void
-jailfs_sync_exec_views(struct jail_ns *ns)
+void
+jailfs_ns_appeared(void)
 {
-	bool has_exec;
+	jailfs_views_names_appeared();
+}
+
+static void
+jailfs_sync_dynamic_views(struct jail_ns *ns)
+{
+	bool has_exec, has_id;
 
 	jailns_lock_shared();
 	has_exec = !jailns_is_dead(ns) && jailns_exec_present(ns);
+	has_id = !jailns_is_dead(ns) && jailns_id_present(ns);
 	jailns_unlock();
-	if (has_exec) {
+	if (has_exec || has_id)
 		jailfs_views_names_appeared();
-	} else {
+	if (!has_exec)
 		jailfs_views_invalidate(ns,
 		    (int)JAILFS_CTRL_SLOT(JAILFS_CTRL_EXEC), NULL, 0);
-	}
+	if (!has_id)
+		jailfs_views_invalidate(ns,
+		    (int)JAILFS_CTRL_SLOT(JAILFS_CTRL_ID), NULL, 0);
 }
 
 ino_t
@@ -797,7 +806,7 @@ jailfs_entry_remove(struct jailfs_entry *dir, struct nchandle *nch,
 	cache_unlink(nch);
 	jailfs_views_invalidate(ns, (int)JAILFS_CTRL_SLOT(index), dir->mount,
 	    0);
-	jailfs_sync_exec_views(ns);
+	jailfs_sync_dynamic_views(ns);
 	return (0);
 }
 
@@ -856,7 +865,7 @@ jailfs_entry_close(struct jailfs_entry *entry, struct vnode *vp,
 			error = jailfs_ctrl_store(jo->index, jo->ns,
 			    jo->wbuf != NULL ? jo->wbuf : "", jo->wlen, &ctx);
 			if (error == 0 && jailfs_ctrl_is_static(jo->index))
-				jailfs_sync_exec_views(jo->ns);
+				jailfs_sync_dynamic_views(jo->ns);
 		}
 	}
 	jailfs_open_free(jo);
