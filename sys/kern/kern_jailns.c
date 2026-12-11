@@ -18,6 +18,7 @@
 #include <sys/namecache.h>
 #include <sys/nlookup.h>
 #include <sys/proc.h>
+#include <sys/procctl.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
 #include <sys/sbuf.h>
@@ -55,6 +56,7 @@ struct jailns_vis {
 #define JAILNS_F_HAS_VIS	0x0020
 #define JAILNS_F_HAS_ROOT	0x0040
 #define JAILNS_F_HAS_ISO	0x0080
+#define JAILNS_F_INIT_DEAD	0x0100
 
 struct jail_ns {
 	struct jail_ns		*parent;
@@ -89,6 +91,9 @@ struct jail_ns {
 	uint32_t		 eff_iso;
 	struct jailns_proc_dom	*local_proc_dom;
 	struct jailns_proc_dom	*eff_proc_dom;
+	struct jail_ns		*eff_init_ns;
+	struct proc		*init_proc;
+	struct sysreaper	*init_reaper;
 	char			*local_root_path;
 	uint32_t		 conf_flags;
 	uint64_t		 conf_caps_mask;
@@ -324,6 +329,7 @@ jailns_drop(struct jail_ns *ns)
 		KKASSERT(LIST_EMPTY(&ns->procs));
 		KKASSERT(SLIST_EMPTY(&ns->events.ki_note));
 		KKASSERT(ns->local_prison == NULL && ns->eff_prison == NULL);
+		KKASSERT(ns->init_proc == NULL && ns->init_reaper == NULL);
 		jailns_vis_drop(ns->local_vis);
 		jailns_vis_drop(ns->eff_vis);
 		jailns_proc_dom_drop(ns->local_proc_dom);
@@ -658,6 +664,17 @@ jailns_child_next(struct jail_ns *parent, struct jail_ns *child)
 	return (RB_NEXT(jailns_children, &parent->children, child));
 }
 
+/* Whether ns or any ancestor had its init=1 process exit. */
+static bool
+jailns_any_init_dead(const struct jail_ns *ns)
+{
+	for (; ns != NULL; ns = ns->parent) {
+		if ((ns->flags & JAILNS_F_INIT_DEAD) != 0)
+			return (true);
+	}
+	return (false);
+}
+
 static int
 jailns_seal_validate_locked(const struct jail_ns *ns)
 {
@@ -668,6 +685,9 @@ jailns_seal_validate_locked(const struct jail_ns *ns)
 	if (ns->local_prison == NULL &&
 	    ((ns->conf_flags & (JAILNS_CONF_F_HOST | JAILNS_CONF_F_IPV4 |
 	    JAILNS_CONF_F_IPV6)) != 0 || ns->conf_caps_mask != 0))
+		return (EINVAL);
+	if ((ns->conf_flags & JAILNS_CONF_F_INIT) != 0 &&
+	    ns->local_prison == NULL && (ns->local_iso & JAILNS_ISO_PROC) == 0)
 		return (EINVAL);
 	return (0);
 }
@@ -725,6 +745,8 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 	jailns_lock_exclusive();
 	if (parent->dead) {
 		error = ENOENT;
+	} else if (jailns_any_init_dead(parent)) {
+		error = ESHUTDOWN;
 	} else if (jailns_child_find(parent, name, namelen) != NULL ||
 	    jailns_ctrl_name_present_locked(parent, name, namelen)) {
 		error = EEXIST;
@@ -747,6 +769,7 @@ jailns_create(struct jail_ns *parent, const char *name, size_t namelen,
 			jailns_proc_dom_hold(parent->eff_proc_dom);
 			child->eff_proc_dom = parent->eff_proc_dom;
 		}
+		child->eff_init_ns = parent->eff_init_ns;
 		jailns_hold(parent);
 		RB_INSERT(jailns_children, &parent->children, child);
 		parent->flags |= JAILNS_F_SEALED;
@@ -1120,7 +1143,8 @@ jailns_proc_fork_blocked(struct proc *parent)
 	if (parent->p_flags & P_WEXIT)
 		return (true);
 	jailns_lock_shared();
-	blocked = parent->p_ns == NULL || jailns_any_closed(parent->p_ns);
+	blocked = parent->p_ns == NULL || jailns_any_closed(parent->p_ns) ||
+	    jailns_any_init_dead(parent->p_ns);
 	jailns_unlock();
 	return (blocked);
 }
@@ -1138,7 +1162,8 @@ jailns_proc_fork(struct proc *parent, struct proc *child)
 		ns = &jailns_root_node;
 		should_kill = true;
 	} else {
-		should_kill = jailns_any_closed(ns);
+		should_kill = jailns_any_closed(ns) ||
+		    jailns_any_init_dead(ns);
 	}
 	jailns_hold(ns);
 	child->p_ns = ns;
@@ -1163,7 +1188,8 @@ jailns_proc_exec(struct proc *p)
 	bool should_kill;
 
 	jailns_lock_shared();
-	should_kill = p->p_ns != NULL && jailns_any_closed(p->p_ns);
+	should_kill = p->p_ns != NULL && (jailns_any_closed(p->p_ns) ||
+	    jailns_any_init_dead(p->p_ns));
 	jailns_unlock();
 	if (should_kill)
 		ksignal(p, SIGKILL);
@@ -1173,7 +1199,8 @@ void
 jailns_proc_exit(struct proc *p)
 {
 	struct jailns_notify notify;
-	struct jail_ns *ns, *exec_ns;
+	struct jail_ns *ns, *exec_ns, *init_ns, *kill_init_ns = NULL;
+	struct sysreaper *dead_reaper = NULL;
 
 	KKASSERT(p->p_flags & P_WEXIT);
 	jailns_notify_init(&notify);
@@ -1182,10 +1209,30 @@ jailns_proc_exit(struct proc *p)
 	KKASSERT(ns != NULL);
 	exec_ns = p->p_exec_ns;
 	p->p_exec_ns = NULL;
+	init_ns = ns->eff_init_ns;
+	if (init_ns != NULL && init_ns->init_proc == p) {
+		init_ns->init_proc = NULL;
+		init_ns->flags |= JAILNS_F_INIT_DEAD;
+		dead_reaper = init_ns->init_reaper;
+		init_ns->init_reaper = NULL;
+	} else {
+		init_ns = NULL;
+	}
 	jailns_notify_reserve(&notify, 2 * jailns_depth(ns));
 	LIST_REMOVE(p, p_nslink);
 	jailns_nlive_sub(ns, NULL, &notify);
+	if (init_ns != NULL && init_ns->nlive > 0) {
+		init_ns->closed = 1;
+		jailns_hold(init_ns);
+		kill_init_ns = init_ns;
+	}
 	jailns_unlock();
+	if (dead_reaper != NULL)
+		reaper_drop(dead_reaper);
+	if (kill_init_ns != NULL) {
+		jailns_kill(kill_init_ns);
+		jailns_drop(kill_init_ns);
+	}
 	if (exec_ns != NULL)
 		jailns_drop(exec_ns);
 	jailns_notify_flush(&notify);
@@ -1275,6 +1322,8 @@ jailns_exec_set(struct jail_ns *ns, bool arm, struct ucred *cred,
 	} else if (!jailns_is_within(ns, writer_ns) ||
 	    !jailns_is_within(ns, p->p_ns)) {
 		error = EPERM;
+	} else if (jailns_any_init_dead(p->p_ns) || jailns_any_init_dead(ns)) {
+		error = ESHUTDOWN;
 	} else if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns)) {
 		error = EBUSY;
 	} else {
@@ -1306,15 +1355,86 @@ jailns_apply_caps(const __syscaps_t *base, const __syscaps_t *ns_caps,
 }
 
 static int
-jailns_exec_validate_locked(struct proc *p, struct jail_ns *ns)
+jailns_init_check_path_locked(struct proc *p, struct jail_ns *target,
+    struct jail_ns **become_nsp, struct jail_ns **join_nsp)
 {
+	struct jail_ns *cur, *become = NULL, *join = NULL;
+	u_int unstarted = 0;
+
+	if (become_nsp != NULL)
+		*become_nsp = NULL;
+	if (join_nsp != NULL)
+		*join_nsp = NULL;
+	if (jailns_any_init_dead(p->p_ns) || jailns_any_init_dead(target))
+		return (ESHUTDOWN);
+	for (cur = target; cur != NULL && cur != p->p_ns; cur = cur->parent) {
+		if ((cur->conf_flags & JAILNS_CONF_F_INIT) == 0)
+			continue;
+		if (cur->init_proc == NULL) {
+			if (join != NULL || ++unstarted > 1)
+				return (EINVAL);
+			become = cur;
+		} else if (join == NULL) {
+			join = cur;
+		}
+	}
+	if (become != NULL)
+		join = NULL;
+	if ((become != NULL || join != NULL) &&
+	    p->p_reaper != NULL && p->p_reaper->p == p)
+		return (EPERM);
+	if (become_nsp != NULL)
+		*become_nsp = become;
+	if (join_nsp != NULL)
+		*join_nsp = join;
+	return (0);
+}
+
+static void
+jailns_init_apply_locked(struct proc *p, struct jail_ns *become_ns,
+    struct jail_ns *join_ns, struct sysreaper **new_reapp,
+    struct sysreaper **old_reapp)
+{
+	struct sysreaper *reap;
+
+	if (become_ns != NULL) {
+		struct jail_ns *parent_init = become_ns->parent != NULL ?
+		    become_ns->parent->eff_init_ns : NULL;
+		struct sysreaper *parent_reap = parent_init != NULL ?
+		    parent_init->init_reaper : NULL;
+
+		reap = *new_reapp;
+		*new_reapp = NULL;
+		KKASSERT(reap != NULL);
+		KKASSERT(become_ns->init_proc == NULL &&
+		    become_ns->init_reaper == NULL);
+		*old_reapp = reaper_init_jailns(p, reap, parent_reap);
+		become_ns->init_proc = p;
+		become_ns->init_reaper = reap;
+	} else if (join_ns != NULL) {
+		KKASSERT(join_ns->init_reaper != NULL);
+		*old_reapp = reaper_attach_jailns(p, join_ns->init_reaper);
+	}
+}
+
+static int
+jailns_exec_validate_locked(struct proc *p, struct jail_ns *ns,
+    struct jail_ns **become_nsp, struct jail_ns **join_nsp)
+{
+	int error;
+
 	if (ns->dead || !jailns_exec_present(ns))
 		return (ENOENT);
 	if (p->p_ns == NULL || !jailns_is_within(ns, p->p_ns))
 		return (EPERM);
+	if (jailns_any_init_dead(p->p_ns) || jailns_any_init_dead(ns))
+		return (ESHUTDOWN);
 	if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns))
 		return (EBUSY);
-	return (jailns_seal_validate_locked(ns));
+	error = jailns_seal_validate_locked(ns);
+	if (error != 0)
+		return (error);
+	return (jailns_init_check_path_locked(p, ns, become_nsp, join_nsp));
 }
 
 int
@@ -1339,7 +1459,9 @@ jailns_exec_prepare(struct proc *p, bool is_fexec, struct jail_ns **exec_nsp,
 		jailns_unlock();
 		return (0);
 	}
-	error = jailns_exec_validate_locked(p, ns);
+	lwkt_gettoken_shared(&p->p_token);
+	error = jailns_exec_validate_locked(p, ns, NULL, NULL);
+	lwkt_reltoken(&p->p_token);
 	if (error == 0) {
 		jailns_hold(ns);
 		vis = ns->eff_vis;
@@ -1423,7 +1545,9 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 	struct jailns_notify notify;
 	struct jailns_fd_root newfr, oldfr;
 	struct jail_ns *old_ns = NULL, *old_exec = NULL;
+	struct jail_ns *become_ns = NULL, *join_ns = NULL;
 	struct jailns_vis *old_vis = NULL;
+	struct sysreaper *new_reap = NULL, *old_reap = NULL;
 	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
 	__syscaps_t desired_caps;
 	bool entering_jail = (exec_root->ncp != NULL);
@@ -1449,15 +1573,23 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 	jailns_notify_init(&notify);
 	jailns_notify_reserve(&notify, jailns_depth(exec_ns));
 	newcr = crget();
+retry:
 	jailns_lock_exclusive();
 	if (p->p_exec_ns != exec_ns || exec_ns->eff_vis != exec_vis ||
 	    exec_ns->eff_prison != exec_pr ||
 	    (entering_jail && (exec_pr == NULL ||
 	    p->p_ucred->cr_prison != NULL ||
-	    !prison_root_matches(exec_pr, exec_root))))
+	    !prison_root_matches(exec_pr, exec_root)))) {
 		error = EAGAIN;
-	else
-		error = jailns_exec_validate_locked(p, exec_ns);
+	} else {
+		error = jailns_exec_validate_locked(p, exec_ns, &become_ns,
+		    &join_ns);
+		if (error == 0 && become_ns != NULL && new_reap == NULL) {
+			jailns_unlock();
+			new_reap = reaper_alloc();
+			goto retry;
+		}
+	}
 	if (error == 0) {
 		jailns_apply_caps(&p->p_ucred->cr_caps, &exec_ns->eff_caps,
 		    &desired_caps);
@@ -1508,6 +1640,8 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 			}
 			spin_unlock(&p->p_spin);
 		}
+		jailns_init_apply_locked(p, become_ns, join_ns, &new_reap,
+		    &old_reap);
 		exec_ns->flags |= JAILNS_F_SEALED;
 		if (p->p_ns != exec_ns) {
 			old_ns = p->p_ns;
@@ -1522,6 +1656,9 @@ jailns_proc_exec_commit(struct proc *p, struct jail_ns *exec_ns,
 	}
 	jailns_unlock();
 
+	reaper_free_unused(new_reap);
+	if (old_reap != NULL)
+		reaper_drop(old_reap);
 	jailns_fd_root_drop(&newfr);
 	jailns_fd_root_drop(&oldfr);
 	if (newcr != NULL)
@@ -1634,7 +1771,9 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	struct jailns_fd_root newfr, oldfr;
 	struct nchandle root_nch;
 	struct jail_ns *old_ns = NULL, *old_exec = NULL;
+	struct jail_ns *become_ns = NULL, *join_ns = NULL;
 	struct jailns_vis *old_vis = NULL;
+	struct sysreaper *new_reap = NULL, *old_reap = NULL;
 	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
 	int error;
 
@@ -1651,6 +1790,7 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	jailns_notify_init(&notify);
 	jailns_notify_reserve(&notify, jailns_depth(ns));
 	newcr = crget();
+retry:
 	jailns_lock_exclusive();
 	lwkt_gettoken(&p->p_token);
 	if (ns->dead || ns->eff_prison != pr ||
@@ -1663,15 +1803,31 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	else if (p->p_ucred->cr_prison != NULL ||
 	    !jailns_is_within(ns, p->p_ns))
 		error = EPERM;
+	else if (jailns_any_init_dead(p->p_ns) || jailns_any_init_dead(ns))
+		error = ESHUTDOWN;
 	else if (jailns_any_closed(p->p_ns) || jailns_any_closed(ns))
 		error = EBUSY;
-	else if ((error = jailns_seal_validate_locked(ns)) == 0)
+	else if ((error = jailns_seal_validate_locked(ns)) == 0 &&
+	    (error = jailns_init_check_path_locked(p, ns, &become_ns,
+	    &join_ns)) == 0) {
+		if (become_ns != NULL && new_reap == NULL) {
+			lwkt_reltoken(&p->p_token);
+			jailns_unlock();
+			new_reap = reaper_alloc();
+			goto retry;
+		}
+		jailns_init_apply_locked(p, become_ns, join_ns, &new_reap,
+		    &old_reap);
 		jailns_jail_enter_commit_locked(p, ns, pr, &newfr, &oldfr,
 		    &newcr, &oldcr, &old_tdcr, &old_vis, &old_ns, &old_exec,
 		    &notify);
+	}
 	lwkt_reltoken(&p->p_token);
 	jailns_unlock();
 
+	reaper_free_unused(new_reap);
+	if (old_reap != NULL)
+		reaper_drop(old_reap);
 	cache_drop(&root_nch);
 	jailns_fd_root_drop(&newfr);
 	jailns_fd_root_drop(&oldfr);
@@ -1839,6 +1995,8 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 		error = ENOENT;
 	else if (parent->eff_prison != NULL)
 		error = EOPNOTSUPP;
+	else if (jailns_any_init_dead(p->p_ns) || jailns_any_init_dead(parent))
+		error = ESHUTDOWN;
 	else if (jailns_any_closed(p->p_ns) || jailns_any_closed(parent))
 		error = EBUSY;
 	else if (jailns_child_find(parent, jid_name, jid_len) != NULL ||
@@ -1854,6 +2012,7 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 			jailns_proc_dom_hold(parent->eff_proc_dom);
 			child->eff_proc_dom = parent->eff_proc_dom;
 		}
+		child->eff_init_ns = parent->eff_init_ns;
 		prison_hold(pr);
 		child->local_prison = pr;
 		child->eff_prison = pr;
@@ -1971,7 +2130,10 @@ jailns_proc_migrate(struct jail_ns *ns, pid_t pid, struct ucred *cred,
 			spin_unlock(&p->p_spin);
 			error = p_trespass(cred, pcred);
 			if (error == 0 && p->p_ns != ns) {
-				if (jailns_any_closed(p->p_ns) ||
+				if (jailns_any_init_dead(p->p_ns) ||
+				    jailns_any_init_dead(ns)) {
+					error = ESHUTDOWN;
+				} else if (jailns_any_closed(p->p_ns) ||
 				    jailns_any_closed(ns)) {
 					error = EBUSY;
 				} else if (!jailns_is_within(p->p_ns,
@@ -2193,6 +2355,7 @@ jailns_conf_remove(struct jail_ns *ns, struct ucred *cred)
 	} else {
 		ns->flags &= ~(JAILNS_F_HAS_CONF | JAILNS_F_TRANSIENT);
 		ns->conf_flags = 0;
+		ns->eff_init_ns = ns->parent->eff_init_ns;
 		ns->conf_caps_mask = 0;
 		ns->conf_caps_val = 0;
 		ns->conf_host[0] = '\0';
@@ -2301,6 +2464,8 @@ jailns_conf_set(struct jail_ns *ns, const struct jailns_conf *conf,
 		    (ns->flags | JAILNS_F_TRANSIENT) :
 		    (ns->flags & ~JAILNS_F_TRANSIENT);
 		ns->conf_flags = conf->flags & ~JAILNS_CONF_F_TRANSIENT;
+		ns->eff_init_ns = (ns->conf_flags & JAILNS_CONF_F_INIT) != 0 ?
+		    ns : ns->parent->eff_init_ns;
 		ns->conf_caps_mask = conf->caps_mask;
 		ns->conf_caps_val = conf->caps_val & conf->caps_mask;
 		strlcpy(ns->conf_host, (conf->flags & JAILNS_CONF_F_HOST) ?

@@ -166,6 +166,7 @@ int		jailns_kill(struct jail_ns *);
 #define JAILNS_CONF_F_HOST	0x0002
 #define JAILNS_CONF_F_IPV4	0x0004
 #define JAILNS_CONF_F_IPV6	0x0008
+#define JAILNS_CONF_F_INIT	0x0010
 
 struct jailns_conf {
 	uint32_t		 flags;
