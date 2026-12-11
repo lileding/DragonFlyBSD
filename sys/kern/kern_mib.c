@@ -231,11 +231,12 @@ sysctl_hostname(SYSCTL_HANDLER_ARGS)
 		pr = p->p_ucred->cr_prison;
 	if (p && pr) {
 		if (!PRISON_CAP_ISSET(pr->pr_caps,
-			PRISON_CAP_SYS_SET_HOSTNAME) && req->newptr)
-			return(EPERM);
-		error = sysctl_handle_string(oidp,
-		    p->p_ucred->cr_prison->pr_host,
-		    sizeof p->p_ucred->cr_prison->pr_host, req);
+			PRISON_CAP_SYS_SET_HOSTNAME) && req->newptr) {
+			error = EPERM;
+		} else {
+			error = sysctl_handle_string(oidp,
+			    pr->pr_host, sizeof(pr->pr_host), req);
+		}
 	} else {
 		error = sysctl_handle_string(oidp,
 		    hostname, sizeof hostname, req);
