@@ -9,11 +9,13 @@
 #include <sys/caps.h>
 #include <sys/event.h>
 #include <sys/jail.h>
+#include <sys/kern_syscall.h>
 #include <sys/kernel.h>
 #include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/mount.h>
 #include <sys/namecache.h>
+#include <sys/nlookup.h>
 #include <sys/proc.h>
 #include <sys/queue.h>
 #include <sys/refcount.h>
@@ -1756,6 +1758,191 @@ jailns_root_get(struct jail_ns *ns, char *buf, size_t bufsz)
 		error = 0;
 	}
 	jailns_unlock();
+	return (error);
+}
+
+static int
+jailns_root_resolve(const char *path, size_t pathlen, struct ucred *cred,
+    struct nchandle *nchp, char **canonp)
+{
+	struct nlookupdata nd;
+	struct vnode *vp;
+	char *tmp, *fullpath, *freepath;
+	size_t clen, i;
+	int error;
+
+	if (pathlen == 0 || pathlen >= MAXPATHLEN || path[0] != '/')
+		return (EINVAL);
+	for (i = 0; i < pathlen; ++i) {
+		if (path[i] == '\0')
+			return (EINVAL);
+	}
+	tmp = kmalloc(pathlen + 1, M_JAILNS, M_WAITOK);
+	bcopy(path, tmp, pathlen);
+	tmp[pathlen] = '\0';
+	error = nlookup_init(&nd, tmp, UIO_SYSSPACE, NLC_FOLLOW);
+	if (error == 0) {
+		nd.nl_cred = cred;
+		error = nlookup(&nd);
+	}
+	if (error == 0)
+		cache_copy(&nd.nl_nch, nchp);
+	nlookup_done(&nd);
+	if (error != 0) {
+		kfree(tmp, M_JAILNS);
+		return (error);
+	}
+	error = kern_chroot_getvp(nchp, cred, &vp);
+	if (error != 0) {
+		cache_drop(nchp);
+		kfree(tmp, M_JAILNS);
+		return (error);
+	}
+	vrele(vp);
+	if (curproc != NULL &&
+	    cache_fullpath_refd(curproc, nchp, NULL, &fullpath, &freepath,
+	    0) == 0) {
+		clen = strlen(fullpath);
+		*canonp = kmalloc(clen + 1, M_JAILNS, M_WAITOK);
+		bcopy(fullpath, *canonp, clen + 1);
+		kfree(freepath, M_TEMP);
+		kfree(tmp, M_JAILNS);
+	} else {
+		*canonp = tmp;
+	}
+	return (0);
+}
+
+int
+jailns_root_set(struct jail_ns *ns, const char *path, size_t pathlen,
+    uint64_t expected_gen, struct ucred *cred)
+{
+	struct nchandle root_nch, swap_nch, old_root;
+	struct prison *new_pr = NULL, *old_pr = NULL;
+	struct iplist new_pr_ips, old_pr_ips;
+	struct jailns_conf conf;
+	char *canon = NULL, *old_path = NULL;
+	uint64_t conf_gen;
+	int error;
+
+	if ((error = caps_priv_check(cred, SYSCAP_NOJAIL_CREATE)) != 0 ||
+	    (error = caps_priv_check(cred, SYSCAP_NOVFS_CHROOT)) != 0)
+		return (error);
+	if (pathlen == 0) {
+		jailns_lock_exclusive();
+		if (ns->dead || (ns->flags & JAILNS_F_HAS_ROOT) == 0)
+			error = ENOENT;
+		else if ((ns->flags & JAILNS_F_SEALED) != 0)
+			error = EROFS;
+		else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_ROOT],
+		    cred))
+			error = EACCES;
+		else if (expected_gen != 0 &&
+		    ns->ctrl_gen[JAILNS_ATTR_ROOT] != expected_gen)
+			error = EAGAIN;
+		else {
+			jailns_root_clear_locked(ns, false, &old_pr, &old_path);
+			error = 0;
+		}
+		jailns_unlock();
+		if (old_pr != NULL)
+			prison_free(old_pr);
+		if (old_path != NULL)
+			kfree(old_path, M_JAILNS);
+		return (error);
+	}
+	if (jailns_vis_active(curthread))
+		return (EPERM);
+	bzero(&root_nch, sizeof(root_nch));
+	bzero(&swap_nch, sizeof(swap_nch));
+	bzero(&old_root, sizeof(old_root));
+	SLIST_INIT(&new_pr_ips);
+	SLIST_INIT(&old_pr_ips);
+	error = jailns_root_resolve(path, pathlen, cred, &root_nch, &canon);
+	if (error != 0)
+		return (error);
+	cache_copy(&root_nch, &swap_nch);
+
+	for (;;) {
+		bool need_pr;
+
+		jailns_lock_shared();
+		need_pr = !ns->dead && (ns->flags & JAILNS_F_SEALED) == 0 &&
+		    ns->local_prison == NULL;
+		conf_gen = ns->ctrl_gen[JAILNS_ATTR_CONF];
+		jailns_unlock();
+
+		if (need_pr && new_pr == NULL) {
+			error = prison_alloc_unpublished(&root_nch, &new_pr);
+			if (error != 0)
+				break;
+		}
+		prison_ip_list_free(&new_pr_ips);
+		if (need_pr && jailns_conf_get(ns, &conf) == 0) {
+			jailns_build_prison_ips(conf.ips, conf.nips,
+			    &new_pr_ips);
+			jailns_conf_free(&conf);
+		}
+		jailns_lock_exclusive();
+		if (ns->dead || (ns->flags & JAILNS_F_HAS_ROOT) == 0) {
+			error = ENOENT;
+		} else if ((ns->flags & JAILNS_F_SEALED) != 0) {
+			error = EROFS;
+		} else if (!jailns_attr_can_write(&ns->attrs[JAILNS_ATTR_ROOT],
+		    cred)) {
+			error = EACCES;
+		} else if (expected_gen != 0 &&
+		    ns->ctrl_gen[JAILNS_ATTR_ROOT] != expected_gen) {
+			error = EAGAIN;
+		} else if (ns->parent->eff_prison != NULL) {
+			error = EOPNOTSUPP;
+		} else if (ns->parent->eff_vis != NULL) {
+			error = EPERM;
+		} else if (ns->local_prison == NULL &&
+		    (new_pr == NULL ||
+		    ns->ctrl_gen[JAILNS_ATTR_CONF] != conf_gen)) {
+			jailns_unlock();
+			continue;
+		} else {
+			if (ns->local_prison == NULL) {
+				bool was_exec = jailns_exec_present(ns);
+
+				ns->local_prison = new_pr;
+				ns->eff_prison = new_pr;
+				new_pr = NULL;
+				jailns_sync_prison_conf_locked(ns, &new_pr_ips,
+				    ns, &old_pr_ips);
+				jailns_static_attr_init_locked(ns,
+				    JAILNS_ATTR_ID);
+				jailns_exec_sync_locked(ns, was_exec);
+				++ns->dirgen;
+			} else {
+				prison_swap_root(ns->local_prison, &swap_nch,
+				    &old_root);
+				bzero(&swap_nch, sizeof(swap_nch));
+			}
+			old_path = ns->local_root_path;
+			ns->local_root_path = canon;
+			canon = NULL;
+			++ns->ctrl_gen[JAILNS_ATTR_ROOT];
+			error = 0;
+		}
+		jailns_unlock();
+		break;
+	}
+	cache_drop(&root_nch);
+	if (swap_nch.ncp != NULL)
+		cache_drop(&swap_nch);
+	if (old_root.ncp != NULL)
+		cache_drop(&old_root);
+	if (new_pr != NULL)
+		prison_free(new_pr);
+	prison_ip_list_free(&new_pr_ips);
+	prison_ip_list_free(&old_pr_ips);
+	if (canon != NULL)
+		kfree(canon, M_JAILNS);
+	if (old_path != NULL)
+		kfree(old_path, M_JAILNS);
 	return (error);
 }
 

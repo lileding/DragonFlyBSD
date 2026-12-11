@@ -176,6 +176,8 @@ bool		jailns_root_present(const struct jail_ns *);
 int		jailns_root_create(struct jail_ns *, struct ucred *);
 int		jailns_root_remove(struct jail_ns *, struct ucred *);
 int		jailns_root_get(struct jail_ns *, char *, size_t);
+int		jailns_root_set(struct jail_ns *, const char *, size_t,
+		    uint64_t, struct ucred *);
 
 /*
  * jail.id read-only prison identifier (present when eff_prison != NULL).
