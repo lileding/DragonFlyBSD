@@ -325,4 +325,78 @@ atomic_add_int_nonlocked(volatile u_int *p, u_int v)
 	__atomic_fetch_add(p, v, __ATOMIC_RELAXED);
 }
 
+static __inline u_long
+atomic_load_acq_long(volatile u_long *p)
+{
+	return (__atomic_load_n(p, __ATOMIC_ACQUIRE));
+}
+
+static __inline void
+atomic_store_rel_int(volatile u_int *p, u_int v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+static __inline void
+atomic_store_rel_long(volatile u_long *p, u_long v)
+{
+	__atomic_store_n(p, v, __ATOMIC_RELEASE);
+}
+
+/*
+ * Acquire/release, pointer and fixed size variants of the operations
+ * above.  Those are sequentially consistent, so the acquire and release
+ * ones can be aliases, as on x86_64.
+ */
+#define	atomic_cmpset_acq_int		atomic_cmpset_int
+#define	atomic_cmpset_rel_int		atomic_cmpset_int
+#define	atomic_fcmpset_acq_int		atomic_fcmpset_int
+#define	atomic_fcmpset_rel_int		atomic_fcmpset_int
+#define	atomic_cmpset_acq_long		atomic_cmpset_long
+#define	atomic_cmpset_rel_long		atomic_cmpset_long
+#define	atomic_fcmpset_acq_long		atomic_fcmpset_long
+#define	atomic_fcmpset_rel_long		atomic_fcmpset_long
+#define	atomic_cmpset_acq_ptr		atomic_cmpset_ptr
+#define	atomic_cmpset_rel_ptr		atomic_cmpset_ptr
+
+#define	atomic_set_ptr(p, v)		\
+	atomic_set_long((volatile u_long *)(p), (u_long)(v))
+#define	atomic_clear_ptr(p, v)		\
+	atomic_clear_long((volatile u_long *)(p), (u_long)(v))
+#define	atomic_add_ptr(p, v)		\
+	atomic_add_long((volatile u_long *)(p), (u_long)(v))
+#define	atomic_subtract_ptr(p, v)	\
+	atomic_subtract_long((volatile u_long *)(p), (u_long)(v))
+#define	atomic_load_acq_ptr(p)		\
+	atomic_load_acq_long((volatile u_long *)(p))
+#define	atomic_store_rel_ptr(p, v)	\
+	atomic_store_rel_long((volatile u_long *)(p), (u_long)(v))
+#define	atomic_set_acq_ptr		atomic_set_ptr
+#define	atomic_set_rel_ptr		atomic_set_ptr
+#define	atomic_clear_acq_ptr		atomic_clear_ptr
+#define	atomic_clear_rel_ptr		atomic_clear_ptr
+#define	atomic_readandclear_ptr(p)	\
+	atomic_readandclear_long((volatile u_long *)(p))
+
+#define	atomic_set_32			atomic_set_int
+#define	atomic_clear_32			atomic_clear_int
+#define	atomic_add_32			atomic_add_int
+#define	atomic_subtract_32		atomic_subtract_int
+#define	atomic_cmpset_32		atomic_cmpset_int
+#define	atomic_fcmpset_32		atomic_fcmpset_int
+#define	atomic_fetchadd_32		atomic_fetchadd_int
+#define	atomic_readandclear_32		atomic_readandclear_int
+#define	atomic_load_acq_32		atomic_load_acq_int
+#define	atomic_store_rel_32		atomic_store_rel_int
+#define	atomic_cmpset_acq_32		atomic_cmpset_acq_int
+#define	atomic_cmpset_rel_32		atomic_cmpset_rel_int
+#define	atomic_set_acq_32		atomic_set_acq_int
+#define	atomic_set_rel_32		atomic_set_rel_int
+#define	atomic_clear_acq_32		atomic_clear_acq_int
+#define	atomic_clear_rel_32		atomic_clear_rel_int
+#define	atomic_add_acq_32		atomic_add_acq_int
+#define	atomic_add_rel_32		atomic_add_rel_int
+#define	atomic_subtract_acq_32		atomic_subtract_acq_int
+#define	atomic_subtract_rel_32		atomic_subtract_rel_int
+
 #endif /* !_CPU_ATOMIC_H_ */
