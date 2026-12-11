@@ -1239,6 +1239,36 @@ reaper_attach_jailns(struct proc *p, struct sysreaper *reap)
 }
 
 /*
+ * Check whether p's current live supervisor reaper lies on target's ancestor
+ * chain so changing p->p_reaper cannot discard an active supervisor.
+ */
+bool
+reaper_is_descendant(struct sysreaper *target, struct proc *p)
+{
+	struct sysreaper *cur, *live, *r;
+	bool ok = false;
+
+	lockmgr(&reaper_lock, LK_SHARED);
+	cur = p->p_reaper;
+	if (cur == NULL || target == cur) {
+		lockmgr(&reaper_lock, LK_RELEASE);
+		return (true);
+	}
+	for (live = cur; live != NULL && live->p == NULL; live = live->parent)
+		;
+	if (live != NULL) {
+		for (r = target; r != NULL; r = r->parent) {
+			if (r == live) {
+				ok = true;
+				break;
+			}
+		}
+	}
+	lockmgr(&reaper_lock, LK_RELEASE);
+	return (ok);
+}
+
+/*
  * Initialize a static or newly allocated reaper structure
  */
 void

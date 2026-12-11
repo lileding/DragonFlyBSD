@@ -613,6 +613,7 @@ void	reaper_free_unused(struct sysreaper *reap);
 struct sysreaper *reaper_init_jailns(struct proc *p, struct sysreaper *reap,
 	    struct sysreaper *parent);
 struct sysreaper *reaper_attach_jailns(struct proc *p, struct sysreaper *reap);
+bool	reaper_is_descendant(struct sysreaper *target, struct proc *p);
 struct sysreaper *reaper_exit(struct proc *p);
 void	reaper_init(struct proc *p, struct sysreaper *reap);
 struct proc *reaper_get(struct sysreaper *reap);

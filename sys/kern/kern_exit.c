@@ -518,6 +518,13 @@ exit1(int rv)
 	}
 
 	/*
+	 * Release controlled reaper before moving to zombie so no further
+	 * reaper_get() can PHOLD us, and proc_move_allproc_zombie()'s p_lock
+	 * stall drains any concurrent reparenter before we drain p_children.
+	 */
+	reap = reaper_exit(p);
+
+	/*
 	 * Move the process to the zombie list.  This will block
 	 * until the process p_lock count reaches 0.  The process will
 	 * not be reaped until TDF_EXITING is set by cpu_thread_exit(),
@@ -534,13 +541,6 @@ exit1(int rv)
 	pp = p->p_pptr;
 	atomic_add_long(&pp->p_waitgen, 1);
 	pp = NULL;
-
-	/*
-	 * Release controlled reaper for exit before tearing down our
-	 * management namespace so any sibling processes killed by an
-	 * exiting init=1 domain cannot reparent orphans back onto us.
-	 */
-	reap = reaper_exit(p);
 
 	/*
 	 * Stop counting as a live member of our management namespace.  The
