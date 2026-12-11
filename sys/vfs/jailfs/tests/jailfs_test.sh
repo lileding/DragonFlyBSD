@@ -2540,17 +2540,20 @@ rmdir "${root}/ni1/ni2" "${root}/ni1"
 # Unprivileged (nobody) proc + init=1 + transient=1 auto-evict.
 mkdir "${root}/init_u" "${init_tmp}/u"
 chown 65534:65534 "${root}/init_u" "${init_tmp}/u"
+init_jftest="${init_tmp}/jftest"
+cp "${JFTEST}" "${init_jftest}"
+chmod 0755 "${init_jftest}"
 "${JFTEST}" run-as 65534 65534 /bin/sh -eu -c "
 	mkdir '${root}/init_u/run'
 	printf 'transient = 1\ninit = 1\n' > '${root}/init_u/run/jail.conf'
 	printf 'proc\n' > '${root}/init_u/run/jail.isolation'
-	'${JFTEST}' exec-enter '${root}/init_u/run/jail.exec' \
-	    '${JFTEST}' init-reap '${init_tmp}/u/r' '${init_tmp}/u/rp' \
+	'${init_jftest}' exec-enter '${root}/init_u/run/jail.exec' \
+	    '${init_jftest}' init-reap '${init_tmp}/u/r' '${init_tmp}/u/rp' \
 	    '${init_tmp}/u/st' &
 	ua=\$!
 	t=0; while [ \"\$t\" -lt 80 ] && [ ! -s '${init_tmp}/u/r' ]; do sleep 0.05; t=\$((t+1)); done
 	[ -s '${init_tmp}/u/r' ]
-	'${JFTEST}' exec-enter '${root}/init_u/run/jail.exec' /bin/sleep 60 &
+	'${init_jftest}' exec-enter '${root}/init_u/run/jail.exec' /bin/sleep 60 &
 	ub=\$!
 	t=0; while [ \"\$t\" -lt 80 ] && ! grep -qx \"\$ub\" '${root}/init_u/run/jail.pids'; do sleep 0.05; t=\$((t+1)); done
 	touch '${init_tmp}/u/st'
@@ -2593,9 +2596,11 @@ rmdir "${root}/jinit"
 mkdir "${root}/init_pjoin" "${root}/init_leg"
 printf 'init = 1\n' > "${root}/init_pjoin/jail.conf"
 printf 'proc\n' > "${root}/init_pjoin/jail.isolation"
-"${JFTEST}" parent-join-ebusy "${root}/init_pjoin/jail.exec" \
-    "${init_tmp}/pj.ready" "${init_tmp}/pj.stop" ||
-    fail "parent-of-init join did not fail EBUSY cleanly"
+pj_out=$("${JFTEST}" parent-join-ebusy "${root}/init_pjoin/jail.exec" \
+    "${init_tmp}/pj.ready" "${init_tmp}/pj.stop" || true)
+touch "${init_tmp}/pj.stop"
+expect_eq "parent-of-init join rejected EBUSY" "${pj_out}" "ebusy-ok"
+echo 1 > "${root}/init_pjoin/jail.kill"
 wait_populated "${root}/init_pjoin" 0
 rmdir "${root}/init_pjoin"
 

@@ -1819,8 +1819,8 @@ cmd_init_contend(const char *rolefile, const char *stopfile)
 			usleep(10000);
 		return (0);
 	}
-	for (;;)
-		sleep(60);
+	sleep(5);
+	return (43);
 }
 
 static int
@@ -1844,8 +1844,8 @@ cmd_reap_fork_exec(const char *exec_path, char **argv)
 }
 
 static int
-cmd_parent_join_ebusy(const char *exec_path, const char *readyfile,
-    const char *stopfile)
+cmd_parent_join_ebusy(const char *self_path, const char *exec_path,
+    const char *readyfile, const char *stopfile)
 {
 	pid_t pid;
 	int fd, i, saved, status;
@@ -1855,7 +1855,7 @@ cmd_parent_join_ebusy(const char *exec_path, const char *readyfile,
 		err(1, "fork");
 	if (pid == 0) {
 		char *av[6] = {
-			__DECONST(char *, "/root/jftest"),
+			__DECONST(char *, self_path),
 			__DECONST(char *, "init-reap"),
 			__DECONST(char *, readyfile),
 			__DECONST(char *, "/dev/null"),
@@ -1876,7 +1876,7 @@ cmd_parent_join_ebusy(const char *exec_path, const char *readyfile,
 		err(1, "write %s", exec_path);
 	close(fd);
 
-	execl("/usr/bin/true", "true", (char *)NULL);
+	execl("/usr/bin/false", "false", (char *)NULL);
 	saved = errno;
 
 	fd = open(stopfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1888,6 +1888,7 @@ cmd_parent_join_ebusy(const char *exec_path, const char *readyfile,
 		    saved);
 	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
 		errx(1, "child init failed status=0x%x", status);
+	printf("ebusy-ok\n");
 	return (0);
 }
 
@@ -2004,7 +2005,8 @@ main(int argc, char **argv)
 	if (strcmp(argv[1], "reap-fork-exec") == 0 && argc >= 4)
 		return (cmd_reap_fork_exec(argv[2], &argv[3]));
 	if (strcmp(argv[1], "parent-join-ebusy") == 0 && argc == 5)
-		return (cmd_parent_join_ebusy(argv[2], argv[3], argv[4]));
+		return (cmd_parent_join_ebusy(argv[0], argv[2], argv[3],
+		    argv[4]));
 	if (strcmp(argv[1], "orphan-spawn") == 0 && argc == 5)
 		return (cmd_orphan_spawn(argv[2], argv[3], argv[4]));
 	usage();
