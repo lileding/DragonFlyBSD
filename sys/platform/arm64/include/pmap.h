@@ -41,6 +41,9 @@
 #ifndef _MACHINE_PTE_H_
 #include <machine/pte.h>
 #endif
+#ifndef _CPU_TYPES_H_
+#include <machine/types.h>
+#endif
 
 struct pmap;
 struct vm_page;

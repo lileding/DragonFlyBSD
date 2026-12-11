@@ -33,6 +33,8 @@
 #ifndef _CPU_ASM_H_
 #define	_CPU_ASM_H_
 
+#include <sys/cdefs.h>
+
 #undef __FBSDID
 #if !defined(lint) && !defined(STRIP_FBSDID)
 #define	__FBSDID(s)     .ident s
@@ -41,6 +43,14 @@
 #endif
 
 #define	_C_LABEL(x)	x
+
+/*
+ * CNAME and HIDENAME manage the relationship between symbol names in C
+ * and the equivalent assembly language names (as on x86_64): CNAME is
+ * the assembly name of a C symbol, HIDENAME a name C cannot see.
+ */
+#define	CNAME(csym)		csym
+#define	HIDENAME(asmsym)	.asmsym
 
 #ifdef KDTRACE_HOOKS
 #define	DTRACE_NOP	nop
@@ -57,6 +67,7 @@
 	.globl	sym; .text; .align 2; .type sym,@function; sym:
 #define	LEND(sym) .ltorg; .cfi_endproc; .size sym, . - sym
 #define	END(sym) LEND(sym)
+#define	ALTENTRY(sym)	EENTRY(sym)
 #define	EEND(sym)
 
 #define	WEAK_REFERENCE(sym, alias)				\
