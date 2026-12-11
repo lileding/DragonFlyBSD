@@ -24,7 +24,9 @@
  * $FreeBSD: head/lib/libutil/login_class.c 256850 2013-10-21 16:46:12Z kib $
  */
 
-#include <sys/types.h>
+#include <sys/param.h>
+#include <sys/file.h>
+#include <sys/mount.h>
 #include <sys/resource.h>
 #include <sys/rtprio.h>
 #include <sys/stat.h>
@@ -34,6 +36,7 @@
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <login_cap.h>
 #include <paths.h>
 #include <pwd.h>
@@ -300,6 +303,257 @@ setlogincontext(login_cap_t *lc, const struct passwd *pwd,
 
 
 
+#define JAILFS_DEFAULT_BASE	"/var/run/jailfs/users"
+#define JAILFS_SESSION_LOCK	"/var/run/jailfs-session.lock"
+
+static int
+jailfs_write_child(const char *dir, const char *name, const char *data,
+    int create)
+{
+    char path[PATH_MAX];
+    size_t len = strlen(data), off = 0;
+    ssize_t n;
+    int fd, flags, serr;
+
+    if ((size_t)snprintf(path, sizeof(path), "%s/%s", dir, name) >= sizeof(path)) {
+	errno = ENAMETOOLONG;
+	return (-1);
+    }
+    flags = O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW;
+    if (create)
+	flags |= O_CREAT;
+    fd = open(path, flags, 0644);
+    if (fd < 0)
+	return (-1);
+    while (off < len) {
+	n = write(fd, data + off, len - off);
+	if (n < 0) {
+	    if (errno == EINTR)
+		continue;
+	    serr = errno;
+	    close(fd);
+	    errno = serr;
+	    return (-1);
+	}
+	off += (size_t)n;
+    }
+    return (close(fd) == 0 ? 0 : -1);
+}
+
+static int
+jailfs_pid_in_file(const char *path, pid_t self)
+{
+    struct statfs sfs;
+    char buf[64], *endp;
+    FILE *fp;
+    int fd, found = 0;
+
+    fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+	return (0);
+    if (fstatfs(fd, &sfs) != 0 || strcmp(sfs.f_fstypename, "jailfs") != 0 ||
+	(fp = fdopen(fd, "r")) == NULL) {
+	close(fd);
+	return (0);
+    }
+    while (fgets(buf, sizeof(buf), fp) != NULL) {
+	long v;
+	errno = 0;
+	v = strtol(buf, &endp, 10);
+	if (errno == 0 && endp != buf && (*endp == '\n' || *endp == '\0') &&
+	    v == (long)self) {
+	    found = 1;
+	    break;
+	}
+    }
+    fclose(fp);
+    return (found);
+}
+
+static int
+jailfs_is_root_src(const char *src)
+{
+    if (src == NULL || *src == '\0')
+	return (0);
+    while (*src == '/')
+	++src;
+    return (*src == '\0');
+}
+
+static void
+jailfs_enter_session(login_cap_t *lc, const struct passwd *pwd, uid_t uid)
+{
+    static const struct { const char *name; mode_t mode; } ctrls[] = {
+	{ "jail.pids", 0600 },
+	{ "jail.kill", 0200 },
+	{ "jail.events", 0400 },
+    };
+    struct statfs sfs;
+    struct stat st;
+    const char *cap, *mode;
+    char base[PATH_MAX], root_pids[PATH_MAX], uname[NAME_MAX + 1];
+    char user_dir[PATH_MAX], sess_dir[PATH_MAX], pbuf[PATH_MAX];
+    pid_t self;
+    size_t blen, i;
+    int attempt, lockfd = -1, saved_errno = errno;
+
+    if (geteuid() != 0 || pwd == NULL)
+	return;
+
+    cap = login_getcapstr(lc, "jailfs", NULL, NULL);
+    mode = (cap != NULL) ? cap : ((uid == 0) ? "none" : "session");
+    if (strcmp(mode, "session") != 0) {
+	if (strcmp(mode, "none") != 0)
+	    syslog(LOG_WARNING, "unknown jailfs login capability '%s'", mode);
+	free(__DECONST(char *, cap));
+	goto out;
+    }
+    free(__DECONST(char *, cap));
+
+    cap = login_getcapstr(lc, "jailfs_base", NULL, NULL);
+    blen = strlcpy(base, (cap != NULL && *cap != '\0') ?
+	cap : JAILFS_DEFAULT_BASE, sizeof(base));
+    free(__DECONST(char *, cap));
+    if (blen >= sizeof(base) || base[0] != '/')
+	goto out;
+    while (blen > 1 && base[blen - 1] == '/')
+	base[--blen] = '\0';
+
+    if (statfs(base, &sfs) != 0 || strcmp(sfs.f_fstypename, "jailfs") != 0 ||
+	lstat(base, &st) != 0 || !S_ISDIR(st.st_mode))
+	goto out;
+    if (jailfs_is_root_src(sfs.f_mntfromname)) {
+	if ((size_t)snprintf(root_pids, sizeof(root_pids), "%s/jail.pids",
+	    strcmp(sfs.f_mntonname, "/") == 0 ? "" : sfs.f_mntonname) >=
+	    sizeof(root_pids))
+	    goto out;
+    } else {
+	struct statfs rsfs;
+	if (statfs("/var/run/jailfs", &rsfs) != 0 ||
+	    strcmp(rsfs.f_fstypename, "jailfs") != 0 ||
+	    !jailfs_is_root_src(rsfs.f_mntfromname) ||
+	    (size_t)snprintf(root_pids, sizeof(root_pids), "%s/jail.pids",
+	    strcmp(rsfs.f_mntonname, "/") == 0 ? "" : rsfs.f_mntonname) >=
+	    sizeof(root_pids))
+	    goto out;
+    }
+    self = getpid();
+    if (!jailfs_pid_in_file(root_pids, self))
+	goto out;
+
+    snprintf(uname, sizeof(uname), "uid-%lu", (u_long)uid);
+    if (pwd->pw_uid == uid && pwd->pw_name != NULL && pwd->pw_name[0] != '\0' &&
+	strcmp(pwd->pw_name, ".") != 0 && strcmp(pwd->pw_name, "..") != 0 &&
+	strlen(pwd->pw_name) < NAME_MAX) {
+	for (i = 0; pwd->pw_name[i] != '\0'; i++) {
+	    unsigned char c = (unsigned char)pwd->pw_name[i];
+	    if (c == '/' || c < 0x21 || c == 0x7f)
+		break;
+	}
+	if (pwd->pw_name[i] == '\0')
+	    strlcpy(uname, pwd->pw_name, sizeof(uname));
+    }
+    if ((size_t)snprintf(user_dir, sizeof(user_dir), "%s/%s", base, uname) >=
+	sizeof(user_dir))
+	goto out;
+
+    lockfd = open(JAILFS_SESSION_LOCK,
+	O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (lockfd < 0)
+	goto out;
+    (void)fchown(lockfd, 0, 0);
+    (void)fchmod(lockfd, 0600);
+    while (flock(lockfd, LOCK_EX) == -1) {
+	if (errno != EINTR)
+	    goto out;
+    }
+
+    for (attempt = 0; attempt < 4; attempt++) {
+	int created_user = 0, err = 0, n, ok = 0;
+
+	if (mkdir(user_dir, 0755) == 0) {
+	    created_user = 1;
+	    if (chown(user_dir, 0, 0) != 0 || chmod(user_dir, 0755) != 0 ||
+		jailfs_write_child(user_dir, "jail.conf", "transient = 1\n", 1) != 0) {
+		err = errno;
+		(void)rmdir(user_dir);
+		if (err == ENOENT)
+		    continue;
+		break;
+	    }
+	} else if (errno == EEXIST) {
+	    if (lstat(user_dir, &st) != 0) {
+		if (errno == ENOENT)
+		    continue;
+		break;
+	    }
+	    if (!S_ISDIR(st.st_mode))
+		break;
+	} else {
+	    break;
+	}
+
+	for (n = 0; n < 16; n++) {
+	    int len = (n == 0) ?
+		snprintf(sess_dir, sizeof(sess_dir), "%s/s-%ld",
+		    user_dir, (long)self) :
+		snprintf(sess_dir, sizeof(sess_dir), "%s/s-%ld-%d",
+		    user_dir, (long)self, n);
+	    if (len < 0 || (size_t)len >= sizeof(sess_dir)) {
+		err = ENAMETOOLONG;
+		break;
+	    }
+	    if (mkdir(sess_dir, 0700) == 0) {
+		ok = 1;
+		break;
+	    }
+	    if (errno != EEXIST) {
+		err = errno;
+		break;
+	    }
+	}
+	if (!ok) {
+	    if (created_user)
+		(void)rmdir(user_dir);
+	    if (err == ENOENT)
+		continue;
+	    break;
+	}
+
+	if (jailfs_write_child(sess_dir, "jail.conf", "transient = 1\n", 1) != 0 ||
+	    chown(sess_dir, uid, pwd->pw_gid) != 0 ||
+	    chmod(sess_dir, 0700) != 0)
+	    goto fail_sess;
+	for (i = 0; i < nitems(ctrls); i++) {
+	    if ((size_t)snprintf(pbuf, sizeof(pbuf), "%s/%s",
+		sess_dir, ctrls[i].name) >= sizeof(pbuf)) {
+		errno = ENAMETOOLONG;
+		goto fail_sess;
+	    }
+	    if (chown(pbuf, uid, pwd->pw_gid) != 0 ||
+		chmod(pbuf, ctrls[i].mode) != 0)
+		goto fail_sess;
+	}
+	if (jailfs_write_child(sess_dir, "jail.pids", "0\n", 0) != 0)
+	    goto fail_sess;
+	break;
+
+fail_sess:
+	err = errno;
+	(void)rmdir(sess_dir);
+	if (created_user)
+	    (void)rmdir(user_dir);
+	if (err == ENOENT)
+	    continue;
+	break;
+    }
+
+out:
+    if (lockfd >= 0)
+	close(lockfd);
+    errno = saved_errno;
+}
+
 /*
  * setusercontext()
  *
@@ -386,6 +640,8 @@ setusercontext(login_cap_t *lc, const struct passwd *pwd, uid_t uid, unsigned in
 
     mymask = (flags & LOGIN_SETUMASK) ? umask(LOGIN_DEFUMASK) : 0;
     mymask = setlogincontext(lc, pwd, mymask, flags);
+    if (flags & LOGIN_SETUSER)
+	jailfs_enter_session(lc, pwd, uid);
     login_close(llc);
 
     /* This needs to be done after anything that needs root privs */

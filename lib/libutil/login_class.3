@@ -86,6 +86,19 @@ Set ownership of the current process to the uid specified in the
 .Ar uid
 parameter using
 .Xr setuid 2 .
+If jailfs (see
+.Xr mount_jailfs 8 )
+is mounted and the process is currently on the root orbit, a per-user
+transient session namespace is created under
+.Pa /var/run/jailfs/users/<user>/s-<pid>
+before calling
+.Xr setuid 2
+for non-root users.
+Class capability tags used:
+.Bd -literal
+jailfs        "session" or "none" (default "none" for uid 0)
+jailfs_base   base directory (default "/var/run/jailfs/users")
+.Ed
 .It Dv LOGIN_SETGROUP
 Set group ownership of the current process to the group id
 specified in the passwd structure using
@@ -199,4 +212,5 @@ failed because it were unable to allocate memory for the environment.
 .Xr initgroups 3 ,
 .Xr login_cap 3 ,
 .Xr login.conf 5 ,
-.Xr termcap 5
+.Xr termcap 5 ,
+.Xr mount_jailfs 8
