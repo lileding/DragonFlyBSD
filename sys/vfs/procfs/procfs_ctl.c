@@ -151,8 +151,13 @@ procfs_control(struct proc *curp, struct lwp *lp, int op)
 		p->p_flags |= P_TRACED;
 		p->p_xstat = 0;		/* XXX ? */
 		if (p->p_pptr != curp) {
-			p->p_oppid = p->p_pptr->p_pid;
-			proc_reparent(p, curp);
+			pid_t oppid = 0;
+
+			if (proc_reparent_try(p, curp, &oppid) != 0) {
+				p->p_flags &= ~P_TRACED;
+				return (EINVAL);
+			}
+			p->p_oppid = oppid;
 		}
 		proc_stop(p, SSTOP);
 		return (0);
@@ -213,8 +218,7 @@ procfs_control(struct proc *curp, struct lwp *lp, int op)
 
 			pp = pfs_pfind(p->p_oppid);
 			if (pp) {
-				if (!proc_is_ancestor(p, pp))
-					proc_reparent(p, pp);
+				proc_reparent(p, pp);
 				pfs_pdone(pp);
 			}
 		}

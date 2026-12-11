@@ -1324,43 +1324,10 @@ reaper_exit(struct proc *p)
 }
 
 /*
- * Return true if anc equals desc or lies on desc's p_pptr ancestor chain.
- * Caller must hold a reference (PHOLD) on desc or otherwise keep it alive.
- */
-bool
-proc_is_ancestor(struct proc *anc, struct proc *desc)
-{
-	struct proc *cur, *next;
-	bool found = false;
-
-	if (anc == NULL || desc == NULL)
-		return (false);
-	cur = desc;
-	PHOLD(cur);
-	while (cur != NULL) {
-		if (cur == anc) {
-			found = true;
-			break;
-		}
-		if (cur == initproc)
-			break;
-		lwkt_gettoken_shared(&cur->p_token);
-		next = cur->p_pptr;
-		if (next != NULL)
-			PHOLD(next);
-		lwkt_reltoken(&cur->p_token);
-		PRELE(cur);
-		cur = next;
-	}
-	if (cur != NULL)
-		PRELE(cur);
-	return (found);
-}
-
-/*
  * Return a held (PHOLD) process representing the reaper for process (p),
  * optionally skipping any reaper that lies in avoid's descendant subtree so
- * reparenting cannot form a p_pptr cycle.
+ * reparenting cannot form a p_pptr cycle.  When avoid != NULL, the caller
+ * must hold reparent_lock exclusively so p_pptr links cannot mutate.
  *
  * Remove dead internal nodes while we are at it.
  *
@@ -1368,7 +1335,7 @@ proc_is_ancestor(struct proc *anc, struct proc *desc)
  * The returned process's token is NOT acquired by this routine.
  */
 struct proc *
-reaper_get_safe(struct sysreaper *reap, struct proc *avoid)
+reaper_get_safe_locked(struct sysreaper *reap, struct proc *avoid)
 {
 	struct sysreaper *next;
 	struct proc *reproc;
@@ -1395,7 +1362,7 @@ reaper_get_safe(struct sysreaper *reap, struct proc *avoid)
 			if (next != NULL)
 				reaper_hold(next);
 			lockmgr(&reap->lock, LK_RELEASE);
-			if (!proc_is_ancestor(avoid, reproc)) {
+			if (!proc_is_ancestor_locked(avoid, reproc)) {
 				if (next != NULL)
 					reaper_drop(next);
 				reaper_drop(reap);
@@ -1450,7 +1417,7 @@ reaper_get_safe(struct sysreaper *reap, struct proc *avoid)
 struct proc *
 reaper_get(struct sysreaper *reap)
 {
-	return (reaper_get_safe(reap, NULL));
+	return (reaper_get_safe_locked(reap, NULL));
 }
 
 /*

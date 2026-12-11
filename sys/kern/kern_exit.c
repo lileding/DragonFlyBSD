@@ -100,6 +100,21 @@ static struct lwkt_token deadlwp_token[MAXCPU];
 void (*linux_task_drop_callback)(thread_t td);
 void (*linux_proc_drop_callback)(struct proc *p);
 
+static struct lock reparent_lock = LOCK_INITIALIZER("repar", 0, 0);
+static void	proc_reparent_locked(struct proc *, struct proc *, pid_t *);
+
+static void
+proc_reparent_lock(void)
+{
+	lockmgr(&reparent_lock, LK_EXCLUSIVE);
+}
+
+static void
+proc_reparent_unlock(void)
+{
+	lockmgr(&reparent_lock, LK_RELEASE);
+}
+
 /*
  * exit --
  *	Death of process.
@@ -550,52 +565,58 @@ exit1(int rv)
 
 	/*
 	 * Reparent all of this process's children to the init process or
-	 * to the designated reaper.  We must hold the reaper's p_token in
-	 * order to safely mess with p_children.
+	 * to the designated reaper.  Hold reparent_lock across both the
+	 * cycle check in reaper_get_safe_locked() and the p_pptr updates.
 	 *
 	 * Issue the p_deathsig signal to children that request it.
 	 *
 	 * We already hold p->p_token (to remove the children from our list).
 	 */
 	reproc = NULL;
-	q = LIST_FIRST(&p->p_children);
-	if (q) {
-		reproc = reaper_get_safe(reap, p);
-		lwkt_gettoken(&reproc->p_token);
-		while ((q = LIST_FIRST(&p->p_children)) != NULL) {
-			PHOLD(q);
-			lwkt_gettoken(&q->p_token);
-			if (q != LIST_FIRST(&p->p_children)) {
+	if (!LIST_EMPTY(&p->p_children)) {
+		proc_reparent_lock();
+		if (!LIST_EMPTY(&p->p_children)) {
+			reproc = reaper_get_safe_locked(reap, p);
+			lwkt_gettoken(&reproc->p_token);
+			while ((q = LIST_FIRST(&p->p_children)) != NULL) {
+				PHOLD(q);
+				lwkt_gettoken(&q->p_token);
+				if (q != LIST_FIRST(&p->p_children)) {
+					lwkt_reltoken(&q->p_token);
+					PRELE(q);
+					continue;
+				}
+				LIST_REMOVE(q, p_sibling);
+				LIST_INSERT_HEAD(&reproc->p_children, q,
+				    p_sibling);
+				q->p_pptr = reproc;
+				q->p_ppid = reproc->p_pid;
+				q->p_reaptid = 0;
+				q->p_sigparent = SIGCHLD;
+
+				/*
+				 * Traced processes are killed
+				 * since their existence means someone is
+				 * screwing up.
+				 */
+				if (q->p_flags & P_TRACED) {
+					q->p_flags &= ~P_TRACED;
+					ksignal(q, SIGKILL);
+				}
+
+				/*
+				 * Issue p_deathsig to children that request it
+				 */
+				if (q->p_deathsig)
+					ksignal(q, q->p_deathsig);
 				lwkt_reltoken(&q->p_token);
 				PRELE(q);
-				continue;
 			}
-			LIST_REMOVE(q, p_sibling);
-			LIST_INSERT_HEAD(&reproc->p_children, q, p_sibling);
-			q->p_pptr = reproc;
-			q->p_ppid = reproc->p_pid;
-			q->p_reaptid = 0;
-			q->p_sigparent = SIGCHLD;
-
-			/*
-			 * Traced processes are killed
-			 * since their existence means someone is screwing up.
-			 */
-			if (q->p_flags & P_TRACED) {
-				q->p_flags &= ~P_TRACED;
-				ksignal(q, SIGKILL);
-			}
-
-			/*
-			 * Issue p_deathsig to children that request it
-			 */
-			if (q->p_deathsig)
-				ksignal(q, q->p_deathsig);
-			lwkt_reltoken(&q->p_token);
-			PRELE(q);
+			lwkt_reltoken(&reproc->p_token);
 		}
-		lwkt_reltoken(&reproc->p_token);
-		wakeup(reproc);
+		proc_reparent_unlock();
+		if (reproc != NULL)
+			wakeup(reproc);
 	}
 
 	/*
@@ -621,9 +642,14 @@ exit1(int rv)
 	 * (must reload pp)
 	 */
 	if (p->p_pptr->p_sigacts->ps_flag & (PS_NOCLDWAIT | PS_CLDSIGIGN)) {
-		if (reproc == NULL)
-			reproc = reaper_get_safe(reap, p);
-		proc_reparent(p, reproc);
+		proc_reparent_lock();
+		if (reproc == NULL || proc_is_ancestor_locked(p, reproc)) {
+			if (reproc != NULL)
+				PRELE(reproc);
+			reproc = reaper_get_safe_locked(reap, p);
+		}
+		proc_reparent_locked(p, reproc, NULL);
+		proc_reparent_unlock();
 	}
 	if (reproc)
 		PRELE(reproc);
@@ -1476,13 +1502,62 @@ done:
  * Once we successfully reparent the process we no longer care
  * about any races.
  */
-void
-proc_reparent(struct proc *child, struct proc *parent)
+/*
+ * Return true if anc equals desc or lies on desc's p_pptr ancestor chain.
+ * Caller must hold reparent_lock exclusively so existing p_pptr links cannot
+ * mutate concurrently.  A step cap guarantees fail-closed termination.
+ */
+bool
+proc_is_ancestor_locked(struct proc *anc, struct proc *desc)
+{
+	struct proc *cur, *next;
+	int limit;
+	bool found = false;
+
+	KKASSERT(lockstatus(&reparent_lock, curthread) == LK_EXCLUSIVE);
+	if (anc == NULL || desc == NULL)
+		return (false);
+	limit = maxproc + 2;
+	cur = desc;
+	PHOLD(cur);
+	while (cur != NULL) {
+		if (cur == anc) {
+			found = true;
+			break;
+		}
+		if (cur == initproc)
+			break;
+		if (--limit <= 0) {
+			found = true;
+			break;
+		}
+		lwkt_gettoken_shared(&cur->p_token);
+		next = cur->p_pptr;
+		if (next != NULL)
+			PHOLD(next);
+		lwkt_reltoken(&cur->p_token);
+		PRELE(cur);
+		cur = next;
+	}
+	if (cur != NULL)
+		PRELE(cur);
+	return (found);
+}
+
+static void
+proc_reparent_locked(struct proc *child, struct proc *parent, pid_t *old_ppidp)
 {
 	struct proc *opp;
 
+	KKASSERT(lockstatus(&reparent_lock, curthread) == LK_EXCLUSIVE);
 	PHOLD(parent);
-	while ((opp = child->p_pptr) != parent) {
+	for (;;) {
+		opp = child->p_pptr;
+		if (opp == parent) {
+			if (old_ppidp != NULL)
+				*old_ppidp = parent->p_pid;
+			break;
+		}
 		PHOLD(opp);
 		lwkt_gettoken(&opp->p_token);
 		lwkt_gettoken(&child->p_token);
@@ -1494,6 +1569,8 @@ proc_reparent(struct proc *child, struct proc *parent)
 			PRELE(opp);
 			continue;
 		}
+		if (old_ppidp != NULL)
+			*old_ppidp = opp->p_pid;
 		LIST_REMOVE(child, p_sibling);
 		LIST_INSERT_HEAD(&parent->p_children, child, p_sibling);
 		child->p_pptr = parent;
@@ -1508,6 +1585,25 @@ proc_reparent(struct proc *child, struct proc *parent)
 		break;
 	}
 	PRELE(parent);
+}
+
+int
+proc_reparent_try(struct proc *child, struct proc *parent, pid_t *old_ppidp)
+{
+	proc_reparent_lock();
+	if (proc_is_ancestor_locked(child, parent)) {
+		proc_reparent_unlock();
+		return (EINVAL);
+	}
+	proc_reparent_locked(child, parent, old_ppidp);
+	proc_reparent_unlock();
+	return (0);
+}
+
+void
+proc_reparent(struct proc *child, struct proc *parent)
+{
+	(void)proc_reparent_try(child, parent, NULL);
 }
 
 /*

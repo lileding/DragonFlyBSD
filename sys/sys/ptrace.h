@@ -79,6 +79,8 @@ struct proc;
 struct lwp;
 
 void	proc_reparent (struct proc *child, struct proc *newparent);
+int	proc_reparent_try (struct proc *child, struct proc *newparent,
+	    pid_t *old_ppidp);
 int	ptrace_set_pc (struct lwp *p, unsigned long addr);
 int	ptrace_single_step (struct lwp *lp);
 int	kern_ptrace (struct proc *p, int req, pid_t pid, void *addr,

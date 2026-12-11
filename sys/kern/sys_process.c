@@ -312,8 +312,17 @@ kern_ptrace(struct proc *curp, int req, pid_t pid, void *addr,
 	case PT_ATTACH:
 		/* security check done above */
 		p->p_flags |= P_TRACED;
-		p->p_oppid = p->p_pptr->p_pid;
-		proc_reparent(p, curp);
+		{
+			pid_t oppid = 0;
+
+			if (proc_reparent_try(p, curp, &oppid) != 0) {
+				p->p_flags &= ~P_TRACED;
+				lwkt_reltoken(&p->p_token);
+				PRELE(p);
+				return EINVAL;
+			}
+			p->p_oppid = oppid;
+		}
 		data = SIGSTOP;
 		goto sendsig;	/* in PT_CONTINUE below */
 
@@ -355,8 +364,7 @@ kern_ptrace(struct proc *curp, int req, pid_t pid, void *addr,
 
 				pp = pfind(p->p_oppid);
 				if (pp) {
-					if (!proc_is_ancestor(p, pp))
-						proc_reparent(p, pp);
+					proc_reparent(p, pp);
 					PRELE(pp);
 				}
 			}
