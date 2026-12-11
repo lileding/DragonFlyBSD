@@ -101,7 +101,7 @@ sys_getpriority(struct sysmsg *sysmsg, const struct getpriority_args *uap)
 			p = pfind(who);
 			if (p) {
 				lwkt_gettoken_shared(&p->p_token);
-				if (PRISON_CHECK(curtd->td_ucred, p->p_ucred))
+				if (proc_prison_check(curtd->td_ucred, p))
 					low = p->p_nice;
 				lwkt_reltoken(&p->p_token);
 				PRELE(p);
@@ -120,7 +120,7 @@ sys_getpriority(struct sysmsg *sysmsg, const struct getpriority_args *uap)
 
 		lwkt_gettoken_shared(&pg->pg_token);
 		LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-			if (PRISON_CHECK(curtd->td_ucred, p->p_ucred) &&
+			if (proc_prison_check(curtd->td_ucred, p) &&
 			    p->p_nice < low) {
 				low = p->p_nice;
 			}
@@ -160,13 +160,18 @@ int
 getpriority_callback(struct proc *p, void *data)
 {
 	struct getpriority_info *info = data;
+	struct ucred *cr;
 
 	lwkt_gettoken_shared(&p->p_token);
-	if (PRISON_CHECK(curthread->td_ucred, p->p_ucred) &&
-	    p->p_ucred->cr_uid == info->who &&
+	cr = proc_ucred_hold(p);
+	if (cr != NULL &&
+	    PRISON_CHECK(curthread->td_ucred, cr) &&
+	    cr->cr_uid == info->who &&
 	    p->p_nice < info->low) {
 		info->low = p->p_nice;
 	}
+	if (cr != NULL)
+		crfree(cr);
 	lwkt_reltoken(&p->p_token);
 	return(0);
 }
@@ -205,7 +210,7 @@ sys_setpriority(struct sysmsg *sysmsg, const struct setpriority_args *uap)
 			p = pfind(who);
 			if (p) {
 				lwkt_gettoken(&p->p_token);
-				if (PRISON_CHECK(curtd->td_ucred, p->p_ucred)) {
+				if (proc_prison_check(curtd->td_ucred, p)) {
 					error = donice(p, uap->prio);
 					found++;
 				}
@@ -230,7 +235,7 @@ restart:
 			PHOLD(p);
 			lwkt_gettoken(&p->p_token);
 			if (p->p_pgrp == pg &&
-			    PRISON_CHECK(curtd->td_ucred, p->p_ucred)) {
+			    proc_prison_check(curtd->td_ucred, p)) {
 				error = donice(p, uap->prio);
 				found++;
 			}
@@ -271,16 +276,21 @@ int
 setpriority_callback(struct proc *p, void *data)
 {
 	struct setpriority_info *info = data;
+	struct ucred *cr;
 	int error;
 
 	lwkt_gettoken(&p->p_token);
-	if (p->p_ucred->cr_uid == info->who &&
-	    PRISON_CHECK(curthread->td_ucred, p->p_ucred)) {
+	cr = proc_ucred_hold(p);
+	if (cr != NULL &&
+	    cr->cr_uid == info->who &&
+	    PRISON_CHECK(curthread->td_ucred, cr)) {
 		error = donice(p, info->prio);
 		if (error)
 			info->error = error;
 		++info->found;
 	}
+	if (cr != NULL)
+		crfree(cr);
 	lwkt_reltoken(&p->p_token);
 	return(0);
 }
@@ -344,7 +354,7 @@ sys_ioprio_get(struct sysmsg *sysmsg, const struct ioprio_get_args *uap)
 			p = pfind(who);
 			if (p) {
 				lwkt_gettoken_shared(&p->p_token);
-				if (PRISON_CHECK(curtd->td_ucred, p->p_ucred))
+				if (proc_prison_check(curtd->td_ucred, p))
 					high = p->p_ionice;
 				lwkt_reltoken(&p->p_token);
 				PRELE(p);
@@ -363,7 +373,7 @@ sys_ioprio_get(struct sysmsg *sysmsg, const struct ioprio_get_args *uap)
 
 		lwkt_gettoken_shared(&pg->pg_token);
 		LIST_FOREACH(p, &pg->pg_members, p_pglist) {
-			if (PRISON_CHECK(curtd->td_ucred, p->p_ucred) &&
+			if (proc_prison_check(curtd->td_ucred, p) &&
 			    p->p_nice > high)
 				high = p->p_ionice;
 		}
@@ -401,13 +411,18 @@ int
 ioprio_get_callback(struct proc *p, void *data)
 {
 	struct ioprio_get_info *info = data;
+	struct ucred *cr;
 
 	lwkt_gettoken_shared(&p->p_token);
-	if (PRISON_CHECK(curthread->td_ucred, p->p_ucred) &&
-	    p->p_ucred->cr_uid == info->who &&
+	cr = proc_ucred_hold(p);
+	if (cr != NULL &&
+	    PRISON_CHECK(curthread->td_ucred, cr) &&
+	    cr->cr_uid == info->who &&
 	    p->p_ionice > info->high) {
 		info->high = p->p_ionice;
 	}
+	if (cr != NULL)
+		crfree(cr);
 	lwkt_reltoken(&p->p_token);
 	return(0);
 }
@@ -447,7 +462,7 @@ sys_ioprio_set(struct sysmsg *sysmsg, const struct ioprio_set_args *uap)
 			p = pfind(who);
 			if (p) {
 				lwkt_gettoken(&p->p_token);
-				if (PRISON_CHECK(curtd->td_ucred, p->p_ucred)) {
+				if (proc_prison_check(curtd->td_ucred, p)) {
 					error = doionice(p, uap->prio);
 					found++;
 				}
@@ -472,7 +487,7 @@ restart:
 			PHOLD(p);
 			lwkt_gettoken(&p->p_token);
 			if (p->p_pgrp == pg &&
-			    PRISON_CHECK(curtd->td_ucred, p->p_ucred)) {
+			    proc_prison_check(curtd->td_ucred, p)) {
 				error = doionice(p, uap->prio);
 				found++;
 			}
@@ -513,16 +528,21 @@ int
 ioprio_set_callback(struct proc *p, void *data)
 {
 	struct ioprio_set_info *info = data;
+	struct ucred *cr;
 	int error;
 
 	lwkt_gettoken(&p->p_token);
-	if (p->p_ucred->cr_uid == info->who &&
-	    PRISON_CHECK(curthread->td_ucred, p->p_ucred)) {
+	cr = proc_ucred_hold(p);
+	if (cr != NULL &&
+	    cr->cr_uid == info->who &&
+	    PRISON_CHECK(curthread->td_ucred, cr)) {
 		error = doionice(p, info->prio);
 		if (error)
 			info->error = error;
 		++info->found;
 	}
+	if (cr != NULL)
+		crfree(cr);
 	lwkt_reltoken(&p->p_token);
 	return(0);
 }

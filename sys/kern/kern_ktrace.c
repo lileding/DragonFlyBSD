@@ -668,20 +668,23 @@ static int
 ktrcanset(struct thread *calltd, struct proc *targetp)
 {
 	struct ucred *caller = calltd->td_ucred;
-	struct ucred *target = targetp->p_ucred;
+	struct ucred *target;
+	int ok = 0;
 
-	if (!PRISON_CHECK(caller, target))
+	target = proc_ucred_hold(targetp);
+	if (target == NULL)
 		return (0);
-	if ((caller->cr_uid == target->cr_ruid &&
+	if (PRISON_CHECK(caller, target) &&
+	    ((caller->cr_uid == target->cr_ruid &&
 	     target->cr_ruid == target->cr_svuid &&
 	     caller->cr_rgid == target->cr_rgid &&	/* XXX */
 	     target->cr_rgid == target->cr_svgid &&
 	     (targetp->p_traceflag & KTRFAC_ROOT) == 0 &&
 	     (targetp->p_flags & P_SUGID) == 0) ||
-	     caller->cr_uid == 0)
-		return (1);
-
-	return (0);
+	     caller->cr_uid == 0))
+		ok = 1;
+	crfree(target);
+	return (ok);
 }
 
 #endif /* KTRACE */

@@ -304,13 +304,13 @@ filt_procattach(struct knote *kn)
 	if (p == NULL) {
 		return (ESRCH);
 	}
-	if (!PRISON_CHECK(curthread->td_ucred, p->p_ucred)) {
-		if (p)
-			PRELE(p);
-		return (EACCES);
-	}
 
 	lwkt_gettoken(&p->p_token);
+	if (!proc_prison_check(curthread->td_ucred, p)) {
+		lwkt_reltoken(&p->p_token);
+		PRELE(p);
+		return (EACCES);
+	}
 	kn->kn_ptr.p_proc = p;
 	kn->kn_flags |= EV_CLEAR;		/* automatically set */
 

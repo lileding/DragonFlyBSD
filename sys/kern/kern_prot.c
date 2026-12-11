@@ -1019,6 +1019,29 @@ priv_check_cred(struct ucred *cred, int priv, int flags)
 /*
  * Return zero if p1 can signal p2, return errno (EPERM/ESRCH) otherwise.
  */
+struct ucred *
+proc_ucred_hold(struct proc *p)
+{
+	struct ucred *cr;
+
+	spin_lock_shared(&p->p_spin);
+	if ((cr = p->p_ucred) != NULL)
+		crhold(cr);
+	spin_unlock_shared(&p->p_spin);
+	return (cr);
+}
+
+int
+proc_prison_check(struct ucred *cr1, struct proc *p)
+{
+	int ok;
+
+	spin_lock_shared(&p->p_spin);
+	ok = (p->p_ucred != NULL && PRISON_CHECK(cr1, p->p_ucred));
+	spin_unlock_shared(&p->p_spin);
+	return (ok);
+}
+
 int
 p_trespass(struct ucred *cr1, struct ucred *cr2)
 {

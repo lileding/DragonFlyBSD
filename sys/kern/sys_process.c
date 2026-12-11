@@ -150,16 +150,17 @@ kern_ptrace(struct proc *curp, int req, pid_t pid, void *addr,
 		if ((p = pfind(pid)) == NULL)
 			return ESRCH;
 	}
-	if (!PRISON_CHECK(curp->p_ucred, p->p_ucred)) {
-		PRELE(p);
-		return (ESRCH);
-	}
 	if (p->p_flags & P_SYSTEM) {
 		PRELE(p);
 		return EINVAL;
 	}
 
 	lwkt_gettoken(&p->p_token);
+	if (!proc_prison_check(curthread->td_ucred, p)) {
+		lwkt_reltoken(&p->p_token);
+		PRELE(p);
+		return (ESRCH);
+	}
 	/* Can't trace a process that's currently exec'ing. */
 	if ((p->p_flags & P_INEXEC) != 0) {
 		lwkt_reltoken(&p->p_token);

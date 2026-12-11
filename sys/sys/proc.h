@@ -470,6 +470,9 @@ MALLOC_DECLARE(M_PARGS);
 	(((!(cr1)->cr_prison) || (cr1)->cr_prison == (cr2)->cr_prison) && \
 	 jailns_proc_dom_allows((cr1)->cr_proc_dom, (cr2)->cr_proc_dom))
 
+struct ucred *proc_ucred_hold(struct proc *p);
+int	proc_prison_check(struct ucred *cr1, struct proc *p);
+
 /*
  * STOPEVENT
  */

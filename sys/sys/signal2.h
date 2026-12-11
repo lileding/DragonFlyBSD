@@ -43,11 +43,9 @@
  * the current reaper or children of the current reaper can be signaled.
  * Normally the reaper itself cannot be signalled, unless initok is set.
  */
-#define	CANSIGNAL(q, sig, initok)				\
-	((!p_trespass(curproc->p_ucred, (q)->p_ucred) &&	\
-	reaper_sigtest(curproc, q, initok)) ||			\
-	((sig) == SIGCONT && (q)->p_session == curproc->p_session && \
-	PRISON_CHECK(curproc->p_ucred, (q)->p_ucred)))
+int	cansignal(struct proc *curp, struct proc *q, int sig, int initok);
+#define	CANSIGNAL(q, sig, initok) \
+	cansignal(curproc, (q), (sig), (initok))
 
 /*
  * Inline functions:

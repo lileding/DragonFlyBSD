@@ -103,6 +103,26 @@ SYSCTL_INT(_kern, KERN_LOGSIGEXIT, logsigexit, CTLFLAG_RW,
 	    (ruid) == (q)->p_ucred->cr_uid || \
 	    (uc)->cr_uid == (q)->p_ucred->cr_uid)
 
+int
+cansignal(struct proc *curp, struct proc *q, int sig, int initok)
+{
+	struct ucred *cr1, *cr2;
+	int ok;
+
+	cr1 = curthread->td_ucred;
+	if (cr1 == NULL)
+		cr1 = curp->p_ucred;
+	cr2 = proc_ucred_hold(q);
+	if (cr2 == NULL)
+		return (0);
+	ok = ((!p_trespass(cr1, cr2) &&
+	    reaper_sigtest(curp, q, initok)) ||
+	    (sig == SIGCONT && q->p_session == curp->p_session &&
+	    PRISON_CHECK(cr1, cr2)));
+	crfree(cr2);
+	return (ok);
+}
+
 int sugid_coredump;
 SYSCTL_INT(_kern, OID_AUTO, sugid_coredump, CTLFLAG_RW,
 	&sugid_coredump, 0, "Enable coredumping set user/group ID processes");
