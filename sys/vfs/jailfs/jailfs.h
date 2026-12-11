@@ -92,7 +92,7 @@ int	jailfs_entry_kqfilter(struct jailfs_entry *, struct knote *);
 /* Controller interface table (jailfs_ctrl.c). */
 #define JAILFS_CTRL_EXEC	3
 #define JAILFS_CTRL_ID		4
-#define JAILFS_CTRL_COUNT	9
+#define JAILFS_CTRL_COUNT	10
 #define JAILFS_STORE_LIMIT_MAX	(64 * 1024)
 
 struct jailfs_store_ctx {

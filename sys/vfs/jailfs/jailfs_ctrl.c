@@ -51,6 +51,9 @@ static int jailfs_load_exec(struct jail_ns *, struct sbuf *);
 static int jailfs_store_exec(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
 static int jailfs_load_id(struct jail_ns *, struct sbuf *);
+static int jailfs_load_isolation(struct jail_ns *, struct sbuf *);
+static int jailfs_store_isolation(struct jail_ns *, const char *, size_t,
+	const struct jailfs_store_ctx *);
 static int jailfs_load_pids(struct jail_ns *, struct sbuf *);
 static int jailfs_store_pids(struct jail_ns *, const char *, size_t,
 	const struct jailfs_store_ctx *);
@@ -112,6 +115,18 @@ static const struct jailfs_ctrl_desc jailfs_ctrls[] = {
 		.nonroot = true,
 		.present = jailns_id_present,
 		.load = jailfs_load_id,
+	},
+	{
+		.name = "jail.isolation",
+		.attr_slot = JAILNS_ATTR_ISOLATION,
+		.store_limit = 512,
+		.nonroot = true,
+		.is_static = true,
+		.present = jailns_iso_present,
+		.create = jailns_iso_create,
+		.remove = jailns_iso_remove,
+		.load = jailfs_load_isolation,
+		.store = jailfs_store_isolation,
 	},
 	{
 		.name = "jail.kill",
@@ -443,6 +458,61 @@ jailfs_store_capability(struct jail_ns *ns, const char *buffer, size_t length,
 		}
 	}
 	return (jailns_cap_set(ns, &caps, ctx->open_gen, ctx->cred));
+}
+
+static int
+jailfs_load_isolation(struct jail_ns *ns, struct sbuf *sb)
+{
+	uint32_t flags;
+	int error;
+
+	error = jailns_iso_get(ns, &flags);
+	if (error != 0)
+		return (error);
+	if ((flags & JAILNS_ISO_PROC) != 0)
+		sbuf_cat(sb, "proc\n");
+	return (0);
+}
+
+static int
+jailfs_store_isolation(struct jail_ns *ns, const char *buffer, size_t length,
+    const struct jailfs_store_ctx *ctx)
+{
+	uint32_t flags = 0;
+	size_t pos = 0;
+
+	while (pos < length) {
+		size_t line_start = pos, line_end, p, tok;
+
+		while (pos < length && buffer[pos] != '\n')
+			++pos;
+		line_end = pos;
+		if (pos < length && buffer[pos] == '\n')
+			++pos;
+		for (p = line_start; p < line_end; ++p) {
+			if (buffer[p] == '#') {
+				line_end = p;
+				break;
+			}
+		}
+		p = line_start;
+		while (p < line_end) {
+			while (p < line_end && (buffer[p] == ' ' ||
+			    buffer[p] == '\t' || buffer[p] == '\r'))
+				++p;
+			if (p >= line_end)
+				break;
+			tok = p;
+			while (p < line_end && buffer[p] != ' ' &&
+			    buffer[p] != '\t' && buffer[p] != '\r')
+				++p;
+			if (p - tok == 4 && bcmp(buffer + tok, "proc", 4) == 0)
+				flags |= JAILNS_ISO_PROC;
+			else
+				return (EINVAL);
+		}
+	}
+	return (jailns_iso_set(ns, flags, ctx->open_gen, ctx->cred));
 }
 
 static const struct {
