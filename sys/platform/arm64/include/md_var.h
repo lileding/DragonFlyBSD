@@ -54,6 +54,7 @@ extern vm_offset_t vm_page_dump_size;
 /* TTBR0 loaded while no process address space is: see swtch.s */
 extern uint64_t arm64_kernel_ttbr0;
 
+void fillw(int, void *, size_t);
 void cpu_heavy_restore(void);
 struct thread *cpu_exit_switch(struct thread *next);
 void cpu_gdinit(struct mdglobaldata *gd, int cpu);

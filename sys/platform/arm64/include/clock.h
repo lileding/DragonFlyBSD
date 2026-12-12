@@ -183,6 +183,7 @@ extern tsc_uclock_t tsc_frequency;
  * Referenced by kern_nrandom.c for entropy collection.
  */
 extern int tsc_present;
+int sysbeep(int, int);
 
 #endif /* _KERNEL */
 

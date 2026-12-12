@@ -12,6 +12,11 @@ options		INET6		# IPv6
 options		FFS
 options		PROCFS
 options		TMPFS		# rc mounts one on /var/run/shm
+device		kbdmux
+device		sc0	at nexus? flags 0x500
+options		SC_PIXEL_MODE
+options		SC_DFLT_FONT
+makeoptions	SC_DFLT_FONT=cp437
 device		pci
 device		acpi
 device		efirt
@@ -20,6 +25,7 @@ device		ig_hal
 device		em
 device		usb
 device		xhci
+device		ukbd
 pseudo-device	ether
 pseudo-device	loop		# Network loopback
 

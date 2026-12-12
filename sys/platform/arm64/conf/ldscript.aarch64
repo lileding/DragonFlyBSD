@@ -47,6 +47,9 @@ SECTIONS
 	}
 
 	. = ALIGN(8);
+	PROVIDE(__start_set_videodriver_set = .);
+	PROVIDE(__stop_set_videodriver_set = .);
+
 	_edata = .;
 	PROVIDE(edata = .);
 

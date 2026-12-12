@@ -52,6 +52,7 @@
 #include <sys/eventhandler.h>
 #include <sys/reboot.h>
 #include <machine/metadata.h>
+#include <machine/framebuffer.h>
 #include <machine/pte.h>
 #include <sys/sysctl.h>
 #include <machine/cpu.h>
@@ -95,6 +96,10 @@ md_strcmp(const char *a, const char *b)
 char machine[] = MACHINE;
 SYSCTL_STRING(_hw, HW_MACHINE, machine, CTLFLAG_RD,
     machine, 0, "Machine class");
+
+static char cpu_model[] = "ARM 64-bit";
+SYSCTL_STRING(_hw, HW_MODEL, model, CTLFLAG_RD,
+    cpu_model, 0, "Machine model");
 
 #define	ARM64_KERNBASE	0xffffff8000000000ULL
 
@@ -710,6 +715,47 @@ md_fetch_int(caddr_t mdp, int info)
 
 	ptr = (int *)preload_search_info(mdp, MODINFO_METADATA | info);
 	return (ptr == NULL) ? 0 : *ptr;
+}
+
+struct fb_info efi_fb_info;
+
+int
+probe_efi_fb(int early)
+{
+	const struct efi_fb *fb;
+	uint32_t mask, depth;
+	uint64_t stride;
+
+	if (efi_fb_info.vaddr != 0)
+		return (0);
+	fb = md_fetch_ptr(preload_kmdp, MODINFOMD_EFI_FB);
+	if (fb == NULL || fb->fb_addr == 0 || fb->fb_width == 0 ||
+	    fb->fb_height == 0 || fb->fb_height > UINT16_MAX ||
+	    fb->fb_stride < fb->fb_width)
+		return (ENXIO);
+
+	mask = fb->fb_mask_red | fb->fb_mask_green | fb->fb_mask_blue |
+	    fb->fb_mask_reserved;
+	depth = fls(mask);
+	if (depth != 24 && depth != 32)
+		return (ENXIO);
+	stride = (uint64_t)fb->fb_stride * (depth / 8);
+	if (stride > UINT16_MAX || stride * fb->fb_height > fb->fb_size)
+		return (ENXIO);
+
+	efi_fb_info.paddr = fb->fb_addr;
+	efi_fb_info.width = fb->fb_width;
+	efi_fb_info.height = fb->fb_height;
+	efi_fb_info.depth = depth;
+	efi_fb_info.stride = stride;
+	efi_fb_info.is_vga_boot_display = 1;
+	if (!early) {
+		efi_fb_info.vaddr = (vm_offset_t)pmap_mapdev(fb->fb_addr,
+		    stride * fb->fb_height);
+		if (efi_fb_info.vaddr == 0)
+			return (ENOMEM);
+	}
+	return (0);
 }
 
 static void
