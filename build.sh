@@ -12,7 +12,9 @@ DragonFly uses native make. TARGET_ARCH defaults to the host CPU.
   sh build.sh TARGET_ARCH=aarch64 DESTDIR=/usr/cross/aarch64 installcrossworld
   sh build.sh -j8 TARGET_ARCH=aarch64 crossworld
   sh build.sh -j8 TARGET_ARCH=aarch64 buildworld
+  sh build.sh -j8 TARGET_ARCH=aarch64 KERNCONF=ARM64_GENERIC buildkernel
   sh build.sh TARGET_ARCH=aarch64 world-image
+  sh build.sh TARGET_ARCH=aarch64 uefi-image
   sh build.sh -j8 TARGET_ARCH=x86_64 KERNCONF=X86_64_GENERIC buildkernel
   sh build.sh TARGET_ARCH=x86_64 uefi-image
 crossworld installs to DESTDIR or the target-specific crossworld directory in obj.

@@ -68,6 +68,16 @@ _pack-world: .USE
 .if ${TARGET_PLATFORM} == "pc64" && ${TARGET_ARCH} == "x86_64"
 _efi_boot=	BOOTX64.EFI
 .include "pc64.mk"
+.elif ${TARGET_PLATFORM} == "arm64" && ${TARGET_ARCH} == "aarch64"
+_efi_boot=	BOOTAA64.EFI
+uefi-image: .PHONY _image-tools _uefi-boot _prepare-image _stage-world _stage-arm64 _pack-uefi
+
+_stage-arm64: .USE
+	${_install} KERNCONF=ARM64_GENERIC NO_MODULES=yes installkernel
+	sh ${_image_src}/configure.sh ${_root} /dev/nvme0s1a
+	cp ${.CURDIR}/etc/etc.aarch64/ttys ${_root}/etc/ttys
+	printf '%s\n' 'autoboot_delay="2"' \
+	    'vfs.root.mountfrom="ufs:nvme0s1a"' >${_root}/boot/loader.conf
 .endif
 
 .if defined(_efi_boot)

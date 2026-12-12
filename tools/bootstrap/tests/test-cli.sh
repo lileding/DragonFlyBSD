@@ -29,8 +29,9 @@ grep -q 'TARGET_ARCH=aarch64 crossworld' usage
 test "$(build TARGET_ARCH=aarch64 -v TARGET_PLATFORM)" = arm64
 grep -q 'TARGET_ARCH=aarch64 buildworld' usage
 test "$(build TARGET_ARCH=aarch64 -v TARGET_PLATFORM buildworld)" = arm64
-if build TARGET_ARCH=aarch64 -v TARGET_ARCH kernel-check >log 2>&1; then exit 1; fi
-grep -q 'aarch64' log
+test "$(build TARGET_ARCH=aarch64 -v KERNCONF buildkernel)" = ARM64_GENERIC
+if build TARGET_ARCH=riscv64 -v TARGET_ARCH kernel-check >log 2>&1; then exit 1; fi
+grep -q riscv64 log
 test "$(build TARGET_ARCH=riscv64 -v TARGET_PLATFORM buildworld)" = riscv64
 grep -q riscv64 usage
 # A defaulted target is not inherited through the command line.
