@@ -1927,54 +1927,62 @@ pmap_bootstrap(void)
 }
 
 /*
- * Map device memory into the kernel address space.
- *
- * For ARM64 with DMAP covering all physical memory, we simply return
- * the DMAP address for the physical address. This provides a valid
- * kernel virtual address that can access the device memory.
- *
- * Note: This simple implementation assumes DMAP covers the device's
- * physical address range. For devices outside DMAP (unlikely on
- * typical systems), a more complex implementation would need to
- * allocate KVA and create explicit mappings with device memory
- * attributes.
+ * Reuse the direct map where possible.  PCI ECAM and BARs can live
+ * above RAM, so map those ranges into kernel VA on demand.
  */
 void *
-pmap_mapdev(vm_paddr_t pa, vm_size_t size __unused)
+pmap_mapdev(vm_paddr_t pa, vm_size_t size)
 {
-	return ((void *)PHYS_TO_DMAP(pa));
+	return (pmap_mapdev_attr(pa, size, MAIR_IDX_DEVICE_nGnRnE));
 }
 
-/*
- * Map device memory with specific memory attributes.
- *
- * For now, same as pmap_mapdev() - we rely on DMAP.
- * A full implementation would set up page tables with the
- * requested memory attributes.
- */
 void *
-pmap_mapdev_attr(vm_paddr_t pa, vm_size_t size, int mode __unused)
+pmap_mapdev_attr(vm_paddr_t pa, vm_size_t size, int mode)
 {
-	return (pmap_mapdev(pa, size));
+	static const uint8_t pa_bits[] = { 32, 36, 40, 42, 44, 48 };
+	vm_offset_t va, offset;
+	vm_paddr_t limit;
+	pt_entry_t attrs;
+	uint64_t tcr;
+
+	if (size == 0 || (unsigned)mode > MAIR_IDX_DEVICE_nGnRE)
+		return (NULL);
+	if (PHYS_IN_DMAP(pa) && size <= dmap_phys_max - pa)
+		return ((void *)PHYS_TO_DMAP(pa));
+
+	__asm __volatile("mrs %0, tcr_el1" : "=r" (tcr));
+	limit = 1UL << pa_bits[(tcr >> 32) & 7];
+	if (pa >= limit || size > limit - pa)
+		return (NULL);
+
+	offset = pa & PAGE_MASK;
+	size = round_page(offset + size);
+	va = kmem_alloc_nofault(kernel_map, size, VM_SUBSYS_MAPDEV, PAGE_SIZE);
+	if (va == 0)
+		return (NULL);
+
+	attrs = L3_PAGE | ATTR_AF | ATTR_SH(ATTR_SH_IS) | ATTR_S1_XN |
+	    kernel_pmap->pmap_cache_bits_pte[mode];
+	pa = trunc_page(pa);
+	for (vm_offset_t i = 0; i < size; i += PAGE_SIZE)
+		*pmap_vtopte(kernel_pmap, va + i) = (pa + i) | attrs;
+	__asm __volatile("dsb ishst; isb" ::: "memory");
+	return ((void *)(va + offset));
 }
 
-/*
- * Map device memory as uncacheable.
- */
 void *
 pmap_mapdev_uncacheable(vm_paddr_t pa, vm_size_t size)
 {
 	return (pmap_mapdev(pa, size));
 }
 
-/*
- * Unmap device memory.
- *
- * Since pmap_mapdev() returns DMAP addresses, there's nothing
- * to actually unmap - the DMAP is permanent.
- */
 void
-pmap_unmapdev(vm_offset_t va __unused, vm_size_t size __unused)
+pmap_unmapdev(vm_offset_t va, vm_size_t size)
 {
-	/* Nothing to do for DMAP-based mappings */
+	if (VIRT_IN_DMAP(va))
+		return;
+	size = round_page((va & PAGE_MASK) + size);
+	va = trunc_page(va);
+	pmap_qremove(va, size >> PAGE_SHIFT);
+	kmem_free(kernel_map, va, size);
 }

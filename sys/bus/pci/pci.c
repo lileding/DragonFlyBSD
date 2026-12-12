@@ -43,7 +43,9 @@
 #include <sys/endian.h>
 #include <sys/machintr.h>
 
+#ifdef __x86_64__
 #include <machine/msi_machdep.h>
+#endif
 
 #include <vm/vm.h>
 #include <vm/pmap.h>
@@ -487,6 +489,13 @@ pci_maprange(unsigned mapreg)
 			break;
 		}
 	return (ln2range);
+}
+
+/* Limit allocations to addresses the BAR can decode. */
+static pci_addr_t
+pci_maplimit(int width)
+{
+	return (width == 64 ? ~0ULL : (1ULL << width) - 1);
 }
 
 /* adjust some values from PCI 1.0 devices to match 2.0 standards ... */
@@ -2641,13 +2650,15 @@ pci_add_map(device_t pcib, device_t bus, device_t dev,
 			return (barlen);
 	}
 
-	count = 1 << ln2size;
+	count = 1ULL << ln2size;
 	if (base == 0 || base == pci_mapbase(testval)) {
 		start = 0;	/* Let the parent decide. */
-		end = ~0ULL;
+		end = type == SYS_RES_MEMORY ? pci_maplimit(ln2range) : ~0ULL;
+		if (count - 1 > end)
+			return (barlen);
 	} else {
 		start = base;
-		end = base + (1 << ln2size) - 1;
+		end = base + count - 1;
 	}
 	resource_list_add(rl, type, reg, start, end, count, -1);
 
@@ -2658,7 +2669,7 @@ pci_add_map(device_t pcib, device_t bus, device_t dev,
 	 * pci_alloc_resource().
 	 */
 	res = resource_list_alloc(rl, bus, dev, type, &reg, start, end, count,
-	    prefetch ? RF_PREFETCHABLE : 0, -1);
+	    RF_ALIGNMENT_LOG2(ln2size) | (prefetch ? RF_PREFETCHABLE : 0), -1);
 	if (res == NULL) {
 		/*
 		 * If the allocation fails, delete the resource list
@@ -2816,6 +2827,7 @@ pci_assign_interrupt(device_t bus, device_t dev, int force_route)
 	    machintr_legacy_intr_cpuid(irq));
 }
 
+#ifdef __x86_64__
 /* Perform early OHCI takeover from SMM. */
 static void
 ohci_early_takeover(device_t self)
@@ -3009,6 +3021,8 @@ xhci_early_takeover(device_t self)
 	bus_release_resource(self, SYS_RES_MEMORY, rid, res);
 }
 
+#endif /* __x86_64__ */
+
 void
 pci_add_resources(device_t pcib, device_t bus, device_t dev, int force, uint32_t prefetchmask)
 {
@@ -3054,6 +3068,7 @@ pci_add_resources(device_t pcib, device_t bus, device_t dev, int force, uint32_t
 		pci_assign_interrupt(bus, dev, 1);
 	}
 
+#ifdef __x86_64__
 	if (pci_usb_takeover && pci_get_class(dev) == PCIC_SERIALBUS &&
 	    pci_get_subclass(dev) == PCIS_SERIALBUS_USB) {
 		if (pci_get_progif(dev) == PCIP_SERIALBUS_USB_XHCI)
@@ -3065,6 +3080,7 @@ pci_add_resources(device_t pcib, device_t bus, device_t dev, int force, uint32_t
 		else if (pci_get_progif(dev) == PCIP_SERIALBUS_USB_UHCI)
 			uhci_early_takeover(dev);
 	}
+#endif
 }
 
 void
@@ -3920,7 +3936,7 @@ pci_alloc_map(device_t dev, device_t child, int type, int *rid,
 	struct resource_list_entry *rle;
 	struct resource *res;
 	pci_addr_t map, testval;
-	int mapsize;
+	int mapsize, width;
 
 	/*
 	 * Weed out the bogons, and figure out how large the BAR/map
@@ -3933,7 +3949,8 @@ pci_alloc_map(device_t dev, device_t child, int type, int *rid,
 	map = pci_read_config(child, *rid, 4);
 	pci_write_config(child, *rid, 0xffffffff, 4);
 	testval = pci_read_config(child, *rid, 4);
-	if (pci_maprange(testval) == 64)
+	width = pci_maprange(testval);
+	if (width == 64)
 		map |= (pci_addr_t)pci_read_config(child, *rid + 4, 4) << 32;
 	if (pci_mapbase(testval) == 0)
 		goto out;
@@ -3975,8 +3992,13 @@ pci_alloc_map(device_t dev, device_t child, int type, int *rid,
 	count = 1UL << mapsize;
 	if (RF_ALIGNMENT(flags) < mapsize)
 		flags = (flags & ~RF_ALIGNMENT_MASK) | RF_ALIGNMENT_LOG2(mapsize);
-	if (PCI_BAR_MEM(testval) && (testval & PCIM_BAR_MEM_PREFETCH))
-		flags |= RF_PREFETCHABLE;
+	if (PCI_BAR_MEM(testval)) {
+		end = ulmin(end, pci_maplimit(width));
+		if (start > end || count - 1 > end - start)
+			goto out;
+		if (testval & PCIM_BAR_MEM_PREFETCH)
+			flags |= RF_PREFETCHABLE;
+	}
 
 	/*
 	 * Allocate enough resource, and then write back the
@@ -4005,7 +4027,7 @@ pci_alloc_map(device_t dev, device_t child, int type, int *rid,
 	map = rman_get_start(res);
 out:;
 	pci_write_config(child, *rid, map, 4);
-	if (pci_maprange(testval) == 64)
+	if (width == 64)
 		pci_write_config(child, *rid + 4, map >> 32, 4);
 	return (res);
 }

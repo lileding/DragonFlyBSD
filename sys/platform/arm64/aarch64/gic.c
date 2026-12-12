@@ -36,7 +36,7 @@
  * Minimal ARM GICv2 driver for QEMU virt machine.
  *
  * This is a bare-minimum driver that handles timer and device interrupts.
- * The MADT describes the distributor and the boot CPU interface.
+ * The MADT describes the distributor, boot CPU interface and MSI frame.
  */
 
 #include <sys/param.h>
@@ -65,6 +65,14 @@ static volatile uint32_t *gic_cpu;
 /* Track initialization state */
 static int gic_initialized;
 static int gic_timer_irq;
+
+/* IRQs masked in critical sections are replayed by gic_splz() on exit. */
+static uint64_t gic_ipending[howmany(GIC_MAX_IRQS, 64)];
+
+/* Each allocated SPI records its MSI group base.  Zero means free. */
+static vm_paddr_t gic_msi_addr;
+static int gic_msi_first, gic_msi_end;
+static uint16_t gic_msi_base[GIC_MAX_IRQS];
 
 int	ithread_fast_handler(struct intrframe *frame);	/* kern_intr.c */
 
@@ -109,6 +117,54 @@ gic_map_registers(vm_paddr_t base, const char *name)
 }
 
 /*
+ * The MADT may override the SPI range advertised by MSI_TYPER.
+ * Configure the frame's SPIs while the distributor is disabled.
+ */
+static void
+gic_v2m_init(const ACPI_MADT_GENERIC_MSI_FRAME *frame)
+{
+	uint32_t first, count, reg, val;
+	vm_paddr_t base = frame->BaseAddress;
+
+	if (base == 0 || (base & PAGE_MASK))
+		goto invalid;
+	if (frame->Flags & ACPI_MADT_OVERRIDE_SPI_VALUES) {
+		first = frame->SpiBase;
+		count = frame->SpiCount;
+	} else {
+		volatile uint32_t *regs;
+
+		if (!PHYS_IN_DMAP(base))
+			goto invalid;
+		regs = (volatile uint32_t *)PHYS_TO_DMAP(base);
+		val = regs[GICV2M_MSI_TYPER / 4];
+		first = (val >> 16) & 0x3ff;
+		count = val & 0x3ff;
+	}
+	if (first < GIC_FIRST_SPI || count == 0 ||
+	    first + count > GIC_MAX_IRQS ||
+	    first + count > 32 * ((gic_dist_read(GICD_TYPER) & 31) + 1))
+		goto invalid;
+
+	gic_msi_addr = base + GICV2M_MSI_SETSPI_NS;
+	gic_msi_first = first;
+	gic_msi_end = first + count;
+	for (int irq = gic_msi_first; irq < gic_msi_end; irq++) {
+		gic_disable_irq(irq);
+		reg = GICD_ICFGR(irq / 16);
+		val = gic_dist_read(reg);
+		/* The frame pulses each SPI, so select edge triggering. */
+		gic_dist_write(reg, val | (2U << (2 * (irq % 16))));
+		gic_dist_write(GICD_ICPENDR(irq / 32), 1U << (irq % 32));
+	}
+	kprintf("GICv2m: frame=%#lx SPI %d-%d\n", base, gic_msi_first,
+	    gic_msi_end - 1);
+	return;
+invalid:
+	kprintf("GICv2m: invalid MSI frame at %#lx\n", base);
+}
+
+/*
  * Initialize the GIC.
  *
  * Must be called after DMAP is set up but before timer registration.
@@ -119,6 +175,7 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 	const ACPI_SUBTABLE_HEADER *entry;
 	const ACPI_MADT_GENERIC_DISTRIBUTOR *dist;
 	const ACPI_MADT_GENERIC_INTERRUPT *cpu;
+	const ACPI_MADT_GENERIC_MSI_FRAME *frame = NULL;
 	const uint8_t *next;
 	size_t remaining;
 	uint64_t mpidr;
@@ -149,6 +206,12 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 				    dist->Version);
 			dist_base = dist->BaseAddress;
 			break;
+		case ACPI_MADT_TYPE_GENERIC_MSI_FRAME:
+			if (entry->Length < sizeof(*frame))
+				panic("GIC: truncated MADT MSI frame");
+			if (frame == NULL)
+				frame = (const ACPI_MADT_GENERIC_MSI_FRAME *)entry;
+			break;
 		case ACPI_MADT_TYPE_GENERIC_INTERRUPT:
 			cpu = (const ACPI_MADT_GENERIC_INTERRUPT *)entry;
 			if (entry->Length < offsetof(ACPI_MADT_GENERIC_INTERRUPT,
@@ -176,6 +239,8 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 	 * Disable distributor while configuring.
 	 */
 	gic_dist_write(GICD_CTLR, 0);
+	if (frame != NULL)
+		gic_v2m_init(frame);
 
 	/*
 	 * Set all PPI/SGI priorities to middle (128).
@@ -238,6 +303,84 @@ gic_disable_irq(int irq)
 }
 
 /*
+ * MSI encodes the vector in the low bits of the message data.  Align
+ * the absolute SPI number, not the offset from the start of the frame.
+ * Only the boot CPU is supported, as for gic_ipending.
+ */
+int
+gic_msi_alloc(int intrs[], int count, int cpuid)
+{
+	register_t daif;
+	int base, i;
+
+	if (gic_msi_addr == 0 || cpuid != 0)
+		return (EOPNOTSUPP);
+	if (count < 1 || count > 32 || !powerof2(count))
+		return (EINVAL);
+
+	daif = intr_disable();
+	for (base = roundup2(gic_msi_first, count);
+	    base + count <= gic_msi_end; base += count) {
+		for (i = 0; i < count; i++) {
+			if (gic_msi_base[base + i])
+				break;
+		}
+		if (i != count)
+			continue;
+		for (i = 0; i < count; i++) {
+			gic_msi_base[base + i] = base;
+			intrs[i] = base + i;
+		}
+		intr_restore(daif);
+		return (0);
+	}
+	intr_restore(daif);
+	return (EMSGSIZE);
+}
+
+void
+gic_msi_release(const int intrs[], int count, int cpuid)
+{
+	register_t daif;
+
+	KKASSERT(cpuid == 0);
+	daif = intr_disable();
+	for (int i = 0; i < count; i++) {
+		int irq = intrs[i];
+
+		KKASSERT(irq >= gic_msi_first && irq < gic_msi_end);
+		KKASSERT(gic_msi_base[irq] == intrs[0]);
+		gic_disable_irq(irq);
+		gic_dist_write(GICD_ICPENDR(irq / 32), 1U << (irq % 32));
+		gic_ipending[irq / 64] &= ~(1UL << (irq % 64));
+		gic_msi_base[irq] = 0;
+	}
+	intr_restore(daif);
+}
+
+void
+gic_msi_map(int intr, uint64_t *addr, uint32_t *data, int cpuid)
+{
+	KKASSERT(cpuid == 0);
+	KKASSERT(intr >= gic_msi_first && intr < gic_msi_end);
+	KKASSERT(gic_msi_base[intr] != 0);
+	*addr = gic_msi_addr;
+	*data = gic_msi_base[intr];
+}
+
+int
+gic_msix_alloc(int *intr, int cpuid)
+{
+	return (gic_msi_alloc(intr, 1, cpuid));
+}
+
+void
+gic_msix_release(int intr, int cpuid)
+{
+	gic_msi_release(&intr, 1, cpuid);
+}
+
+/*
  * Acknowledge and get the current interrupt number.
  * Returns GIC_SPURIOUS_IRQ (1023) if no interrupt pending.
  */
@@ -274,14 +417,6 @@ gic_intr_teardown(int irq)
 {
 	gic_disable_irq(irq);
 }
-
-/*
- * Interrupts taken while the current thread is in a critical section
- * cannot run their handler there.  As on x86 the source is masked and
- * marked pending (RQF_INTPEND), and splz() runs it when the critical
- * section ends.  One cpu for now, so one pending set.
- */
-static uint64_t gic_ipending[howmany(GIC_MAX_IRQS, 64)];
 
 /*
  * Run an acknowledged, masked interrupt, in a critical section with

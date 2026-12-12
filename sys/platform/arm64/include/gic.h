@@ -58,6 +58,10 @@
 #define GICD_ICFGR(n)		(0xC00 + (n) * 4)	/* Config */
 #define GICD_SGIR		0xF00			/* Software generated IRQ */
 
+/* GICv2m MSI frame */
+#define GICV2M_MSI_TYPER	0x008
+#define GICV2M_MSI_SETSPI_NS	0x040
+
 /*
  * CPU interface registers (GICC)
  */
@@ -117,6 +121,11 @@ void	arm64_irq_handler(struct trapframe *frame);
 void	gic_splz(void);
 void	gic_intr_setup(int irq, int flags);
 void	gic_intr_teardown(int irq);
+int	gic_msi_alloc(int intrs[], int count, int cpuid);
+void	gic_msi_release(const int intrs[], int count, int cpuid);
+void	gic_msi_map(int intr, uint64_t *addr, uint32_t *data, int cpuid);
+int	gic_msix_alloc(int *intr, int cpuid);
+void	gic_msix_release(int intr, int cpuid);
 
 #endif /* _KERNEL */
 

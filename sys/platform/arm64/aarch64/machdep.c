@@ -32,9 +32,9 @@
 #include <sys/systm.h>
 #include <sys/globaldata.h>
 #include <sys/thread.h>
+#include <sys/thread2.h>
 #include <sys/proc.h>
 #include <sys/lwp.h>
-#include <sys/mbuf.h>
 #include <sys/machintr.h>
 #include <sys/msgbuf.h>
 #include <sys/ptrace.h>
@@ -71,9 +71,6 @@
 #include <machine/gic.h>
 #include <dev/serial/pl011/pl011_reg.h>
 #include "opt_pl011.h"
-#include <net/if.h>
-#include <net/if_var.h>
-#include <netinet/if_ether.h>
 
 /* procfs prototypes - avoid including procfs.h due to vop dependencies */
 int procfs_sstep(struct lwp *);
@@ -601,7 +598,7 @@ arm64_ttbr1_switch(void)
 
 static volatile u_int32_t *uart_base;
 
-/* TTBR0's identity-mapped RAM block is within the boot TCR's 32-bit PA range. */
+/* Place the UART alias above TTBR0's low identity mapping. */
 #define BOOT_UART_VA	(1ULL << 32)
 
 extern uint64_t ttbr0_l1[];
@@ -1238,28 +1235,6 @@ fls(int mask)
 uint64_t *vm_page_dump;
 vm_offset_t vm_page_dump_size;
 
-/*
- * Ethernet stubs - these need proper implementations for networking
- */
-void
-ether_demux_oncpu(struct ifnet *ifp __unused, struct mbuf *m __unused)
-{
-}
-
-int
-ether_output_frame(struct ifnet *ifp __unused, struct mbuf *m __unused)
-{
-	return (0);
-}
-
-/*
- * arp_gratuitous - send gratuitous ARP (stub)
- */
-void
-arp_gratuitous(struct ifnet *ifp __unused, struct ifaddr *ifa __unused)
-{
-}
-
 #if NEFIRT == 0
 void
 inittodr(time_t base)
@@ -1356,26 +1331,20 @@ setsofttq(void)
  * MachIntrABI - machine interrupt ABI
  *
  * Interrupt sources are GIC interrupt numbers; the GIC masks and unmasks
- * them.  No legacy (ISA) interrupts, MSI or MSI-X yet.
+ * them.  GICv2m delivers MSI and MSI-X as SPIs.
  */
 static void machintr_stub_legacy_intr_config(int intr __unused,
     enum intr_trigger trig __unused, enum intr_polarity pola __unused) {}
 static int machintr_stub_legacy_intr_cpuid(int intr __unused) { return 0; }
-static int machintr_stub_legacy_intr_find(int intr __unused,
-    enum intr_trigger trig __unused, enum intr_polarity pola __unused)
-    { return -1; }
-static int machintr_stub_legacy_intr_find_bygsi(int gsi __unused,
-    enum intr_trigger trig __unused, enum intr_polarity pola __unused)
-    { return -1; }
-static int machintr_stub_msi_alloc(int intrs[] __unused, int count __unused,
-    int cpuid __unused) { return EOPNOTSUPP; }
-static void machintr_stub_msi_release(const int intrs[] __unused,
-    int count __unused, int cpuid __unused) {}
-static void machintr_stub_msi_map(int intr __unused, uint64_t *addr __unused,
-    uint32_t *data __unused, int cpuid __unused) {}
-static int machintr_stub_msix_alloc(int *intr __unused, int cpuid __unused)
-    { return EOPNOTSUPP; }
-static void machintr_stub_msix_release(int intr __unused, int cpuid __unused) {}
+
+static int
+arm64_find_irq(int irq, enum intr_trigger trig __unused,
+    enum intr_polarity pola __unused)
+{
+	/* ACPI GSIs use the GIC interrupt ID directly. */
+	return (irq >= GIC_FIRST_SPI && irq < GIC_MAX_IRQS ? irq : -1);
+}
+
 static void machintr_stub_finalize(void) {}
 static void machintr_stub_cleanup(void) {}
 static void machintr_stub_setdefault(void) {}
@@ -1391,13 +1360,13 @@ struct machintr_abi MachIntrABI = {
 	.intr_teardown = gic_intr_teardown,
 	.legacy_intr_config = machintr_stub_legacy_intr_config,
 	.legacy_intr_cpuid = machintr_stub_legacy_intr_cpuid,
-	.legacy_intr_find = machintr_stub_legacy_intr_find,
-	.legacy_intr_find_bygsi = machintr_stub_legacy_intr_find_bygsi,
-	.msi_alloc = machintr_stub_msi_alloc,
-	.msi_release = machintr_stub_msi_release,
-	.msi_map = machintr_stub_msi_map,
-	.msix_alloc = machintr_stub_msix_alloc,
-	.msix_release = machintr_stub_msix_release,
+	.legacy_intr_find = arm64_find_irq,
+	.legacy_intr_find_bygsi = arm64_find_irq,
+	.msi_alloc = gic_msi_alloc,
+	.msi_release = gic_msi_release,
+	.msi_map = gic_msi_map,
+	.msix_alloc = gic_msix_alloc,
+	.msix_release = gic_msix_release,
 	.finalize = machintr_stub_finalize,
 	.cleanup = machintr_stub_cleanup,
 	.setdefault = machintr_stub_setdefault,

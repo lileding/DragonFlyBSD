@@ -37,7 +37,7 @@
 #define	MODINFOMD_DTBP		0x1006
 #define	MODINFOMD_PL011_BASE	0x1007	/* Physical address, uint64_t */
 
-/* locore programs TCR_EL1.IPS for 32-bit physical addresses. */
+/* Keep the boot UART in the low 4 GB shared by all supported CPUs. */
 #define	ARM64_BOOT_PA_END	(1ULL << 32)
 
 /*
