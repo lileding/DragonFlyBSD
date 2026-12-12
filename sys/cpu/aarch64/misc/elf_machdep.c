@@ -74,3 +74,48 @@ static Elf64_Brandinfo dragonfly_brand_info = {
 SYSINIT(elf64, SI_SUB_EXEC, SI_ORDER_FIRST,
 	(sysinit_cfunc_t) elf64_insert_brand_entry,
 	&dragonfly_brand_info);
+
+/* Resolve module-local pointers before reading dependency metadata. */
+int
+elf_reloc_local(linker_file_t lf, Elf_Addr relocbase, const void *data,
+    int type, elf_lookup_fn lookup)
+{
+	const Elf_Rela *rela = data;
+
+	if (type != ELF_RELOC_RELA)
+		return (-1);
+	if (ELF_R_TYPE(rela->r_info) == R_AARCH64_RELATIVE)
+		return (elf_reloc(lf, relocbase, data, type, lookup));
+	return (0);
+}
+
+int
+elf_reloc(linker_file_t lf, Elf_Addr relocbase, const void *data, int type,
+    elf_lookup_fn lookup)
+{
+	const Elf_Rela *rela = data;
+	Elf_Addr *where, addr;
+
+	if (type != ELF_RELOC_RELA)
+		return (-1);
+	where = (Elf_Addr *)(relocbase + rela->r_offset);
+	switch (ELF_R_TYPE(rela->r_info)) {
+	case R_AARCH64_NONE:
+		return (0);
+	case R_AARCH64_RELATIVE:
+		addr = relocbase;
+		break;
+	case R_AARCH64_ABS64:
+	case R_AARCH64_GLOB_DAT:
+	case R_AARCH64_JUMP_SLOT:
+		if (lookup(lf, ELF_R_SYM(rela->r_info), 1, &addr) != 0)
+			return (-1);
+		break;
+	default:
+		kprintf("kldload: unsupported arm64 relocation %lu\n",
+		    (u_long)ELF_R_TYPE(rela->r_info));
+		return (-1);
+	}
+	*where = addr + rela->r_addend;
+	return (0);
+}

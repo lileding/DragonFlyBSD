@@ -113,6 +113,7 @@ extern char *ptvmmap;
 void	pmap_release(struct pmap *pmap);
 void	pmap_page_set_memattr(struct vm_page *m, vm_memattr_t ma);
 void	pmap_bootstrap(void);
+void	pmap_sync_icache(vm_offset_t, vm_size_t);
 void	pmap_load_ttbr0(vm_paddr_t);
 void	pmap_enter_firmware(struct pmap *, vm_paddr_t, pt_entry_t);
 

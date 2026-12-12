@@ -586,6 +586,10 @@ link_elf_load_file(const char* filename, linker_file_t* result)
     if (error)
 	goto out;
 
+#ifdef __aarch64__
+    pmap_sync_icache((vm_offset_t)mapbase, mapsize);
+#endif
+
     /* Try and load the symbol table if it's present.  (you can strip it!) */
     nbytes = hdr->e_shnum * hdr->e_shentsize;
     if (nbytes == 0 || hdr->e_shoff == 0)
