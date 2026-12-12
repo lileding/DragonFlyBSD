@@ -2095,7 +2095,7 @@ dev/netif/lnc/am7990.c		optional lnc
 dev/netif/lnc/am79900.c		optional lnc
 dev/netif/lnc/if_lnc_pci.c	optional lnc pci
 dev/netif/lnc/lance.c		optional lnc
-bus/isa/isa_if.m		optional isa
+bus/isa/isa_if.m		standard
 bus/isa/isa_common.c		optional isa
 bus/isa/isahint.c		optional isa
 bus/isa/pnpeat.c		optional isa
@@ -2615,7 +2615,6 @@ ${OSACPI_MI_DIR}/acpi_cpu.c		optional acpi
 ${OSACPI_MI_DIR}/acpi_cpu_cstate.c	optional acpi
 ${OSACPI_MI_DIR}/acpi_cpu_pstate.c	optional acpi
 ${OSACPI_MI_DIR}/acpi_ec.c		optional acpi
-${OSACPI_MI_DIR}/acpi_hpet.c		optional acpi
 ${OSACPI_MI_DIR}/acpi_if.m		standard
 ${OSACPI_MI_DIR}/acpi_isab.c		optional acpi isa
 ${OSACPI_MI_DIR}/acpi_lid.c		optional acpi

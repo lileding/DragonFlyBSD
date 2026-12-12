@@ -63,9 +63,14 @@
 
 #include "pci_if.h"
 #include <bus/pci/pci_cfgreg.h>
+#ifndef __x86_64__
+#include <bus/pci/pci_host_ecam.h>
+#endif
 #include <bus/pci/pcivar.h>
 #include <bus/pci/pci_private.h>
+#ifdef __x86_64__
 #include <machine/cputypes.h>
+#endif
 
 #include <vm/vm_param.h>
 
@@ -424,6 +429,10 @@ acpi_identify(driver_t *driver, device_t parent)
     if (device_find_child(parent, "acpi", 0) != NULL)
 	return_VOID;
 
+    /* Skip ACPI startup cleanly when no RSDP is present (e.g., FDT boot). */
+    if (AcpiOsGetRootPointer() == 0)
+	return_VOID;
+
     ksnprintf(acpi_ca_version, sizeof(acpi_ca_version), "%x", ACPI_CA_VERSION);
 
     /* Initialize root tables. */
@@ -587,8 +596,10 @@ acpi_attach(device_t dev)
      * interrupt cputimer that choked by ACPI power management could
      * be resurrected before probing various devices.
      */
-    DELAY(5000);
-    cputimer_intr_pmfixup();
+    if (!AcpiGbl_ReducedHardware) {
+	DELAY(5000);
+	cputimer_intr_pmfixup();
+    }
 
     /*
      * Call the ECDT probe function to provide EC functionality before
@@ -598,7 +609,8 @@ acpi_attach(device_t dev)
      * attached so its resources come from nexus0.  In practice, this isn't
      * a problem but should be addressed eventually.
      */
-    acpi_ec_ecdt_probe(dev);
+    if (!AcpiGbl_ReducedHardware)
+	acpi_ec_ecdt_probe(dev);
 
     /* Bring device objects and regions online. */
     if (ACPI_FAILURE(status = AcpiInitializeObjects(flags))) {
@@ -682,7 +694,8 @@ acpi_attach(device_t dev)
 	sc->acpi_handle_reboot = 1;
 
     /* Only enable S4BIOS by default if the FACS says it is available. */
-    if (AcpiGbl_FACS->Flags & ACPI_FACS_S4_BIOS_PRESENT)
+    if (AcpiGbl_FACS != NULL &&
+	(AcpiGbl_FACS->Flags & ACPI_FACS_S4_BIOS_PRESENT))
 	sc->acpi_s4bios = 1;
 
     /*
@@ -753,7 +766,8 @@ acpi_attach(device_t dev)
  out:
     ACPI_UNLOCK(acpi);
  out2:
-    cputimer_intr_pmfixup();
+    if (!AcpiGbl_ReducedHardware)
+	cputimer_intr_pmfixup();
     acpi_task_thread_schedule();
 
     return_VALUE (error);
@@ -1647,9 +1661,7 @@ acpi_isa_pnp_probe(device_t bus, device_t child, struct isa_pnp_id *ids)
 }
 
 /*
- * Look for a MCFG table.  If it is present, use the settings for
- * domain (segment) 0 to setup PCI config space access via the memory
- * map.
+ * Register the firmware PCI configuration windows before AML device init.
  */
 static void
 acpi_enable_pcie(void)
@@ -1662,14 +1674,27 @@ acpi_enable_pcie(void)
 	if (ACPI_FAILURE(status))
 		return;
 
+	if (hdr->Length < sizeof(ACPI_TABLE_MCFG) ||
+	    (hdr->Length - sizeof(ACPI_TABLE_MCFG)) % sizeof(*alloc) != 0)
+		return;
 	end = (ACPI_MCFG_ALLOCATION *)((char *)hdr + hdr->Length);
 	alloc = (ACPI_MCFG_ALLOCATION *)((ACPI_TABLE_MCFG *)hdr + 1);
 	while (alloc < end) {
+#ifdef __x86_64__
 		if (alloc->PciSegment == 0) {
 			pcie_cfgregopen(alloc->Address, alloc->StartBusNumber,
 			    alloc->EndBusNumber);
 			return;
 		}
+#else
+		/* MCFG addresses are relative to bus zero. */
+		if (alloc->StartBusNumber <= alloc->EndBusNumber &&
+		    (alloc->Address & ((1ULL << 20) - 1)) == 0 &&
+		    alloc->Address <= ~0ULL - ((alloc->EndBusNumber + 1ULL) << 20))
+			pci_ecam_register_mcfg(alloc->PciSegment, alloc->Address +
+			    ((uint64_t)alloc->StartBusNumber << 20),
+			    alloc->StartBusNumber, alloc->EndBusNumber);
+#endif
 		alloc++;
 	}
 }
@@ -1928,6 +1953,9 @@ acpi_shutdown_final(void *arg, int howto)
     struct acpi_softc *sc;
     ACPI_STATUS status;
 
+    if (AcpiGbl_ReducedHardware)
+	return;
+
     /*
      * XXX Shutdown code should only run on the BSP (cpuid 0).
      * Some chipsets do not power off the system correctly if called from
@@ -1976,6 +2004,11 @@ static void
 acpi_enable_fixed_events(struct acpi_softc *sc)
 {
     static int	first_time = 1;
+
+    if (AcpiGbl_ReducedHardware) {
+	first_time = 0;
+	return;
+    }
 
     /* Enable and clear fixed events and install handlers. */
     if ((AcpiGbl_FADT.Flags & ACPI_FADT_POWER_BUTTON) == 0) {
