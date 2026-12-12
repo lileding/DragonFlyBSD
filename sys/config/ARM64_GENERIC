@@ -10,6 +10,7 @@ options		PL011
 options		INET
 options		INET6		# IPv6
 options		FFS
+options		PROCFS
 options		TMPFS		# rc mounts one on /var/run/shm
 device		virtio
 device		virtio_mmio

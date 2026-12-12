@@ -32,7 +32,9 @@
 #endif
 #include <sys/dtype.h>
 #include <sys/dirent.h>
+#if defined(__i386__) || defined(__x86_64__)
 #include <machine/bootinfo.h>
+#endif
 #include <machine/elf.h>
 #include <vfs/ufs/dir.h>
 #include "dinode.h"

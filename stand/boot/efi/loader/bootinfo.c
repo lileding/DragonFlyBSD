@@ -48,8 +48,8 @@ __FBSDID("$FreeBSD: head/sys/boot/efi/loader/bootinfo.c 293724 2016-01-12 02:17:
 
 #if defined(__x86_64__)
 #include <machine/specialreg.h>
-#include "framebuffer.h"
 #endif
+#include "framebuffer.h"
 
 int bi_load(char *args, vm_offset_t *modulep, vm_offset_t *kernendp);
 
@@ -242,7 +242,6 @@ bi_load_efi_data(struct preloaded_file *kfp)
 	UINT32 mmver;
 	struct efi_map_header *efihdr;
 
-#if defined(__x86_64__)
 	struct efi_fb efifb;
 	int colordepth;
 
@@ -267,7 +266,6 @@ bi_load_efi_data(struct preloaded_file *kfp)
 			    &efifb);
 		}
 	}
-#endif
 
 	efisz = (sizeof(struct efi_map_header) + 0xf) & ~0xf;
 

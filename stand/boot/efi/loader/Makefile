@@ -15,6 +15,7 @@ SRCS=	autoload.c \
 	copy.c \
 	devicename.c \
 	efi_main.c \
+	framebuffer.c \
 	main.c \
 	self_reloc.c \
 	smbios.c \
