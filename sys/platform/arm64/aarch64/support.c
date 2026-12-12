@@ -42,6 +42,7 @@
 void *memset(void *, int, size_t);
 void *memcpy(void *, const void *, size_t);
 void *memmove(void *, const void *, size_t);
+void _bcopy(volatile const void *, volatile void *, size_t);
 int bcmp(const void *, const void *, size_t);
 int copyin(const void *, void *, size_t);
 int copyout(const void *, void *, size_t);
@@ -98,6 +99,12 @@ memmove(void *dst, const void *src, size_t len)
 			*--d = *--s;
 	}
 	return (dst);
+}
+
+void
+_bcopy(volatile const void *from, volatile void *to, size_t len)
+{
+	memmove(__DEVOLATILE(void *, to), __DEQUALIFY(const void *, from), len);
 }
 
 /*

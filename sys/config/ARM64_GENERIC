@@ -26,6 +26,8 @@ device		em
 device		usb
 device		xhci
 device		ukbd
+pseudo-device	pty
+pseudo-device	bpf
 pseudo-device	ether
 pseudo-device	loop		# Network loopback
 
