@@ -1109,6 +1109,11 @@ xhci_interrupt_poll(struct xhci_softc *sc)
 		case XHCI_TRB_EVENT_TRANSFER:
 			xhci_check_transfer(sc, &phwr->hwr_events[i]);
 			break;
+		case XHCI_TRB_EVENT_PORT_STS_CHANGE:
+			/* QEMU posts the port event without setting USBSTS.PCD. */
+			if (sc->sc_quirk_qemu)
+				xhci_root_intr(sc);
+			break;
 		case XHCI_TRB_EVENT_CMD_COMPLETE:
 			retval |= xhci_check_command(sc, &phwr->hwr_events[i]);
 			break;
@@ -1471,6 +1476,9 @@ xhci_set_address(struct usb_device *udev, struct lock *lock, uint16_t address)
 			    "for slot %u.\n", index);
 			if (address != 0)
 				break;
+		} else {
+			/* Address Device already configured the slot and EP0. */
+			hdev->ep_configured = 3U;
 		}
 
 		/* update device address to new value */
@@ -2254,8 +2262,9 @@ xhci_setup_generic_chain(struct usb_xfer *xfer)
 		/*
 		 * Send a DATA1 message and invert the current
 		 * endpoint direction.
+		 * QEMU waits for the status stage before starting the transfer.
 		 */
-		temp.step_td = (xfer->nframes != 0);
+		temp.step_td = (xfer->nframes != 0 && !temp.sc->sc_quirk_qemu);
 		temp.direction = UE_GET_DIR(xfer->endpointno) ^ UE_DIR_IN;
 		temp.len = 0;
 		temp.pc = NULL;
