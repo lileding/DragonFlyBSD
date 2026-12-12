@@ -25,8 +25,8 @@
  */
 
 /*
- * ARM64 Bus DMA implementation - stub for compile-only.
- * This needs proper implementation for working drivers.
+ * Direct DMA for coherent ARM64 systems.  Kernel buffers use physical
+ * addresses without an IOMMU or bounce buffers.
  */
 
 #include <sys/param.h>
@@ -36,16 +36,17 @@
 #include <sys/uio.h>
 #include <sys/bus_dma.h>
 #include <sys/kernel.h>
+#include <sys/proc.h>
+#include <sys/thread.h>
 
 #include <vm/vm.h>
 #include <vm/vm_page.h>
+#include <vm/vm_map.h>
+#include <vm/pmap.h>
 
 #include <bus/cam/cam.h>
 #include <bus/cam/cam_ccb.h>
 
-/*
- * Stub bus_dma_tag structure.
- */
 struct bus_dma_tag {
 	bus_size_t	alignment;
 	bus_size_t	boundary;
@@ -56,27 +57,32 @@ struct bus_dma_tag {
 	bus_size_t	maxsegsz;
 	int		flags;
 	int		map_count;
-	bus_dma_segment_t *segments;
 };
 
-/*
- * Stub bus_dmamap structure.
- */
 struct bus_dmamap {
 	bus_dma_tag_t	dmat;
-	void		*buf;
-	bus_size_t	buflen;
-	int		flags;
+	bus_dma_segment_t segments[];
 };
 
 int
-bus_dma_tag_create(bus_dma_tag_t parent __unused, bus_size_t alignment,
+bus_dma_tag_create(bus_dma_tag_t parent, bus_size_t alignment,
     bus_size_t boundary, bus_addr_t lowaddr, bus_addr_t highaddr,
     bus_size_t maxsize, int nsegments, bus_size_t maxsegsz,
     int flags, bus_dma_tag_t *dmat)
 {
 	bus_dma_tag_t newtag;
 
+	*dmat = NULL;
+	if (alignment == 0)
+		alignment = 1;
+	if (!powerof2(alignment) || (boundary && !powerof2(boundary)) ||
+	    nsegments < 0 || maxsegsz == 0 || maxsize == 0)
+		return (EINVAL);
+	if (parent) {
+		lowaddr = MIN(lowaddr, parent->lowaddr);
+		if (boundary == 0 || (parent->boundary && parent->boundary < boundary))
+			boundary = parent->boundary;
+	}
 	newtag = kmalloc(sizeof(*newtag), M_DEVBUF, M_INTWAIT | M_ZERO);
 	newtag->alignment = alignment;
 	newtag->boundary = boundary;
@@ -101,8 +107,6 @@ bus_dma_tag_destroy(bus_dma_tag_t dmat)
 	if (dmat->map_count != 0)
 		return (EBUSY);
 
-	if (dmat->segments != NULL)
-		kfree(dmat->segments, M_DEVBUF);
 	kfree(dmat, M_DEVBUF);
 	return (0);
 }
@@ -116,16 +120,23 @@ bus_dma_tag_getmaxsize(bus_dma_tag_t dmat)
 }
 
 int
-bus_dmamap_create(bus_dma_tag_t dmat, int flags __unused, bus_dmamap_t *mapp)
+bus_dmamap_create(bus_dma_tag_t dmat, int flags, bus_dmamap_t *mapp)
 {
 	bus_dmamap_t newmap;
 
-	if (dmat == NULL) {
+	/* A zero-segment tag only supplies constraints to its children. */
+	if (dmat == NULL || dmat->nsegments == 0) {
 		*mapp = NULL;
 		return (EINVAL);
 	}
 
-	newmap = kmalloc(sizeof(*newmap), M_DEVBUF, M_INTWAIT | M_ZERO);
+	newmap = kmalloc(sizeof(*newmap) +
+	    dmat->nsegments * sizeof(bus_dma_segment_t), M_DEVBUF,
+	    (flags & BUS_DMA_NOWAIT) ? M_NOWAIT : M_INTWAIT);
+	if (newmap == NULL) {
+		*mapp = NULL;
+		return (ENOMEM);
+	}
 	newmap->dmat = dmat;
 	dmat->map_count++;
 
@@ -150,7 +161,7 @@ int
 bus_dmamem_alloc(bus_dma_tag_t dmat, void **vaddr, int flags,
     bus_dmamap_t *mapp)
 {
-	int mflags;
+	int mflags, error;
 
 	if (dmat == NULL) {
 		*vaddr = NULL;
@@ -164,21 +175,62 @@ bus_dmamem_alloc(bus_dma_tag_t dmat, void **vaddr, int flags,
 	if (flags & BUS_DMA_NOWAIT)
 		mflags = (mflags & ~M_INTWAIT) | M_NOWAIT;
 
-	*vaddr = kmalloc(dmat->maxsize, M_DEVBUF, mflags);
+	*vaddr = contigmalloc(dmat->maxsize, M_DEVBUF, mflags, 0,
+	    dmat->lowaddr, dmat->alignment, dmat->boundary);
 	if (*vaddr == NULL) {
 		*mapp = NULL;
 		return (ENOMEM);
 	}
 
-	return bus_dmamap_create(dmat, flags, mapp);
+	error = bus_dmamap_create(dmat, flags, mapp);
+	if (error) {
+		contigfree(*vaddr, dmat->maxsize, M_DEVBUF);
+		*vaddr = NULL;
+	}
+	return (error);
 }
 
 void
 bus_dmamem_free(bus_dma_tag_t dmat, void *vaddr, bus_dmamap_t map)
 {
 	if (vaddr != NULL)
-		kfree(vaddr, M_DEVBUF);
+		contigfree(vaddr, dmat->maxsize, M_DEVBUF);
 	bus_dmamap_destroy(dmat, map);
+}
+
+/* Append to the caller's segments, including across mbuf boundaries. */
+static int
+load_buffer(bus_dma_tag_t dmat, pmap_t pmap, vm_offset_t va, bus_size_t buflen,
+    bus_dma_segment_t *segs, int maxsegs, int *nsegs)
+{
+	bus_dma_segment_t *seg = *nsegs ? &segs[*nsegs - 1] : NULL;
+
+	while (buflen) {
+		bus_addr_t pa = pmap_extract(pmap, va, NULL);
+		bus_size_t len = MIN(buflen, PAGE_SIZE - (va & PAGE_MASK));
+
+		if (pa == 0)
+			return (EFAULT);
+		if (dmat->boundary)
+			len = MIN(len, dmat->boundary - (pa & (dmat->boundary - 1)));
+		if (pa > dmat->lowaddr || len - 1 > dmat->lowaddr - pa)
+			return (EFBIG);
+		/* Join adjacent pages only within the same DMA boundary. */
+		if (seg == NULL || pa != seg->ds_addr + seg->ds_len ||
+		    seg->ds_len == dmat->maxsegsz ||
+		    (dmat->boundary && (pa & (dmat->boundary - 1)) == 0)) {
+			if (*nsegs == maxsegs || (pa & (dmat->alignment - 1)))
+				return (EFBIG);
+			seg = &segs[(*nsegs)++];
+			seg->ds_addr = pa;
+			seg->ds_len = 0;
+		}
+		len = MIN(len, dmat->maxsegsz - seg->ds_len);
+		seg->ds_len += len;
+		va += len;
+		buflen -= len;
+	}
+	return (0);
 }
 
 int
@@ -186,48 +238,37 @@ bus_dmamap_load(bus_dma_tag_t dmat, bus_dmamap_t map, void *buf,
     bus_size_t buflen, bus_dmamap_callback_t *callback,
     void *callback_arg, int flags __unused)
 {
-	bus_dma_segment_t seg;
+	int nseg = 0, error;
 
-	if (dmat == NULL || map == NULL) {
-		if (callback != NULL)
-			(*callback)(callback_arg, NULL, 0, EINVAL);
-		return (EINVAL);
-	}
-
-	map->buf = buf;
-	map->buflen = buflen;
-
-	/* Simple identity mapping - physical == virtual for stub */
-	seg.ds_addr = (bus_addr_t)(uintptr_t)buf;
-	seg.ds_len = buflen;
-
+	if (dmat == NULL || map == NULL || map->dmat != dmat || buflen == 0)
+		error = EINVAL;
+	else if (buflen > dmat->maxsize)
+		error = EFBIG;
+	else
+		error = load_buffer(dmat, kernel_pmap, (vm_offset_t)buf,
+		    buflen, map->segments, dmat->nsegments, &nseg);
 	if (callback != NULL)
-		(*callback)(callback_arg, &seg, 1, 0);
-
-	return (0);
+		callback(callback_arg, error ? NULL : map->segments,
+		    error ? 0 : nseg, error);
+	return (error);
 }
 
 int
 bus_dmamap_load_mbuf(bus_dma_tag_t dmat, bus_dmamap_t map,
     struct mbuf *mbuf, bus_dmamap_callback2_t *callback,
-    void *callback_arg, int flags __unused)
+    void *callback_arg, int flags)
 {
-	bus_dma_segment_t seg;
+	int error, nsegs = 0;
 
-	if (dmat == NULL || map == NULL || mbuf == NULL) {
-		if (callback != NULL)
-			(*callback)(callback_arg, NULL, 0, 0, EINVAL);
-		return (EINVAL);
-	}
-
-	/* Simple stub - just use first mbuf data */
-	seg.ds_addr = (bus_addr_t)(uintptr_t)mtod(mbuf, void *);
-	seg.ds_len = mbuf->m_len;
-
+	if (dmat == NULL || map == NULL)
+		error = EINVAL;
+	else
+		error = bus_dmamap_load_mbuf_segment(dmat, map, mbuf,
+		    map->segments, dmat->nsegments, &nsegs, flags);
 	if (callback != NULL)
-		(*callback)(callback_arg, &seg, 1, mbuf->m_len, 0);
-
-	return (0);
+		callback(callback_arg, error ? NULL : map->segments, nsegs,
+		    error ? 0 : mbuf->m_pkthdr.len, error);
+	return (error);
 }
 
 int
@@ -235,18 +276,35 @@ bus_dmamap_load_mbuf_segment(bus_dma_tag_t dmat, bus_dmamap_t map,
     struct mbuf *mbuf, bus_dma_segment_t *segs, int maxsegs,
     int *nsegs, int flags __unused)
 {
-	if (dmat == NULL || map == NULL || mbuf == NULL ||
-	    segs == NULL || nsegs == NULL || maxsegs < 1) {
-		if (nsegs != NULL)
-			*nsegs = 0;
+	struct mbuf *m;
+	int error, count = 0, resid;
+
+	if (nsegs == NULL)
 		return (EINVAL);
+	*nsegs = 0;
+	if (dmat == NULL || map == NULL || map->dmat != dmat ||
+	    mbuf == NULL || !(mbuf->m_flags & M_PKTHDR) ||
+	    segs == NULL || maxsegs < 1)
+		return (EINVAL);
+
+	resid = mbuf->m_pkthdr.len;
+	if (resid <= 0 || resid > dmat->maxsize)
+		return (EINVAL);
+	maxsegs = MIN(maxsegs, dmat->nsegments);
+	for (m = mbuf; m != NULL; m = m->m_next) {
+		if (m->m_len == 0)
+			continue;
+		if (m->m_len < 0 || m->m_len > resid)
+			return (EINVAL);
+		error = load_buffer(dmat, kernel_pmap, mtod(m, vm_offset_t),
+		    m->m_len, segs, maxsegs, &count);
+		if (error)
+			return (error);
+		resid -= m->m_len;
 	}
-
-	/* Simple stub - just use first mbuf data */
-	segs[0].ds_addr = (bus_addr_t)(uintptr_t)mtod(mbuf, void *);
-	segs[0].ds_len = mbuf->m_len;
-	*nsegs = 1;
-
+	if (resid != 0)
+		return (EINVAL);
+	*nsegs = count;
 	return (0);
 }
 
@@ -260,61 +318,88 @@ bus_dmamap_load_uio(bus_dma_tag_t dmat, bus_dmamap_t map,
     struct uio *uio, bus_dmamap_callback2_t *callback,
     void *callback_arg, int flags __unused)
 {
-	bus_dma_segment_t seg;
+	pmap_t pmap = kernel_pmap;
+	bus_size_t resid;
+	int i, nsegs = 0, error = 0;
 
-	if (dmat == NULL || map == NULL || uio == NULL) {
-		if (callback != NULL)
-			(*callback)(callback_arg, NULL, 0, 0, EINVAL);
-		return (EINVAL);
+	if (dmat == NULL || map == NULL || map->dmat != dmat ||
+	    uio == NULL || uio->uio_iov == NULL) {
+		error = EINVAL;
+		goto out;
 	}
+	if (uio->uio_segflg == UIO_USERSPACE) {
+		struct thread *td = uio->uio_td;
 
-	/* Simple stub - use first iovec */
-	if (uio->uio_iovcnt > 0) {
-		seg.ds_addr = (bus_addr_t)(uintptr_t)uio->uio_iov[0].iov_base;
-		seg.ds_len = uio->uio_iov[0].iov_len;
-		if (callback != NULL)
-			(*callback)(callback_arg, &seg, 1, seg.ds_len, 0);
-	} else {
-		if (callback != NULL)
-			(*callback)(callback_arg, NULL, 0, 0, 0);
+		if (td == NULL || td->td_proc == NULL) {
+			error = EINVAL;
+			goto out;
+		}
+		pmap = vmspace_pmap(td->td_proc->p_vmspace);
+	} else if (uio->uio_segflg != UIO_SYSSPACE) {
+		error = EINVAL;
+		goto out;
 	}
+	resid = uio->uio_resid;
+	if (resid > dmat->maxsize) {
+		error = EFBIG;
+		goto out;
+	}
+	for (i = 0; i < uio->uio_iovcnt && resid; i++) {
+		struct iovec *iov = &uio->uio_iov[i];
+		bus_size_t len = MIN(resid, iov->iov_len);
 
-	return (0);
+		error = load_buffer(dmat, pmap, (vm_offset_t)iov->iov_base,
+		    len, map->segments, dmat->nsegments, &nsegs);
+		if (error)
+			goto out;
+		resid -= len;
+	}
+	if (resid)
+		error = EINVAL;
+out:
+	if (callback != NULL)
+		callback(callback_arg, error ? NULL : map->segments,
+		    error ? 0 : nsegs, error ? 0 : uio->uio_resid, error);
+	return (error);
 }
 
 int
 bus_dmamap_load_ccb(bus_dma_tag_t dmat, bus_dmamap_t map,
     union ccb *ccb, bus_dmamap_callback_t *callback,
-    void *callback_arg, int flags __unused)
+    void *callback_arg, int flags)
 {
-	if (dmat == NULL || map == NULL || ccb == NULL) {
-		if (callback != NULL)
-			(*callback)(callback_arg, NULL, 0, EINVAL);
-		return (EINVAL);
-	}
+	int error;
 
-	/* CCB loading requires CAM infrastructure - stub returns error */
+	if (dmat == NULL || map == NULL || map->dmat != dmat || ccb == NULL)
+		error = EINVAL;
+	else if ((ccb->ccb_h.flags & CAM_DIR_MASK) == CAM_DIR_NONE)
+		error = 0;
+	else if (ccb->ccb_h.func_code != XPT_SCSI_IO &&
+	    ccb->ccb_h.func_code != XPT_CONT_TARGET_IO)
+		error = EINVAL;
+	else if (ccb->ccb_h.flags & (CAM_SCATTER_VALID | CAM_DATA_PHYS))
+		error = EOPNOTSUPP;
+	else
+		return (bus_dmamap_load(dmat, map, ccb->csio.data_ptr,
+		    ccb->csio.dxfer_len, callback, callback_arg, flags));
+
 	if (callback != NULL)
-		(*callback)(callback_arg, NULL, 0, EOPNOTSUPP);
-
-	return (EOPNOTSUPP);
+		callback(callback_arg, NULL, 0, error);
+	return (error);
 }
 
 void
 _bus_dmamap_sync(bus_dma_tag_t dmat __unused, bus_dmamap_t map __unused,
     bus_dmasync_op_t op __unused)
 {
-	/* ARM64 cache coherency - stub for now */
-	/* Real implementation needs DSB/DMB barriers */
+	/* Order coherent DMA buffers against device register accesses. */
+	__asm __volatile("dmb osh" ::: "memory");
 }
 
 void
-_bus_dmamap_unload(bus_dma_tag_t dmat __unused, bus_dmamap_t map)
+_bus_dmamap_unload(bus_dma_tag_t dmat __unused, bus_dmamap_t map __unused)
 {
-	if (map != NULL) {
-		map->buf = NULL;
-		map->buflen = 0;
-	}
+	/* Direct mappings hold no resources. */
 }
 
 /*
