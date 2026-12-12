@@ -36,8 +36,7 @@
  * Minimal ARM GICv2 driver for QEMU virt machine.
  *
  * This is a bare-minimum driver that handles timer and device interrupts.
- * It uses hard-coded addresses for QEMU virt and does not do dynamic
- * discovery via FDT or ACPI.
+ * The MADT describes the distributor and the boot CPU interface.
  */
 
 #include <sys/param.h>
@@ -53,6 +52,7 @@
 #include <machine/cpufunc.h>
 #include <machine/frame.h>
 #include <machine/gic.h>
+#include <contrib/dev/acpica/source/include/acpi.h>
 #include <machine/vmparam.h>
 
 /* Forward declaration for timer interrupt handler */
@@ -64,11 +64,7 @@ static volatile uint32_t *gic_cpu;
 
 /* Track initialization state */
 static int gic_initialized;
-
-/*
- * IRQ numbers handled: 32 SGI/PPI plus 128 SPIs.
- */
-#define GIC_MAX_IRQS	160
+static int gic_timer_irq;
 
 int	ithread_fast_handler(struct intrframe *frame);	/* kern_intr.c */
 
@@ -99,28 +95,82 @@ gic_cpu_write(uint32_t reg, uint32_t val)
 	gic_cpu[reg / 4] = val;
 }
 
+/* Only MPIDR_EL1 Aff3 and Aff2:Aff0 identify the boot CPU. */
+#define MPIDR_AFFINITY_MASK 0xff00ffffffULL
+
+static volatile uint32_t *
+gic_map_registers(vm_paddr_t base, const char *name)
+{
+	/* All registers used by this driver are in the first 4 KB. */
+	if (base == 0 || (base & PAGE_MASK) || !PHYS_IN_DMAP(base) ||
+	    PAGE_SIZE > dmap_phys_max - base)
+		panic("GIC: missing or invalid MADT %s base %#lx", name, base);
+	return ((volatile uint32_t *)PHYS_TO_DMAP(base));
+}
+
 /*
  * Initialize the GIC.
  *
  * Must be called after DMAP is set up but before timer registration.
  */
 void
-gic_init(void)
+gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 {
+	const ACPI_SUBTABLE_HEADER *entry;
+	const ACPI_MADT_GENERIC_DISTRIBUTOR *dist;
+	const ACPI_MADT_GENERIC_INTERRUPT *cpu;
+	const uint8_t *next;
+	size_t remaining;
+	uint64_t mpidr;
+	vm_paddr_t dist_base = 0, cpu_base = 0;
 	int i;
 
 	if (gic_initialized)
 		return;
 
-	/*
-	 * Map GIC registers via DMAP.
-	 * GIC is at fixed addresses on QEMU virt machine.
-	 */
-	gic_dist = (volatile uint32_t *)PHYS_TO_DMAP(GIC_DIST_BASE);
-	gic_cpu = (volatile uint32_t *)PHYS_TO_DMAP(GIC_CPU_BASE);
+	if (madt == NULL || madt->Header.Length < sizeof(*madt))
+		panic("GIC: missing or truncated MADT");
+	__asm __volatile("mrs %0, mpidr_el1" : "=r" (mpidr));
+	next = (const uint8_t *)(madt + 1);
+	remaining = madt->Header.Length - sizeof(*madt);
+	while (remaining != 0) {
+		entry = (const ACPI_SUBTABLE_HEADER *)next;
+		if (remaining < sizeof(*entry) || entry->Length < sizeof(*entry) ||
+		    entry->Length > remaining)
+			panic("GIC: invalid MADT subtable length");
+		switch (entry->Type) {
+		case ACPI_MADT_TYPE_GENERIC_DISTRIBUTOR:
+			dist = (const ACPI_MADT_GENERIC_DISTRIBUTOR *)entry;
+			if (entry->Length < offsetof(ACPI_MADT_GENERIC_DISTRIBUTOR,
+			    Version) + sizeof(dist->Version))
+				panic("GIC: truncated MADT distributor");
+			if (dist->Version != ACPI_MADT_GIC_VERSION_V2)
+				panic("GIC: unsupported MADT GIC version %u",
+				    dist->Version);
+			dist_base = dist->BaseAddress;
+			break;
+		case ACPI_MADT_TYPE_GENERIC_INTERRUPT:
+			cpu = (const ACPI_MADT_GENERIC_INTERRUPT *)entry;
+			if (entry->Length < offsetof(ACPI_MADT_GENERIC_INTERRUPT,
+			    ArmMpidr) + sizeof(cpu->ArmMpidr))
+				panic("GIC: truncated MADT CPU interface");
+			if ((cpu->Flags & ACPI_MADT_ENABLED) &&
+			    cpu->ArmMpidr == (mpidr & MPIDR_AFFINITY_MASK))
+				cpu_base = cpu->BaseAddress;
+			break;
+		}
+		next += entry->Length;
+		remaining -= entry->Length;
+	}
 
-	kprintf("GIC: mapping dist=%p cpu=%p\n",
-	    (void *)(uintptr_t)gic_dist, (void *)(uintptr_t)gic_cpu);
+	gic_dist = gic_map_registers(dist_base, "distributor");
+	gic_cpu = gic_map_registers(cpu_base, "CPU interface");
+	kprintf("GIC: MADT dist=%#lx cpu=%#lx\n", dist_base, cpu_base);
+
+	if (timer_irq < 0)
+		panic("GIC: missing GTDT virtual timer IRQ");
+	gic_timer_irq = timer_irq;
+	kprintf("GIC: GTDT virtual timer IRQ %d\n", gic_timer_irq);
 
 	/*
 	 * Disable distributor while configuring.
@@ -167,6 +217,12 @@ gic_enable_irq(int irq)
 	uint32_t bit = 1U << (irq % 32);
 
 	gic_dist_write(GICD_ISENABLER(reg), bit);
+}
+
+void
+gic_enable_timer_irq(void)
+{
+	gic_enable_irq(gic_timer_irq);
 }
 
 /*
@@ -244,7 +300,7 @@ gic_run_intr(int irq, struct trapframe *frame)
 	globaldata_t gd = mycpu;
 	struct intrframe ifr;
 
-	if (irq == GIC_VIRT_TIMER_IRQ) {
+	if (irq == gic_timer_irq) {
 		++gd->gd_intr_nesting_level;
 		arm64_timer_intr(frame);
 		--gd->gd_intr_nesting_level;
