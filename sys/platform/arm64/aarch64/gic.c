@@ -254,7 +254,7 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq, uint64_t *mpidrs)
 		gic_v2m_init(frame);
 	gic_init_cpu();
 
-	/* The nexus has a single IRQ rman on CPU0, including MSI-X. */
+	/* Default SPIs to CPU0 until PCI assigns an MSI or MSI-X vector. */
 	if (count > 1) {
 		for (i = GIC_FIRST_SPI; i < GIC_MAX_IRQS; i += 4)
 			gic_dist_write(GICD_ITARGETSR(i),
@@ -322,13 +322,15 @@ gic_disable_irq(int irq)
  * SPIs share a single vector space regardless of PCI CPU preference.
  */
 int
-gic_msi_alloc(int intrs[], int count, int cpuid __unused)
+gic_msi_alloc(int intrs[], int count, int cpuid)
 {
+	volatile uint8_t *dist = (volatile uint8_t *)gic_dist;
 	int base, i;
 
 	if (gic_msi_addr == 0)
 		return (EOPNOTSUPP);
-	if (count < 1 || count > 32 || !powerof2(count))
+	if (cpuid < 0 || cpuid >= ncpus ||
+	    count < 1 || count > 32 || !powerof2(count))
 		return (EINVAL);
 
 	spin_lock(&gic_msi_lock);
@@ -341,6 +343,8 @@ gic_msi_alloc(int intrs[], int count, int cpuid __unused)
 		if (i != count)
 			continue;
 		for (i = 0; i < count; i++) {
+			if (ncpus > 1)
+				dist[GICD_ITARGETSR(base + i)] = gic_target[cpuid];
 			gic_msi_base[base + i] = base;
 			intrs[i] = base + i;
 		}
@@ -352,7 +356,7 @@ gic_msi_alloc(int intrs[], int count, int cpuid __unused)
 }
 
 void
-gic_msi_release(const int intrs[], int count, int cpuid __unused)
+gic_msi_release(const int intrs[], int count, int cpuid)
 {
 	spin_lock(&gic_msi_lock);
 	for (int i = 0; i < count; i++) {
@@ -362,7 +366,7 @@ gic_msi_release(const int intrs[], int count, int cpuid __unused)
 		KKASSERT(gic_msi_base[irq] == intrs[0]);
 		gic_disable_irq(irq);
 		gic_dist_write(GICD_ICPENDR(irq / 32), 1U << (irq % 32));
-		atomic_clear_long(&gic_ipending[0][irq / 64],
+		atomic_clear_long(&gic_ipending[cpuid][irq / 64],
 		    1UL << (irq % 64));
 		gic_msi_base[irq] = 0;
 	}
