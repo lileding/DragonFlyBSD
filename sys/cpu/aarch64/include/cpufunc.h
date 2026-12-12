@@ -197,4 +197,9 @@ cpu_invlpg(void *va)
 	);
 }
 
+#define	readw(va)	(*(volatile uint16_t *)(va))
+#define	writeb(va, d)	(*(volatile uint8_t *)(va) = (d))
+#define	writew(va, d)	(*(volatile uint16_t *)(va) = (d))
+#define	writel(va, d)	(*(volatile uint32_t *)(va) = (d))
+
 #endif /* _CPU_CPUFUNC_H_ */
