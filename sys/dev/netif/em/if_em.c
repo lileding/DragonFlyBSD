@@ -444,6 +444,23 @@ KTR_INFO(KTR_IF_EM, if_em, pkt_txqueue, 5, "tx packet");
 KTR_INFO(KTR_IF_EM, if_em, pkt_txclean, 6, "tx clean");
 #define logif(name)	KTR_LOG(if_em_ ## name)
 
+/* Publish descriptor updates before advancing the hardware tail. */
+static __inline void
+em_write_tdt(struct adapter *adapter, uint32_t tail)
+{
+	bus_dmamap_sync(adapter->txdma.dma_tag, adapter->txdma.dma_map,
+	    BUS_DMASYNC_PREWRITE);
+	E1000_WRITE_REG(&adapter->hw, E1000_TDT(0), tail);
+}
+
+static __inline void
+em_write_rdt(struct adapter *adapter, uint32_t tail)
+{
+	bus_dmamap_sync(adapter->rxdma.dma_tag, adapter->rxdma.dma_map,
+	    BUS_DMASYNC_PREWRITE);
+	E1000_WRITE_REG(&adapter->hw, E1000_RDT(0), tail);
+}
+
 static __inline void
 em_tx_intr(struct adapter *adapter)
 {
@@ -1194,7 +1211,7 @@ em_start(struct ifnet *ifp, struct ifaltq_subque *ifsq)
 		IFNET_STAT_INC(ifp, opackets, 1);
 
 		if (nsegs >= adapter->tx_wreg_nsegs && idx >= 0) {
-			E1000_WRITE_REG(&adapter->hw, E1000_TDT(0), idx);
+			em_write_tdt(adapter, idx);
 			nsegs = 0;
 			idx = -1;
 		}
@@ -1206,7 +1223,7 @@ em_start(struct ifnet *ifp, struct ifaltq_subque *ifsq)
 		ifp->if_timer = EM_TX_TIMEOUT;
 	}
 	if (idx >= 0)
-		E1000_WRITE_REG(&adapter->hw, E1000_TDT(0), idx);
+		em_write_tdt(adapter, idx);
 	adapter->tx_running = EM_TX_RUNNING;
 }
 
@@ -1972,7 +1989,7 @@ em_encap(struct adapter *adapter, struct mbuf **m_headp,
 		if (adapter->link_duplex == HALF_DUPLEX) {
 			em_82547_move_tail_serialized(adapter);
 		} else {
-			E1000_WRITE_REG(&adapter->hw, E1000_TDT(0), i);
+			em_write_tdt(adapter, i);
 			em_82547_update_fifo_head(adapter,
 			    m_head->m_pkthdr.len);
 		}
@@ -2017,7 +2034,7 @@ em_82547_move_tail_serialized(struct adapter *adapter)
 					em_82547_move_tail, adapter);
 				break;
 			}
-			E1000_WRITE_REG(&adapter->hw, E1000_TDT(0), hw_tdt);
+			em_write_tdt(adapter, hw_tdt);
 			em_82547_update_fifo_head(adapter, length);
 			length = 0;
 		}
@@ -2978,7 +2995,7 @@ em_init_tx_unit(struct adapter *adapter)
 	E1000_WRITE_REG(&adapter->hw, E1000_TDBAL(0),
 	    (uint32_t)bus_addr);
 	/* Setup the HW Tx Head and Tail descriptor pointers */
-	E1000_WRITE_REG(&adapter->hw, E1000_TDT(0), 0);
+	em_write_tdt(adapter, 0);
 	E1000_WRITE_REG(&adapter->hw, E1000_TDH(0), 0);
 	if (adapter->flags & EM_FLAG_GEN2) {
 		uint32_t txdctl = 0;
@@ -3561,7 +3578,7 @@ em_init_rx_unit(struct adapter *adapter)
 	 * Setup the HW Rx Head and Tail Descriptor Pointers
 	 */
 	E1000_WRITE_REG(&adapter->hw, E1000_RDH(0), 0);
-	E1000_WRITE_REG(&adapter->hw, E1000_RDT(0), adapter->num_rx_desc - 1);
+	em_write_rdt(adapter, adapter->num_rx_desc - 1);
 
 	/* Set PTHRESH for improved jumbo performance */
 	if (ifp->if_mtu > ETHERMTU) {
@@ -3817,7 +3834,7 @@ discard:
 	/* Advance the E1000's Receive Queue #0  "Tail Pointer". */
 	if (--i < 0)
 		i = adapter->num_rx_desc - 1;
-	E1000_WRITE_REG(&adapter->hw, E1000_RDT(0), i);
+	em_write_rdt(adapter, i);
 }
 
 static void
@@ -4704,7 +4721,7 @@ em_flush_tx_ring(struct adapter *adapter)
 	txd->lower.data = htole32(E1000_TXD_CMD_IFCS | 512);
 	txd->upper.data = 0;
 
-	E1000_WRITE_REG(hw, E1000_TDT(0), adapter->next_avail_tx_desc);
+	em_write_tdt(adapter, adapter->next_avail_tx_desc);
 	usec_delay(250);
 }
 
