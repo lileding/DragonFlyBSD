@@ -525,8 +525,6 @@ tryagain:
 	 * So kill it.
 	 */
 	req = nvme_get_admin_request(sc, NVME_OP_SET_FEATURES);
-	device_printf(sc->dev, "Interrupt Coalesce: 100uS / 4 qentries\n");
-
 	req->cmd.setfeat.flags = NVME_FID_INTCOALESCE;
 	req->cmd.setfeat.intcoal.thr = 0;
 	req->cmd.setfeat.intcoal.time = 0;
@@ -534,9 +532,18 @@ tryagain:
 	nvme_submit_request(req);
 	status = nvme_wait_request(req);
 	if (status) {
-		device_printf(sc->dev,
-			      "Interrupt coalesce failed status=%d\n",
-			      status);
+		int type = NVME_COMQ_STATUS_TYPE_GET(req->res.tail.status);
+
+		if (type == NVME_STATUS_TYPE_SPECIFIC &&
+		    status == NVME_CSSCODE_FEAT_NOT_CHGABLE) {
+			if (bootverbose)
+				device_printf(sc->dev,
+				    "Interrupt coalescing not changeable\n");
+		} else {
+			device_printf(sc->dev,
+			    "Interrupt coalesce failed SCT=%d SC=%d\n",
+			    type, status);
+		}
 	}
 	nvme_put_request(req);
 
