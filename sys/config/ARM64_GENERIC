@@ -12,6 +12,7 @@ options		INET6		# IPv6
 options		FFS
 options		PROCFS
 options		TMPFS		# rc mounts one on /var/run/shm
+device		efirt
 device		virtio
 device		virtio_mmio
 device		virtio_blk

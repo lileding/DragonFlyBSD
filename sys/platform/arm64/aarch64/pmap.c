@@ -351,6 +351,21 @@ pmap_user_l3(pmap_t pmap, vm_offset_t va, vm_page_t *ptpp)
 }
 
 /*
+ * Build an EL1-only identity mapping in a private, inactive TTBR0.
+ * Firmware pages are reserved by EFI and have no managed vm_page.
+ */
+void
+pmap_enter_firmware(pmap_t pmap, vm_paddr_t pa, pt_entry_t attrs)
+{
+	vm_page_t ptp = NULL;
+	pt_entry_t *pte;
+
+	while ((pte = pmap_user_l3(pmap, pa, &ptp)) == NULL)
+		ptp = pmap_ptp_alloc();
+	*pte = pa | attrs | L3_PAGE | ATTR_AF | ATTR_SH(ATTR_SH_IS);
+}
+
+/*
  * Make the instruction cache coherent with data written to [va, va+len)
  * (a DMAP alias): clean the data cache to the point of unification, then
  * invalidate the instruction cache.
@@ -377,7 +392,7 @@ pmap_sync_icache(vm_offset_t va, vm_size_t len)
  * Load TTBR0.  Without ASIDs the previous address space's TLB entries
  * have to go.  Must match cpu_heavy_restore in swtch.s.
  */
-static void
+void
 pmap_load_ttbr0(vm_paddr_t ttbr0)
 {
 	uint64_t cur;
