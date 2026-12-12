@@ -148,8 +148,8 @@ acpi_timer_identify(driver_t *driver, device_t parent)
 
     ACPI_FUNCTION_TRACE((char *)(uintptr_t)__func__);
 
-    if (acpi_disabled("timer") || (acpi_quirks & ACPI_Q_TIMER) ||
-	acpi_timer_dev)
+    if (AcpiGbl_ReducedHardware || acpi_disabled("timer") ||
+	(acpi_quirks & ACPI_Q_TIMER) || acpi_timer_dev)
 	return (ENXIO);
 
     if ((dev = BUS_ADD_CHILD(parent, parent, 0, "acpi_timer", 0)) == NULL) {
@@ -364,10 +364,10 @@ acpi_timer_test(void)
     /* Test the timer with interrupts disabled to get accurate results. */
 #if defined(__x86_64__)
     s = read_rflags();
-#else
-#error "no read_*flags"
-#endif
     cpu_disable_intr();
+#else
+    s = intr_disable();
+#endif
     AcpiGetTimer(&last);
     for (n = 0; n < 2000; n++) {
 	AcpiGetTimer(&this);
@@ -386,7 +386,7 @@ acpi_timer_test(void)
 #if defined(__x86_64__)
     write_rflags(s);
 #else
-#error "no read_*flags"
+    intr_restore(s);
 #endif
 
     delta = max2 - min;

@@ -51,11 +51,14 @@
 #ifdef __x86_64__
 #define ACPI_BUS_SPACE_IO	X86_64_BUS_SPACE_IO
 #define ACPI_BUS_HANDLE		0
+#else
+#include <bus/pci/pci_host_ecam.h>
 #endif
 
 ACPI_STATUS
 AcpiOsReadPort(ACPI_IO_ADDRESS InPort, UINT32 *Value, UINT32 Width)
 {
+#ifdef __x86_64__
     switch (Width) {
     case 8:
 	*Value = bus_space_read_1(ACPI_BUS_SPACE_IO, ACPI_BUS_HANDLE, InPort);
@@ -69,11 +72,16 @@ AcpiOsReadPort(ACPI_IO_ADDRESS InPort, UINT32 *Value, UINT32 Width)
     }
 
     return (AE_OK);
+#else
+    *Value = ~0U;
+    return (AE_NOT_EXIST);
+#endif
 }
 
 ACPI_STATUS
 AcpiOsWritePort(ACPI_IO_ADDRESS OutPort, UINT32 Value, UINT32 Width)
 {
+#ifdef __x86_64__
     switch (Width) {
     case 8:
 	bus_space_write_1(ACPI_BUS_SPACE_IO, ACPI_BUS_HANDLE, OutPort, Value);
@@ -87,6 +95,9 @@ AcpiOsWritePort(ACPI_IO_ADDRESS OutPort, UINT32 Value, UINT32 Width)
     }
 
     return (AE_OK);
+#else
+    return (AE_NOT_EXIST);
+#endif
 }
 
 ACPI_STATUS
@@ -98,12 +109,17 @@ AcpiOsReadPciConfiguration(ACPI_PCI_ID *PciId, UINT32 Register, UINT64 *Value,
     if (Width == 64)
 	return (AE_SUPPORT);
 
+#ifdef __x86_64__
     if (!pci_cfgregopen())
 	return (AE_NOT_EXIST);
 
     *Value = pci_cfgregread(PciId->Bus, PciId->Device,
     				      PciId->Function, Register, bytes);
-    *Value &= (1 << (bytes * 8)) - 1;
+#else
+    *Value = pci_ecam_cfgread_dom(PciId->Segment, PciId->Bus, PciId->Device,
+	PciId->Function, Register, bytes);
+#endif
+    *Value &= (1ULL << (bytes * 8)) - 1;
 
     return (AE_OK);
 }
@@ -116,11 +132,16 @@ AcpiOsWritePciConfiguration(ACPI_PCI_ID *PciId, UINT32 Register,
     if (Width == 64)
 	return (AE_SUPPORT);
 
+#ifdef __x86_64__
     if (!pci_cfgregopen())
     	return (AE_NOT_EXIST);
 
     pci_cfgregwrite(PciId->Bus, PciId->Device, PciId->Function, Register,
     		    (uint32_t)Value, Width / 8); /* XXX casting */
+#else
+    pci_ecam_cfgwrite_dom(PciId->Segment, PciId->Bus, PciId->Device,
+	PciId->Function, Register, (uint32_t)Value, Width / 8);
+#endif
 
     return (AE_OK);
 }

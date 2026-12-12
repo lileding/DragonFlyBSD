@@ -298,6 +298,7 @@ acpi_cpu_get_id(uint32_t idx, uint32_t *acpi_id, uint32_t *cpu_id)
 	md = (struct mdglobaldata *)globaldata_find(i);
 	KASSERT(md != NULL, ("no pcpu data for %d", i));
 	if (idx-- == 0) {
+#ifdef __x86_64__
 	    /*
 	     * If gd_acpi_id was not initialized (e.g., box w/o MADT)
 	     * override it with the value from the ASL.  Otherwise, if the
@@ -314,6 +315,7 @@ acpi_cpu_get_id(uint32_t idx, uint32_t *acpi_id, uint32_t *cpu_id)
 		    i, md->gd_acpi_id, *acpi_id);
 		*acpi_id = md->gd_acpi_id;
 	    }
+#endif
 	    *cpu_id = md->mi.gd_cpuid;
 	    return 0;
 	}
