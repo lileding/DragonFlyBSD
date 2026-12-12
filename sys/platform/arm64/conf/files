@@ -8,6 +8,9 @@ kern/subr_diskgpt.c			standard
 platform/arm64/aarch64/autoconf.c	standard
 platform/arm64/aarch64/machdep.c	standard
 platform/arm64/aarch64/nexus.c		standard
+dev/misc/efirt/efirt.c			optional efirt
+dev/misc/efirt/efi_clock.c		optional efirt
+platform/arm64/aarch64/efi_machdep.c	optional efirt
 platform/arm64/aarch64/pmap.c	standard
 platform/arm64/aarch64/swtch.s	standard
 platform/arm64/aarch64/sigtramp.S	standard
