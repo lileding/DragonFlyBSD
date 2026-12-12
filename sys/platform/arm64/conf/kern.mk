@@ -1,8 +1,12 @@
 # arm64 platform-specific kernel flags
 INLINE_LIMIT?=	8000
-# No loadable modules yet: elf_reloc() is a stub (machdep.c).  The
-# kernel builds and installs without them.
+# Build modules individually until the full module list is ported.
+.if !defined(MODULES_OVERRIDE)
 NO_MODULES?=	yes
+.endif
+.if defined(KMOD)
+CFLAGS+=	-fPIC
+.endif
 # Same as pc64: the kernel sources rely on these at -O2.
 CFLAGS+=	-fno-strict-aliasing -fno-strict-overflow
 # We generally don't want fpu instructions in the kernel.

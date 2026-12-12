@@ -367,10 +367,10 @@ pmap_enter_firmware(pmap_t pmap, vm_paddr_t pa, pt_entry_t attrs)
 
 /*
  * Make the instruction cache coherent with data written to [va, va+len)
- * (a DMAP alias): clean the data cache to the point of unification, then
+ * through this alias: clean the data cache to the point of unification, then
  * invalidate the instruction cache.
  */
-static void
+void
 pmap_sync_icache(vm_offset_t va, vm_size_t len)
 {
 	uint64_t ctr;
