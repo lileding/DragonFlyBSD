@@ -3,6 +3,28 @@
 # NOTE: genassym.cf and locore.s are handled specially by kern.post.mk
 # and should NOT be listed here to avoid duplicate object file linkage.
 #
+font.h				optional	sc_dflt_font		\
+	compile-with	"uudecode < $S/../share/syscons/fonts/${SC_DFLT_FONT}-8x16.fnt && file2c 'static u_char dflt_font_16[16*256] = {' '};' < ${SC_DFLT_FONT}-8x16 > font.h && uudecode < $S/../share/syscons/fonts/${SC_DFLT_FONT}-8x14.fnt && file2c 'static u_char dflt_font_14[14*256] = {' '};' < ${SC_DFLT_FONT}-8x14 >> font.h && uudecode < $S/../share/syscons/fonts/${SC_DFLT_FONT}-8x8.fnt && file2c 'static u_char dflt_font_8[8*256] = {' '};' < ${SC_DFLT_FONT}-8x8 >> font.h" \
+	no-obj no-implicit-rule before-depend				\
+	clean		"font.h"
+#
+dev/video/fb/fb.c			optional	sc
+dev/video/fb/splash.c			optional	splash
+dev/misc/kbd/kbd.c			optional	sc
+dev/misc/kbd/kbd.c			optional	ukbd
+dev/misc/kbd/kbdsw.c			optional	sc
+dev/misc/kbd/kbdsw.c			optional	ukbd
+dev/misc/syscons/schistory.c		optional	sc
+dev/misc/syscons/sckmsrndr.c		optional	sc
+dev/misc/syscons/scmouse.c		optional	sc
+dev/misc/syscons/scterm.c		optional	sc
+dev/misc/syscons/scterm-dumb.c		optional	sc
+dev/misc/syscons/scterm-sc.c		optional	sc
+dev/misc/syscons/scvidctl.c		optional	sc
+dev/misc/syscons/scvtb.c		optional	sc
+dev/misc/syscons/syscons.c		optional	sc
+dev/misc/syscons/syscons_nexus.c	optional	sc
+dev/misc/syscons/sysmouse.c		optional	sc
 ${OSACPI_MD_DIR}/acpi_early.c		standard
 ${OSACPI_MD_DIR}/acpi_machdep.c		optional acpi
 bus/pci/pci_host_ecam.c			optional pci

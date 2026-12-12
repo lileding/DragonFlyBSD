@@ -1,2 +1,3 @@
 # Device	getty			type	status
 console	"/usr/libexec/getty std.115200"	vt100	on secure
+ttyv0	"/usr/libexec/getty Pc"		cons25	on secure ifexists

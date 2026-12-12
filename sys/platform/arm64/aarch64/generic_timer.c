@@ -268,3 +268,9 @@ arm64_timer_init(void *dummy __unused)
  * This runs early in boot to set up timers before they're needed.
  */
 SYSINIT(arm64_timer, SI_BOOT2_CLOCKREG, SI_ORDER_FIRST, arm64_timer_init, NULL);
+
+int
+sysbeep(int pitch __unused, int period __unused)
+{
+	return (EOPNOTSUPP);
+}

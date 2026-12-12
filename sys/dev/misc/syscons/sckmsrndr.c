@@ -41,7 +41,9 @@
 
 #include "syscons.h"
 
+#ifdef __x86_64__
 #include <bus/isa/isareg.h>
+#endif
 
 static vr_draw_border_t		kms_draw_border;
 static vr_draw_t		kms_draw;

@@ -33,6 +33,7 @@
 #include <sys/types.h>
 #include <sys/param.h>
 #include <sys/errno.h>
+#include <machine/md_var.h>
 
 /*
  * Function prototypes - declared here to avoid macro expansion from
@@ -144,4 +145,13 @@ copystr(const void *src, void *dst, size_t len, size_t *done)
 	if (done)
 		*done = len;
 	return (ENAMETOOLONG);
+}
+
+void
+fillw(int pat, void *base, size_t cnt)
+{
+	uint16_t *p = base;
+
+	while (cnt-- > 0)
+		*p++ = (uint16_t)pat;
 }
