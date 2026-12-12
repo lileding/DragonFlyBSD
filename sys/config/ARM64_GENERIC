@@ -15,11 +15,9 @@ options		TMPFS		# rc mounts one on /var/run/shm
 device		pci
 device		acpi
 device		efirt
+device		nvme
 device		ig_hal
 device		em
-device		virtio
-device		virtio_mmio
-device		virtio_blk
 pseudo-device	ether
 pseudo-device	loop		# Network loopback
 
