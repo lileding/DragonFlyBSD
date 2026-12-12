@@ -64,7 +64,7 @@ struct nexus_device {
 #define DEVTONX(dev)	((struct nexus_device *)device_get_ivars(dev))
 
 static struct rman mem_rman;
-static struct rman irq_rman;
+static struct rman irq_rman[MAXCPU];
 
 static int	nexus_probe(device_t);
 static int	nexus_attach(device_t);
@@ -142,17 +142,15 @@ nexus_probe(device_t dev)
 	    rman_manage_region(&mem_rman, 0, ~0ul))
 		panic("nexus_probe mem_rman");
 
-	/*
-	 * Initialize IRQ resource manager.
-	 * This manages interrupt numbers for the GIC.
-	 */
-	irq_rman.rm_start = 0;
-	irq_rman.rm_end = ~0u;
-	irq_rman.rm_type = RMAN_ARRAY;
-	irq_rman.rm_descr = "Interrupts";
-	if (rman_init(&irq_rman, 0) ||
-	    rman_manage_region(&irq_rman, 0, ~0u))
-		panic("nexus_probe irq_rman");
+	for (int cpuid = 0; cpuid < ncpus; ++cpuid) {
+		irq_rman[cpuid].rm_start = 0;
+		irq_rman[cpuid].rm_end = ~0u;
+		irq_rman[cpuid].rm_type = RMAN_ARRAY;
+		irq_rman[cpuid].rm_descr = "Interrupts";
+		if (rman_init(&irq_rman[cpuid], cpuid) ||
+		    rman_manage_region(&irq_rman[cpuid], 0, ~0u))
+			panic("nexus_probe irq_rman[%d]", cpuid);
+	}
 
 	return bus_generic_probe(dev);
 }
@@ -253,7 +251,9 @@ nexus_alloc_resource(device_t bus, device_t child, int type, int *rid,
 
 	switch (type) {
 	case SYS_RES_IRQ:
-		rm = &irq_rman;
+		if (cpuid < 0 || cpuid >= ncpus)
+			cpuid = 0;
+		rm = &irq_rman[cpuid];
 		break;
 
 	case SYS_RES_MEMORY:
