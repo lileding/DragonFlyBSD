@@ -38,8 +38,8 @@ SUBDIR+= sbin
 .if !defined(NO_SHARE)
 SUBDIR+= share
 .endif
-# The tree provides a loader for pc64.
-.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "x86_64"
+# The tree provides loaders for pc64 and arm64.
+.if ${TARGET_ARCH:U${MACHINE_ARCH}} == "x86_64" || ${TARGET_ARCH:U${MACHINE_ARCH}} == "aarch64"
 SUBDIR+= stand
 .endif
 SUBDIR+= sys
@@ -111,6 +111,9 @@ AUTO_BACKUP?=		${OBJTREE}/world_backup/${DESTDIR}
 TARGET_ARCH?=	${MACHINE_ARCH}
 .if ${TARGET_ARCH} == ${MACHINE_ARCH}
 TARGET?=	${MACHINE}
+.elif ${TARGET_ARCH} == "aarch64"
+# MACHINE arm64, as the kernel's param.h and hw.machine say
+TARGET?=	arm64
 .else
 TARGET?=	${TARGET_ARCH}
 .endif

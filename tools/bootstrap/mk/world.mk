@@ -3,7 +3,7 @@ TARGET_ARCH?=	${MACHINE_ARCH}
 .if !defined(TARGET_PLATFORM) && !exists(${.CURDIR}/sys/cpu/${TARGET_ARCH})
 .error Unsupported TARGET_ARCH=${TARGET_ARCH} in this tree
 .endif
-.if ${TARGET_ARCH} != "x86_64" && (make(*kernel) || make(kernel-check))
+.if ${TARGET_ARCH} != "x86_64" && ${TARGET_ARCH} != "aarch64" && (make(*kernel) || make(kernel-check))
 .error TARGET_ARCH=${TARGET_ARCH} supports userland only
 .endif
 
