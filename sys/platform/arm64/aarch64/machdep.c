@@ -1366,16 +1366,25 @@ splz(void)
 	gic_splz();
 }
 
-/*
- * setsofttq - set software taskqueue interrupt pending
- */
-void
-setsofttq(void)
+static void
+arm64_set_softint(u_int pending)
 {
 	struct mdglobaldata *gd = mdcpu;
 
-	atomic_set_int(&gd->gd_spending, SWI_TQ_PENDING);
+	atomic_set_int(&gd->gd_spending, pending);
 	atomic_set_int(&gd->mi.gd_reqflags, RQF_INTPEND);
+}
+
+void
+setsofttq(void)
+{
+	arm64_set_softint(SWI_TQ_PENDING);
+}
+
+void
+setsoftcambio(void)
+{
+	arm64_set_softint(SWI_CAMBIO_PENDING);
 }
 
 /*
