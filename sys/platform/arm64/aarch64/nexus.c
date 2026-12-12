@@ -150,7 +150,7 @@ nexus_probe(device_t dev)
 	irq_rman.rm_end = ~0u;
 	irq_rman.rm_type = RMAN_ARRAY;
 	irq_rman.rm_descr = "Interrupts";
-	if (rman_init(&irq_rman, -1) ||
+	if (rman_init(&irq_rman, 0) ||
 	    rman_manage_region(&irq_rman, 0, ~0u))
 		panic("nexus_probe irq_rman");
 
@@ -283,9 +283,13 @@ static int
 nexus_activate_resource(device_t bus, device_t child, int type, int rid,
 			struct resource *r)
 {
-	/*
-	 * If this is a memory resource, map it into the kernel.
-	 */
+	int error;
+
+	if (rman_get_flags(r) & RF_ACTIVE)
+		return (0);
+	error = rman_activate_resource(r);
+	if (error)
+		return (error);
 	if (type == SYS_RES_MEMORY) {
 		caddr_t vaddr;
 		vm_paddr_t paddr;
@@ -294,22 +298,27 @@ nexus_activate_resource(device_t bus, device_t child, int type, int rid,
 		paddr = rman_get_start(r);
 		psize = rman_get_size(r);
 		vaddr = pmap_mapdev(paddr, psize);
+		if (vaddr == NULL) {
+			rman_deactivate_resource(r);
+			return (ENOMEM);
+		}
 		rman_set_virtual(r, vaddr);
 		rman_set_bushandle(r, (bus_space_handle_t)vaddr);
 	}
-	return rman_activate_resource(r);
+	return (0);
 }
 
 static int
 nexus_deactivate_resource(device_t bus, device_t child, int type, int rid,
 			  struct resource *r)
 {
-	/*
-	 * If this is a memory resource, unmap it.
-	 */
+	if ((rman_get_flags(r) & RF_ACTIVE) == 0)
+		return (0);
 	if (type == SYS_RES_MEMORY) {
 		pmap_unmapdev((vm_offset_t)rman_get_virtual(r),
 			      rman_get_size(r));
+		rman_set_virtual(r, NULL);
+		rman_set_bushandle(r, 0);
 	}
 
 	return rman_deactivate_resource(r);

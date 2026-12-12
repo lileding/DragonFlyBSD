@@ -4,6 +4,9 @@
 # and should NOT be listed here to avoid duplicate object file linkage.
 #
 ${OSACPI_MD_DIR}/acpi_early.c		standard
+${OSACPI_MD_DIR}/acpi_machdep.c		optional acpi
+bus/pci/pci_host_ecam.c			optional pci
+bus/pci/pci_host_ecam_acpi.c		optional acpi pci
 kern/subr_diskmbr.c			standard
 kern/subr_diskgpt.c			standard
 platform/arm64/aarch64/autoconf.c	standard
