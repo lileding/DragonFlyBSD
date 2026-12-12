@@ -50,6 +50,7 @@ struct arm64_privatespace {
 
 struct mdglobaldata {
 	struct globaldata mi;
+	u_int		gd_spending;	/* pending software interrupts */
 	struct arm64_privatespace *gd_prvspace;	/* per-cpu private data */
 };
 

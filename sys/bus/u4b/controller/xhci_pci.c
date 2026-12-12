@@ -224,6 +224,8 @@ xhci_pci_attach(device_t self)
 		return (ENXIO);
 	}
 
+	sc->sc_quirk_qemu = (pci_get_devid(self) == 0x000d1b36);
+
 	pci_enable_busmaster(self);
 
 	usb_callout_init_mtx(&sc->sc_callout, &sc->sc_bus.bus_lock, 0);

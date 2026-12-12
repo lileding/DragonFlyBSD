@@ -35,6 +35,7 @@
 #include <sys/thread2.h>
 #include <sys/proc.h>
 #include <sys/lwp.h>
+#include <sys/interrupt.h>
 #include <sys/machintr.h>
 #include <sys/msgbuf.h>
 #include <sys/ptrace.h>
@@ -1325,6 +1326,10 @@ splz(void)
 void
 setsofttq(void)
 {
+	struct mdglobaldata *gd = mdcpu;
+
+	atomic_set_int(&gd->gd_spending, SWI_TQ_PENDING);
+	atomic_set_int(&gd->mi.gd_reqflags, RQF_INTPEND);
 }
 
 /*
