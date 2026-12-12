@@ -88,9 +88,12 @@
 /*
  * Special IRQ values
  */
+#define GIC_SGI_IPIQ		0
+#define GIC_SGI_STOP		1
 #define GIC_SPURIOUS_IRQ	1023
 #define GIC_FIRST_PPI		16
 #define GIC_FIRST_SPI		32
+#define GIC_MAX_CPUS		8	/* GICv2 target list width */
 #define GIC_MAX_IRQS		160	/* 32 SGI/PPI plus 128 SPIs */
 
 /*
@@ -110,12 +113,12 @@
 #include <sys/serialize.h>
 
 struct acpi_table_madt;
-void	gic_init(const struct acpi_table_madt *, int timer_irq);
+int	gic_init(const struct acpi_table_madt *, int, uint64_t *);
 void	gic_enable_timer_irq(void);
 void	gic_enable_irq(int irq);
 void	gic_disable_irq(int irq);
-int	gic_get_irq(void);
-void	gic_eoi(int irq);
+void	gic_init_cpu(void);
+void	gic_send_ipi(int cpu, int sgi);
 struct trapframe;
 void	arm64_irq_handler(struct trapframe *frame);
 void	gic_splz(void);

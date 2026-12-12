@@ -23,6 +23,7 @@ void	smp_invltlb(void);
 void	smp_sniff(void);
 void	cpu_sniff(int);
 void	ap_init(void);
+void	arm64_stop_cpu(void);
 
 extern volatile cpumask_t	stopped_cpus;
 
