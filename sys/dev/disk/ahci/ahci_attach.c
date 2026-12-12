@@ -319,6 +319,7 @@ ahci_pci_attach(device_t dev)
 	}
 	sc->sc_iot = rman_get_bustag(sc->sc_regs);
 	sc->sc_ioh = rman_get_bushandle(sc->sc_regs);
+	pci_enable_busmaster(dev);
 
 	/*
 	 * Initialize the chipset and then set the interrupt vector up
@@ -622,6 +623,7 @@ ahci_pci_detach(device_t dev)
 		pci_release_msi(dev);
 
 	if (sc->sc_regs) {
+		pci_disable_busmaster(dev);
 		bus_release_resource(dev, SYS_RES_MEMORY,
 				     sc->sc_rid_regs, sc->sc_regs);
 		sc->sc_regs = NULL;
