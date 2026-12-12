@@ -21,10 +21,14 @@ device		pci
 device		acpi
 device		efirt
 device		nvme
+device		ahci
+device		scbus
+device		da
 device		ig_hal
 device		em
 device		usb
 device		xhci
+device		umass
 device		uhid
 device		ukbd
 device		ums
