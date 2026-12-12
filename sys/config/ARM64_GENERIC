@@ -25,7 +25,11 @@ device		ig_hal
 device		em
 device		usb
 device		xhci
+device		uhid
 device		ukbd
+device		ums
+device		evdev
+options		EVDEV_SUPPORT
 pseudo-device	pty
 pseudo-device	bpf
 pseudo-device	ether
