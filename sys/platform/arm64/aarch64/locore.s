@@ -343,7 +343,14 @@ start_mmu:
 
 	ldr	x0, =MAIR_VALUE
 	msr	mair_el1, x0
+	/* Match IPS to PARange, capped at 48 bits for our descriptors. */
+	mrs	x1, id_aa64mmfr0_el1
+	and	x1, x1, #0xf
+	mov	x2, #5
+	cmp	x1, x2
+	csel	x1, x1, x2, ls
 	ldr	x0, =TCR_VALUE
+	orr	x0, x0, x1, lsl #32
 	msr	tcr_el1, x0
 	isb
 

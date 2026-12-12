@@ -41,7 +41,9 @@
 #include <sys/bus.h>
 #include <sys/rman.h>
 #include <sys/sysctl.h>
+#ifdef __x86_64__
 #include <machine_base/apic/ioapic.h>
+#endif
 
 #include <bus/pci/pcivar.h>
 #include <bus/pci/pcireg.h>
