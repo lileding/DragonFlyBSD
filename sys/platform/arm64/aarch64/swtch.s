@@ -249,16 +249,7 @@ ENTRY(cpu_idle_restore)
 	b	cpu_idle
 
 1:
-	/*
-	 * Non-BSP CPU: Clear TDF_RUNNING on old thread, set on new,
-	 * then call ap_init().
-	 *
-	 * x0 = newtd, x1 = oldtd
-	 */
-	ldr	w2, [x1, #TD_FLAGS]
-	and	w2, w2, #(~TDF_RUNNING)
-	str	w2, [x1, #TD_FLAGS]
-
+	/* An AP enters directly on its idle stack without an old thread. */
 	ldr	w2, [x0, #TD_FLAGS]
 	orr	w2, w2, #TDF_RUNNING
 	str	w2, [x0, #TD_FLAGS]

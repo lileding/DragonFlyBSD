@@ -35,8 +35,7 @@
 /*
  * Minimal ARM GICv2 driver for QEMU virt machine.
  *
- * This is a bare-minimum driver that handles timer and device interrupts.
- * The MADT describes the distributor, boot CPU interface and MSI frame.
+ * The MADT describes the distributor, CPU interfaces and MSI frame.
  */
 
 #include <sys/param.h>
@@ -53,6 +52,8 @@
 #include <machine/frame.h>
 #include <machine/gic.h>
 #include <machine/globaldata.h>
+#include <machine/smp.h>
+#include <sys/spinlock2.h>
 #include <contrib/dev/acpica/source/include/acpi.h>
 #include <machine/vmparam.h>
 
@@ -63,12 +64,12 @@ extern void arm64_timer_intr(void *);
 static volatile uint32_t *gic_dist;
 static volatile uint32_t *gic_cpu;
 
-/* Track initialization state */
-static int gic_initialized;
 static int gic_timer_irq;
 
 /* IRQs masked in critical sections are replayed by gic_splz() on exit. */
-static uint64_t gic_ipending[howmany(GIC_MAX_IRQS, 64)];
+static uint64_t gic_ipending[GIC_MAX_CPUS][howmany(GIC_MAX_IRQS, 64)];
+static uint8_t gic_target[GIC_MAX_CPUS];
+static struct spinlock gic_msi_lock;
 
 /* Each allocated SPI records its MSI group base.  Zero means free. */
 static vm_paddr_t gic_msi_addr;
@@ -170,8 +171,8 @@ invalid:
  *
  * Must be called after DMAP is set up but before timer registration.
  */
-void
-gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
+int
+gic_init(const ACPI_TABLE_MADT *madt, int timer_irq, uint64_t *mpidrs)
 {
 	const ACPI_SUBTABLE_HEADER *entry;
 	const ACPI_MADT_GENERIC_DISTRIBUTOR *dist;
@@ -181,14 +182,12 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 	size_t remaining;
 	uint64_t mpidr;
 	vm_paddr_t dist_base = 0, cpu_base = 0;
-	int i;
-
-	if (gic_initialized)
-		return;
+	int i, count = 1;
 
 	if (madt == NULL || madt->Header.Length < sizeof(*madt))
 		panic("GIC: missing or truncated MADT");
 	__asm __volatile("mrs %0, mpidr_el1" : "=r" (mpidr));
+	mpidrs[0] = mpidr & MPIDR_AFFINITY_MASK;
 	next = (const uint8_t *)(madt + 1);
 	remaining = madt->Header.Length - sizeof(*madt);
 	while (remaining != 0) {
@@ -218,9 +217,19 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 			if (entry->Length < offsetof(ACPI_MADT_GENERIC_INTERRUPT,
 			    ArmMpidr) + sizeof(cpu->ArmMpidr))
 				panic("GIC: truncated MADT CPU interface");
-			if ((cpu->Flags & ACPI_MADT_ENABLED) &&
-			    cpu->ArmMpidr == (mpidr & MPIDR_AFFINITY_MASK))
+			if ((cpu->Flags & ACPI_MADT_ENABLED) == 0)
+				break;
+			if (cpu->ArmMpidr == mpidrs[0]) {
 				cpu_base = cpu->BaseAddress;
+				break;
+			}
+			for (i = 1; i < count; ++i) {
+				if (mpidrs[i] == cpu->ArmMpidr)
+					panic("GIC: duplicate MADT MPIDR");
+			}
+			if (count == GIC_MAX_CPUS)
+				panic("GIC: too many CPUs for GICv2");
+			mpidrs[count++] = cpu->ArmMpidr;
 			break;
 		}
 		next += entry->Length;
@@ -240,37 +249,41 @@ gic_init(const ACPI_TABLE_MADT *madt, int timer_irq)
 	 * Disable distributor while configuring.
 	 */
 	gic_dist_write(GICD_CTLR, 0);
+	spin_init(&gic_msi_lock, "gic-msi");
 	if (frame != NULL)
 		gic_v2m_init(frame);
+	gic_init_cpu();
 
-	/*
-	 * Set all PPI/SGI priorities to middle (128).
-	 * PPIs are IRQs 16-31, SGIs are 0-15 (first 32 IRQs).
-	 */
-	for (i = 0; i < 32; i += 4) {
-		gic_dist_write(GICD_IPRIORITYR(i), 0x80808080);
+	/* The nexus has a single IRQ rman on CPU0, including MSI-X. */
+	if (count > 1) {
+		for (i = GIC_FIRST_SPI; i < GIC_MAX_IRQS; i += 4)
+			gic_dist_write(GICD_ITARGETSR(i),
+			    gic_target[0] * 0x01010101U);
 	}
-
-	/*
-	 * Disable all PPIs/SGIs initially.
-	 */
-	gic_dist_write(GICD_ICENABLER(0), 0xffffffff);
-
-	/*
-	 * Enable distributor.
-	 */
 	gic_dist_write(GICD_CTLR, GICD_CTLR_ENABLE);
-
-	/*
-	 * CPU interface setup:
-	 * - Set priority mask to allow all priorities (0xFF)
-	 * - Enable CPU interface
-	 */
-	gic_cpu_write(GICC_PMR, 0xFF);
-	gic_cpu_write(GICC_CTLR, GICC_CTLR_ENABLE);
-
-	gic_initialized = 1;
 	kprintf("GIC: initialized\n");
+	return (count);
+}
+
+/* SGI/PPI state and the CPU interface are banked on GICv2. */
+void
+gic_init_cpu(void)
+{
+	int i;
+
+	gic_target[mycpuid] = gic_dist_read(GICD_ITARGETSR(0)) & 0xff;
+	for (i = 0; i < GIC_FIRST_SPI; i += 4)
+		gic_dist_write(GICD_IPRIORITYR(i), 0x80808080);
+	gic_dist_write(GICD_ICENABLER(0), 0xffff0000);
+	gic_cpu_write(GICC_PMR, 0xff);
+	gic_cpu_write(GICC_CTLR, GICC_CTLR_ENABLE);
+}
+
+void
+gic_send_ipi(int cpu, int sgi)
+{
+	__asm __volatile("dsb ishst" ::: "memory");
+	gic_dist_write(GICD_SGIR, (gic_target[cpu] << 16) | sgi);
 }
 
 /*
@@ -306,20 +319,19 @@ gic_disable_irq(int irq)
 /*
  * MSI encodes the vector in the low bits of the message data.  Align
  * the absolute SPI number, not the offset from the start of the frame.
- * Only the boot CPU is supported, as for gic_ipending.
+ * SPIs share a single vector space regardless of PCI CPU preference.
  */
 int
-gic_msi_alloc(int intrs[], int count, int cpuid)
+gic_msi_alloc(int intrs[], int count, int cpuid __unused)
 {
-	register_t daif;
 	int base, i;
 
-	if (gic_msi_addr == 0 || cpuid != 0)
+	if (gic_msi_addr == 0)
 		return (EOPNOTSUPP);
 	if (count < 1 || count > 32 || !powerof2(count))
 		return (EINVAL);
 
-	daif = intr_disable();
+	spin_lock(&gic_msi_lock);
 	for (base = roundup2(gic_msi_first, count);
 	    base + count <= gic_msi_end; base += count) {
 		for (i = 0; i < count; i++) {
@@ -332,20 +344,17 @@ gic_msi_alloc(int intrs[], int count, int cpuid)
 			gic_msi_base[base + i] = base;
 			intrs[i] = base + i;
 		}
-		intr_restore(daif);
+		spin_unlock(&gic_msi_lock);
 		return (0);
 	}
-	intr_restore(daif);
+	spin_unlock(&gic_msi_lock);
 	return (EMSGSIZE);
 }
 
 void
-gic_msi_release(const int intrs[], int count, int cpuid)
+gic_msi_release(const int intrs[], int count, int cpuid __unused)
 {
-	register_t daif;
-
-	KKASSERT(cpuid == 0);
-	daif = intr_disable();
+	spin_lock(&gic_msi_lock);
 	for (int i = 0; i < count; i++) {
 		int irq = intrs[i];
 
@@ -353,16 +362,16 @@ gic_msi_release(const int intrs[], int count, int cpuid)
 		KKASSERT(gic_msi_base[irq] == intrs[0]);
 		gic_disable_irq(irq);
 		gic_dist_write(GICD_ICPENDR(irq / 32), 1U << (irq % 32));
-		gic_ipending[irq / 64] &= ~(1UL << (irq % 64));
+		atomic_clear_long(&gic_ipending[0][irq / 64],
+		    1UL << (irq % 64));
 		gic_msi_base[irq] = 0;
 	}
-	intr_restore(daif);
+	spin_unlock(&gic_msi_lock);
 }
 
 void
-gic_msi_map(int intr, uint64_t *addr, uint32_t *data, int cpuid)
+gic_msi_map(int intr, uint64_t *addr, uint32_t *data, int cpuid __unused)
 {
-	KKASSERT(cpuid == 0);
 	KKASSERT(intr >= gic_msi_first && intr < gic_msi_end);
 	KKASSERT(gic_msi_base[intr] != 0);
 	*addr = gic_msi_addr;
@@ -379,28 +388,6 @@ void
 gic_msix_release(int intr, int cpuid)
 {
 	gic_msi_release(&intr, 1, cpuid);
-}
-
-/*
- * Acknowledge and get the current interrupt number.
- * Returns GIC_SPURIOUS_IRQ (1023) if no interrupt pending.
- */
-int
-gic_get_irq(void)
-{
-	uint32_t iar;
-
-	iar = gic_cpu_read(GICC_IAR);
-	return iar & 0x3FF;	/* IRQ number is bottom 10 bits */
-}
-
-/*
- * Signal End of Interrupt.
- */
-void
-gic_eoi(int irq)
-{
-	gic_cpu_write(GICC_EOIR, irq);
 }
 
 /*
@@ -436,6 +423,13 @@ gic_run_intr(int irq, struct trapframe *frame)
 	globaldata_t gd = mycpu;
 	struct intrframe ifr;
 
+	if (irq == GIC_SGI_IPIQ) {
+		++gd->gd_intr_nesting_level;
+		atomic_swap_int(&gd->gd_npoll, 0);
+		lwkt_process_ipiq();
+		--gd->gd_intr_nesting_level;
+		return;
+	}
 	if (irq == gic_timer_irq) {
 		++gd->gd_intr_nesting_level;
 		arm64_timer_intr(frame);
@@ -464,23 +458,35 @@ arm64_irq_handler(struct trapframe *frame)
 {
 	globaldata_t gd = mycpu;
 	thread_t td = gd->gd_curthread;
+	uint32_t iar;
 	int irq;
 
-	/* Reading GICC_IAR acknowledges the interrupt */
-	irq = gic_get_irq();
-	if (irq == GIC_SPURIOUS_IRQ)
+	/* Preserve the source CPU bits when acknowledging an SGI. */
+	iar = gic_cpu_read(GICC_IAR);
+	irq = iar & 0x3ff;
+	if (irq >= GIC_SPURIOUS_IRQ - 3)
 		return;
-	if (irq >= GIC_MAX_IRQS) {
-		kprintf("GIC: IRQ %d out of range\n", irq);
-		gic_eoi(irq);
+	if (irq >= GIC_FIRST_PPI && irq < GIC_MAX_IRQS)
+		gic_disable_irq(irq);
+	gic_cpu_write(GICC_EOIR, iar);
+	if (irq == GIC_SGI_STOP) {
+		arm64_stop_cpu();
 		return;
 	}
-	gic_disable_irq(irq);
-	gic_eoi(irq);
+	if (irq >= GIC_MAX_IRQS ||
+	    (irq < GIC_FIRST_PPI && irq != GIC_SGI_IPIQ)) {
+		kprintf("GIC: unexpected IRQ %d\n", irq);
+		return;
+	}
 
 	if (td->td_critcount || td->td_nest_count) {
-		gic_ipending[irq / 64] |= 1UL << (irq % 64);
-		atomic_set_int(&gd->gd_reqflags, RQF_INTPEND);
+		if (irq == GIC_SGI_IPIQ) {
+			atomic_set_int(&gd->gd_reqflags, RQF_IPIQ);
+		} else {
+			atomic_set_long(&gic_ipending[gd->gd_cpuid][irq / 64],
+			    1UL << (irq % 64));
+			atomic_set_int(&gd->gd_reqflags, RQF_INTPEND);
+		}
 		return;
 	}
 
@@ -500,17 +506,25 @@ gic_splz(void)
 	thread_t td = gd->gd_curthread;
 	register_t daif;
 	u_int pending;
+	uint64_t bits;
 	int bit, i, irq;
 
 	daif = intr_disable();
-	while (gd->gd_reqflags & RQF_INTPEND) {
+	while (gd->gd_reqflags & (RQF_IPIQ | RQF_INTPEND)) {
+		if (gd->gd_reqflags & RQF_IPIQ) {
+			atomic_clear_int(&gd->gd_reqflags, RQF_IPIQ);
+			++td->td_critcount;
+			gic_run_intr(GIC_SGI_IPIQ, NULL);
+			--td->td_critcount;
+		}
 		atomic_clear_int(&gd->gd_reqflags, RQF_INTPEND);
-		for (i = 0; i < (int)nitems(gic_ipending); ++i) {
-			while (gic_ipending[i] != 0) {
-				bit = __builtin_ctzl(gic_ipending[i]);
-				gic_ipending[i] &= ~(1UL << bit);
+		for (i = 0; i < (int)nitems(gic_ipending[0]); ++i) {
+			bits = atomic_readandclear_long(
+			    &gic_ipending[gd->gd_cpuid][i]);
+			while (bits != 0) {
+				bit = __builtin_ctzl(bits);
+				bits &= bits - 1;
 				irq = i * 64 + bit;
-
 				++td->td_critcount;
 				gic_run_intr(irq, NULL);
 				--td->td_critcount;

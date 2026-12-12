@@ -48,6 +48,7 @@
 #include <sys/cons.h>
 #include <sys/buf.h>
 #include <sys/kernel.h>
+#include <sys/malloc.h>
 #include <sys/efi.h>
 #include <sys/eventhandler.h>
 #include <sys/reboot.h>
@@ -114,6 +115,8 @@ SYSCTL_STRING(_hw, HW_MODEL, model, CTLFLAG_RD,
  * table mappings for KERNBASE -> actual physical load address.
  */
 uint64_t arm64_kern_physbase;
+static uint64_t arm64_mpidr[GIC_MAX_CPUS];
+int naps;	/* AP count used by SI_BOOT2_CPU_TOPOLOGY */
 
 typedef u_long vm_offset_t;
 
@@ -150,7 +153,7 @@ static int arm64_physmem_count;
 static u_int64_t arm64_boot_alloc_base;
 static u_int64_t arm64_boot_alloc_end;
 static u_int64_t arm64_boot_alloc_next;
-static u_int64_t arm64_ttbr1_candidate;
+uint64_t arm64_ttbr1_candidate;
 static uintptr_t arm64_kernend;		/* VA of kernel end from loader */
 
 /*
@@ -291,6 +294,7 @@ arm64_gdinit_full(void)
 	 * frame: give it one (it is what init starts with).
 	 */
 	lwp0.lwp_md.md_regs = &proc0_tf;
+	lwkt_token_pool_init();
 }
 
 static void uart_puts(const char *str);
@@ -858,7 +862,7 @@ uint64_t
 initarm(uintptr_t modulep)
 {
 	const struct acpi_table_madt *madt;
-	int timer_irq, serial_irq;
+	int timer_irq, serial_irq, cpu_count;
 	vm_paddr_t serial_base;
 
 	boot_modulep = modulep;
@@ -1064,7 +1068,11 @@ initarm(uintptr_t modulep)
 		 * This must be done after DMAP is set up (gic_init uses PHYS_TO_DMAP)
 		 * and before timer SYSINIT runs (timer enables its IRQ in the GIC).
 		 */
-		gic_init(madt, timer_irq);
+		cpu_count = gic_init(madt, timer_irq, arm64_mpidr);
+		naps = psci_conduit == PSCI_NONE ? 0 : cpu_count - 1;
+		for (int cpu = 0; cpu < cpu_count; ++cpu)
+			kprintf("SMP: MADT CPU%d MPIDR=0x%lx\n", cpu,
+			    arm64_mpidr[cpu]);
 
 		/*
 		 * Initialize kernel virtual address space parameters.
@@ -1150,29 +1158,60 @@ smp_sniff(void)
 void
 smp_invltlb(void)
 {
+	__asm __volatile("dsb ishst; tlbi vmalle1is; dsb ish; isb" ::: "memory");
+}
+
+void
+arm64_stop_cpu(void)
+{
+	int cpu = mycpuid;
+
+	ATOMIC_CPUMASK_ORBIT(stopped_cpus, cpu);
+	while (CPUMASK_TESTBIT(stopped_cpus, cpu))
+		cpu_pause();
+	cpu_mfence();
 }
 
 int
 stop_cpus(cpumask_t map)
 {
+	int cpu;
+
+	CPUMASK_ANDMASK(map, smp_active_mask);
+	CPUMASK_NANDBIT(map, mycpuid);
+	CPUMASK_NANDMASK(map, stopped_cpus);
+	for (cpu = 0; cpu < ncpus; ++cpu) {
+		if (CPUMASK_TESTBIT(map, cpu))
+			gic_send_ipi(cpu, GIC_SGI_STOP);
+	}
+	while (CPUMASK_TESTNZERO(map)) {
+		CPUMASK_NANDMASK(map, stopped_cpus);
+		cpu_pause();
+	}
 	return (1);
 }
 
 int
 restart_cpus(cpumask_t map)
 {
+	ATOMIC_CPUMASK_NANDMASK(stopped_cpus, map);
 	return (1);
 }
 
 void
-cpu_send_ipiq(int ipi)
+cpu_send_ipiq(int cpu)
 {
+	cpu_send_ipiq_passive(cpu);
 }
 
 int
-cpu_send_ipiq_passive(int ipi)
+cpu_send_ipiq_passive(int cpu)
 {
-	return (0);
+	if ((unsigned)cpu >= (unsigned)ncpus ||
+	    !CPUMASK_TESTBIT(smp_active_mask, cpu))
+		return (0);
+	gic_send_ipi(cpu, GIC_SGI_IPIQ);
+	return (1);
 }
 
 void
@@ -1180,24 +1219,16 @@ cpu_sniff(int dcpu)
 {
 }
 
-/*
- * SMP related stubs
- */
 cpumask_t smp_active_mask = CPUMASK_INITIALIZER_ONLYONE;
-int naps;	/* Number of application processors (non-boot CPUs) */
 
-/*
- * globaldata_find - find globaldata for given CPU
- *
- * For UP system, only CPU 0 exists.
- * Returns mycpu for cpu 0, NULL otherwise.
- */
+static struct mdglobaldata *arm64_gd[GIC_MAX_CPUS] = { &arm64_gd0 };
+
 struct globaldata *
 globaldata_find(int cpu)
 {
-	if (cpu == 0)
-		return (mycpu);
-	return (NULL);
+	if ((unsigned)cpu >= GIC_MAX_CPUS || arm64_gd[cpu] == NULL)
+		return (NULL);
+	return (&arm64_gd[cpu]->mi);
 }
 
 /*
@@ -1214,7 +1245,7 @@ extern void cpu_kthread_restore(void);
  *
  * This is called after mi_gdinit() to set up the idle thread for each CPU.
  * For CPU 0, curthread is already set to thread0.
- * For other CPUs (when SMP is implemented), curthread will be set to
+ * For other CPUs, curthread will be set to
  * the idle thread.
  *
  * Note: the idlethread's cpl is 0
@@ -1239,7 +1270,7 @@ cpu_gdinit(struct mdglobaldata *gd, int cpu)
 	 * the 'ret' instruction pops cpu_idle_restore and jumps to it.
 	 * This is a one-time bootstrap into the idle loop.
 	 */
-	gd->mi.gd_idlethread.td_sp -= sizeof(void *);
+	gd->mi.gd_idlethread.td_sp -= 16;
 	*(void **)gd->mi.gd_idlethread.td_sp = cpu_idle_restore;
 }
 
@@ -1514,30 +1545,36 @@ DELAY(int usec)
 	}
 }
 
+#define PSCI_CPU_ON64		0xc4000003
 #define PSCI_SYSTEM_OFF		0x84000008
 #define PSCI_SYSTEM_RESET	0x84000009
 
-/* Both PSCI calls use the 32-bit convention and only return on failure. */
-static void
-psci_call(uint32_t function)
+static int
+psci_call(uint32_t function, uint64_t target, uint64_t entry, uint64_t context)
 {
 	register uint64_t x0 __asm("x0") = function;
+	register uint64_t x1 __asm("x1") = target;
+	register uint64_t x2 __asm("x2") = entry;
+	register uint64_t x3 __asm("x3") = context;
 
-#define PSCI_CLOBBERS "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", \
+#define PSCI_ARGS "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+#define PSCI_CLOBBERS "x4", "x5", "x6", "x7", "x8", \
 	"x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory"
 	if (psci_conduit == PSCI_HVC)
-		__asm __volatile("hvc #0" : "+r" (x0) :: PSCI_CLOBBERS);
+		__asm __volatile("hvc #0" : PSCI_ARGS :: PSCI_CLOBBERS);
 	else
-		__asm __volatile("smc #0" : "+r" (x0) :: PSCI_CLOBBERS);
+		__asm __volatile("smc #0" : PSCI_ARGS :: PSCI_CLOBBERS);
 #undef PSCI_CLOBBERS
-	kprintf("PSCI: call %#x returned %d\n", function, (int32_t)x0);
+#undef PSCI_ARGS
+	return ((int32_t)x0);
 }
 
 static void
 psci_poweroff(void *arg, int howto)
 {
 	if (howto & RB_POWEROFF)
-		psci_call(PSCI_SYSTEM_OFF);
+		kprintf("PSCI: SYSTEM_OFF returned %d\n",
+		    psci_call(PSCI_SYSTEM_OFF, 0, 0, 0));
 }
 
 static void
@@ -1553,7 +1590,8 @@ void
 cpu_reset(void)
 {
 	if (psci_conduit != PSCI_NONE)
-		psci_call(PSCI_SYSTEM_RESET);
+		kprintf("PSCI: SYSTEM_RESET returned %d\n",
+		    psci_call(PSCI_SYSTEM_RESET, 0, 0, 0));
 	cpu_halt_forever();
 }
 
@@ -1696,28 +1734,106 @@ cpu_idle(void)
 	}
 }
 
-/*
- * ap_init - Application Processor initialization
- *
- * This is called on non-BSP CPUs when they boot up in SMP mode.
- * For now this is a stub since we don't support SMP yet.
- */
-/*
- * The per-cpu setup that pc64's mp_start_aps() does for the boot cpu.
- * There are no application processors to start yet.
- */
+extern void mpentry(void);
+static u_int arm64_started;
+static u_int arm64_release;
+static u_int arm64_ready;
+
 static void
 arm64_start_aps(void *dummy __unused)
 {
-	arc4_init_pcpu(0);
+	struct mdglobaldata *gd;
+	cpumask_t all;
+	size_t size;
+	vm_paddr_t entry;
+	uint64_t deadline;
+	int cpu, error;
+
+	entry = arm64_kern_physbase + ((uintptr_t)mpentry - ARM64_KERNBASE);
+	for (cpu = 1; cpu <= naps; ++cpu) {
+		gd = (void *)kmem_alloc3(kernel_map, sizeof(*gd),
+		    VM_SUBSYS_GD, KM_CPU(cpu));
+		bzero(gd, sizeof(*gd));
+		gd->gd_prvspace = (void *)kmem_alloc3(kernel_map,
+		    sizeof(*gd->gd_prvspace), VM_SUBSYS_GD, KM_CPU(cpu));
+		arm64_gd[cpu] = gd;
+		mi_gdinit(&gd->mi, cpu);
+		cpu_gdinit(gd, cpu);
+
+		/* Start one AP at a time and wait for its high-VA entry. */
+		__asm __volatile("dsb sy" ::: "memory");
+		error = psci_call(PSCI_CPU_ON64, arm64_mpidr[cpu], entry,
+		    (uintptr_t)gd);
+		if (error) {
+			kprintf("SMP: CPU%d PSCI CPU_ON failed: %d\n",
+			    cpu, error);
+			CPUMASK_NANDBIT(usched_global_cpumask, cpu);
+			arm64_gd[cpu] = NULL;
+			break;
+		}
+		deadline = arm64_read_cntvct() + 2ULL * arm64_read_cntfrq();
+		while (atomic_load_acq_int(&arm64_started) != (u_int)cpu) {
+			if (arm64_read_cntvct() >= deadline)
+				panic("SMP: CPU%d startup timed out", cpu);
+			cpu_pause();
+		}
+		kprintf("SMP: CPU%d started\n", cpu);
+	}
+
+	ncpus = cpu;
+	naps = ncpus - 1;
+	ncpus_fit = 1 << fls(ncpus - 1);
+	ncpus_fit_mask = ncpus_fit - 1;
+	malloc_reinit_ncpus();
+
+	CPUMASK_ASSBMASK(all, ncpus);
+	size = sizeof(struct lwkt_ipiq) * ncpus;
+	for (cpu = 0; cpu < ncpus; ++cpu) {
+		gd = arm64_gd[cpu];
+		gd->mi.gd_other_cpus = all;
+		CPUMASK_NANDBIT(gd->mi.gd_other_cpus, cpu);
+		gd->mi.gd_ipiq = (void *)kmem_alloc3(kernel_map, size,
+		    VM_SUBSYS_IPIQ, KM_CPU(cpu));
+		bzero(gd->mi.gd_ipiq, size);
+		arc4_init_pcpu(cpu);
+	}
 }
 SYSINIT(startaps, SI_BOOT2_START_APS, SI_ORDER_FIRST, arm64_start_aps, NULL);
 
 void
 ap_init(void)
 {
-	panic("ap_init: SMP not implemented for ARM64");
+	gic_init_cpu();
+	atomic_store_rel_int(&arm64_started, mycpuid);
+	while (atomic_load_acq_int(&arm64_release) == 0)
+		cpu_pause();
+
+	/* The idle thread remains in its initial critical section. */
+	cpu_enable_intr();
+	ATOMIC_CPUMASK_ORBIT(smp_active_mask, mycpuid);
+	while (atomic_load_acq_int(&arm64_release) == 1)
+		cpu_pause();
+
+	initclocks_pcpu();
+	atomic_swap_int(&mycpu->gd_npoll, 0);
+	lwkt_process_ipiq();
+	atomic_add_int(&arm64_ready, 1);
 }
+
+static void
+arm64_finish_smp(void *dummy __unused)
+{
+	atomic_store_rel_int(&arm64_release, 1);
+	while (atomic_load_acq_long(&CPUMASK_LOWMASK(smp_active_mask)) !=
+	    (1UL << ncpus) - 1)
+		cpu_pause();
+	atomic_store_rel_int(&arm64_release, 2);
+	while (atomic_load_acq_int(&arm64_ready) != (u_int)naps)
+		cpu_pause();
+	kprintf("SMP: %d CPUs active (mask=%#lx)\n", ncpus,
+	    CPUMASK_LOWMASK(smp_active_mask));
+}
+SYSINIT(finishsmp, SI_BOOT2_FINISH_SMP, SI_ORDER_FIRST, arm64_finish_smp, NULL);
 
 /*
  * Syscall stubs
