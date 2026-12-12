@@ -2885,6 +2885,9 @@ vm_page_alloc_contig(vm_paddr_t low, vm_paddr_t high,
 		/*
 		 * Use the low-memory dma reserve
 		 */
+		if (vmstats.v_dma_pages == 0)
+			return (NULL);
+
 		spin_lock(&vm_contig_spin);
 		blk = alist_alloc(&vm_contig_alist, 0, size);
 		if (blk == ALIST_BLOCK_NONE) {
