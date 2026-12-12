@@ -52,6 +52,7 @@
 #include <machine/cpufunc.h>
 #include <machine/frame.h>
 #include <machine/gic.h>
+#include <machine/globaldata.h>
 #include <contrib/dev/acpica/source/include/acpi.h>
 #include <machine/vmparam.h>
 
@@ -489,7 +490,7 @@ arm64_irq_handler(struct trapframe *frame)
 }
 
 /*
- * Run the interrupts deferred by arm64_irq_handler().  Called by splz()
+ * Run deferred hardware and software interrupts.  Called by splz()
  * outside of critical sections.
  */
 void
@@ -498,6 +499,7 @@ gic_splz(void)
 	globaldata_t gd = mycpu;
 	thread_t td = gd->gd_curthread;
 	register_t daif;
+	u_int pending;
 	int bit, i, irq;
 
 	daif = intr_disable();
@@ -513,6 +515,14 @@ gic_splz(void)
 				gic_run_intr(irq, NULL);
 				--td->td_critcount;
 			}
+		}
+		pending = atomic_readandclear_int(&mdcpu->gd_spending);
+		while (pending != 0) {
+			bit = __builtin_ctz(pending);
+			pending &= pending - 1;
+			++td->td_critcount;
+			sched_ithd_soft(FIRST_SOFTINT + bit);
+			--td->td_critcount;
 		}
 	}
 	intr_restore(daif);

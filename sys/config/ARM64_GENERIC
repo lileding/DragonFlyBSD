@@ -18,6 +18,8 @@ device		efirt
 device		nvme
 device		ig_hal
 device		em
+device		usb
+device		xhci
 pseudo-device	ether
 pseudo-device	loop		# Network loopback
 
