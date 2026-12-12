@@ -628,8 +628,25 @@ static const u_int32_t modinfo_metadata = 0x8000;
 static const u_int32_t modinfomd_kernend = 0x0008;
 
 uintptr_t boot_modulep;
-uintptr_t efi_systbl_phys;
 char *ptvmmap;
+
+uintptr_t efi_systbl_phys;
+SYSCTL_ULONG(_machdep, OID_AUTO, efi_systbl, CTLFLAG_RD,
+    &efi_systbl_phys, 0, "UEFI System Table physical address");
+
+static int
+sysctl_hw_physmem(SYSCTL_HANDLER_ARGS)
+{
+	u_long pmem = ctob(physmem);
+
+	return (sysctl_handle_long(oidp, &pmem, 0, req));
+}
+
+SYSCTL_PROC(_hw, HW_PHYSMEM, physmem, CTLTYPE_ULONG | CTLFLAG_RD,
+    0, 0, sysctl_hw_physmem, "LU",
+    "Total system memory in bytes (number of pages * page size)");
+SYSCTL_LONG(_hw, OID_AUTO, availpages, CTLFLAG_RD, &physmem, 0,
+    "Usable physical memory in pages");
 
 volatile cpumask_t stopped_cpus;
 
@@ -822,6 +839,8 @@ initarm(uintptr_t modulep)
 	parse_modulep(modulep);
 
 	boothowto = md_fetch_int(preload_kmdp, MODINFOMD_HOWTO);
+	if (boothowto & RB_VERBOSE)
+		bootverbose = 1;
 	kern_envp = (char *)md_fetch_uintptr(preload_kmdp, MODINFOMD_ENVP);
 	efi_systbl_phys = md_fetch_uintptr(preload_kmdp, MODINFOMD_FW_HANDLE);
 	struct efi_map_header *efihdr =
