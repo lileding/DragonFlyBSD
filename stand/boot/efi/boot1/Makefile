@@ -49,7 +49,9 @@ LDFLAGS+=	-Wl,-z,defs
 LDFLAGS+=	-Wl,--no-eh-frame-hdr
 
 .if ${MACHINE_ARCH} == "aarch64"
-CFLAGS+=	-msoft-float -mgeneral-regs-only
+CFLAGS+=	-I${.CURDIR}/../../../contrib/edk2/MdePkg/Include/AArch64
+CFLAGS+=	-fPIC -mgeneral-regs-only
+LDFLAGS+=	-Wl,-z,max-page-size=4096
 .endif
 .if ${MACHINE_ARCH} == "x86_64"
 CFLAGS+=	-fPIC

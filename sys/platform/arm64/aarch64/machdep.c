@@ -35,7 +35,6 @@
 #include <sys/mbuf.h>
 #include <sys/machintr.h>
 #include <sys/msgbuf.h>
-#include <sys/diskslice.h>
 #include <sys/ptrace.h>
 #include <sys/kerneldump.h>
 #include <sys/memrange.h>
@@ -68,6 +67,7 @@
 #include <netinet/if_ether.h>
 
 /* procfs prototypes - avoid including procfs.h due to vop dependencies */
+int procfs_sstep(struct lwp *);
 int procfs_read_regs(struct lwp *, struct reg *);
 int procfs_write_regs(struct lwp *, struct reg *);
 int procfs_read_fpregs(struct lwp *, struct fpreg *);
@@ -1360,17 +1360,10 @@ ptrace_single_step(struct lwp *lp __unused)
 	return (EOPNOTSUPP);
 }
 
-/*
- * mbrinit - initialize MBR partition table (stub)
- *
- * This is called from disk subsystem but arm64 systems typically
- * use GPT. Return EOPNOTSUPP for now.
- */
 int
-mbrinit(cdev_t dev __unused, struct disk_info *info __unused,
-    struct diskslices **sspp __unused)
+procfs_sstep(struct lwp *lp)
 {
-	return (EOPNOTSUPP);
+	return (ptrace_single_step(lp));
 }
 
 /*

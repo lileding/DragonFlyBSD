@@ -40,8 +40,10 @@
 #include "framebuffer.h"
 
 static EFI_GUID gop_guid = EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID;
+#ifdef __x86_64__
 static EFI_GUID pciio_guid = EFI_PCI_IO_PROTOCOL_GUID;
 static EFI_GUID uga_guid = EFI_UGA_DRAW_PROTOCOL_GUID;
+#endif
 
 u_int
 efi_framebuffer_bpp(struct efi_fb *efifb)
@@ -107,6 +109,7 @@ efifb_from_gop(struct efi_fb *efifb, EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE *mode,
 	return (result);
 }
 
+#ifdef __x86_64__
 static ssize_t
 efifb_uga_find_pixel(EFI_UGA_DRAW_PROTOCOL *uga, u_int line,
     EFI_PCI_IO_PROTOCOL *pciio, uint64_t addr, uint64_t size)
@@ -424,20 +427,26 @@ efifb_from_uga(struct efi_fb *efifb, EFI_UGA_DRAW_PROTOCOL *uga)
 	return (0);
 }
 
+#endif
+
 int
 efi_find_framebuffer(struct efi_fb *efifb)
 {
 	EFI_GRAPHICS_OUTPUT_PROTOCOL *gop;
-	EFI_UGA_DRAW_PROTOCOL *uga;
 	EFI_STATUS status;
 
 	status = BS->LocateProtocol(&gop_guid, NULL, (VOID **)&gop);
-	if (status == EFI_SUCCESS)
+	if (status == EFI_SUCCESS && gop != NULL && gop->Mode != NULL &&
+	    gop->Mode->Info != NULL)
 		return (efifb_from_gop(efifb, gop->Mode, gop->Mode->Info));
+
+#ifdef __x86_64__
+	EFI_UGA_DRAW_PROTOCOL *uga;
 
 	status = BS->LocateProtocol(&uga_guid, NULL, (VOID **)&uga);
 	if (status == EFI_SUCCESS)
 		return (efifb_from_uga(efifb, uga));
+#endif
 
 	return (1);
 }
@@ -531,6 +540,7 @@ command_gop(int argc, char *argv[])
 	return (CMD_ERROR);
 }
 
+#ifdef __x86_64__
 COMMAND_SET(uga, "uga", "universal graphics adapter", command_uga);
 
 static int
@@ -565,3 +575,4 @@ command_uga(int argc, char *argv[])
 	snprintf(command_errbuf, sizeof(command_errbuf), "usage: %s", argv[0]);
 	return (CMD_ERROR);
 }
+#endif

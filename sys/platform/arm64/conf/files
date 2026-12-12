@@ -3,6 +3,8 @@
 # NOTE: genassym.cf and locore.s are handled specially by kern.post.mk
 # and should NOT be listed here to avoid duplicate object file linkage.
 #
+kern/subr_diskmbr.c			standard
+kern/subr_diskgpt.c			standard
 platform/arm64/aarch64/autoconf.c	standard
 platform/arm64/aarch64/machdep.c	standard
 platform/arm64/aarch64/nexus.c		standard
