@@ -159,7 +159,7 @@ arm64_timer_intr_enable(struct cputimer_intr *cti __unused)
 	/*
 	 * Enable the virtual timer IRQ in the GIC.
 	 */
-	gic_enable_irq(GIC_VIRT_TIMER_IRQ);
+	gic_enable_timer_irq();
 }
 
 /*

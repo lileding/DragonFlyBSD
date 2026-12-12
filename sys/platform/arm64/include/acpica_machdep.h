@@ -33,15 +33,19 @@
 
 #ifdef _KERNEL
 
-/* arm64 only implements the ACPI reduced hardware model */
-#define	ACPI_REDUCED_HARDWARE	1
+/* Select the reduced hardware model at runtime from the FADT. */
+#define	ACPI_REDUCED_HARDWARE	0
 
 #define	ACPI_DISABLE_IRQS()	cpu_disable_intr()
 #define	ACPI_ENABLE_IRQS()	cpu_enable_intr()
 
-/* Section 5.2.10.1: global lock acquire/release functions */
-int	acpi_acquire_global_lock(volatile uint32_t *);
-int	acpi_release_global_lock(volatile uint32_t *);
+/* Section 5.2.9.1: global lock acquire/release functions */
+int	acpi_acquire_global_lock(uint32_t *);
+int	acpi_release_global_lock(uint32_t *);
+#define	ACPI_ACQUIRE_GLOBAL_LOCK(FACSptr, Acq) \
+	((Acq) = acpi_acquire_global_lock(&(FACSptr)->GlobalLock))
+#define	ACPI_RELEASE_GLOBAL_LOCK(FACSptr, Acq) \
+	((Acq) = acpi_release_global_lock(&(FACSptr)->GlobalLock))
 
 #endif /* _KERNEL */
 

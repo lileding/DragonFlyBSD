@@ -34,14 +34,20 @@
 #include <sys/param.h>
 #include <sys/exec.h>
 #include <sys/linker.h>
+#include <stddef.h>
 #include <string.h>
 #include <machine/elf.h>
+#include <machine/metadata.h>
+#include <dev/serial/pl011/pl011_reg.h>
 #include <stand.h>
 
 #include <efi.h>
 #include <efilib.h>
 
 #include "bootstrap.h"
+/* Use the integer types already provided by EDK II. */
+#define ACPI_USE_SYSTEM_INTTYPES
+#include "acpi.h"
 #include "loader_efi.h"
 
 extern int bi_load(char *args, vm_offset_t *modulep, vm_offset_t *kernendp);
@@ -90,6 +96,58 @@ clean_caches(void)
 	__asm __volatile("isb");
 }
 
+static uint8_t
+acpi_checksum(const void *table, size_t length)
+{
+	const uint8_t *bytes = table;
+	uint8_t sum = 0;
+
+	while (length-- != 0)
+		sum += *bytes++;
+	return (sum);
+}
+
+/* Firmware table addresses are directly accessible before ExitBootServices. */
+static const char *
+find_pl011_base(const ACPI_TABLE_RSDP *rsdp, uint64_t *base)
+{
+	const ACPI_TABLE_XSDT *xsdt;
+	const ACPI_TABLE_SPCR *spcr;
+	size_t entries, i;
+
+	if (rsdp == NULL || memcmp(rsdp->Signature, ACPI_SIG_RSDP, 8) ||
+	    rsdp->Revision < 2 || rsdp->Length < sizeof(*rsdp) ||
+	    acpi_checksum(rsdp, ACPI_RSDP_CHECKSUM_LENGTH) ||
+	    acpi_checksum(rsdp, rsdp->Length))
+		return ("missing or invalid ACPI 2.0 RSDP");
+	xsdt = (const void *)(uintptr_t)rsdp->XsdtPhysicalAddress;
+	if (xsdt == NULL || memcmp(xsdt->Header.Signature, ACPI_SIG_XSDT, 4) ||
+	    xsdt->Header.Length < sizeof(xsdt->Header) ||
+	    acpi_checksum(xsdt, xsdt->Header.Length))
+		return ("missing or invalid XSDT");
+	entries = xsdt->Header.Length - sizeof(xsdt->Header);
+	if (entries % sizeof(UINT64) != 0)
+		return ("invalid XSDT entry count");
+	for (i = 0; i < entries / sizeof(UINT64); ++i) {
+		spcr = (const void *)(uintptr_t)xsdt->TableOffsetEntry[i];
+		if (spcr == NULL || memcmp(spcr->Header.Signature, ACPI_SIG_SPCR, 4))
+			continue;
+		if (spcr->Header.Length < offsetof(ACPI_TABLE_SPCR, SerialPort) +
+		    sizeof(spcr->SerialPort) || acpi_checksum(spcr, spcr->Header.Length))
+			return ("invalid SPCR length or checksum");
+		if (spcr->InterfaceType != ACPI_DBG2_ARM_PL011 ||
+		    spcr->SerialPort.SpaceId != ACPI_ADR_SPACE_SYSTEM_MEMORY ||
+		    spcr->SerialPort.BitOffset != 0)
+			return ("SPCR does not describe a PL011 MMIO console");
+		*base = spcr->SerialPort.Address;
+		if (*base == 0 || (*base & 3) || *base > ARM64_BOOT_PA_END -
+		    (PL011_ICR + sizeof(uint32_t)))
+			return ("SPCR base outside the boot PA range or unaligned");
+		return (NULL);
+	}
+	return ("SPCR missing");
+}
+
 /*
  * There is an ELF kernel and one or more ELF modules loaded.
  * We wish to start executing the kernel image, so make such
@@ -102,6 +160,11 @@ clean_caches(void)
 static int
 elf64_exec(struct preloaded_file *fp)
 {
+	static EFI_GUID acpi20_guid = EFI_ACPI_TABLE_GUID;
+	char rsdp_addr[24];
+	ACPI_TABLE_RSDP *rsdp;
+	uint64_t serial_base;
+	const char *error;
 	struct file_metadata	*md;
 	Elf_Ehdr		*ehdr;
 	vm_offset_t		modulep, kernend;
@@ -132,6 +195,18 @@ elf64_exec(struct preloaded_file *fp)
 	 * 2. Call ExitBootServices (no more EFI boot services after this!)
 	 * 3. Copy EFI memory map to metadata
 	 */
+	rsdp = efi_get_table(&acpi20_guid);
+	error = find_pl011_base(rsdp, &serial_base);
+	if (error != NULL) {
+		printf("EFI: %s\n", error);
+		return (EFTYPE);
+	}
+	snprintf(rsdp_addr, sizeof(rsdp_addr), "0x%lx", (u_long)rsdp);
+	if (setenv("hint.acpi.0.rsdp", rsdp_addr, 1) != 0)
+		return (ENOMEM);
+	file_addmetadata(fp, MODINFOMD_PL011_BASE, sizeof(serial_base), &serial_base);
+	printf("EFI: SPCR PL011 base=%#lx\n", (u_long)serial_base);
+
 	err = bi_load(fp->f_args, &modulep, &kernend);
 	if (err != 0) {
 		printf("bi_load failed: %d\n", err);

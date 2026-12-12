@@ -41,12 +41,6 @@
 #define _MACHINE_GIC_H_
 
 /*
- * QEMU virt machine GICv2 addresses (hard-coded)
- */
-#define GIC_DIST_BASE		0x08000000UL
-#define GIC_CPU_BASE		0x08010000UL
-
-/*
  * Distributor registers (GICD)
  */
 #define GICD_CTLR		0x000	/* Control register */
@@ -93,6 +87,7 @@
 #define GIC_SPURIOUS_IRQ	1023
 #define GIC_FIRST_PPI		16
 #define GIC_FIRST_SPI		32
+#define GIC_MAX_IRQS		160	/* 32 SGI/PPI plus 128 SPIs */
 
 /*
  * Timer IRQ numbers (PPI = IRQ + 16)
@@ -100,10 +95,8 @@
  * ARM Generic Timer uses PPIs:
  *   Secure Physical Timer:     PPI 29 (IRQ 13)
  *   Non-secure Physical Timer: PPI 30 (IRQ 14)
- *   Virtual Timer:             PPI 27 (IRQ 11)
  *   Hypervisor Timer:          PPI 26 (IRQ 10)
  */
-#define GIC_VIRT_TIMER_IRQ	27	/* Virtual timer PPI */
 #define GIC_PHYS_TIMER_IRQ	30	/* Physical timer PPI */
 #define GIC_SEC_TIMER_IRQ	29	/* Secure physical timer PPI */
 #define GIC_HYP_TIMER_IRQ	26	/* Hypervisor timer PPI */
@@ -112,7 +105,9 @@
 
 #include <sys/serialize.h>
 
-void	gic_init(void);
+struct acpi_table_madt;
+void	gic_init(const struct acpi_table_madt *, int timer_irq);
+void	gic_enable_timer_irq(void);
 void	gic_enable_irq(int irq);
 void	gic_disable_irq(int irq);
 int	gic_get_irq(void);

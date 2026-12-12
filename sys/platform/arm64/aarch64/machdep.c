@@ -47,6 +47,11 @@
 #include <sys/cons.h>
 #include <sys/buf.h>
 #include <sys/kernel.h>
+#include <sys/efi.h>
+#include <sys/eventhandler.h>
+#include <sys/reboot.h>
+#include <machine/metadata.h>
+#include <machine/pte.h>
 #include <sys/sysctl.h>
 #include <machine/cpu.h>
 #include <machine/cpumask.h>
@@ -64,6 +69,8 @@
 #include <vm/pmap.h>
 #include <machine/armreg.h>
 #include <machine/gic.h>
+#include <dev/serial/pl011/pl011_reg.h>
+#include "opt_pl011.h"
 #include <net/if.h>
 #include <net/if_var.h>
 #include <netinet/if_ether.h>
@@ -124,34 +131,8 @@ typedef u_long vm_offset_t;
  *   Bit  [10]   = 0x1  (access flag)
  *   Bit  [53]   = 0x1  (PXN - privileged execute never)
  *   Bit  [54]   = 0x1  (UXN - user execute never)
- * Must match locore.s PTE_BLOCK_DEVICE (lower 12 bits: 0x701, upper: PXN+UXN)
  */
 #define	PTE_BLOCK_DEVICE_FLAGS	0x0060000000000701ULL
-
-/*
- * Device memory region: QEMU virt machine has devices at 0x00000000-0x40000000.
- * We map this region with device memory attributes to allow GIC access.
- */
-#define	DEVICE_REGION_END	0x40000000ULL
-
-#define	MODINFOMD_EFI_MAP	0x1004
-
-struct efi_map_header {
-	u_int64_t	memory_size;
-	u_int64_t	descriptor_size;
-	u_int32_t	descriptor_version;
-};
-
-struct efi_md {
-	u_int32_t	type;
-	u_int32_t	pad;
-	u_int64_t	phys_start;
-	u_int64_t	virt_start;
-	u_int64_t	num_pages;
-	u_int64_t	attribute;
-};
-
-#define	EFI_MD_TYPE_CONVENTIONAL	7
 
 #define	ARM64_MAX_PHYSMEM_RANGES	16
 
@@ -334,8 +315,72 @@ arm64_boot_alloc(u_int64_t size, u_int64_t align)
 	return (addr);
 }
 
+/*
+ * EFI does not necessarily list MMIO devices. Only known WB RAM gets
+ * a Normal mapping; unreported pages retain Device attributes.
+ */
+static uint64_t
+arm64_wb_bytes(const struct efi_map_header *map, uint64_t start, uint64_t size)
+{
+	const uint8_t *entries = (const uint8_t *)map + roundup2(sizeof(*map), 16);
+	const struct efi_md *md;
+	uint64_t first, end, covered = 0;
+
+	for (uint64_t off = 0; off < map->memory_size; off += map->descriptor_size) {
+		md = (const struct efi_md *)(entries + off);
+		if ((md->md_attr & EFI_MD_ATTR_WB) == 0)
+			continue;
+		if (!(md->md_type >= EFI_MD_TYPE_CODE &&
+		    md->md_type <= EFI_MD_TYPE_FREE) &&
+		    md->md_type != EFI_MD_TYPE_RECLAIM &&
+		    md->md_type != EFI_MD_TYPE_FIRMWARE)
+			continue;
+		first = MAX(start, md->md_phys);
+		end = MIN(start + size, md->md_phys + (md->md_pages << EFI_PAGE_SHIFT));
+		if (first < end)
+			covered += end - first;
+	}
+	return (covered);
+}
+
+static uint64_t
+arm64_dmap_alloc_table(void)
+{
+	uint64_t pa = arm64_boot_alloc(PAGE_SIZE, PAGE_SIZE);
+
+	if (pa == 0) {
+		uart_puts("[arm64] DMAP: table allocation failed\r\n");
+		for (;;)
+			__asm __volatile("wfe");
+	}
+	arm64_zero_page(pa);
+	return (pa);
+}
+
+static uint64_t
+arm64_dmap_entry(const struct efi_map_header *map, uint64_t pa)
+{
+	uint64_t covered = arm64_wb_bytes(map, pa, L2_SIZE);
+	uint64_t *l3, page, flags;
+
+	if (covered == L2_SIZE)
+		return (pa | PTE_BLOCK_NORMAL_FLAGS);
+	if (covered == 0)
+		return (pa | PTE_BLOCK_DEVICE_FLAGS);
+
+	l3 = (uint64_t *)arm64_dmap_alloc_table();
+	for (int i = 0; i < Ln_ENTRIES; i++) {
+		page = pa + i * PAGE_SIZE;
+		flags = arm64_wb_bytes(map, page, PAGE_SIZE) == PAGE_SIZE ?
+		    PTE_BLOCK_NORMAL_FLAGS : PTE_BLOCK_DEVICE_FLAGS;
+		l3[i] = page | flags | ATTR_DESCR_TYPE_PAGE;
+	}
+	return ((uint64_t)l3 | L2_TABLE);
+}
+
 static void
-arm64_pmap_bootstrap(struct arm64_phys_range *ranges, int count)
+arm64_pmap_bootstrap(struct arm64_phys_range *ranges, int count,
+    const struct efi_map_header *map)
 {
 	u_int64_t best_size;
 	int best;
@@ -451,16 +496,7 @@ arm64_pmap_bootstrap(struct arm64_phys_range *ranges, int count)
 	 * So DMAP and kernel use different L0 entries - no conflict.
 	 */
 
-	/*
-	 * Find the physical address range to map.
-	 *
-	 * IMPORTANT: We start DMAP at physical address 0 to include device
-	 * memory regions (GIC at 0x08000000, etc.) as well as kernel RAM.
-	 * Device memory regions (below DEVICE_REGION_END) are mapped with
-	 * device memory attributes (uncached, non-reorderable).
-	 * Normal RAM (at and above DEVICE_REGION_END) is mapped with
-	 * normal cacheable attributes.
-	 */
+	/* Keep the existing direct-map extent, including unreported MMIO. */
 	dmap_phys_base = 0;
 	dmap_phys_max = 0;
 	for (int i = 0; i < count; i++) {
@@ -496,39 +532,19 @@ arm64_pmap_bootstrap(struct arm64_phys_range *ranges, int count)
 
 		/* Ensure L1 table exists for this L0 index */
 		if ((l0[l0_idx] & 0x3) != 0x3) {
-			u_int64_t new_l1 = arm64_boot_alloc(4096, 4096);
-			if (new_l1 == 0) {
-				uart_puts("[arm64] DMAP: L1 alloc failed\r\n");
-				break;
-			}
-			arm64_zero_page(new_l1);
+			u_int64_t new_l1 = arm64_dmap_alloc_table();
 			l0[l0_idx] = (new_l1 & ~0xfffULL) | 0x3;
 		}
 		l1 = (u_int64_t *)(uintptr_t)(l0[l0_idx] & ~0xfffULL);
 
 		/* Ensure L2 table exists for this L1 index */
 		if ((l1[l1_idx] & 0x3) != 0x3) {
-			u_int64_t new_l2 = arm64_boot_alloc(4096, 4096);
-			if (new_l2 == 0) {
-				uart_puts("[arm64] DMAP: L2 alloc failed\r\n");
-				break;
-			}
-			arm64_zero_page(new_l2);
+			u_int64_t new_l2 = arm64_dmap_alloc_table();
 			l1[l1_idx] = (new_l2 & ~0xfffULL) | 0x3;
 		}
 		l2 = (u_int64_t *)(uintptr_t)(l1[l1_idx] & ~0xfffULL);
 
-		/*
-		 * Create 2MB block mapping.
-		 * Use device memory attributes for addresses below DEVICE_REGION_END
-		 * (where MMIO devices like GIC are located).
-		 * Use normal cacheable attributes for RAM.
-		 */
-		if (pa < DEVICE_REGION_END) {
-			l2[l2_idx] = (pa & ~0x1fffffULL) | PTE_BLOCK_DEVICE_FLAGS;
-		} else {
-			l2[l2_idx] = (pa & ~0x1fffffULL) | PTE_BLOCK_NORMAL_FLAGS;
-		}
+		l2[l2_idx] = arm64_dmap_entry(map, pa);
 	}
 
 	/* Set dmap_max_addr */
@@ -583,7 +599,28 @@ arm64_ttbr1_switch(void)
 	uart_puts("[arm64] ttbr1 switch done\r\n");
 }
 
-static volatile u_int32_t *const uart_base = (u_int32_t *)0x09000000;
+static volatile u_int32_t *uart_base;
+
+/* TTBR0's identity-mapped RAM block is within the boot TCR's 32-bit PA range. */
+#define BOOT_UART_VA	(1ULL << 32)
+
+extern uint64_t ttbr0_l1[];
+
+static void
+arm64_map_boot_uart(vm_paddr_t base)
+{
+	static uint64_t l2[Ln_ENTRIES] __aligned(PAGE_SIZE);
+	static uint64_t l3[Ln_ENTRIES] __aligned(PAGE_SIZE);
+
+	l3[0] = trunc_page(base) | PTE_BLOCK_DEVICE_FLAGS |
+	    ATTR_DESCR_TYPE_PAGE | ATTR_S1_nG;
+	l2[0] = ((uintptr_t)l3 - KERNBASE + arm64_kern_physbase) | L2_TABLE;
+	__asm __volatile("dsb ishst" ::: "memory");
+	ttbr0_l1[pmap_l1_index(BOOT_UART_VA)] =
+	    ((uintptr_t)l2 - KERNBASE + arm64_kern_physbase) | L1_TABLE;
+	__asm __volatile("dsb ishst; isb" ::: "memory");
+	uart_base = (volatile uint32_t *)(BOOT_UART_VA + (base & PAGE_MASK));
+}
 
 static const u_int32_t modinfo_end = 0x0000;
 static const u_int32_t modinfo_name = 0x0001;
@@ -754,37 +791,35 @@ parse_modulep(uintptr_t modulep)
 	}
 }
 
+static enum psci_conduit psci_conduit;
+
 uint64_t
 initarm(uintptr_t modulep)
 {
+	const struct acpi_table_madt *madt;
+	int timer_irq, serial_irq;
+	vm_paddr_t serial_base;
+
 	boot_modulep = modulep;
 
-	uart_puts("\033[2J\033[H");
-
-	if (modulep == 0) {
-		uart_puts("[arm64] initarm: modulep missing\r\n");
-		return (0);	/* Will fault - invalid SP */
-	}
-
-	/*
-	 * The MMU is on and TTBR1 maps 16MB starting at KERNBASE to the
-	 * physical load address. The modulep virtual address should be
-	 * within this mapped region (typically at ~12MB offset), so we
-	 * can use it directly without VA-to-PA conversion.
-	 */
-	uart_puts("[arm64] initarm: modulep(VA)=0x");
-	uart_puthex((u_int64_t)modulep);
-	uart_puts("\r\n");
-
-	parse_modulep(modulep);
-
+	/* modulep is already accessible through the initial TTBR1 mapping. */
 	preload_metadata = (caddr_t)modulep;
 	preload_bootstrap_relocate(0);
 	preload_initkmdp();
-	if (preload_kmdp == NULL) {
-		uart_puts("[arm64] no kernel metadata\r\n");
-		return (0);	/* Will fault - invalid SP */
+	serial_base = preload_kmdp == NULL ? 0 :
+	    md_fetch_uintptr(preload_kmdp, MODINFOMD_PL011_BASE);
+	if (serial_base == 0 || (serial_base & 3) ||
+	    serial_base > ARM64_BOOT_PA_END - (PL011_ICR + sizeof(uint32_t))) {
+		/* No usable console for reporting a bad loader handoff. */
+		for (;;)
+			__asm __volatile("wfe");
 	}
+	arm64_map_boot_uart(serial_base);
+	uart_puts("\033[2J\033[H");
+	uart_puts("[arm64] initarm: modulep(VA)=0x");
+	uart_puthex((u_int64_t)modulep);
+	uart_puts("\r\n");
+	parse_modulep(modulep);
 
 	boothowto = md_fetch_int(preload_kmdp, MODINFOMD_HOWTO);
 	kern_envp = (char *)md_fetch_uintptr(preload_kmdp, MODINFOMD_ENVP);
@@ -802,7 +837,8 @@ initarm(uintptr_t modulep)
 	uart_puthex((u_int64_t)efi_systbl_phys);
 	uart_puts("\r\n");
 
-	if (efihdr != NULL && efihdr->descriptor_size != 0) {
+	if (efihdr != NULL && efihdr->descriptor_size >= sizeof(struct efi_md) &&
+	    efihdr->memory_size % efihdr->descriptor_size == 0) {
 		u_int64_t count = efihdr->memory_size / efihdr->descriptor_size;
 		uart_puts("[arm64] efi_map entries=");
 		uart_puthex(count);
@@ -812,14 +848,14 @@ initarm(uintptr_t modulep)
 		u_int8_t *desc = (u_int8_t *)efihdr + efisz;
 		for (u_int64_t i = 0; i < count; i++) {
 			struct efi_md *md = (struct efi_md *)(void *)desc;
-			if (md->type == EFI_MD_TYPE_CONVENTIONAL) {
-				usable += md->num_pages;
+			if (md->md_type == EFI_MD_TYPE_FREE) {
+				usable += md->md_pages;
 				if (arm64_physmem_count < ARM64_MAX_PHYSMEM_RANGES) {
 					struct arm64_phys_range *range =
 					    &arm64_physmem[arm64_physmem_count++];
-					range->start = md->phys_start;
-					range->end = md->phys_start +
-					    (md->num_pages * 4096);
+					range->start = md->md_phys;
+					range->end = md->md_phys +
+					    (md->md_pages * 4096);
 				}
 			}
 			desc += efihdr->descriptor_size;
@@ -863,7 +899,7 @@ initarm(uintptr_t modulep)
 		phys_avail[arm64_physmem_count < 15 ? arm64_physmem_count : 15].phys_beg = 0;
 		phys_avail[arm64_physmem_count < 15 ? arm64_physmem_count : 15].phys_end = 0;
 
-		arm64_pmap_bootstrap(arm64_physmem, arm64_physmem_count);
+		arm64_pmap_bootstrap(arm64_physmem, arm64_physmem_count, efihdr);
 
 		/*
 		 * arm64_pmap_bootstrap() built the kernel page tables (the
@@ -898,6 +934,16 @@ initarm(uintptr_t modulep)
 		 * output.
 		 */
 		uart_puts("[arm64] calling cninit()\r\n");
+#ifdef PL011
+		if (!PHYS_IN_DMAP(serial_base) ||
+		    dmap_phys_max - serial_base < PL011_ICR + sizeof(uint32_t) ||
+		    arm64_wb_bytes(efihdr, serial_base, PL011_ICR + sizeof(uint32_t))) {
+			uart_puts("[arm64] PL011 outside Device DMAP\r\n");
+			for (;;)
+				__asm __volatile("wfe");
+		}
+		pl011_configure(serial_base, -1);
+#endif
 		cninit();
 		uart_puts("[arm64] cninit() done\r\n");
 
@@ -907,6 +953,17 @@ initarm(uintptr_t modulep)
 		 */
 		kprintf("\nDragonFly/arm64 kernel started!\n");
 		kprintf("Console initialized via PL011 driver.\n");
+		madt = arm64_acpi_scan_tables(efihdr, &timer_irq, &serial_base,
+		    &serial_irq, &psci_conduit);
+#ifdef PL011
+		if (serial_base == 0)
+			panic("PL011: missing SPCR console base");
+		if ((serial_base & 3) || !PHYS_IN_DMAP(serial_base) ||
+		    dmap_phys_max - serial_base < PL011_ICR + sizeof(uint32_t))
+			panic("PL011: invalid SPCR console base %#lx", serial_base);
+		pl011_configure(serial_base, serial_irq);
+		kprintf("PL011: SPCR base=%#lx irq=%d\n", serial_base, serial_irq);
+#endif
 
 		/*
 		 * Initialize basic tunables (hz, stathz, etc.).
@@ -944,7 +1001,7 @@ initarm(uintptr_t modulep)
 		 * This must be done after DMAP is set up (gic_init uses PHYS_TO_DMAP)
 		 * and before timer SYSINIT runs (timer enables its IRQ in the GIC).
 		 */
-		gic_init();
+		gic_init(madt, timer_irq);
 
 		/*
 		 * Initialize kernel virtual address space parameters.
@@ -1409,15 +1466,47 @@ DELAY(int usec)
 	}
 }
 
-/*
- * cpu_reset - reset the CPU
- */
+#define PSCI_SYSTEM_OFF		0x84000008
+#define PSCI_SYSTEM_RESET	0x84000009
+
+/* Both PSCI calls use the 32-bit convention and only return on failure. */
+static void
+psci_call(uint32_t function)
+{
+	register uint64_t x0 __asm("x0") = function;
+
+#define PSCI_CLOBBERS "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", \
+	"x9", "x10", "x11", "x12", "x13", "x14", "x15", "x16", "x17", "memory"
+	if (psci_conduit == PSCI_HVC)
+		__asm __volatile("hvc #0" : "+r" (x0) :: PSCI_CLOBBERS);
+	else
+		__asm __volatile("smc #0" : "+r" (x0) :: PSCI_CLOBBERS);
+#undef PSCI_CLOBBERS
+	kprintf("PSCI: call %#x returned %d\n", function, (int32_t)x0);
+}
+
+static void
+psci_poweroff(void *arg, int howto)
+{
+	if (howto & RB_POWEROFF)
+		psci_call(PSCI_SYSTEM_OFF);
+}
+
+static void
+psci_init(void *arg)
+{
+	if (psci_conduit != PSCI_NONE)
+		EVENTHANDLER_REGISTER(shutdown_final, psci_poweroff, NULL,
+		    SHUTDOWN_PRI_LAST);
+}
+SYSINIT(psci, SI_BOOT2_MACHDEP, SI_ORDER_ANY, psci_init, NULL);
+
 void
 cpu_reset(void)
 {
-	/* ARM64: would use PSCI or direct register write */
-	for (;;)
-		;
+	if (psci_conduit != PSCI_NONE)
+		psci_call(PSCI_SYSTEM_RESET);
+	cpu_halt_forever();
 }
 
 /*

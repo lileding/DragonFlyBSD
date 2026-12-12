@@ -32,8 +32,6 @@
  *
  * Entry:
  *   x0 = modulep (pointer to preload metadata)
- *
- * QEMU virt machine PL011 UART is at 0x09000000
  */
 
 .equ	SCTLR_M, 0x00000001
@@ -81,7 +79,6 @@
  *   Bit  [53]   = PXN (privileged execute never)
  *   Bit  [54]   = UXN (user execute never)
  */
-.equ	PTE_BLOCK_DEVICE, 0x0060000000000701	/* MAIR idx 0 (device), PXN+UXN */
 
 .equ	KERNBASE, 0xffffff8000000000
 /*
@@ -266,20 +263,6 @@ create_pagetables:
 	add	x2, x2, :lo12:ttbr0_l1
 	orr	x3, x2, #PTE_TABLE
 	str	x3, [x1]
-
-	/*
-	 * TTBR0 L1 entries: Identity map for low memory.
-	 * We need to map:
-	 *   - Device region at 0x00000000-0x3fffffff (for UART at 0x09000000)
-	 *   - RAM region containing the kernel load address
-	 *
-	 * Calculate which 1GB block contains the kernel (x28).
-	 * L1 entry index = (x28 >> 30) & 0x1ff
-	 */
-	
-	/* L1 entry 0: device map for 0x00000000-0x3fffffff */
-	ldr	x3, =PTE_BLOCK_DEVICE
-	str	x3, [x2]
 
 	/* L1 entry for the 1GB block containing our load address */
 	lsr	x4, x28, #30		/* Get 1GB index */

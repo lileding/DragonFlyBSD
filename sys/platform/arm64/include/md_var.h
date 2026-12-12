@@ -59,6 +59,16 @@ struct thread *cpu_exit_switch(struct thread *next);
 void cpu_gdinit(struct mdglobaldata *gd, int cpu);
 void cpu_idle(void);
 void cpu_setregs(void);
+struct efi_map_header;
+enum psci_conduit {
+	PSCI_NONE,
+	PSCI_SMC,
+	PSCI_HVC
+};
+struct acpi_table_madt;
+const struct acpi_table_madt *arm64_acpi_scan_tables(const struct efi_map_header *,
+					    int *timer_irq, vm_paddr_t *serial_base,
+					    int *serial_irq, enum psci_conduit *);
 uint64_t initarm(uintptr_t);
 
 #endif /* !_MACHINE_MD_VAR_H_ */
