@@ -24,6 +24,8 @@
  * SUCH DAMAGE.
  */
 
+#include "use_efirt.h"
+
 #include <sys/types.h>
 #include <sys/param.h>
 #include <sys/linker.h>
@@ -1182,13 +1184,21 @@ arp_gratuitous(struct ifnet *ifp __unused, struct ifaddr *ifa __unused)
 {
 }
 
-/*
- * inittodr - initialize time of day register
- */
+#if NEFIRT == 0
 void
-inittodr(time_t base __unused)
+inittodr(time_t base)
+{
+	struct timespec ts = { .tv_sec = base };
+
+	if (base > 0)
+		set_timeofday(&ts);
+}
+
+void
+resettodr(void)
 {
 }
+#endif
 
 /*
  * procfs register access stubs
@@ -1263,14 +1273,6 @@ splz(void)
  */
 void
 setsofttq(void)
-{
-}
-
-/*
- * resettodr - reset time of day register to system time
- */
-void
-resettodr(void)
 {
 }
 
