@@ -51,10 +51,8 @@
 
 #include "pl011_reg.h"
 
-#define	PL011_QEMU_BASE	0x09000000
-#define	PL011_QEMU_IRQ	33		/* SPI 1 */
-
 static volatile uint32_t *pl011_base;
+static int pl011_irq = -1;
 
 static __inline uint32_t
 pl011_rd(int reg)
@@ -239,12 +237,17 @@ pl011_cnprobe(struct consdev *cp)
 	cp->cn_probegood = 1;
 }
 
+void
+pl011_configure(vm_paddr_t base, int irq)
+{
+	pl011_base = (volatile uint32_t *)PHYS_TO_DMAP(base);
+	pl011_irq = irq;
+}
+
 static void
 pl011_cninit(struct consdev *cp)
 {
-	/* Use DMAP mapping for UART access after MMU enablement */
-	pl011_base = (volatile uint32_t *)PHYS_TO_DMAP(PL011_QEMU_BASE);
-	cp->cn_private = __DEVOLATILE(void *, pl011_base);
+	/* initarm has already mapped the console registers. */
 }
 
 /*
@@ -259,8 +262,9 @@ pl011_cninit_fini(struct consdev *cp)
 	pl011_wr(PL011_IMSC, 0);
 	dev = make_dev(&pl011_ops, 0, UID_ROOT, GID_WHEEL, 0600, "ttya");
 	cp->cn_dev = dev;
-	register_int(PL011_QEMU_IRQ, pl011_intr, dev, "pl011", NULL,
-	    INTR_MPSAFE, 0);
+	if (register_int(pl011_irq, pl011_intr, dev, "pl011", NULL,
+	    INTR_MPSAFE, 0) == NULL)
+		panic("PL011: cannot register IRQ %d", pl011_irq);
 }
 
 static void

@@ -44,6 +44,10 @@
 #define	PL011_MIS	0x040	/* Masked interrupt status */
 #define	PL011_ICR	0x044	/* Interrupt clear */
 
+#ifdef _KERNEL
+void	pl011_configure(vm_paddr_t base, int irq);
+#endif
+
 /* DR: error bits above the data byte */
 #define	PL011_DR_DATA	0x0ff
 #define	PL011_DR_FE	0x100	/* framing error */
