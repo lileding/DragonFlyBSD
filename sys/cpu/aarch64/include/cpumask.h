@@ -1,5 +1,5 @@
 /*
- * Placeholder cpumask definitions for arm64.
+ * CPU mask definitions for arm64.
  */
 
 #ifndef _CPU_CPUMASK_H_
@@ -121,10 +121,22 @@ typedef __cpumask_t cpumask_t;
 					(mask).ary[3] &= (val).ary[3]; \
 					} while (0)
 
-#define ATOMIC_CPUMASK_ORBIT(mask, i)	CPUMASK_ORBIT(mask, i)
-#define ATOMIC_CPUMASK_NANDBIT(mask, i)	CPUMASK_NANDBIT(mask, i)
-#define ATOMIC_CPUMASK_ORMASK(mask, val)	CPUMASK_ORMASK(mask, val)
-#define ATOMIC_CPUMASK_NANDMASK(mask, val)	CPUMASK_NANDMASK(mask, val)
+#define ATOMIC_CPUMASK_ORBIT(mask, i) \
+	__atomic_fetch_or(CPUMASK_ADDR(mask, i), CPUMASK_SIMPLE((i) & 63), \
+	    __ATOMIC_SEQ_CST)
+#define ATOMIC_CPUMASK_NANDBIT(mask, i) \
+	__atomic_fetch_and(CPUMASK_ADDR(mask, i), ~CPUMASK_SIMPLE((i) & 63), \
+	    __ATOMIC_SEQ_CST)
+#define ATOMIC_CPUMASK_ORMASK(mask, val) do { \
+	for (int _i = 0; _i < CPUMASK_ELEMENTS; ++_i) \
+		__atomic_fetch_or(&(mask).ary[_i], (val).ary[_i], \
+		    __ATOMIC_SEQ_CST); \
+} while (0)
+#define ATOMIC_CPUMASK_NANDMASK(mask, val) do { \
+	for (int _i = 0; _i < CPUMASK_ELEMENTS; ++_i) \
+		__atomic_fetch_and(&(mask).ary[_i], ~(val).ary[_i], \
+		    __ATOMIC_SEQ_CST); \
+} while (0)
 
 #define CPUMASK_ORBIT(mask, i)		((mask).ary[((i) >> 6) & 3] |= \
 					 CPUMASK_SIMPLE((i) & 63))

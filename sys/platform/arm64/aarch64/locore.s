@@ -22,6 +22,8 @@
  * EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
+#include "assym.h"
+
 .equ	BOOT_STACK_SIZE, 16384
 /*
  * ARM64 Kernel Entry Point (Stub)
@@ -146,6 +148,8 @@ _start:
 
 	/* Build minimal identity page tables and enable MMU */
 	bl	create_pagetables
+	adrp	x3, ttbr1_l0
+	add	x3, x3, :lo12:ttbr1_l0
 	bl	start_mmu
 
 	/*
@@ -332,9 +336,7 @@ start_mmu:
 	adrp	x0, ttbr0_l0
 	add	x0, x0, :lo12:ttbr0_l0
 	msr	ttbr0_el1, x0
-	adrp	x0, ttbr1_l0
-	add	x0, x0, :lo12:ttbr1_l0
-	msr	ttbr1_el1, x0
+	msr	ttbr1_el1, x3
 	isb
 
 	tlbi	vmalle1
@@ -361,6 +363,29 @@ start_mmu:
 	ret
 
 	.size	_start, . - _start
+
+	/* PSCI CPU_ON enters at the physical address with gd in x0. */
+	.globl	mpentry
+	.type	mpentry, @function
+mpentry:
+	msr	daifset, #0xf
+	msr	spsel, #1
+	mov	x18, x0
+	msr	tpidr_el1, x18
+	mov	x1, #(3 << 20)
+	msr	cpacr_el1, x1
+	adrp	x3, arm64_ttbr1_candidate
+	ldr	x3, [x3, :lo12:arm64_ttbr1_candidate]
+	bl	start_mmu
+	ldr	x1, =.Lap_virtual
+	br	x1
+.Lap_virtual:
+	mov	x29, xzr
+	ldr	x0, [x18, #GD_CURTHREAD]
+	ldr	x1, [x0, #TD_SP]
+	mov	sp, x1
+	b	cpu_idle_restore
+	.size	mpentry, . - mpentry
 
 	.bss
 	.p2align	12
