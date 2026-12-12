@@ -6,7 +6,7 @@
 # Loaded before share/mk/sys.mk sets the native DragonFly defaults.
 MACHINE_PLATFORM?=	${.MAKE.OS:tl}
 HOST_BINUTILSVER?=	system
-TARGET?=		${TARGET_ARCH}
+TARGET?=		${TARGET_ARCH:S,^aarch64$,arm64,}
 
 # Host makefiles set __USE_HOST_CCVER after sys.mk has been read.
 # Expand these defaults at recipe time so mkdep sees the same compiler.
