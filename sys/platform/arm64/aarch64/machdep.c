@@ -1730,26 +1730,6 @@ sys_sysarch(struct sysmsg *sysmsg __unused,
 }
 
 /*
- * ELF relocation stubs
- * These are needed for kernel module loading.
- */
-int
-elf_reloc(linker_file_t lf __unused, Elf_Addr relocbase __unused,
-    const void *data __unused, int type __unused,
-    elf_lookup_fn lookup __unused)
-{
-	return (EOPNOTSUPP);
-}
-
-int
-elf_reloc_local(linker_file_t lf __unused, Elf_Addr relocbase __unused,
-    const void *data __unused, int type __unused,
-    elf_lookup_fn lookup __unused)
-{
-	return (EOPNOTSUPP);
-}
-
-/*
  * Interrupt/timer support stubs
  */
 int
