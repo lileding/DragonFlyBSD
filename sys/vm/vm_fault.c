@@ -1818,6 +1818,75 @@ vm_fault_vpagetable(struct faultstate *fs, vm_pindex_t *pindex,
 	return (KERN_SUCCESS);
 }
 
+enum fault_lookup_step {
+	FAULT_LOOKUP_FOUND,
+	FAULT_LOOKUP_READREST,
+	FAULT_LOOKUP_NOT_FOUND,
+	FAULT_LOOKUP_BUSY,
+	FAULT_LOOKUP_WAIT,
+	FAULT_LOOKUP_ERROR
+};
+
+/*
+ * Look up the page in the current backing object.
+ *
+ * This only examines the object's page tree.  It does not allocate a page
+ * and does not call the pager.  The caller decides whether to continue to
+ * readrest or to the allocation path.
+ */
+static enum fault_lookup_step
+fault_page_lookup(struct faultstate *fs, vm_pindex_t pindex)
+{
+	vm_object_t object;
+	int error;
+	int queue;
+
+	object = fs->ba->object;
+	if (object->flags & OBJ_DEAD)
+		return (FAULT_LOOKUP_ERROR);
+
+	fs->mary[0] = vm_page_lookup_busy_try(object, pindex, TRUE, &error);
+	if (error)
+		return (FAULT_LOOKUP_BUSY);
+
+	if (fs->mary[0] == NULL)
+		return (FAULT_LOOKUP_NOT_FOUND);
+
+	/*
+	 * The page is busied for us.
+	 *
+	 * If reactivating a page from PQ_CACHE we may have to rate-limit.
+	 */
+	queue = fs->mary[0]->queue;
+	vm_page_unqueue_nowakeup(fs->mary[0]);
+
+	if ((queue - fs->mary[0]->pc) == PQ_CACHE && vm_paging_severe()) {
+		vm_page_activate(fs->mary[0]);
+		vm_page_wakeup(fs->mary[0]);
+		fs->mary[0] = NULL;
+		return (FAULT_LOOKUP_WAIT);
+	}
+
+	/*
+	 * If it still isn't completely valid (readable), or if a
+	 * read-ahead-mark is set on the VM page, continue to readrest.
+	 */
+	if (object != kernel_object) {
+		if ((fs->mary[0]->valid & VM_PAGE_BITS_ALL) !=
+		    VM_PAGE_BITS_ALL)
+			return (FAULT_LOOKUP_READREST);
+		if (fs->mary[0]->flags & PG_RAM) {
+			if (debug_cluster)
+				kprintf("R");
+			vm_page_flag_clear(fs->mary[0], PG_RAM);
+			return (FAULT_LOOKUP_READREST);
+		}
+	}
+
+	atomic_clear_int(&fs->first_ba->flags, VM_MAP_BACK_EXCL_HEUR);
+	return (FAULT_LOOKUP_FOUND);
+}
+
 /*
  * This is the core of the vm_fault code.
  *
@@ -1851,7 +1920,6 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 {
 	vm_map_backing_t next_ba;
 	vm_pindex_t pindex;
-	int error;
 
 	ASSERT_LWKT_TOKEN_HELD(vm_object_token(fs->first_ba->object));
 	fs->prot = fs->first_prot;
@@ -1883,91 +1951,37 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 	/* vm_object_hold(fs->ba->object); implied b/c ba == first_ba */
 
 	for (;;) {
-		/*
-		 * If the object is dead, we stop here
-		 */
-		if (fs->ba->object->flags & OBJ_DEAD) {
-			vm_object_pip_wakeup(fs->first_ba->object);
-			unlock_things(fs);
-			return (KERN_PROTECTION_FAILURE);
-		}
-
-		/*
-		 * See if the page is resident.  Wait/Retry if the page is
-		 * busy (lots of stuff may have changed so we can't continue
-		 * in that case).
-		 *
-		 * We can theoretically allow the soft-busy case on a read
-		 * fault if the page is marked valid, but since such
-		 * pages are typically already pmap'd, putting that
-		 * special case in might be more effort then it is
-		 * worth.  We cannot under any circumstances mess
-		 * around with a vm_page_t->busy page except, perhaps,
-		 * to pmap it.
-		 */
-		fs->mary[0] = vm_page_lookup_busy_try(fs->ba->object, pindex,
-						      TRUE, &error);
-		if (error) {
+		switch (fault_page_lookup(fs, pindex)) {
+		case FAULT_LOOKUP_FOUND:
+			goto page_found;
+		case FAULT_LOOKUP_READREST:
+			goto readrest;
+		case FAULT_LOOKUP_NOT_FOUND:
+			break;
+		case FAULT_LOOKUP_BUSY:
 			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			vm_page_sleep_busy(fs->mary[0], TRUE, "vmpfw");
 			mycpu->gd_cnt.v_intrans++;
 			fs->mary[0] = NULL;
 			return (KERN_TRY_AGAIN);
-		}
-		if (fs->mary[0]) {
-			/*
-			 * The page is busied for us.
-			 *
-			 * If reactivating a page from PQ_CACHE we may have
-			 * to rate-limit.
-			 */
-			int queue = fs->mary[0]->queue;
-			vm_page_unqueue_nowakeup(fs->mary[0]);
+		case FAULT_LOOKUP_WAIT:
+			vm_object_pip_wakeup(fs->first_ba->object);
+			unlock_things(fs);
+			if (allow_nofault == 0 ||
+			    (curthread->td_flags & TDF_NOFAULT) == 0) {
+				thread_t td;
 
-			if ((queue - fs->mary[0]->pc) == PQ_CACHE &&
-			    vm_paging_severe()) {
-				vm_page_activate(fs->mary[0]);
-				vm_page_wakeup(fs->mary[0]);
-				fs->mary[0] = NULL;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				if (allow_nofault == 0 ||
-				    (curthread->td_flags & TDF_NOFAULT) == 0) {
-					thread_t td;
-
-					vm_wait_pfault();
-					td = curthread;
-					if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
-						return (KERN_PROTECTION_FAILURE);
-				}
-				return (KERN_TRY_AGAIN);
+				vm_wait_pfault();
+				td = curthread;
+				if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
+					return (KERN_PROTECTION_FAILURE);
 			}
-
-			/*
-			 * If it still isn't completely valid (readable),
-			 * or if a read-ahead-mark is set on the VM page,
-			 * jump to readrest, else we found the page and
-			 * can return.
-			 *
-			 * We can release the spl once we have marked the
-			 * page busy.
-			 */
-			if (fs->mary[0]->object != kernel_object) {
-				if ((fs->mary[0]->valid & VM_PAGE_BITS_ALL) !=
-				    VM_PAGE_BITS_ALL) {
-					goto readrest;
-				}
-				if (fs->mary[0]->flags & PG_RAM) {
-					if (debug_cluster)
-						kprintf("R");
-					vm_page_flag_clear(fs->mary[0], PG_RAM);
-					goto readrest;
-				}
-			}
-			atomic_clear_int(&fs->first_ba->flags,
-					 VM_MAP_BACK_EXCL_HEUR);
-			break; /* break to PAGE HAS BEEN FOUND */
+			return (KERN_TRY_AGAIN);
+		case FAULT_LOOKUP_ERROR:
+			vm_object_pip_wakeup(fs->first_ba->object);
+			unlock_things(fs);
+			return (KERN_PROTECTION_FAILURE);
 		}
 
 		/*
@@ -2349,6 +2363,7 @@ next:
 		vm_object_pip_add(next_ba->object, 1);
 	}
 
+page_found:
 	/*
 	 * PAGE HAS BEEN FOUND. [Loop invariant still holds -- the object lock
 	 * is held.]
