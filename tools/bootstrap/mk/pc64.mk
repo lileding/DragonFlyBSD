@@ -21,18 +21,5 @@ _pack-bios: .USE
 	${_ufs} -O 1m -M 2g -b 25% ${_disk} ${_root}
 	${_image_bin}/pc-boot.nx ${_root}/boot/mbr ${_root}/boot/boot ${_disk}
 
-_pack-uefi: .USE
-	mkdir -p ${_stage}/esp/EFI/BOOT
-	cp ${_root}/boot/boot1.efi ${_stage}/esp/EFI/BOOT/BOOTX64.EFI
-	${_makefs} -t msdos -s 64m \
-	    -o fat_type=32,sectors_per_cluster=1,sectors_per_fat=1024,hidden_sectors=2048 \
-	    ${_stage}/esp.img ${_stage}/esp
-# Reserve 1 MiB for GPT, 64 MiB for the ESP and 1 MiB for disklabel64.
-	${_ufs} -O 66m -M 2g -b 25% ${_disk} ${_root}
-	dd if=${_stage}/esp.img of=${_disk} bs=1048576 seek=1 conv=notrunc
-	${_image_bin}/uefi-boot.nx ${_disk}
-
-.for prog in pc-boot uefi-boot
-_${prog}: .PHONY .MAKE
-	${MAKE} -C ${_image_bin} -f ${.CURDIR}/tools/bootstrap/mk/boot.mk BOOTPROG=${prog}
-.endfor
+_pc-boot: .PHONY .MAKE
+	${MAKE} -C ${_image_bin} -f ${.CURDIR}/tools/bootstrap/mk/boot.mk BOOTPROG=pc-boot
