@@ -2100,6 +2100,85 @@ fault_page_pager(struct faultstate *fs, vm_pindex_t pindex, int *errorp)
 	return (FAULT_PAGER_ERROR);
 }
 
+enum fault_resolve_step {
+	FAULT_RESOLVE_FOUND,
+	FAULT_RESOLVE_NEXT,
+	FAULT_RESOLVE_RETRY,
+	FAULT_RESOLVE_BUSY,
+	FAULT_RESOLVE_WAIT,
+	FAULT_RESOLVE_ERROR
+};
+
+/*
+ * Resolve one page in the current backing object.
+ *
+ * Lookup, allocation, and the pager call are kept separate.  This
+ * function only decides which of them runs and folds their result into
+ * one traversal step.  It does not unlock or release PIP; the caller
+ * owns the common cleanup.
+ */
+static enum fault_resolve_step
+fault_resolve_page(struct faultstate *fs, vm_pindex_t pindex, int *errorp)
+{
+	enum fault_lookup_step lstep;
+	enum fault_alloc_step astep;
+	enum fault_pager_step pstep;
+
+	*errorp = KERN_PROTECTION_FAILURE;
+
+	lstep = fault_page_lookup(fs, pindex);
+	switch (lstep) {
+	case FAULT_LOOKUP_FOUND:
+		return (FAULT_RESOLVE_FOUND);
+	case FAULT_LOOKUP_BUSY:
+		return (FAULT_RESOLVE_BUSY);
+	case FAULT_LOOKUP_WAIT:
+		return (FAULT_RESOLVE_WAIT);
+	case FAULT_LOOKUP_ERROR:
+		return (FAULT_RESOLVE_ERROR);
+	case FAULT_LOOKUP_READREST:
+		goto readrest;
+	case FAULT_LOOKUP_NOT_FOUND:
+		break;
+	}
+
+	astep = fault_page_alloc(fs, pindex);
+	switch (astep) {
+	case FAULT_ALLOC_SKIP:
+	case FAULT_ALLOC_PAGER:
+		break;
+	case FAULT_ALLOC_READREST:
+		goto readrest;
+	case FAULT_ALLOC_NEXT:
+		return (FAULT_RESOLVE_NEXT);
+	case FAULT_ALLOC_RETRY:
+		return (FAULT_RESOLVE_RETRY);
+	case FAULT_ALLOC_WAIT:
+		return (FAULT_RESOLVE_WAIT);
+	case FAULT_ALLOC_ERROR:
+		return (FAULT_RESOLVE_ERROR);
+	}
+
+readrest:
+	if (!TRYPAGER(fs))
+		return (FAULT_RESOLVE_NEXT);
+
+	pstep = fault_page_pager(fs, pindex, errorp);
+	switch (pstep) {
+	case FAULT_PAGER_FOUND:
+		return (FAULT_RESOLVE_FOUND);
+	case FAULT_PAGER_NEXT:
+		return (FAULT_RESOLVE_NEXT);
+	case FAULT_PAGER_RETRY:
+		return (FAULT_RESOLVE_RETRY);
+	case FAULT_PAGER_ERROR:
+		return (FAULT_RESOLVE_ERROR);
+	}
+
+	/* NOT REACHED */
+	return (FAULT_RESOLVE_ERROR);
+}
+
 /*
  * This is the core of the vm_fault code.
  *
@@ -2165,21 +2244,23 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 	/* vm_object_hold(fs->ba->object); implied b/c ba == first_ba */
 
 	for (;;) {
-		switch (fault_page_lookup(fs, pindex)) {
-		case FAULT_LOOKUP_FOUND:
+		switch (fault_resolve_page(fs, pindex, &error)) {
+		case FAULT_RESOLVE_FOUND:
 			goto page_found;
-		case FAULT_LOOKUP_READREST:
-			goto readrest;
-		case FAULT_LOOKUP_NOT_FOUND:
-			break;
-		case FAULT_LOOKUP_BUSY:
+		case FAULT_RESOLVE_NEXT:
+			goto next;
+		case FAULT_RESOLVE_RETRY:
+			vm_object_pip_wakeup(fs->first_ba->object);
+			unlock_things(fs);
+			return (KERN_TRY_AGAIN);
+		case FAULT_RESOLVE_BUSY:
 			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			vm_page_sleep_busy(fs->mary[0], TRUE, "vmpfw");
 			mycpu->gd_cnt.v_intrans++;
 			fs->mary[0] = NULL;
 			return (KERN_TRY_AGAIN);
-		case FAULT_LOOKUP_WAIT:
+		case FAULT_RESOLVE_WAIT:
 			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			if (allow_nofault == 0 ||
@@ -2192,59 +2273,10 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 					return (KERN_PROTECTION_FAILURE);
 			}
 			return (KERN_TRY_AGAIN);
-		case FAULT_LOOKUP_ERROR:
+		case FAULT_RESOLVE_ERROR:
 			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
-			return (KERN_PROTECTION_FAILURE);
-		}
-
-		switch (fault_page_alloc(fs, pindex)) {
-		case FAULT_ALLOC_SKIP:
-		case FAULT_ALLOC_PAGER:
-			break;
-		case FAULT_ALLOC_READREST:
-			goto readrest;
-		case FAULT_ALLOC_NEXT:
-			goto next;
-		case FAULT_ALLOC_RETRY:
-			vm_object_pip_wakeup(fs->first_ba->object);
-			unlock_things(fs);
-			return (KERN_TRY_AGAIN);
-		case FAULT_ALLOC_WAIT:
-			vm_object_pip_wakeup(fs->first_ba->object);
-			unlock_things(fs);
-			if (allow_nofault == 0 ||
-			    (curthread->td_flags & TDF_NOFAULT) == 0) {
-				thread_t td;
-
-				vm_wait_pfault();
-				td = curthread;
-				if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
-					return (KERN_PROTECTION_FAILURE);
-			}
-			return (KERN_TRY_AGAIN);
-		case FAULT_ALLOC_ERROR:
-			vm_object_pip_wakeup(fs->first_ba->object);
-			unlock_things(fs);
-			return (KERN_PROTECTION_FAILURE);
-		}
-
-readrest:
-		if (TRYPAGER(fs)) {
-			switch (fault_page_pager(fs, pindex, &error)) {
-			case FAULT_PAGER_FOUND:
-				goto page_found;
-			case FAULT_PAGER_NEXT:
-				goto next;
-			case FAULT_PAGER_RETRY:
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			case FAULT_PAGER_ERROR:
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (error);
-			}
+			return (error);
 		}
 
 next:
