@@ -274,7 +274,6 @@ cleanup_fault(struct faultstate *fs)
 		} else {
 			vm_page_free(fs->first_m);
 		}
-		vm_object_pip_wakeup(fs->ba->object);
 		fs->first_m = NULL;
 
 		/*
@@ -731,8 +730,8 @@ RetryFault:
 	/*
 	 * Now we have the actual (object, pindex), fault in the page.  If
 	 * vm_fault_object() fails it will unlock and deallocate the FS
-	 * data.   If it succeeds everything remains locked and fs->ba->object
-	 * will have an additional PIP count if fs->ba != fs->first_ba.
+	 * data.   If it succeeds everything remains locked.  The PIP count
+	 * protects only the object currently being resolved.
 	 *
 	 * vm_fault_object will set fs->prot for the pmap operation.  It is
 	 * allowed to set VM_PROT_WRITE if fault_type == VM_PROT_READ if the
@@ -1394,8 +1393,8 @@ RetryFault:
 	/*
 	 * Now we have the actual (object, pindex), fault in the page.  If
 	 * vm_fault_object() fails it will unlock and deallocate the FS
-	 * data.   If it succeeds everything remains locked and fs->ba->object
-	 * will have an additinal PIP count if fs->ba != fs->first_ba.
+	 * data.   If it succeeds everything remains locked.  The PIP count
+	 * protects only the object currently being resolved.
 	 */
 	fs.mary[0] = NULL;
 	result = vm_fault_object(&fs, first_pindex, fault_type, 1);
@@ -1608,8 +1607,8 @@ RetryFault:
 	/*
 	 * Now we have the actual (object, pindex), fault in the page.  If
 	 * vm_fault_object() fails it will unlock and deallocate the FS
-	 * data.   If it succeeds everything remains locked and fs->ba->object
-	 * will have an additinal PIP count if fs->ba != fs->first_ba.
+	 * data.   If it succeeds everything remains locked.  The PIP count
+	 * protects only the object currently being resolved.
 	 *
 	 * On KERN_TRY_AGAIN vm_fault_object() leaves fs.first_ba intact.
 	 * We may have to upgrade its lock to handle the requested fault.
@@ -1829,9 +1828,8 @@ vm_fault_vpagetable(struct faultstate *fs, vm_pindex_t *pindex,
  *
  * On failure (fs) is unlocked and deallocated and the caller may return or
  * retry depending on the failure code.  On success (fs) is NOT unlocked or
- * deallocated, fs.mary[0] will contained a resolved, busied page, and fs.ba's
- * object will have an additional PIP count if it is not equal to
- * fs.first_ba.
+ * deallocated, fs.mary[0] will contain a resolved, busied page.  PIP is held
+ * only while resolving the current object.
  *
  * If locks based on fs->first_shared or fs->shared are insufficient,
  * clear the appropriate field(s) and return RETRY.  COWs require that
@@ -1844,13 +1842,212 @@ vm_fault_vpagetable(struct faultstate *fs, vm_pindex_t *pindex,
  *
  * fs->first_ba->object must be held on call.
  */
+enum vm_fault_object_step {
+	VM_FAULT_OBJECT_FOUND,
+	VM_FAULT_OBJECT_NEXT,
+	VM_FAULT_OBJECT_RETRY,
+	VM_FAULT_OBJECT_BUSY,
+	VM_FAULT_OBJECT_WAIT,
+	VM_FAULT_OBJECT_ERROR
+};
+
+static enum vm_fault_object_step
+resolve_page(struct faultstate *fs, vm_pindex_t pindex, int *errorp)
+{
+	vm_object_t object;
+	int error;
+	int queue;
+	int seqaccess;
+	int rv;
+
+	*errorp = KERN_SUCCESS;
+	object = fs->ba->object;
+
+	if (object->flags & OBJ_DEAD) {
+		*errorp = KERN_PROTECTION_FAILURE;
+		return (VM_FAULT_OBJECT_ERROR);
+	}
+
+	fs->mary[0] = vm_page_lookup_busy_try(object, pindex, TRUE, &error);
+	if (error)
+		return (VM_FAULT_OBJECT_BUSY);
+
+	if (fs->mary[0] != NULL) {
+		/* The page is busied for us. */
+		queue = fs->mary[0]->queue;
+		vm_page_unqueue_nowakeup(fs->mary[0]);
+
+		if ((queue - fs->mary[0]->pc) == PQ_CACHE &&
+		    vm_paging_severe()) {
+			vm_page_activate(fs->mary[0]);
+			vm_page_wakeup(fs->mary[0]);
+			fs->mary[0] = NULL;
+			return (VM_FAULT_OBJECT_WAIT);
+		}
+
+		if (object == kernel_object ||
+		    ((fs->mary[0]->valid & VM_PAGE_BITS_ALL) ==
+		     VM_PAGE_BITS_ALL &&
+		     (fs->mary[0]->flags & PG_RAM) == 0)) {
+			atomic_clear_int(&fs->first_ba->flags,
+			    VM_MAP_BACK_EXCL_HEUR);
+			return (VM_FAULT_OBJECT_FOUND);
+		}
+
+		if (fs->mary[0]->flags & PG_RAM) {
+			if (debug_cluster)
+				kprintf("R");
+			vm_page_flag_clear(fs->mary[0], PG_RAM);
+		}
+
+		if (!TRYPAGER(fs))
+			return (VM_FAULT_OBJECT_NEXT);
+	}
+
+	/* Allocate a page only when the lookup did not find one. */
+	if (fs->mary[0] == NULL &&
+	    (TRYPAGER(fs) || fs->ba == fs->first_ba)) {
+		if (fs->ba != fs->first_ba &&
+		    object->type == OBJT_SWAP &&
+		    swap_pager_haspage_locked(object, pindex) == 0)
+			return (VM_FAULT_OBJECT_NEXT);
+
+		atomic_set_int(&fs->first_ba->flags,
+		    VM_MAP_BACK_EXCL_HEUR);
+		if (fs->ba == fs->first_ba && fs->first_shared) {
+			fs->first_shared = 0;
+			return (VM_FAULT_OBJECT_RETRY);
+		}
+		if (fs->ba != fs->first_ba && fs->shared) {
+			fs->first_shared = 0;
+			fs->shared = 0;
+			return (VM_FAULT_OBJECT_RETRY);
+		}
+
+		if (pindex >= object->size) {
+			*errorp = KERN_PROTECTION_FAILURE;
+			return (VM_FAULT_OBJECT_ERROR);
+		}
+
+		fs->mary[0] = NULL;
+		if (object->type != OBJT_MGTDEVICE) {
+			if (!vm_paging_severe()) {
+				fs->mary[0] = vm_page_alloc(object, pindex,
+				    ((fs->vp || fs->ba->backing_ba) ?
+				    VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL :
+				    VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL |
+				    VM_ALLOC_USE_GD | VM_ALLOC_ZERO));
+			}
+			if (fs->mary[0] == NULL)
+				return (VM_FAULT_OBJECT_WAIT);
+		}
+	}
+
+	if (!TRYPAGER(fs))
+		return (VM_FAULT_OBJECT_NEXT);
+
+	if (fs->ba == fs->first_ba && fs->first_shared) {
+		if (fs->mary[0]) {
+			vm_page_deactivate(fs->mary[0]);
+			vm_page_wakeup(fs->mary[0]);
+			fs->mary[0] = NULL;
+		}
+		fs->first_shared = 0;
+		return (VM_FAULT_OBJECT_RETRY);
+	}
+	if (fs->ba != fs->first_ba && fs->shared) {
+		if (fs->mary[0]) {
+			vm_page_deactivate(fs->mary[0]);
+			vm_page_wakeup(fs->mary[0]);
+			fs->mary[0] = NULL;
+		}
+		fs->first_shared = 0;
+		fs->shared = 0;
+		return (VM_FAULT_OBJECT_RETRY);
+	}
+
+	if (vm_map_entry_behavior(fs->entry) == MAP_ENTRY_BEHAV_RANDOM)
+		seqaccess = 0;
+	else
+		seqaccess = -1;
+
+	rv = vm_pager_get_page(object, pindex, &fs->mary[0], seqaccess);
+	if (rv == VM_PAGER_OK) {
+		++fs->hardfault;
+		if (object->type == OBJT_MGTDEVICE)
+			return (VM_FAULT_OBJECT_FOUND);
+
+		fs->mary[0] = vm_page_lookup(object, pindex);
+		if (fs->mary[0]) {
+			vm_page_activate(fs->mary[0]);
+			vm_page_wakeup(fs->mary[0]);
+			fs->mary[0] = NULL;
+		}
+		return (VM_FAULT_OBJECT_RETRY);
+	}
+
+	if (rv == VM_PAGER_FAIL) {
+		if (fs->ba != fs->first_ba && fs->mary[0]) {
+			vm_page_free(fs->mary[0]);
+			fs->mary[0] = NULL;
+		}
+		return (VM_FAULT_OBJECT_NEXT);
+	}
+
+	if (rv == VM_PAGER_ERROR) {
+		if (curproc) {
+			kprintf("vm_fault: pager read error, pid %d (%s)\n",
+			    curproc->p_pid, curproc->p_comm);
+		} else {
+			kprintf("vm_fault: pager read error, thread %p (%s)\n",
+			    curthread, curthread->td_comm);
+		}
+	}
+	if (fs->mary[0]) {
+		vnode_pager_freepage(fs->mary[0]);
+		fs->mary[0] = NULL;
+	}
+	*errorp = (rv == VM_PAGER_ERROR) ? KERN_FAILURE :
+	    KERN_PROTECTION_FAILURE;
+	return (VM_FAULT_OBJECT_ERROR);
+}
+
+static enum vm_fault_object_step
+resolve_page_with_pip(struct faultstate *fs, vm_pindex_t pindex, int *errorp)
+{
+	enum vm_fault_object_step step;
+
+	vm_object_pip_add(fs->ba->object, 1);
+	step = resolve_page(fs, pindex, errorp);
+	vm_object_pip_wakeup(fs->ba->object);
+	return (step);
+}
+
+static int
+vm_fault_object_wait(struct faultstate *fs, int allow_nofault)
+{
+	thread_t td;
+
+	unlock_things(fs);
+	if (allow_nofault == 0 ||
+	    (curthread->td_flags & TDF_NOFAULT) == 0) {
+		vm_wait_pfault();
+		td = curthread;
+		if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
+			return (KERN_PROTECTION_FAILURE);
+	}
+	return (KERN_TRY_AGAIN);
+}
+
 static
 int
 vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 		vm_prot_t fault_type, int allow_nofault)
 {
+	vm_map_backing_t ba;
 	vm_map_backing_t next_ba;
 	vm_pindex_t pindex;
+	enum vm_fault_object_step step;
 	int error;
 
 	ASSERT_LWKT_TOKEN_HELD(vm_object_token(fs->first_ba->object));
@@ -1858,610 +2055,95 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 	pindex = first_pindex;
 	KKASSERT(fs->ba == fs->first_ba);
 
-	vm_object_pip_add(fs->first_ba->object, 1);
-
-	/* 
-	 * If a read fault occurs we try to upgrade the page protection
-	 * and make it also writable if possible.  There are three cases
-	 * where we cannot make the page mapping writable:
-	 *
-	 * (1) The mapping is read-only or the VM object is read-only,
-	 *     fs->prot above will simply not have VM_PROT_WRITE set.
-	 *
-	 * (2) If the VM page is read-only or copy-on-write, upgrading would
-	 *     just result in an unnecessary COW fault.
-	 *
-	 * (3) If the pmap specifically requests A/M bit emulation, downgrade
-	 *     here.
-	 */
 	if (curthread->td_lwp && curthread->td_lwp->lwp_vmspace &&
 	    pmap_emulate_ad_bits(&curthread->td_lwp->lwp_vmspace->vm_pmap)) {
 		if ((fault_type & VM_PROT_WRITE) == 0)
 			fs->prot &= ~VM_PROT_WRITE;
 	}
 
-	/* vm_object_hold(fs->ba->object); implied b/c ba == first_ba */
+	for (ba = fs->first_ba; ba != NULL; ba = next_ba) {
+		fs->ba = ba;
+		next_ba = NULL;
+		step = resolve_page_with_pip(fs, pindex, &error);
 
-	for (;;) {
-		/*
-		 * If the object is dead, we stop here
-		 */
-		if (fs->ba->object->flags & OBJ_DEAD) {
-			vm_object_pip_wakeup(fs->first_ba->object);
-			unlock_things(fs);
-			return (KERN_PROTECTION_FAILURE);
-		}
+		switch (step) {
+		case VM_FAULT_OBJECT_FOUND:
+			break;
 
-		/*
-		 * See if the page is resident.  Wait/Retry if the page is
-		 * busy (lots of stuff may have changed so we can't continue
-		 * in that case).
-		 *
-		 * We can theoretically allow the soft-busy case on a read
-		 * fault if the page is marked valid, but since such
-		 * pages are typically already pmap'd, putting that
-		 * special case in might be more effort then it is
-		 * worth.  We cannot under any circumstances mess
-		 * around with a vm_page_t->busy page except, perhaps,
-		 * to pmap it.
-		 */
-		fs->mary[0] = vm_page_lookup_busy_try(fs->ba->object, pindex,
-						      TRUE, &error);
-		if (error) {
-			vm_object_pip_wakeup(fs->first_ba->object);
+		case VM_FAULT_OBJECT_NEXT:
+			if (fs->ba == fs->first_ba)
+				fs->first_m = fs->mary[0];
+
+			next_ba = fs->ba->backing_ba;
+			if (next_ba == NULL) {
+				if (fs->ba != fs->first_ba) {
+					vm_object_drop(fs->ba->object);
+					fs->ba = fs->first_ba;
+					pindex = first_pindex;
+					fs->mary[0] = fs->first_m;
+				}
+				fs->first_m = NULL;
+				vm_page_zero_fill(fs->mary[0]);
+				mycpu->gd_cnt.v_zfod++;
+				fs->mary[0]->valid = VM_PAGE_BITS_ALL;
+				step = VM_FAULT_OBJECT_FOUND;
+				break;
+			}
+
+			if (fs->shared)
+				vm_object_hold_shared(next_ba->object);
+			else
+				vm_object_hold(next_ba->object);
+			KKASSERT(next_ba == fs->ba->backing_ba);
+			pindex -= OFF_TO_IDX(fs->ba->offset);
+			pindex += OFF_TO_IDX(next_ba->offset);
+			if (fs->ba != fs->first_ba) {
+				vm_object_lock_swap();
+				vm_object_drop(fs->ba->object);
+			}
+			fs->ba = next_ba;
+			continue;
+
+		case VM_FAULT_OBJECT_BUSY:
 			unlock_things(fs);
 			vm_page_sleep_busy(fs->mary[0], TRUE, "vmpfw");
 			mycpu->gd_cnt.v_intrans++;
 			fs->mary[0] = NULL;
 			return (KERN_TRY_AGAIN);
-		}
-		if (fs->mary[0]) {
-			/*
-			 * The page is busied for us.
-			 *
-			 * If reactivating a page from PQ_CACHE we may have
-			 * to rate-limit.
-			 */
-			int queue = fs->mary[0]->queue;
-			vm_page_unqueue_nowakeup(fs->mary[0]);
 
-			if ((queue - fs->mary[0]->pc) == PQ_CACHE &&
-			    vm_paging_severe()) {
-				vm_page_activate(fs->mary[0]);
-				vm_page_wakeup(fs->mary[0]);
-				fs->mary[0] = NULL;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				if (allow_nofault == 0 ||
-				    (curthread->td_flags & TDF_NOFAULT) == 0) {
-					thread_t td;
+		case VM_FAULT_OBJECT_WAIT:
+			return (vm_fault_object_wait(fs, allow_nofault));
 
-					vm_wait_pfault();
-					td = curthread;
-					if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
-						return (KERN_PROTECTION_FAILURE);
-				}
-				return (KERN_TRY_AGAIN);
-			}
-
-			/*
-			 * If it still isn't completely valid (readable),
-			 * or if a read-ahead-mark is set on the VM page,
-			 * jump to readrest, else we found the page and
-			 * can return.
-			 *
-			 * We can release the spl once we have marked the
-			 * page busy.
-			 */
-			if (fs->mary[0]->object != kernel_object) {
-				if ((fs->mary[0]->valid & VM_PAGE_BITS_ALL) !=
-				    VM_PAGE_BITS_ALL) {
-					goto readrest;
-				}
-				if (fs->mary[0]->flags & PG_RAM) {
-					if (debug_cluster)
-						kprintf("R");
-					vm_page_flag_clear(fs->mary[0], PG_RAM);
-					goto readrest;
-				}
-			}
-			atomic_clear_int(&fs->first_ba->flags,
-					 VM_MAP_BACK_EXCL_HEUR);
-			break; /* break to PAGE HAS BEEN FOUND */
-		}
-
-		/*
-		 * Page is not resident, If this is the search termination
-		 * or the pager might contain the page, allocate a new page.
-		 */
-		if (TRYPAGER(fs) || fs->ba == fs->first_ba) {
-			/*
-			 * If this is a SWAP object we can use the shared
-			 * lock to check existence of a swap block.  If
-			 * there isn't one we can skip to the next object.
-			 *
-			 * However, if this is the first object we allocate
-			 * a page now just in case we need to copy to it
-			 * later.
-			 */
-			if (fs->ba != fs->first_ba &&
-			    fs->ba->object->type == OBJT_SWAP) {
-				if (swap_pager_haspage_locked(fs->ba->object,
-							      pindex) == 0) {
-					goto next;
-				}
-			}
-
-			/*
-			 * Allocating, must be exclusive.
-			 */
-			atomic_set_int(&fs->first_ba->flags,
-				       VM_MAP_BACK_EXCL_HEUR);
-			if (fs->ba == fs->first_ba && fs->first_shared) {
-				fs->first_shared = 0;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			}
-			if (fs->ba != fs->first_ba && fs->shared) {
-				fs->first_shared = 0;
-				fs->shared = 0;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			}
-
-			/*
-			 * If the page is beyond the object size we fail
-			 */
-			if (pindex >= fs->ba->object->size) {
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_PROTECTION_FAILURE);
-			}
-
-			/*
-			 * Allocate a new page for this object/offset pair.
-			 *
-			 * It is possible for the allocation to race, so
-			 * handle the case.
-			 *
-			 * Does not apply to OBJT_MGTDEVICE (e.g. gpu / drm
-			 * subsystem).  For OBJT_MGTDEVICE the pages are not
-			 * indexed in the VM object at all but instead directly
-			 * entered into the pmap.
-			 */
-			fs->mary[0] = NULL;
-			if (fs->ba->object->type == OBJT_MGTDEVICE)
-				goto readrest;
-
-			if (!vm_paging_severe()) {
-				fs->mary[0] = vm_page_alloc(fs->ba->object,
-				    pindex,
-				    ((fs->vp || fs->ba->backing_ba) ?
-					VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL :
-					VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL |
-					VM_ALLOC_USE_GD | VM_ALLOC_ZERO));
-			}
-			if (fs->mary[0] == NULL) {
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				if (allow_nofault == 0 ||
-				    (curthread->td_flags & TDF_NOFAULT) == 0) {
-					thread_t td;
-
-					vm_wait_pfault();
-					td = curthread;
-					if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
-						return (KERN_PROTECTION_FAILURE);
-				}
-				return (KERN_TRY_AGAIN);
-			}
-
-			/*
-			 * Fall through to readrest.  We have a new page which
-			 * will have to be paged (since m->valid will be 0).
-			 */
-		}
-
-readrest:
-		/*
-		 * We have found an invalid or partially valid page, a
-		 * page with a read-ahead mark which might be partially or
-		 * fully valid (and maybe dirty too), or we have allocated
-		 * a new page.
-		 *
-		 * Attempt to fault-in the page if there is a chance that the
-		 * pager has it, and potentially fault in additional pages
-		 * at the same time.
-		 *
-		 * If TRYPAGER is true then fs.mary[0] will be non-NULL and
-		 * busied for us.
-		 */
-		if (TRYPAGER(fs)) {
-			u_char behavior = vm_map_entry_behavior(fs->entry);
-			vm_object_t object;
-			vm_page_t first_m;
-			int seqaccess;
-			int rv;
-
-			if (behavior == MAP_ENTRY_BEHAV_RANDOM)
-				seqaccess = 0;
-			else
-				seqaccess = -1;
-
-			/*
-			 * Doing I/O may synchronously insert additional
-			 * pages so we can't be shared at this point either.
-			 *
-			 * NOTE: We can't free fs->mary[0] here in the
-			 *	 allocated case (fs->ba != fs->first_ba) as
-			 *	 this would require an exclusively locked
-			 *	 VM object.
-			 */
-			if (fs->ba == fs->first_ba && fs->first_shared) {
-				if (fs->mary[0]) {
-					vm_page_deactivate(fs->mary[0]);
-					vm_page_wakeup(fs->mary[0]);
-					fs->mary[0]= NULL;
-				}
-				fs->first_shared = 0;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			}
-			if (fs->ba != fs->first_ba && fs->shared) {
-				if (fs->mary[0]) {
-					vm_page_deactivate(fs->mary[0]);
-					vm_page_wakeup(fs->mary[0]);
-					fs->mary[0] = NULL;
-				}
-				fs->first_shared = 0;
-				fs->shared = 0;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			}
-
-			object = fs->ba->object;
-			first_m = NULL;
-
-			/* object is held, no more access to entry or ba's */
-
-			/*
-			 * Acquire the page data.  We still hold object
-			 * and the page has been BUSY's.
-			 *
-			 * We own the page, but we must re-issue the lookup
-			 * because the pager may have replaced it (for example,
-			 * in order to enter a fictitious page into the
-			 * object).  In this situation the pager will have
-			 * cleaned up the old page and left the new one
-			 * busy for us.
-			 *
-			 * If we got here through a PG_RAM read-ahead
-			 * mark the page may be partially dirty and thus
-			 * not freeable.  Don't bother checking to see
-			 * if the pager has the page because we can't free
-			 * it anyway.  We have to depend on the get_page
-			 * operation filling in any gaps whether there is
-			 * backing store or not.
-			 *
-			 * We must dispose of the page (fs->mary[0]) and also
-			 * possibly first_m (the fronting layer).  If
-			 * this is a write fault leave the page intact
-			 * because we will probably have to copy fs->mary[0]
-			 * to fs->first_m on the retry.  If this is a
-			 * read fault we probably won't need the page.
-			 *
-			 * For OBJT_MGTDEVICE (and eventually all types),
-			 * fs->mary[0] is not pre-allocated and may be set
-			 * to a vm_page (busied for us) without being inserted
-			 * into the object.  In this case we want to return
-			 * the vm_page directly so the caller can issue the
-			 * pmap_enter().
-			 */
-			rv = vm_pager_get_page(object, pindex,
-					       &fs->mary[0], seqaccess);
-
-			if (rv == VM_PAGER_OK) {
-				++fs->hardfault;
-				if (object->type == OBJT_MGTDEVICE) {
-					break;
-				}
-
-				fs->mary[0] = vm_page_lookup(object, pindex);
-				if (fs->mary[0]) {
-					vm_page_activate(fs->mary[0]);
-					vm_page_wakeup(fs->mary[0]);
-					fs->mary[0] = NULL;
-				}
-
-				if (fs->mary[0]) {
-					/* NOT REACHED */
-					/* have page */
-					break;
-				}
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			}
-
-			/*
-			 * If the pager doesn't have the page, continue on
-			 * to the next object.  Retain the vm_page if this
-			 * is the first object, we may need to copy into
-			 * it later.
-			 */
-			if (rv == VM_PAGER_FAIL) {
-				if (fs->ba != fs->first_ba) {
-					if (fs->mary[0]) {
-						vm_page_free(fs->mary[0]);
-						fs->mary[0] = NULL;
-					}
-				}
-				goto next;
-			}
-
-			/*
-			 * Remove the bogus page (which does not exist at this
-			 * object/offset).
-			 *
-			 * Also wake up any other process that may want to bring
-			 * in this page.
-			 *
-			 * If this is the top-level object, we must leave the
-			 * busy page to prevent another process from rushing
-			 * past us, and inserting the page in that object at
-			 * the same time that we are.
-			 */
-			if (rv == VM_PAGER_ERROR) {
-				if (curproc) {
-					kprintf("vm_fault: pager read error, "
-						"pid %d (%s)\n",
-						curproc->p_pid,
-						curproc->p_comm);
-				} else {
-					kprintf("vm_fault: pager read error, "
-						"thread %p (%s)\n",
-						curthread,
-						curthread->td_comm);
-				}
-			}
-
-			/*
-			 * I/O error or data outside pager's range.
-			 */
-			if (fs->mary[0]) {
-				vnode_pager_freepage(fs->mary[0]);
-				fs->mary[0] = NULL;
-			}
-			if (first_m) {
-				vm_page_free(first_m);
-				first_m = NULL;		/* safety */
-			}
-			vm_object_pip_wakeup(fs->first_ba->object);
+		case VM_FAULT_OBJECT_RETRY:
 			unlock_things(fs);
+			return (KERN_TRY_AGAIN);
 
-			switch(rv) {
-			case VM_PAGER_ERROR:
-				return (KERN_FAILURE);
-			case VM_PAGER_BAD:
-				return (KERN_PROTECTION_FAILURE);
-			default:
-				return (KERN_PROTECTION_FAILURE);
-			}
-
-#if 0
-			/*
-			 * Data outside the range of the pager or an I/O error
-			 *
-			 * The page may have been wired during the pagein,
-			 * e.g. by the buffer cache, and cannot simply be
-			 * freed.  Call vnode_pager_freepage() to deal with it.
-			 *
-			 * The object is not held shared so we can safely
-			 * free the page.
-			 */
-			if (fs->ba != fs->first_ba) {
-
-				/*
-				 * XXX - we cannot just fall out at this
-				 * point, m has been freed and is invalid!
-				 */
-			}
-
-			/*
-			 * XXX - the check for kernel_map is a kludge to work
-			 * around having the machine panic on a kernel space
-			 * fault w/ I/O error.
-			 */
-			if (((fs->map != kernel_map) &&
-			    (rv == VM_PAGER_ERROR)) || (rv == VM_PAGER_BAD)) {
-				if (fs->m) {
-					/* from just above */
-					KKASSERT(fs->first_shared == 0);
-					vnode_pager_freepage(fs->m);
-					fs->m = NULL;
-				}
-				/* NOT REACHED */
-			}
-#endif
+		case VM_FAULT_OBJECT_ERROR:
+			unlock_things(fs);
+			return (error);
 		}
 
-next:
-		/*
-		 * We get here if the object has a default pager (or unwiring) 
-		 * or the pager doesn't have the page.
-		 *
-		 * fs->first_m will be used for the COW unless we find a
-		 * deeper page to be mapped read-only, in which case the
-		 * unlock*(fs) will free first_m.
-		 */
-		if (fs->ba == fs->first_ba)
-			fs->first_m = fs->mary[0];
-
-		/*
-		 * Move on to the next object.  The chain lock should prevent
-		 * the backing_object from getting ripped out from under us.
-		 *
-		 * The object lock for the next object is governed by
-		 * fs->shared.
-		 */
-		next_ba = fs->ba->backing_ba;
-		if (next_ba == NULL) {
-			/*
-			 * If there's no object left, fill the page in the top
-			 * object with zeros.
-			 */
-			if (fs->ba != fs->first_ba) {
-				vm_object_pip_wakeup(fs->ba->object);
-				vm_object_drop(fs->ba->object);
-				fs->ba = fs->first_ba;
-				pindex = first_pindex;
-				fs->mary[0] = fs->first_m;
-			}
-			fs->first_m = NULL;
-
-			/*
-			 * Zero the page and mark it valid.
-			 */
-			vm_page_zero_fill(fs->mary[0]);
-			mycpu->gd_cnt.v_zfod++;
-			fs->mary[0]->valid = VM_PAGE_BITS_ALL;
-			break;	/* break to PAGE HAS BEEN FOUND */
-		}
-
-		if (fs->shared)
-			vm_object_hold_shared(next_ba->object);
-		else
-			vm_object_hold(next_ba->object);
-		KKASSERT(next_ba == fs->ba->backing_ba);
-		pindex -= OFF_TO_IDX(fs->ba->offset);
-		pindex += OFF_TO_IDX(next_ba->offset);
-
-		if (fs->ba != fs->first_ba) {
-			vm_object_pip_wakeup(fs->ba->object);
-			vm_object_lock_swap();	/* flip ba/next_ba */
-			vm_object_drop(fs->ba->object);
-		}
-		fs->ba = next_ba;
-		vm_object_pip_add(next_ba->object, 1);
+		break;
 	}
 
-	/*
-	 * PAGE HAS BEEN FOUND. [Loop invariant still holds -- the object lock
-	 * is held.]
-	 *
-	 * object still held.
-	 * vm_map may not be locked (determined by fs->lookup_still_valid)
-	 *
-	 * local shared variable may be different from fs->shared.
-	 *
-	 * If the page is being written, but isn't already owned by the
-	 * top-level object, we have to copy it into a new page owned by the
-	 * top-level object.
-	 */
 	KASSERT((fs->mary[0]->busy_count & PBUSY_LOCKED) != 0,
-		("vm_fault: not busy after main loop"));
+	    ("vm_fault: page %p not busy!", fs->mary[0]));
 
 	if (fs->ba != fs->first_ba) {
-		/*
-		 * We only really need to copy if we want to write it.
-		 */
 		if (fault_type & VM_PROT_WRITE) {
-#if 0
-			/* CODE REFACTOR IN PROGRESS, REMOVE OPTIMIZATION */
-			/*
-			 * This allows pages to be virtually copied from a 
-			 * backing_object into the first_object, where the 
-			 * backing object has no other refs to it, and cannot
-			 * gain any more refs.  Instead of a bcopy, we just 
-			 * move the page from the backing object to the 
-			 * first object.  Note that we must mark the page 
-			 * dirty in the first object so that it will go out 
-			 * to swap when needed.
-			 */
-			if (virtual_copy_ok(fs)) {
-				/*
-				 * (first_m) and (m) are both busied.  We have
-				 * move (m) into (first_m)'s object/pindex
-				 * in an atomic fashion, then free (first_m).
-				 *
-				 * first_object is held so second remove
-				 * followed by the rename should wind
-				 * up being atomic.  vm_page_free() might
-				 * block so we don't do it until after the
-				 * rename.
-				 */
-				vm_page_protect(fs->first_m, VM_PROT_NONE);
-				vm_page_remove(fs->first_m);
-				vm_page_rename(fs->mary[0],
-					       fs->first_ba->object,
-					       first_pindex);
-				vm_page_free(fs->first_m);
-				fs->first_m = fs->mary[0];
-				fs->mary[0] = NULL;
-				mycpu->gd_cnt.v_cow_optim++;
-			} else
-#endif
-			{
-				/*
-				 * Oh, well, lets copy it.
-				 *
-				 * We used to unmap the original page here
-				 * because vm_fault_page() didn't and this
-				 * would cause havoc for the umtx*() code
-				 * and the procfs code.
-				 *
-				 * This is no longer necessary.  The
-				 * vm_fault_page() routine will now unmap the
-				 * page after a COW, and the umtx code will
-				 * recover on its own.
-				 */
-				/*
-				 * NOTE: Since fs->mary[0] is a backing page,
-				 *	 it is read-only, so there isn't any
-				 *	 copy race vs writers.
-				 */
-				KKASSERT(fs->first_shared == 0);
-				vm_page_copy(fs->mary[0], fs->first_m);
-				/* pmap_remove_specific(
-				    &curthread->td_lwp->lwp_vmspace->vm_pmap,
-				    fs->mary[0]); */
-			}
-
-			/*
-			 * We no longer need the old page or object.
-			 */
+			/* Copy the backing page into the top-level object. */
+			KKASSERT(fs->first_shared == 0);
+			vm_page_copy(fs->mary[0], fs->first_m);
 			if (fs->mary[0])
 				release_page(fs);
-
-			/*
-			 * fs->ba != fs->first_ba due to above conditional
-			 */
-			vm_object_pip_wakeup(fs->ba->object);
 			vm_object_drop(fs->ba->object);
 			fs->ba = fs->first_ba;
-
-			/*
-			 * Only use the new page below...
-			 *
-			 * Set FW_DIDCOW so callers (vm_fault_page) know that
-			 * page-level COW occurred and can update the pmap
-			 * accordingly (required for vkernel VPTE sync).
-			 */
 			mycpu->gd_cnt.v_cow_faults++;
 			fs->wflags |= FW_DIDCOW;
 			fs->mary[0] = fs->first_m;
 			pindex = first_pindex;
 		} else {
-			/*
-			 * If it wasn't a write fault avoid having to copy
-			 * the page by mapping it read-only from backing
-			 * store.  The process is not allowed to modify
-			 * backing pages.
-			 */
+			/* Backing pages are shared read-only. */
 			fs->prot &= ~VM_PROT_WRITE;
 		}
 	}
@@ -2483,7 +2165,6 @@ next:
 		if (relock_map(fs) ||
 		    fs->map->timestamp != fs->map_generation) {
 			release_page(fs);
-			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			return (KERN_TRY_AGAIN);
 		}
@@ -2527,8 +2208,6 @@ next:
 						fs->first_shared = 0;
 					else
 						fs->shared = 0;
-					vm_object_pip_wakeup(
-							fs->first_ba->object);
 					unlock_things(fs);
 					return (KERN_TRY_AGAIN);
 				}
@@ -2542,16 +2221,13 @@ next:
 	 * intact.
 	 */
 
-	vm_object_pip_wakeup(fs->first_ba->object);
 #if 0
 	if (fs->ba != fs->first_ba)
 		vm_object_drop(fs->ba->object);
 #endif
 
 	/*
-	 * Page had better still be busy.  We are still locked up and 
-	 * fs->ba->object will have another PIP reference for the case
-	 * where fs->ba != fs->first_ba.
+	 * Page had better still be busy.  We are still locked up.
 	 */
 	KASSERT(fs->mary[0]->busy_count & PBUSY_LOCKED,
 		("vm_fault: page %p not busy!", fs->mary[0]));
