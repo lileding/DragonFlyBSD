@@ -1887,6 +1887,88 @@ fault_page_lookup(struct faultstate *fs, vm_pindex_t pindex)
 	return (FAULT_LOOKUP_FOUND);
 }
 
+enum fault_alloc_step {
+	FAULT_ALLOC_PAGER,
+	FAULT_ALLOC_READREST,
+	FAULT_ALLOC_NEXT,
+	FAULT_ALLOC_RETRY,
+	FAULT_ALLOC_WAIT,
+	FAULT_ALLOC_ERROR,
+	FAULT_ALLOC_SKIP
+};
+
+/*
+ * Prepare the current backing object for a page allocation.
+ *
+ * This checks whether the object has a page, upgrades the object lock if
+ * allocation is required, and allocates the page.  It does not call the
+ * pager; the caller continues to readrest with FAULT_ALLOC_PAGER.
+ */
+static enum fault_alloc_step
+fault_page_alloc(struct faultstate *fs, vm_pindex_t pindex)
+{
+	if (!(TRYPAGER(fs) || fs->ba == fs->first_ba))
+		return (FAULT_ALLOC_SKIP);
+
+	/*
+	 * If this is a SWAP object we can use the shared lock to check
+	 * existence of a swap block.  If there isn't one we can skip to
+	 * the next object.
+	 *
+	 * However, if this is the first object we allocate a page now
+	 * just in case we need to copy to it later.
+	 */
+	if (fs->ba != fs->first_ba &&
+	    fs->ba->object->type == OBJT_SWAP &&
+	    swap_pager_haspage_locked(fs->ba->object, pindex) == 0)
+		return (FAULT_ALLOC_NEXT);
+
+	/*
+	 * Allocating, must be exclusive.
+	 */
+	atomic_set_int(&fs->first_ba->flags, VM_MAP_BACK_EXCL_HEUR);
+	if (fs->ba == fs->first_ba && fs->first_shared) {
+		fs->first_shared = 0;
+		return (FAULT_ALLOC_RETRY);
+	}
+	if (fs->ba != fs->first_ba && fs->shared) {
+		fs->first_shared = 0;
+		fs->shared = 0;
+		return (FAULT_ALLOC_RETRY);
+	}
+
+	/*
+	 * If the page is beyond the object size we fail.
+	 */
+	if (pindex >= fs->ba->object->size)
+		return (FAULT_ALLOC_ERROR);
+
+	/*
+	 * Allocate a new page for this object/offset pair.
+	 *
+	 * It is possible for the allocation to race, so handle the case.
+	 *
+	 * Does not apply to OBJT_MGTDEVICE (e.g. gpu / drm subsystem).  For
+	 * OBJT_MGTDEVICE the pages are not indexed in the VM object at all
+	 * but instead directly entered into the pmap.
+	 */
+	fs->mary[0] = NULL;
+	if (fs->ba->object->type == OBJT_MGTDEVICE)
+		return (FAULT_ALLOC_READREST);
+
+	if (!vm_paging_severe()) {
+		fs->mary[0] = vm_page_alloc(fs->ba->object, pindex,
+		    ((fs->vp || fs->ba->backing_ba) ?
+			VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL :
+			VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL |
+			VM_ALLOC_USE_GD | VM_ALLOC_ZERO));
+	}
+	if (fs->mary[0] == NULL)
+		return (FAULT_ALLOC_WAIT);
+
+	return (FAULT_ALLOC_PAGER);
+}
+
 /*
  * This is the core of the vm_fault code.
  *
@@ -1984,98 +2066,35 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 			return (KERN_PROTECTION_FAILURE);
 		}
 
-		/*
-		 * Page is not resident, If this is the search termination
-		 * or the pager might contain the page, allocate a new page.
-		 */
-		if (TRYPAGER(fs) || fs->ba == fs->first_ba) {
-			/*
-			 * If this is a SWAP object we can use the shared
-			 * lock to check existence of a swap block.  If
-			 * there isn't one we can skip to the next object.
-			 *
-			 * However, if this is the first object we allocate
-			 * a page now just in case we need to copy to it
-			 * later.
-			 */
-			if (fs->ba != fs->first_ba &&
-			    fs->ba->object->type == OBJT_SWAP) {
-				if (swap_pager_haspage_locked(fs->ba->object,
-							      pindex) == 0) {
-					goto next;
-				}
-			}
+		switch (fault_page_alloc(fs, pindex)) {
+		case FAULT_ALLOC_SKIP:
+		case FAULT_ALLOC_PAGER:
+			break;
+		case FAULT_ALLOC_READREST:
+			goto readrest;
+		case FAULT_ALLOC_NEXT:
+			goto next;
+		case FAULT_ALLOC_RETRY:
+			vm_object_pip_wakeup(fs->first_ba->object);
+			unlock_things(fs);
+			return (KERN_TRY_AGAIN);
+		case FAULT_ALLOC_WAIT:
+			vm_object_pip_wakeup(fs->first_ba->object);
+			unlock_things(fs);
+			if (allow_nofault == 0 ||
+			    (curthread->td_flags & TDF_NOFAULT) == 0) {
+				thread_t td;
 
-			/*
-			 * Allocating, must be exclusive.
-			 */
-			atomic_set_int(&fs->first_ba->flags,
-				       VM_MAP_BACK_EXCL_HEUR);
-			if (fs->ba == fs->first_ba && fs->first_shared) {
-				fs->first_shared = 0;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
+				vm_wait_pfault();
+				td = curthread;
+				if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
+					return (KERN_PROTECTION_FAILURE);
 			}
-			if (fs->ba != fs->first_ba && fs->shared) {
-				fs->first_shared = 0;
-				fs->shared = 0;
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_TRY_AGAIN);
-			}
-
-			/*
-			 * If the page is beyond the object size we fail
-			 */
-			if (pindex >= fs->ba->object->size) {
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				return (KERN_PROTECTION_FAILURE);
-			}
-
-			/*
-			 * Allocate a new page for this object/offset pair.
-			 *
-			 * It is possible for the allocation to race, so
-			 * handle the case.
-			 *
-			 * Does not apply to OBJT_MGTDEVICE (e.g. gpu / drm
-			 * subsystem).  For OBJT_MGTDEVICE the pages are not
-			 * indexed in the VM object at all but instead directly
-			 * entered into the pmap.
-			 */
-			fs->mary[0] = NULL;
-			if (fs->ba->object->type == OBJT_MGTDEVICE)
-				goto readrest;
-
-			if (!vm_paging_severe()) {
-				fs->mary[0] = vm_page_alloc(fs->ba->object,
-				    pindex,
-				    ((fs->vp || fs->ba->backing_ba) ?
-					VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL :
-					VM_ALLOC_NULL_OK | VM_ALLOC_NORMAL |
-					VM_ALLOC_USE_GD | VM_ALLOC_ZERO));
-			}
-			if (fs->mary[0] == NULL) {
-				vm_object_pip_wakeup(fs->first_ba->object);
-				unlock_things(fs);
-				if (allow_nofault == 0 ||
-				    (curthread->td_flags & TDF_NOFAULT) == 0) {
-					thread_t td;
-
-					vm_wait_pfault();
-					td = curthread;
-					if (td->td_proc && (td->td_proc->p_flags & P_LOWMEMKILL))
-						return (KERN_PROTECTION_FAILURE);
-				}
-				return (KERN_TRY_AGAIN);
-			}
-
-			/*
-			 * Fall through to readrest.  We have a new page which
-			 * will have to be paged (since m->valid will be 0).
-			 */
+			return (KERN_TRY_AGAIN);
+		case FAULT_ALLOC_ERROR:
+			vm_object_pip_wakeup(fs->first_ba->object);
+			unlock_things(fs);
+			return (KERN_PROTECTION_FAILURE);
 		}
 
 readrest:
