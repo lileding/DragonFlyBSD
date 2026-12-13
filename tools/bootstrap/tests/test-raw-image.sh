@@ -33,9 +33,8 @@ fi
 sh tools/bootstrap/tests/test-initrd.sh
 test "$(wc -c <"$1/world.img")" -eq 2147483648
 test "$(od -An -tx4 -j 9564 -N 4 "$1/world.img" | tr -d ' ')" = 00011954
-# root:wheel, mode 04555 and SF_IMMUTABLE in the Darwin staging attribute.
-[ "$(uname -s)" = Darwin ] || exit 0
 for prog in passwd chpass; do
-	meta=$(xattr -px org.dragonflybsd.install.v1 "$DESTDIR/usr/bin/$prog")
-	test "$(echo "$meta" | tr -d '[:space:]')" = 00000000000000006D09000000000200
+	entry="./usr/bin/$prog type=file uid=0 gid=0 mode=04555 flags=schg"
+	grep -Fqx "$entry" "$DESTDIR.METALOG"
+	grep -Fqx "$entry" "$1/world/image.spec"
 done

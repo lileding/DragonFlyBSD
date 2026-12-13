@@ -4,11 +4,11 @@
 .endif
 
 _installbin=	${OBJTREE}/bootstrap${.CURDIR}/bin
-INSTALL=	${_installbin}/install -U -N ${.CURDIR}/etc
-DFLY_INSTALL_META= 1
+METALOG?=	${DESTDIR:S,/$,,}.METALOG
+INSTALL=	${_installbin}/install -U -N ${.CURDIR}/etc -D ${DESTDIR} -T ${METALOG}
 DFLY_MTREE=	${_installbin}/mtree
 STRIPBIN=	${CTOOLSDEST}/usr/libexec/${WORLD_BINUTILSVER}/elf/strip
-.export DESTDIR DFLY_INSTALL_META DFLY_MTREE STRIPBIN
+.export DESTDIR METALOG DFLY_MTREE STRIPBIN
 .MAKEFLAGS: MTREE_FSCHG= ZIC_UG_FLAGS= INSTALL="${INSTALL}" -DNO_MODULES_OLD
 .MAKEFLAGS: SELECTEDKERNEL=kernel.stripped
 

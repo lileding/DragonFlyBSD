@@ -31,6 +31,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -79,7 +80,7 @@ static gid_t gid;
 static uid_t uid;
 static int dobackup, docompare, dodir, dolink, dopreserve, dostrip, dounpriv,
     safecopy, verbose;
-static int haveopt_f, haveopt_g, haveopt_m, haveopt_o;
+static const char *metalog;
 static mode_t mode = S_IRWXU | S_IRGRP | S_IXGRP | S_IROTH | S_IXOTH;
 static const char *group, *owner;
 static const char *suffix = BACKUP_SUFFIX;
@@ -91,6 +92,7 @@ static int	create_newfile(const char *, int, struct stat *);
 static int	create_tempfile(const char *, char *, size_t);
 static int	do_link(const char *, const char *, const struct stat *);
 static void	do_symlink(const char *, const char *, const struct stat *);
+static void	log_install(const char *, const char *, const char *);
 static void	makelink(const char *, const char *, const struct stat *);
 static void	install(const char *, const char *, u_long, u_long, u_int);
 static void	install_dir(char *);
@@ -119,7 +121,7 @@ main(int argc, char *argv[])
 	owner = NULL;
 
 	/* NOTE: please also update 'tools/install.sh' */
-	while ((ch = getopt(argc, argv, "B:bCcD:df:g:L:l:m:N:o:pSsUv")) != -1)
+	while ((ch = getopt(argc, argv, "B:bCcD:df:g:L:l:m:N:o:pSsT:Uv")) != -1)
 		switch((char)ch) {
 		case 'B':
 			suffix = optarg;
@@ -140,13 +142,9 @@ main(int argc, char *argv[])
 			dodir = 1;
 			break;
 		case 'f':
-#if defined(_ST_FLAGS_PRESENT_) || defined(INSTALL_METADATA)
-			haveopt_f = 1;
 			fflags = optarg;
-#endif
 			break;
 		case 'g':
-			haveopt_g = 1;
 			group = optarg;
 			break;
 		case 'l':
@@ -178,7 +176,6 @@ main(int argc, char *argv[])
 				}
 			break;
 		case 'm':
-			haveopt_m = 1;
 			if (!(set = setmode(optarg)))
 				errx(EX_USAGE, "invalid file mode: %s",
 				     optarg);
@@ -195,7 +192,6 @@ main(int argc, char *argv[])
 				    "databases in `%s'", optarg);
 			break;
 		case 'o':
-			haveopt_o = 1;
 			owner = optarg;
 			break;
 		case 'p':
@@ -206,6 +202,9 @@ main(int argc, char *argv[])
 			break;
 		case 's':
 			dostrip = 1;
+			break;
+		case 'T':
+			metalog = optarg;
 			break;
 		case 'U':
 			dounpriv = 1;
@@ -239,10 +238,7 @@ main(int argc, char *argv[])
 	if (docompare && dostrip)
 		safecopy = 1;
 
-	resolve_attrs = !dounpriv;
-#ifdef INSTALL_METADATA
-	resolve_attrs |= INSTALL_METADATA;
-#endif
+	resolve_attrs = !dounpriv || metalog != NULL;
 	/* get group and owner id's */
 	if (group != NULL && resolve_attrs) {
 		if (gid_from_group(group, &gid) == -1) {
@@ -264,13 +260,22 @@ main(int argc, char *argv[])
 	} else
 		uid = (uid_t)-1;
 
-#if defined(_ST_FLAGS_PRESENT_) || defined(INSTALL_METADATA)
 	if (fflags != NULL && resolve_attrs) {
-		if (strtofflags(&fflags, &fset, &fclr))
-			errx(EX_USAGE, "%s: invalid flag", fflags);
+#ifdef _ST_FLAGS_PRESENT_
+		if (metalog == NULL) {
+			if (strtofflags(&fflags, &fset, &fclr))
+				errx(EX_USAGE, "%s: invalid flag", fflags);
+		} else
+#endif
+		{
+			if (string_to_flags(&fflags, &fset, &fclr))
+				errx(EX_USAGE, "%s: invalid flag", fflags);
+			fflags = flags_to_string(fset, "none");
+			if (fflags == NULL)
+				err(EX_OSERR, "flags_to_string");
+		}
 		iflags |= SETFLAGS;
 	}
-#endif
 
 	if (dodir) {
 		for (; *argv != NULL; ++argv)
@@ -453,6 +458,71 @@ do_symlink(const char *from_name, const char *to_name,
 		if (symlink(from_name, to_name) == -1)
 			err(EX_OSERR, "symlink %s -> %s", from_name, to_name);
 	}
+	log_install(to_name, "link", from_name);
+}
+
+/* Append one mtree record, keeping concurrent install processes apart. */
+static void
+log_install(const char *path, const char *type, const char *target)
+{
+	static const char extra[] = " \t\n\\#*?[";
+	char name[MAXPATHLEN], escaped[4 * MAXPATHLEN + 3] = ".";
+	char *part, *rest;
+	size_t len;
+	FILE *fp;
+
+	if (metalog == NULL)
+		return;
+	if (destdir != NULL) {
+		len = strlen(destdir);
+		while (len > 0 && destdir[len - 1] == '/')
+			--len;
+		if (strncmp(path, destdir, len) != 0 ||
+		    (path[len] != '/' && path[len] != '\0'))
+			errx(EX_USAGE, "%s: outside %s", path, destdir);
+		path += len;
+	}
+	if (strlcpy(name, path, sizeof(name)) >= sizeof(name) ||
+	    (target != NULL && strlen(target) >= MAXPATHLEN))
+		errx(EX_OSERR, "%s: path too long", path);
+	rest = name;
+	while ((part = strsep(&rest, "/")) != NULL) {
+		if (*part == '\0' || strcmp(part, ".") == 0)
+			continue;
+		if (strcmp(part, "..") == 0) {
+			char *slash = strrchr(escaped, '/');
+
+			if (slash == NULL)
+				errx(EX_USAGE, "%s: outside staging root", path);
+			*slash = '\0';
+			continue;
+		}
+		len = strlen(escaped);
+		escaped[len++] = '/';
+		if (strsnvis(escaped + len, sizeof(escaped) - len, part,
+		    VIS_OCTAL, extra) == -1)
+			err(EX_OSERR, "strsnvis");
+	}
+	fp = fopen(metalog, "a");
+	if (fp == NULL || flock(fileno(fp), LOCK_EX) == -1)
+		err(EX_OSERR, "%s", metalog);
+	fprintf(fp, "%s type=%s", escaped, type);
+	/* Hard links share the original inode's attributes. */
+	if (target != NULL) {
+		if (strsnvis(escaped, sizeof(escaped), target,
+		    VIS_OCTAL, extra) == -1)
+			err(EX_OSERR, "strsnvis");
+		fprintf(fp, " link=%s", escaped);
+	} else if (!dolink) {
+		fprintf(fp, " uid=%u gid=%u mode=0%o",
+		    uid == (uid_t)-1 ? 0 : uid, gid == (gid_t)-1 ? 0 : gid,
+		    mode);
+		if (fflags != NULL)
+			fprintf(fp, " flags=%s", fflags);
+	}
+	fputc('\n', fp);
+	if (ferror(fp) || fclose(fp) == EOF)
+		err(EX_IOERR, "%s", metalog);
 }
 
 /*
@@ -464,7 +534,6 @@ makelink(const char *from_name, const char *to_name,
     const struct stat *target_sb)
 {
 	char	src[MAXPATHLEN], dst[MAXPATHLEN], lnk[MAXPATHLEN];
-	struct stat	to_sb;
 
 	/* Try hard links first. */
 	if (dolink & (LN_HARD|LN_MIXED)) {
@@ -472,38 +541,7 @@ makelink(const char *from_name, const char *to_name,
 			if ((dolink & LN_HARD) || errno != EXDEV)
 				err(EX_OSERR, "link %s -> %s", from_name, to_name);
 		} else {
-			if (stat(to_name, &to_sb))
-				err(EX_OSERR, "%s: stat", to_name);
-			if (S_ISREG(to_sb.st_mode)) {
-				/*
-				 * XXX: hard links to anything other than
-				 * plain files are not metalogged
-				 */
-				int omode;
-				const char *oowner, *ogroup;
-				char *offlags;
-
-				/*
-				 * XXX: use underlying perms, unless
-				 * overridden on command line.
-				 */
-				omode = mode;
-				if (!haveopt_m)
-					mode = (to_sb.st_mode & 0777);
-				oowner = owner;
-				if (!haveopt_o)
-					owner = NULL;
-				ogroup = group;
-				if (!haveopt_g)
-					group = NULL;
-				offlags = fflags;
-				if (!haveopt_f)
-					fflags = NULL;
-				mode = omode;
-				owner = oowner;
-				group = ogroup;
-				fflags = offlags;
-			}
+			log_install(to_name, "file", NULL);
 			return;
 		}
 	}
@@ -819,10 +857,6 @@ install(const char *from_name, const char *to_name, u_long fset, u_long fclr,
 			err(EX_OSERR,"%s: chown/chgrp", to_name);
 		}
 
-#ifdef INSTALL_METADATA
-	if (dounpriv && INSTALL_METADATA)
-		record_install(to_name, to_fd, uid, gid, mode, fset);
-#endif
 	if (mode != to_sb.st_mode) {
 		if (fchmod(to_fd,
 		     dounpriv ? mode & (S_IRWXU|S_IRWXG|S_IRWXO) : mode)) {
@@ -867,6 +901,7 @@ install(const char *from_name, const char *to_name, u_long fset, u_long fclr,
 	}
 #endif
 
+	log_install(to_name, "file", NULL);
 	(void)close(to_fd);
 	if (!devnull)
 		(void)close(from_fd);
@@ -1133,10 +1168,6 @@ install_dir(char *path)
 				break;
 		}
 
-#ifdef INSTALL_METADATA
-	if (dounpriv && INSTALL_METADATA)
-		record_install(path, -1, uid, gid, mode, 0);
-#endif
 	if (!dounpriv) {
 		if ((gid != (gid_t)-1 || uid != (uid_t)-1) &&
 		    chown(path, uid, gid))
@@ -1145,6 +1176,7 @@ install_dir(char *path)
 		if (chmod(path, mode))
 			warn("chmod %o %s", mode, path);
 	}
+	log_install(path, "dir", NULL);
 }
 
 /*
@@ -1156,13 +1188,13 @@ usage(void)
 {
 	fprintf(stderr,
 "usage: install [-bCcpSsUv] [-f flags] [-g group] [-m mode] [-o owner]\n"
-"               [-D dest] [-h hash]\n"
+"               [-D dest] [-T metalog]\n"
 "               [-B suffix] [-l linkflags] [-N dbdir]\n"
 "               file1 file2\n"
 "       install [-bCcpSsUv] [-B suffix] [-D dest] [-f flags] [-g group]\n"
-"               [-N dbdir] [-m mode] [-o owner] file1 ... fileN directory\n"
+"               [-N dbdir] [-m mode] [-o owner] [-T metalog] file1 ... fileN directory\n"
 "       install -d [-lUv] [-D dest] [-g group] [-m mode] [-N dbdir] [-o owner]\n"
-"               directory ...\n");
+"               [-T metalog] directory ...\n");
 	exit(EX_USAGE);
 	/* NOTREACHED */
 }

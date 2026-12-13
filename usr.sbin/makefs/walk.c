@@ -163,10 +163,6 @@ walk_dir(const char *root, const char *dir, fsnode *parent, fsnode *join)
 		}
 
 		cur = create_fsnode(root, dir, name, &stbuf);
-#ifdef INSTALL_METADATA
-		if (INSTALL_METADATA)
-			cur->inode->file_flags = read_install(path, &cur->inode->st);
-#endif
 		cur->parent = parent;
 		if (dot) {
 				/* ensure "." is at the start of the list */
@@ -235,7 +231,10 @@ create_fsnode(const char *root, const char *path, const char *name,
 	cur->type = stbuf->st_mode & S_IFMT;
 	cur->inode->nlink = 1;
 	cur->inode->st = *stbuf;
-#if HAVE_STRUCT_STAT_ST_FLAGS
+#ifdef BOOTSTRAPPING
+	/* Unlogged staging files belong to root:wheel, not the build user. */
+	cur->inode->st.st_uid = cur->inode->st.st_gid = 0;
+#elif HAVE_STRUCT_STAT_ST_FLAGS
 	cur->inode->file_flags = stbuf->st_flags;
 #endif
 	if (stampst.st_ino) {

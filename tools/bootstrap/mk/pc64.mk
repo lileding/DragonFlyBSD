@@ -7,7 +7,7 @@ _pack-modules: .USE
 	mkdir ${_root}/modules
 	${_install} KERNCONF=VKERNEL64 KMODDIR=/modules installkernel
 	test -s ${_root}/modules/vdisk.ko
-	${_makefs} -t ffs -o version=1 -M 32m -b 10% ${_disk} ${_root}/modules
+	${_modules_ufs} -M 32m -b 10% ${_disk} ${_root}/modules
 
 _stage-pc: .USE
 	${_install} KERNCONF=X86_64_GENERIC installkernel
