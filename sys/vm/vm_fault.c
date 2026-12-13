@@ -2180,6 +2180,73 @@ readrest:
 }
 
 /*
+ * Move to the next backing object.
+ *
+ * The current page is retained as the COW target when leaving the top
+ * object.  If there is no next object, zero-fill the top page and report
+ * that a page was produced.  Otherwise hold the next object, adjust the
+ * page index, release the current backing object, and return zero.
+ */
+static int
+fault_next_backing(struct faultstate *fs, vm_pindex_t first_pindex,
+    vm_pindex_t *pindexp)
+{
+	vm_map_backing_t next_ba;
+	vm_pindex_t pindex;
+
+	pindex = *pindexp;
+
+	if (fs->ba == fs->first_ba)
+		fs->first_m = fs->mary[0];
+
+	/*
+	 * Move on to the next object.  The chain lock should prevent the
+	 * backing_object from being ripped out from under us.
+	 *
+	 * The object lock for the next object is governed by fs->shared.
+	 */
+	next_ba = fs->ba->backing_ba;
+	if (next_ba == NULL) {
+		/*
+		 * If there's no object left, fill the page in the top
+		 * object with zeros.
+		 */
+		if (fs->ba != fs->first_ba) {
+			vm_object_pip_wakeup(fs->ba->object);
+			vm_object_drop(fs->ba->object);
+			fs->ba = fs->first_ba;
+			pindex = first_pindex;
+			fs->mary[0] = fs->first_m;
+		}
+		fs->first_m = NULL;
+
+		vm_page_zero_fill(fs->mary[0]);
+		mycpu->gd_cnt.v_zfod++;
+		fs->mary[0]->valid = VM_PAGE_BITS_ALL;
+		*pindexp = pindex;
+		return (1);
+	}
+
+	if (fs->shared)
+		vm_object_hold_shared(next_ba->object);
+	else
+		vm_object_hold(next_ba->object);
+	KKASSERT(next_ba == fs->ba->backing_ba);
+	pindex -= OFF_TO_IDX(fs->ba->offset);
+	pindex += OFF_TO_IDX(next_ba->offset);
+
+	if (fs->ba != fs->first_ba) {
+		vm_object_pip_wakeup(fs->ba->object);
+		vm_object_lock_swap();	/* flip ba/next_ba */
+		vm_object_drop(fs->ba->object);
+	}
+	fs->ba = next_ba;
+	vm_object_pip_add(next_ba->object, 1);
+	*pindexp = pindex;
+	return (0);
+}
+
+/*
  * This is the core of the vm_fault code.
  *
  * Do all operations required to fault-in (fs.first_ba->object, pindex).
@@ -2210,7 +2277,6 @@ int
 vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 		vm_prot_t fault_type, int allow_nofault)
 {
-	vm_map_backing_t next_ba;
 	vm_pindex_t pindex;
 	int error;
 
@@ -2280,63 +2346,8 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 		}
 
 next:
-		/*
-		 * We get here if the object has a default pager (or unwiring) 
-		 * or the pager doesn't have the page.
-		 *
-		 * fs->first_m will be used for the COW unless we find a
-		 * deeper page to be mapped read-only, in which case the
-		 * unlock*(fs) will free first_m.
-		 */
-		if (fs->ba == fs->first_ba)
-			fs->first_m = fs->mary[0];
-
-		/*
-		 * Move on to the next object.  The chain lock should prevent
-		 * the backing_object from getting ripped out from under us.
-		 *
-		 * The object lock for the next object is governed by
-		 * fs->shared.
-		 */
-		next_ba = fs->ba->backing_ba;
-		if (next_ba == NULL) {
-			/*
-			 * If there's no object left, fill the page in the top
-			 * object with zeros.
-			 */
-			if (fs->ba != fs->first_ba) {
-				vm_object_pip_wakeup(fs->ba->object);
-				vm_object_drop(fs->ba->object);
-				fs->ba = fs->first_ba;
-				pindex = first_pindex;
-				fs->mary[0] = fs->first_m;
-			}
-			fs->first_m = NULL;
-
-			/*
-			 * Zero the page and mark it valid.
-			 */
-			vm_page_zero_fill(fs->mary[0]);
-			mycpu->gd_cnt.v_zfod++;
-			fs->mary[0]->valid = VM_PAGE_BITS_ALL;
-			break;	/* break to PAGE HAS BEEN FOUND */
-		}
-
-		if (fs->shared)
-			vm_object_hold_shared(next_ba->object);
-		else
-			vm_object_hold(next_ba->object);
-		KKASSERT(next_ba == fs->ba->backing_ba);
-		pindex -= OFF_TO_IDX(fs->ba->offset);
-		pindex += OFF_TO_IDX(next_ba->offset);
-
-		if (fs->ba != fs->first_ba) {
-			vm_object_pip_wakeup(fs->ba->object);
-			vm_object_lock_swap();	/* flip ba/next_ba */
-			vm_object_drop(fs->ba->object);
-		}
-		fs->ba = next_ba;
-		vm_object_pip_add(next_ba->object, 1);
+		if (fault_next_backing(fs, first_pindex, &pindex))
+			goto page_found;
 	}
 
 page_found:
