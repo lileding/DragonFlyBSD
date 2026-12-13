@@ -34,6 +34,8 @@ kernel-check: .PHONY
 	${_test} ${_tests}/test-kernels.sh ${_dfmake}
 
 image-check: .PHONY
+	${_test} ${_tests}/test-metalog.sh ${_image_bin}/install
+	${_test} ${_tests}/test-install-image.sh ${_image_bin}/install ${_image_bin}/makefs
 .if ${TARGET_ARCH} == "aarch64" || ${TARGET_ARCH} == "riscv64"
 	${_test} ${_tests}/test-raw-image.sh ${IMAGEDIR} ${TARGET_ARCH}
 .else

@@ -9,7 +9,6 @@ _image_bin=	${OBJTREE}/bootstrap${.CURDIR}/bin
 _stage=		${IMAGEDIR}/${.TARGET:S/-image$//}
 _root=		${_stage}/root
 _disk=		${_stage}.img
-_ufs=		${_makefs} -N ${.CURDIR}/etc -F ${_stage}/world.spec -t ffs -o version=1
 
 .if ${.MAKE.OS} == "DragonFly"
 # Native install already preserves owners, modes and file flags.
@@ -17,6 +16,8 @@ _install=	${MAKE} -C ${.CURDIR} -m ${.CURDIR}/share/mk \
 		-f Makefile.inc1 -f tools/bootstrap/mk/image.mk \
 		-DNO_BACKUP -DNO_MODULES_OLD SELECTEDKERNEL=kernel.stripped DESTDIR=${_root}
 _makefs=	umask 077 && makefs
+_ufs=		${_makefs} -N ${.CURDIR}/etc -F ${_stage}/world.spec -t ffs -o version=1
+_modules_ufs=	${_makefs} -t ffs -o version=1
 
 _image-tools: .PHONY
 	mkdir -p ${_image_bin}
@@ -24,8 +25,15 @@ _image-tools: .PHONY
 distribution: .PHONY .MAKE
 	cd ${.CURDIR}/etc && ${IMAKEENV} make distribution
 .else
-_install=	${MAKE} -C ${.CURDIR} -f tools/bootstrap/mk/world.mk DESTDIR=${_root}
-_makefs=	umask 077 && DFLY_INSTALL_META=1 ${_image_bin}/makefs
+_install=	${MAKE} -C ${.CURDIR} -f tools/bootstrap/mk/world.mk \
+		DESTDIR=${_root} METALOG=${_root}.METALOG
+_makefs=	umask 077 && ${_image_bin}/makefs
+_spec=		sh ${_image_src}/metalog.sh ${_image_bin}/mtree
+_ffs=		${_makefs} -F ${_stage}/image.spec -t ffs -o version=1
+_ufs=		${_spec} ${_root} ${_root}.METALOG . ${_stage}/world.spec \
+		>${_stage}/image.spec && ${_ffs}
+_modules_ufs=	${_spec} ${_root}/modules ${_root}.METALOG ./modules \
+		>${_stage}/image.spec && ${_ffs}
 
 _image-tools: .PHONY .MAKE
 	${MAKE} -C ${.CURDIR}/tools/bootstrap image-tools

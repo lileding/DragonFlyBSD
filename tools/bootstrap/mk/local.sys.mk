@@ -56,7 +56,7 @@ _bootstrap_dir:=	${.CURDIR:S,^${.PARSEDIR:H:H:H}/,,}
 .endif
 
 # Record schg at install time instead of setting it on the host afterwards.
-.if defined(DFLY_INSTALL_META) && \
+.if defined(METALOG) && \
     (${_bootstrap_dir} == "usr.bin/chpass" || ${_bootstrap_dir} == "usr.bin/passwd")
 NOFSCHG=	yes
 INSTALLFLAGS+=	-fschg

@@ -32,8 +32,8 @@
 while [ $# -gt 0 ]; do
     case $1 in
     -[bdCcMpSsUv]) shift;;
-    -[BDfglMmNo])  shift; shift;;
-    -[BDfglMmNo]*) shift;;
+    -[BDfglmNoT])  shift; shift;;
+    -[BDfglmNoT]*) shift;;
     *) break;
     esac
 done
