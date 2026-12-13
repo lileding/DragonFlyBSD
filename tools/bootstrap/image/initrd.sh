@@ -13,6 +13,9 @@ for file in sbin/oinit bin/sh etc/rc; do
 	test -x "$root/$file"
 done
 image="$DESTDIR/boot/kernel/initrd.img"
-"$makefs" -t ffs -o version=1,minfree=0 -s 15m "$image" "$root"
+spec=$(mktemp)
+trap 'rm -f "$spec"' EXIT
+sh "${0%/*}/metalog.sh" "${makefs%/*}/mtree" "$root" "${METALOG:?}" "./${root##*/}" >"$spec"
+"$makefs" -F "$spec" -t ffs -o version=1,minfree=0 -s 15m "$image" "$root"
 gzip -nf "$image"
 chmod 444 "$image.gz"
