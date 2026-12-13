@@ -274,7 +274,6 @@ cleanup_fault(struct faultstate *fs)
 		} else {
 			vm_page_free(fs->first_m);
 		}
-		vm_object_pip_wakeup(fs->ba->object);
 		fs->first_m = NULL;
 
 		/*
@@ -2180,6 +2179,25 @@ readrest:
 }
 
 /*
+ * Resolve one page while holding the current object's PIP.
+ *
+ * PIP only needs to cover the pager call, page allocation, and page
+ * lookup.  Once the page is busy and the object is held, the page and
+ * backing chain protect themselves through the handoff.
+ */
+static enum fault_resolve_step
+fault_resolve_page_with_pip(struct faultstate *fs, vm_pindex_t pindex,
+    int *errorp)
+{
+	enum fault_resolve_step step;
+
+	vm_object_pip_add(fs->ba->object, 1);
+	step = fault_resolve_page(fs, pindex, errorp);
+	vm_object_pip_wakeup(fs->ba->object);
+	return (step);
+}
+
+/*
  * Move to the next backing object.
  *
  * The current page is retained as the COW target when leaving the top
@@ -2212,7 +2230,6 @@ fault_next_backing(struct faultstate *fs, vm_pindex_t first_pindex,
 		 * object with zeros.
 		 */
 		if (fs->ba != fs->first_ba) {
-			vm_object_pip_wakeup(fs->ba->object);
 			vm_object_drop(fs->ba->object);
 			fs->ba = fs->first_ba;
 			pindex = first_pindex;
@@ -2236,12 +2253,10 @@ fault_next_backing(struct faultstate *fs, vm_pindex_t first_pindex,
 	pindex += OFF_TO_IDX(next_ba->offset);
 
 	if (fs->ba != fs->first_ba) {
-		vm_object_pip_wakeup(fs->ba->object);
 		vm_object_lock_swap();	/* flip ba/next_ba */
 		vm_object_drop(fs->ba->object);
 	}
 	fs->ba = next_ba;
-	vm_object_pip_add(next_ba->object, 1);
 	*pindexp = pindex;
 	return (0);
 }
@@ -2273,7 +2288,6 @@ fault_cow_copy(struct faultstate *fs, vm_prot_t fault_type)
 	if (fs->mary[0])
 		release_page(fs);
 
-	vm_object_pip_wakeup(fs->ba->object);
 	vm_object_drop(fs->ba->object);
 	fs->ba = fs->first_ba;
 
@@ -2312,8 +2326,6 @@ fault_finalize_page(struct faultstate *fs)
 						fs->first_shared = 0;
 					else
 						fs->shared = 0;
-					vm_object_pip_wakeup(
-					    fs->first_ba->object);
 					unlock_things(fs);
 					return (KERN_TRY_AGAIN);
 				}
@@ -2326,7 +2338,6 @@ fault_finalize_page(struct faultstate *fs)
 	 * We found our page at backing layer ba.  Leave the layer state
 	 * intact.
 	 */
-	vm_object_pip_wakeup(fs->first_ba->object);
 
 	/*
 	 * Page had better still be busy.  We are still locked up and
@@ -2389,8 +2400,6 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 	pindex = first_pindex;
 	KKASSERT(fs->ba == fs->first_ba);
 
-	vm_object_pip_add(fs->first_ba->object, 1);
-
 	/* 
 	 * If a read fault occurs we try to upgrade the page protection
 	 * and make it also writable if possible.  There are three cases
@@ -2415,7 +2424,7 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 
 	for (;;) {
 		found = 0;
-		switch (fault_resolve_page(fs, pindex, &error)) {
+		switch (fault_resolve_page_with_pip(fs, pindex, &error)) {
 		case FAULT_RESOLVE_FOUND:
 			found = 1;
 			break;
@@ -2424,18 +2433,15 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 				found = 1;
 			break;
 		case FAULT_RESOLVE_RETRY:
-			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			return (KERN_TRY_AGAIN);
 		case FAULT_RESOLVE_BUSY:
-			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			vm_page_sleep_busy(fs->mary[0], TRUE, "vmpfw");
 			mycpu->gd_cnt.v_intrans++;
 			fs->mary[0] = NULL;
 			return (KERN_TRY_AGAIN);
 		case FAULT_RESOLVE_WAIT:
-			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			if (allow_nofault == 0 ||
 			    (curthread->td_flags & TDF_NOFAULT) == 0) {
@@ -2448,7 +2454,6 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 			}
 			return (KERN_TRY_AGAIN);
 		case FAULT_RESOLVE_ERROR:
-			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
 			return (error);
 		}
