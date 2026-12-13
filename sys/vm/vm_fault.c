@@ -2247,6 +2247,42 @@ fault_next_backing(struct faultstate *fs, vm_pindex_t first_pindex,
 }
 
 /*
+ * Copy a backing page into the top object's COW target.
+ *
+ * A write fault that found its page in a backing layer must copy the
+ * contents into fs->first_m and switch back to the top object.  A read
+ * fault maps the backing page read-only instead.
+ */
+static void
+fault_cow_copy(struct faultstate *fs, vm_prot_t fault_type)
+{
+	if (fs->ba == fs->first_ba)
+		return;
+
+	if ((fault_type & VM_PROT_WRITE) == 0) {
+		fs->prot &= ~VM_PROT_WRITE;
+		return;
+	}
+
+	/*
+	 * NOTE: Since fs->mary[0] is a backing page, it is read-only, so
+	 * there isn't any copy race vs writers.
+	 */
+	KKASSERT(fs->first_shared == 0);
+	vm_page_copy(fs->mary[0], fs->first_m);
+	if (fs->mary[0])
+		release_page(fs);
+
+	vm_object_pip_wakeup(fs->ba->object);
+	vm_object_drop(fs->ba->object);
+	fs->ba = fs->first_ba;
+
+	mycpu->gd_cnt.v_cow_faults++;
+	fs->wflags |= FW_DIDCOW;
+	fs->mary[0] = fs->first_m;
+}
+
+/*
  * This is the core of the vm_fault code.
  *
  * Do all operations required to fault-in (fs.first_ba->object, pindex).
@@ -2367,106 +2403,7 @@ page_found:
 	KASSERT((fs->mary[0]->busy_count & PBUSY_LOCKED) != 0,
 		("vm_fault: not busy after main loop"));
 
-	if (fs->ba != fs->first_ba) {
-		/*
-		 * We only really need to copy if we want to write it.
-		 */
-		if (fault_type & VM_PROT_WRITE) {
-#if 0
-			/* CODE REFACTOR IN PROGRESS, REMOVE OPTIMIZATION */
-			/*
-			 * This allows pages to be virtually copied from a 
-			 * backing_object into the first_object, where the 
-			 * backing object has no other refs to it, and cannot
-			 * gain any more refs.  Instead of a bcopy, we just 
-			 * move the page from the backing object to the 
-			 * first object.  Note that we must mark the page 
-			 * dirty in the first object so that it will go out 
-			 * to swap when needed.
-			 */
-			if (virtual_copy_ok(fs)) {
-				/*
-				 * (first_m) and (m) are both busied.  We have
-				 * move (m) into (first_m)'s object/pindex
-				 * in an atomic fashion, then free (first_m).
-				 *
-				 * first_object is held so second remove
-				 * followed by the rename should wind
-				 * up being atomic.  vm_page_free() might
-				 * block so we don't do it until after the
-				 * rename.
-				 */
-				vm_page_protect(fs->first_m, VM_PROT_NONE);
-				vm_page_remove(fs->first_m);
-				vm_page_rename(fs->mary[0],
-					       fs->first_ba->object,
-					       first_pindex);
-				vm_page_free(fs->first_m);
-				fs->first_m = fs->mary[0];
-				fs->mary[0] = NULL;
-				mycpu->gd_cnt.v_cow_optim++;
-			} else
-#endif
-			{
-				/*
-				 * Oh, well, lets copy it.
-				 *
-				 * We used to unmap the original page here
-				 * because vm_fault_page() didn't and this
-				 * would cause havoc for the umtx*() code
-				 * and the procfs code.
-				 *
-				 * This is no longer necessary.  The
-				 * vm_fault_page() routine will now unmap the
-				 * page after a COW, and the umtx code will
-				 * recover on its own.
-				 */
-				/*
-				 * NOTE: Since fs->mary[0] is a backing page,
-				 *	 it is read-only, so there isn't any
-				 *	 copy race vs writers.
-				 */
-				KKASSERT(fs->first_shared == 0);
-				vm_page_copy(fs->mary[0], fs->first_m);
-				/* pmap_remove_specific(
-				    &curthread->td_lwp->lwp_vmspace->vm_pmap,
-				    fs->mary[0]); */
-			}
-
-			/*
-			 * We no longer need the old page or object.
-			 */
-			if (fs->mary[0])
-				release_page(fs);
-
-			/*
-			 * fs->ba != fs->first_ba due to above conditional
-			 */
-			vm_object_pip_wakeup(fs->ba->object);
-			vm_object_drop(fs->ba->object);
-			fs->ba = fs->first_ba;
-
-			/*
-			 * Only use the new page below...
-			 *
-			 * Set FW_DIDCOW so callers (vm_fault_page) know that
-			 * page-level COW occurred and can update the pmap
-			 * accordingly (required for vkernel VPTE sync).
-			 */
-			mycpu->gd_cnt.v_cow_faults++;
-			fs->wflags |= FW_DIDCOW;
-			fs->mary[0] = fs->first_m;
-			pindex = first_pindex;
-		} else {
-			/*
-			 * If it wasn't a write fault avoid having to copy
-			 * the page by mapping it read-only from backing
-			 * store.  The process is not allowed to modify
-			 * backing pages.
-			 */
-			fs->prot &= ~VM_PROT_WRITE;
-		}
-	}
+	fault_cow_copy(fs, fault_type);
 
 	/*
 	 * Relock the map if necessary, then check the generation count.
