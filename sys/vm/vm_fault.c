@@ -2283,6 +2283,73 @@ fault_cow_copy(struct faultstate *fs, vm_prot_t fault_type)
 }
 
 /*
+ * Finish a resolved page: activate it, apply write/dirty accounting, and
+ * release the top object PIP.  The page remains busy for the caller's
+ * pmap_enter().
+ */
+static int
+fault_finalize_page(struct faultstate *fs)
+{
+	vm_page_activate(fs->mary[0]);
+	if (fs->prot & VM_PROT_WRITE) {
+		vm_object_set_writeable_dirty(fs->first_ba->object);
+		vm_set_nosync(fs->mary[0], fs->entry);
+		if (fs->fault_flags & VM_FAULT_DIRTY) {
+			vm_page_dirty(fs->mary[0]);
+			if (fs->mary[0]->flags & PG_SWAPPED) {
+				/*
+				 * If the page is swapped out we have to call
+				 * swap_pager_unswapped() which requires an
+				 * exclusive object lock.  If we are shared,
+				 * we must clear the shared flag and retry.
+				 */
+				if ((fs->ba == fs->first_ba &&
+				     fs->first_shared) ||
+				    (fs->ba != fs->first_ba && fs->shared)) {
+					vm_page_wakeup(fs->mary[0]);
+					fs->mary[0] = NULL;
+					if (fs->ba == fs->first_ba)
+						fs->first_shared = 0;
+					else
+						fs->shared = 0;
+					vm_object_pip_wakeup(
+					    fs->first_ba->object);
+					unlock_things(fs);
+					return (KERN_TRY_AGAIN);
+				}
+				swap_pager_unswapped(fs->mary[0]);
+			}
+		}
+	}
+
+	/*
+	 * We found our page at backing layer ba.  Leave the layer state
+	 * intact.
+	 */
+	vm_object_pip_wakeup(fs->first_ba->object);
+
+	/*
+	 * Page had better still be busy.  We are still locked up and
+	 * fs->ba->object will have another PIP reference for the case
+	 * where fs->ba != fs->first_ba.
+	 */
+	KASSERT(fs->mary[0]->busy_count & PBUSY_LOCKED,
+		("vm_fault: page %p not busy!", fs->mary[0]));
+
+	/*
+	 * Sanity check: page must be completely valid or it is not fit to
+	 * map into user space.  vm_pager_get_pages() ensures this.
+	 */
+	if (fs->mary[0]->valid != VM_PAGE_BITS_ALL) {
+		vm_page_zero_invalid(fs->mary[0], TRUE);
+		kprintf("Warning: page %p partially invalid on fault\n",
+			fs->mary[0]);
+	}
+
+	return (KERN_SUCCESS);
+}
+
+/*
  * This is the core of the vm_fault code.
  *
  * Do all operations required to fault-in (fs.first_ba->object, pindex).
@@ -2315,6 +2382,7 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 {
 	vm_pindex_t pindex;
 	int error;
+	int found;
 
 	ASSERT_LWKT_TOKEN_HELD(vm_object_token(fs->first_ba->object));
 	fs->prot = fs->first_prot;
@@ -2346,11 +2414,15 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 	/* vm_object_hold(fs->ba->object); implied b/c ba == first_ba */
 
 	for (;;) {
+		found = 0;
 		switch (fault_resolve_page(fs, pindex, &error)) {
 		case FAULT_RESOLVE_FOUND:
-			goto page_found;
+			found = 1;
+			break;
 		case FAULT_RESOLVE_NEXT:
-			goto next;
+			if (fault_next_backing(fs, first_pindex, &pindex))
+				found = 1;
+			break;
 		case FAULT_RESOLVE_RETRY:
 			vm_object_pip_wakeup(fs->first_ba->object);
 			unlock_things(fs);
@@ -2381,12 +2453,10 @@ vm_fault_object(struct faultstate *fs, vm_pindex_t first_pindex,
 			return (error);
 		}
 
-next:
-		if (fault_next_backing(fs, first_pindex, &pindex))
-			goto page_found;
+		if (found)
+			break;
 	}
 
-page_found:
 	/*
 	 * PAGE HAS BEEN FOUND. [Loop invariant still holds -- the object lock
 	 * is held.]
@@ -2417,95 +2487,7 @@ page_found:
 	 *	 the vm_page we are holding BUSY.
 	 */
 	KKASSERT(fs->lookup_still_valid != 0);
-#if 0
-	if (fs->lookup_still_valid == 0 && fs->map) {
-		if (relock_map(fs) ||
-		    fs->map->timestamp != fs->map_generation) {
-			release_page(fs);
-			vm_object_pip_wakeup(fs->first_ba->object);
-			unlock_things(fs);
-			return (KERN_TRY_AGAIN);
-		}
-	}
-#endif
-
-	/*
-	 * If the fault is a write, we know that this page is being
-	 * written NOW so dirty it explicitly to save on pmap_is_modified()
-	 * calls later.
-	 *
-	 * If this is a NOSYNC mmap we do not want to set PG_NOSYNC
-	 * if the page is already dirty to prevent data written with
-	 * the expectation of being synced from not being synced.
-	 * Likewise if this entry does not request NOSYNC then make
-	 * sure the page isn't marked NOSYNC.  Applications sharing
-	 * data should use the same flags to avoid ping ponging.
-	 *
-	 * Also tell the backing pager, if any, that it should remove
-	 * any swap backing since the page is now dirty.
-	 */
-	vm_page_activate(fs->mary[0]);
-	if (fs->prot & VM_PROT_WRITE) {
-		vm_object_set_writeable_dirty(fs->first_ba->object);
-		vm_set_nosync(fs->mary[0], fs->entry);
-		if (fs->fault_flags & VM_FAULT_DIRTY) {
-			vm_page_dirty(fs->mary[0]);
-			if (fs->mary[0]->flags & PG_SWAPPED) {
-				/*
-				 * If the page is swapped out we have to call
-				 * swap_pager_unswapped() which requires an
-				 * exclusive object lock.  If we are shared,
-				 * we must clear the shared flag and retry.
-				 */
-				if ((fs->ba == fs->first_ba &&
-				     fs->first_shared) ||
-				    (fs->ba != fs->first_ba && fs->shared)) {
-					vm_page_wakeup(fs->mary[0]);
-					fs->mary[0] = NULL;
-					if (fs->ba == fs->first_ba)
-						fs->first_shared = 0;
-					else
-						fs->shared = 0;
-					vm_object_pip_wakeup(
-							fs->first_ba->object);
-					unlock_things(fs);
-					return (KERN_TRY_AGAIN);
-				}
-				swap_pager_unswapped(fs->mary[0]);
-			}
-		}
-	}
-
-	/*
-	 * We found our page at backing layer ba.  Leave the layer state
-	 * intact.
-	 */
-
-	vm_object_pip_wakeup(fs->first_ba->object);
-#if 0
-	if (fs->ba != fs->first_ba)
-		vm_object_drop(fs->ba->object);
-#endif
-
-	/*
-	 * Page had better still be busy.  We are still locked up and 
-	 * fs->ba->object will have another PIP reference for the case
-	 * where fs->ba != fs->first_ba.
-	 */
-	KASSERT(fs->mary[0]->busy_count & PBUSY_LOCKED,
-		("vm_fault: page %p not busy!", fs->mary[0]));
-
-	/*
-	 * Sanity check: page must be completely valid or it is not fit to
-	 * map into user space.  vm_pager_get_pages() ensures this.
-	 */
-	if (fs->mary[0]->valid != VM_PAGE_BITS_ALL) {
-		vm_page_zero_invalid(fs->mary[0], TRUE);
-		kprintf("Warning: page %p partially invalid on fault\n",
-			fs->mary[0]);
-	}
-
-	return (KERN_SUCCESS);
+	return (fault_finalize_page(fs));
 }
 
 /*
