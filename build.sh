@@ -17,6 +17,7 @@ DragonFly uses native make. TARGET_ARCH defaults to the host CPU.
   sh build.sh TARGET_ARCH=aarch64 uefi-image
   sh build.sh -j8 TARGET_ARCH=x86_64 KERNCONF=X86_64_GENERIC buildkernel
   sh build.sh TARGET_ARCH=x86_64 uefi-image
+  sh tools/bootstrap/dports.sh help  # aarch64 DPorts cross-build helpers
 crossworld installs to DESTDIR or the target-specific crossworld directory in obj.
 Cross-host checks: bootstrap-check, toolchain-check, world-check, kernel-check, image-check.
 On DragonFly, image targets use native install privileges.

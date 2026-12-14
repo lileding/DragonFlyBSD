@@ -11,7 +11,14 @@ export LC_ALL=C
 "$mtree" -cn -k type,link -p "$root" >"$tmp/tree"
 "$mtree" -C -k type,link -f "$tmp/tree" >"$tmp/paths"
 if [ -n "${5-}" ]; then
-	"$mtree" -N etc -C -k type,uid,gid,mode,flags -f "$5" >"$tmp/dirs"
+	# bmake runs recipes in .OBJDIR, so a relative etc/ is not the source's.
+	# Prefer the staged root's account database when it exists.
+	if [ -d "$root/etc" ]; then
+		accounts=$root/etc
+	else
+		accounts=etc
+	fi
+	"$mtree" -N "$accounts" -C -k type,uid,gid,mode,flags -f "$5" >"$tmp/dirs"
 else
 	: >"$tmp/dirs"
 fi
