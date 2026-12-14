@@ -281,19 +281,16 @@ nvme_free_subqueue(nvme_softc_t *sc, uint16_t qid)
 		queue->reqary = NULL;
 	}
 	if (queue->ksubq) {
-		bus_dmamem_free(sc->sque_tag, queue->ksubq, queue->sque_map);
 		bus_dmamap_unload(sc->sque_tag, queue->sque_map);
-		bus_dmamap_destroy(sc->sque_tag, queue->sque_map);
+		bus_dmamem_free(sc->sque_tag, queue->ksubq, queue->sque_map);
 	}
 	if (queue->kprps) {
-		bus_dmamem_free(sc->prps_tag, queue->kprps, queue->prps_map);
 		bus_dmamap_unload(sc->prps_tag, queue->prps_map);
-		bus_dmamap_destroy(sc->prps_tag, queue->prps_map);
+		bus_dmamem_free(sc->prps_tag, queue->kprps, queue->prps_map);
 	}
 	if (queue->kdatapgs) {
-		bus_dmamem_free(sc->adm_tag, queue->kdatapgs, queue->adm_map);
 		bus_dmamap_unload(sc->adm_tag, queue->adm_map);
-		bus_dmamap_destroy(sc->adm_tag, queue->adm_map);
+		bus_dmamem_free(sc->adm_tag, queue->kdatapgs, queue->adm_map);
 	}
 	bzero(queue, sizeof(*queue));
 }
@@ -309,9 +306,8 @@ nvme_free_comqueue(nvme_softc_t *sc, uint16_t qid)
 	queue->nqe = 0;
 
 	if (queue->kcomq) {
-		bus_dmamem_free(sc->cque_tag, queue->kcomq, queue->cque_map);
 		bus_dmamap_unload(sc->cque_tag, queue->cque_map);
-		bus_dmamap_destroy(sc->cque_tag, queue->cque_map);
+		bus_dmamem_free(sc->cque_tag, queue->kcomq, queue->cque_map);
 	}
 	bzero(queue, sizeof(*queue));
 }

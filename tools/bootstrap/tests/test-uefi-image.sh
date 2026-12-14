@@ -27,14 +27,21 @@ test "$(read_at $((backup + 516)) 4)" = "$(read_at $((slice + 516)) 4)"
 root=$((slice + 0x$(read_at $((slice + 712)) 8)))
 test "$(read_at $((root + 9564)) 4)" = 00011954
 test ! -e "$out/uefi/root/boot.config"
-grep -qx 'vfs.root.mountfrom="ufs:ad0s1a"' "$out/uefi/root/boot/loader.conf"
-grep -Eq '^/dev/ad0s1a[[:space:]]+/[[:space:]]+ufs' "$out/uefi/root/etc/fstab"
-cmp "$out/uefi/root/boot/boot1.efi" "$out/uefi/esp/EFI/BOOT/BOOTX64.EFI"
+arch=${4:-x86_64}
+case "$arch" in
+aarch64) dev=nvme0s1a; boot=BOOTAA64.EFI; conf=ARM64_GENERIC ;;
+x86_64) dev=ad0s1a; boot=BOOTX64.EFI; conf=X86_64_GENERIC ;;
+*) echo "Unknown EFI architecture: $arch" >&2; exit 1 ;;
+esac
+grep -Fxq "vfs.root.mountfrom=\"ufs:$dev\"" "$out/uefi/root/boot/loader.conf"
+grep -Eq "^/dev/$dev[[:space:]]+/[[:space:]]+ufs" "$out/uefi/root/etc/fstab"
+cmp "$out/uefi/root/boot/boot1.efi" "$out/uefi/esp/EFI/BOOT/$boot"
 test -s "$out/uefi/root/boot/loader.efi"
 export DESTDIR="$out/uefi/root"
 sh tools/bootstrap/tests/test-initrd.sh
-obj=${3:-$("$1" TARGET_ARCH=x86_64 -v KRNLOBJDIR)}
-kernel=$obj/X86_64_GENERIC
+obj=${3:-$("$1" TARGET_ARCH="$arch" -v KRNLOBJDIR)}
+kernel=$obj/$conf
 cmp "$kernel/kernel.stripped" "$DESTDIR/boot/kernel/kernel"
+[ "$arch" = x86_64 ] || exit 0
 tools=$("$1" TARGET_ARCH=x86_64 -v CTOOLSDEST)
 sh tools/bootstrap/tests/test-module-set.sh "$kernel" "$DESTDIR/boot/kernel" "$tools"

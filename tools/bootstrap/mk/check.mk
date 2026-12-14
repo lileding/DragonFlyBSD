@@ -30,14 +30,25 @@ world-check: .PHONY
 .endif
 
 kernel-check: .PHONY
+.if ${TARGET_ARCH} == "aarch64"
+.for conf in ${KERNCONF}
+	${CTOOLSDEST}/usr/bin/readelf -h ${KRNLOBJDIR}/${conf}/kernel.stripped | grep -q 'Machine:.*AArch64'
+.endfor
+.else
 	${_test} ${_tests}/test-config.sh ${BTOOLSDEST}/usr/sbin/config
 	${_test} ${_tests}/test-kernels.sh ${_dfmake}
+.endif
 
 image-check: .PHONY
 	${_test} ${_tests}/test-metalog.sh ${_image_bin}/install
 	${_test} ${_tests}/test-install-image.sh ${_image_bin}/install ${_image_bin}/makefs
 .if ${TARGET_ARCH} == "aarch64" || ${TARGET_ARCH} == "riscv64"
+.if ${TARGET_ARCH} == "aarch64" && exists(${IMAGEDIR}/uefi.img)
+	${_test} ${_tests}/test-uefi-image.sh ${_dfmake} ${IMAGEDIR} ${KRNLOBJDIR} ${TARGET_ARCH}
+.endif
+.if ${TARGET_ARCH} != "aarch64" || exists(${IMAGEDIR}/world.img) || !exists(${IMAGEDIR}/uefi.img)
 	${_test} ${_tests}/test-raw-image.sh ${IMAGEDIR} ${TARGET_ARCH}
+.endif
 .else
 	${_test} ${_tests}/check-images.sh ${_dfmake} ${IMAGEDIR}
 .endif

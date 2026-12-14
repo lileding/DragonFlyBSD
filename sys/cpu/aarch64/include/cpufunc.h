@@ -42,10 +42,27 @@ cpu_ccfence(void)
 	__asm __volatile("" ::: "memory");
 }
 
+/*
+ * Memory barrier functions for ARM64.
+ *
+ * ARM64 has a weakly-ordered memory model, so we need real hardware
+ * barriers, not just compiler fences.
+ *
+ * dmb ishst - Data Memory Barrier, Inner Shareable, Store
+ *             Ensures all stores before the barrier are visible before
+ *             any stores after the barrier.
+ *
+ * dmb ishld - Data Memory Barrier, Inner Shareable, Load
+ *             Ensures all loads before the barrier complete before
+ *             any loads after the barrier.
+ *
+ * dmb ish   - Data Memory Barrier, Inner Shareable
+ *             Full barrier for both loads and stores.
+ */
 static __inline void
 cpu_sfence(void)
 {
-	__asm __volatile("" ::: "memory");
+	__asm __volatile("dmb ishst" ::: "memory");
 }
 
 static __inline void
@@ -57,17 +74,48 @@ cpu_mfence(void)
 static __inline void
 cpu_lfence(void)
 {
-	__asm __volatile("" ::: "memory");
+	__asm __volatile("dmb ishld" ::: "memory");
 }
 
 static __inline void
 cpu_enable_intr(void)
 {
+	/* Clear IRQ and FIQ mask bits in DAIF */
+	__asm __volatile("msr daifclr, #3" ::: "memory");
 }
 
 static __inline void
 cpu_disable_intr(void)
 {
+	/* Set IRQ and FIQ mask bits in DAIF */
+	__asm __volatile("msr daifset, #3" ::: "memory");
+}
+
+/*
+ * Mask IRQ and FIQ, returning the previous DAIF value for intr_restore().
+ */
+static __inline register_t
+intr_disable(void)
+{
+	register_t daif;
+
+	__asm __volatile(
+	    "mrs %0, daif\n"
+	    "msr daifset, #3"	/* DAIF_I | DAIF_F */
+	    : "=&r" (daif) : : "memory");
+	return (daif);
+}
+
+static __inline void
+intr_restore(register_t daif)
+{
+	__asm __volatile("msr daif, %0" : : "r" (daif) : "memory");
+}
+
+static __inline void
+cpu_halt(void)
+{
+	__asm __volatile("wfi" ::: "memory");
 }
 
 static __inline void
@@ -148,5 +196,10 @@ cpu_invlpg(void *va)
 	    :: "r"(r) : "memory"
 	);
 }
+
+#define	readw(va)	(*(volatile uint16_t *)(va))
+#define	writeb(va, d)	(*(volatile uint8_t *)(va) = (d))
+#define	writew(va, d)	(*(volatile uint16_t *)(va) = (d))
+#define	writel(va, d)	(*(volatile uint32_t *)(va) = (d))
 
 #endif /* _CPU_CPUFUNC_H_ */

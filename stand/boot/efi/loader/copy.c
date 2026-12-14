@@ -49,13 +49,68 @@ EFI_PHYSICAL_ADDRESS	staging, staging_end;
 int			stage_offset_set = 0;
 ssize_t			stage_offset;
 
+/*
+ * On aarch64, the kernel may be linked at a high virtual address (e.g.,
+ * 0xffffff80xxxxxxxx). The loader needs to:
+ * 1. Allocate physical memory for the staging area
+ * 2. Use stage_offset to translate between kernel VA and staging PA
+ * 3. efi_translate() converts kernel VA to physical staging address
+ *
+ * For aarch64, we limit allocation to 48-bit physical addresses to support
+ * older kernels that don't handle larger physical address spaces.
+ */
+#if defined(__aarch64__)
+#define	EFI_STAGING_MAX		(1UL << 48)
+#define	EFI_ALLOC_METHOD	AllocateMaxAddress
+#else
+#define	EFI_ALLOC_METHOD	AllocateAnyPages
+#endif
+
 int
 efi_copy_init(void)
 {
 	EFI_STATUS	status;
 	size_t		pages = STAGE_PAGES;
+	EFI_MEMORY_TYPE	alloc_type = EfiLoaderData;
 
-	status = BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+#if defined(__aarch64__)
+	/*
+	 * For aarch64, allocate staging area with a maximum address limit.
+	 * The staging area will be used to hold the kernel which is linked
+	 * at a high VA. The stage_offset will translate between VA and PA.
+	 */
+	staging = EFI_STAGING_MAX;
+	status = BS->AllocatePages(EFI_ALLOC_METHOD, EfiLoaderCode,
+	    pages, &staging);
+	if (EFI_ERROR(status)) {
+		printf("failed to allocate %uMB staging area: %lu\n",
+		    EFI_STAGING_SIZE, (unsigned long)status);
+		printf("retrying with smaller %uMB allocation\n",
+		    EFI_STAGING_SIZE/2);
+		pages /= 2;
+		staging = EFI_STAGING_MAX;
+		status = BS->AllocatePages(EFI_ALLOC_METHOD, EfiLoaderCode,
+		    pages, &staging);
+	}
+	if (EFI_ERROR(status)) {
+		printf("failed to allocate staging area: %lu\n",
+		    (unsigned long)status);
+		return (status);
+	}
+	staging_end = staging + pages * EFI_PAGE_SIZE;
+
+	/*
+	 * Round the kernel load address to a 2MiB value. This is needed
+	 * because the kernel builds a page table based on where it has
+	 * been loaded in physical address space. As the kernel will use
+	 * either a 1MiB or 2MiB page for this we need to make sure it
+	 * is correctly aligned for both cases.
+	 */
+	staging = roundup2(staging, 2 * 1024 * 1024);
+	return (0);
+#endif
+
+	status = BS->AllocatePages(AllocateAnyPages, alloc_type,
 	    pages, &staging);
 	if (EFI_ERROR(status)) {
 		printf("failed to allocate %uMB staging area: %llu\n",
@@ -63,7 +118,7 @@ efi_copy_init(void)
 		printf("retrying with smaller %uMB allocation\n",
 		    EFI_STAGING_SIZE/2);
 		pages /= 2;
-		status = BS->AllocatePages(AllocateAnyPages, EfiLoaderData,
+		status = BS->AllocatePages(AllocateAnyPages, alloc_type,
 		    pages, &staging);
 	}
 	if (EFI_ERROR(status)) {
@@ -73,20 +128,14 @@ efi_copy_init(void)
 	}
 	staging_end = staging + pages * EFI_PAGE_SIZE;
 
-#if defined(__aarch64__)
-	/*
-	 * Round the kernel load address to a 2MiB value. This is needed
-	 * because the kernel builds a page table based on where it has
-	 * been loaded in physical address space. As the kernel will use
-	 * either a 1MiB or 2MiB page for this we need to make sure it
-	 * is correctly aligned for both cases.
-	 */
-	staging = roundup2(staging, 2 * 1024 * 1024);
-#endif
-
 	return (0);
 }
 
+/*
+ * Translate a kernel virtual address to its physical staging location.
+ * This is used when the kernel is linked at a high VA but loaded at a
+ * lower physical address.
+ */
 void *
 efi_translate(vm_offset_t ptr)
 {
@@ -97,18 +146,28 @@ efi_translate(vm_offset_t ptr)
 ssize_t
 efi_copyin(const void *src, vm_offset_t dest, const size_t len)
 {
+	vm_offset_t phys_dest;
 
 	if (!stage_offset_set) {
+		/*
+		 * Calculate the offset between staging (physical) and dest (VA).
+		 * For a kernel linked at VA 0xffffff8040100000 and staging at
+		 * PA 0x40000000, stage_offset will be negative, translating
+		 * high VA to low PA.
+		 */
 		stage_offset = (vm_offset_t)staging - dest;
 		stage_offset_set = 1;
 	}
 
+	phys_dest = dest + stage_offset;
+
 	/* XXX: Callers do not check for failure. */
-	if (dest + stage_offset + len > staging_end) {
+	if (phys_dest + len > staging_end) {
 		errno = ENOMEM;
 		return (-1);
 	}
-	bcopy(src, (void *)(dest + stage_offset), len);
+
+	bcopy(src, (void *)phys_dest, len);
 	return (len);
 }
 
@@ -129,14 +188,33 @@ efi_copyout(const vm_offset_t src, void *dest, const size_t len)
 ssize_t
 efi_readin(const int fd, vm_offset_t dest, const size_t len)
 {
+	vm_offset_t phys_dest;
 
-	if (dest + stage_offset + len > staging_end) {
+	if (!stage_offset_set) {
+		/*
+		 * Calculate the offset between staging (physical) and dest (VA).
+		 */
+		stage_offset = (vm_offset_t)staging - dest;
+		stage_offset_set = 1;
+	}
+
+	phys_dest = dest + stage_offset;
+
+	if (phys_dest + len > staging_end) {
 		errno = ENOMEM;
 		return (-1);
 	}
-	return (read(fd, (void *)(dest + stage_offset), len));
+	return (read(fd, (void *)phys_dest, len));
 }
 
+/*
+ * Copy kernel from staging area to its final physical location.
+ * For aarch64 with high VA kernels, this copies from staging to
+ * the physical address derived from the kernel's virtual address.
+ *
+ * Note: This is called after ExitBootServices, so we cannot use
+ * any EFI services here.
+ */
 void
 efi_copy_finish(void)
 {

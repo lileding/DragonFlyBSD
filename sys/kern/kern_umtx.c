@@ -236,7 +236,9 @@ retry_on_discontinuity:
     } else {
 	error = EBUSY;
     }
+#ifdef _RDTSC_SUPPORTED_
 done:
+#endif
     return(error);
 }
 

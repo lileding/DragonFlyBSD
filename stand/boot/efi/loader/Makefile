@@ -15,7 +15,7 @@ SRCS=	autoload.c \
 	copy.c \
 	devicename.c \
 	efi_main.c \
-	i386_module.c \
+	framebuffer.c \
 	main.c \
 	self_reloc.c \
 	smbios.c \
@@ -25,6 +25,10 @@ SRCS=	autoload.c \
 # For smbios.c and i386_module.c
 .PATH: ${.CURDIR}/../../pc32/libi386
 .include "${.CURDIR}/arch/${MACHINE}/Makefile.inc"
+
+.if ${MACHINE_ARCH} == "x86_64"
+SRCS+=	i386_module.c
+.endif
 
 BOOT_DLOADER=	yes
 
@@ -63,6 +67,25 @@ CFLAGS+=	-I${.CURDIR}/../../common
 FILES+=	loader.efi
 FILESMODE_loader.efi=	${BINMODE}
 
+# The menu, the help and the defaults.  The pc32 loader installs them on
+# x86; aarch64 has only this loader.
+.if ${MACHINE_ARCH} == "aarch64"
+.PATH:		${.CURDIR}/../../dloader
+FILES+=	loader.help loader.conf loader-bootp.conf dloader.menu
+FILESDIR_loader.conf=	/boot/defaults
+FILESDIR_loader-bootp.conf=	/boot/defaults
+FILESDIR_dloader.menu=	/boot/defaults
+.if !exists(${DESTDIR}/boot/dloader.rc)
+FILES+=	${.CURDIR}/../../pc32/loader/dloader.rc
+.endif
+CLEANFILES+=	loader.help
+
+all: loader.help
+
+loader.help: help.common
+	cat ${.ALLSRC} | awk -f ${.CURDIR}/../../common/merge_help.awk > ${.TARGET}
+.endif
+
 LDSCRIPT=	${.CURDIR}/arch/${MACHINE}/ldscript.${MACHINE}
 LDFLAGS+=	-Wl,-T${LDSCRIPT} -Wl,-Bsymbolic -shared
 # This is a shared link, but the loader has no dynamic linker to resolve
@@ -84,6 +107,9 @@ OBJCOPY?=	objcopy
 
 .if ${MACHINE_ARCH} == "x86_64"
 EFI_TARGET=	pei-x86-64
+.elif ${MACHINE_ARCH} == "aarch64"
+# arm64 uses embedded PE header in start.S, so we output raw binary
+EFI_TARGET=	binary
 .else
 EFI_TARGET=	binary
 .endif

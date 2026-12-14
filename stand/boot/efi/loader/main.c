@@ -44,6 +44,8 @@
 
 #include "loader_efi.h"
 
+int efi_console_preferred(void);
+
 extern char bootprog_name[];
 extern char bootprog_rev[];
 extern char bootprog_date[];
@@ -68,6 +70,25 @@ EFI_GUID inputid = SIMPLE_INPUT_PROTOCOL;
 EFI_GUID esrt = EFI_SYSTEM_RESOURCE_TABLE_GUID;
 EFI_GUID lzmadecomp = LZMA_CUSTOM_DECOMPRESS_GUID;
 EFI_GUID amiromlayout = AMI_ROM_LAYOUT_GUID;
+
+static void
+efi_parse_early_console(int argc, CHAR16 *argv[])
+{
+	char var[128];
+	int i, j;
+
+	for (i = 1; i < argc; i++) {
+		if (argv[i][0] == '-')
+			continue;
+		for (j = 0; j < (int)sizeof(var) - 1 && argv[i][j] != 0; j++)
+			var[j] = (char)argv[i][j];
+		var[j] = 0;
+		if (strncmp(var, "console=", 8) == 0) {
+			setenv("console", var + 8, 1);
+			return;
+		}
+	}
+}
 
 /*
  * Need this because EFI uses UTF-16 unicode string constants, but we
@@ -107,7 +128,7 @@ cp16to8(const CHAR16 *src, char *dst, size_t len)
 		dst[i] = (char)src[i];
 }
 
-static int
+static int __attribute__((unused))
 has_keyboard(void)
 {
 	EFI_STATUS status;
@@ -208,7 +229,25 @@ main(int argc, CHAR16 *argv[])
 	archsw.arch_copyout = efi_copyout;
 	archsw.arch_readin = efi_readin;
 
-	has_kbd = has_keyboard();
+	/* Skip has_keyboard() for now - it seems to have issues with free() */
+	has_kbd = 0;
+	/* has_kbd = has_keyboard(); */
+
+	efi_parse_early_console(argc, argv);
+
+#ifdef __aarch64__
+	/*
+	 * The firmware's console (efi) when ConOut has a display: it
+	 * writes to the serial port too.  eficom when it is serial only.
+	 */
+	if (getenv("console") == NULL) {
+		int pref = efi_console_preferred();
+		if (pref & 2)
+			setenv("console", "efi", 1);
+		else if (pref & 1)
+			setenv("console", "eficom", 1);
+	}
+#endif
 
 	/*
 	 * XXX Chicken-and-egg problem; we want to have console output
@@ -217,6 +256,8 @@ main(int argc, CHAR16 *argv[])
 	 * printf() etc. once this is done.
 	 */
 	cons_probe();
+	if (strstr(getenv("console") ? getenv("console") : "", "eficom") != NULL)
+		printf("\033[2J\033[H");
 
 	/*
 	 * Parse the args to set the console settings, etc
@@ -352,11 +393,17 @@ main(int argc, CHAR16 *argv[])
 	printf("Image base: 0x%lx\n", (u_long)img->ImageBase);
 	printf("EFI version: %d.%02d\n", ST->Hdr.Revision >> 16,
 	    ST->Hdr.Revision & 0xffff);
-	printf("EFI Firmware: ");
-	/* printf doesn't understand EFI Unicode */
-	ST->ConOut->OutputString(ST->ConOut, ST->FirmwareVendor);
-	printf(" (rev %d.%02d)\n", ST->FirmwareRevision >> 16,
-	    ST->FirmwareRevision & 0xffff);
+	if (strstr(getenv("console") ? getenv("console") : "", "eficom") != NULL) {
+		printf("EFI Firmware: (eficom) (rev %d.%02d)\n",
+		    ST->FirmwareRevision >> 16,
+		    ST->FirmwareRevision & 0xffff);
+	} else {
+		printf("EFI Firmware: ");
+		/* printf doesn't understand EFI Unicode */
+		ST->ConOut->OutputString(ST->ConOut, ST->FirmwareVendor);
+		printf(" (rev %d.%02d)\n", ST->FirmwareRevision >> 16,
+		    ST->FirmwareRevision & 0xffff);
+	}
 
 	printf("\n");
 	printf("%s, Revision %s\n", bootprog_name, bootprog_rev);
@@ -442,7 +489,6 @@ wcscmp(CHAR16 *a, CHAR16 *b)
 	}
 	return *a - *b;
 }
-
 
 COMMAND_SET(reboot, "reboot", "reboot the system", command_reboot);
 
@@ -622,7 +668,6 @@ command_configuration(int argc, char *argv[])
 	pager_close();
 	return (CMD_OK);
 }
-
 
 COMMAND_SET(mode, "mode", "change or display EFI text modes", command_mode);
 

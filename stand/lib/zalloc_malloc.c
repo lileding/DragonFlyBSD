@@ -79,7 +79,7 @@ malloc(size_t bytes)
 #endif
     res->ga_Bytes = bytes;
 #ifdef USEENDGUARD
-    *((char *)res + bytes - 1) = -2;
+    *((signed char *)res + bytes - 1) = -2;
 #endif
     return((char *)res + MALLOCALIGN);
 }
@@ -98,13 +98,13 @@ free(void *ptr)
 	res->ga_Magic = -1;
 #endif
 #ifdef USEENDGUARD
-	if (*((char *)res + res->ga_Bytes - 1) != -2) {
+	if (*((signed char *)res + res->ga_Bytes - 1) != -2) {
 	    panic("free: guard2 fail @ %p + %zu %d/-2",
 		  ptr,
 		  res->ga_Bytes - MALLOCALIGN - 1,
-		  *((char *)res + res->ga_Bytes - 1));
+		  *((signed char *)res + res->ga_Bytes - 1));
 	}
-	*((char *)res + res->ga_Bytes - 1) = -1;
+	*((signed char *)res + res->ga_Bytes - 1) = -1;
 #endif
 
 	bytes = res->ga_Bytes;

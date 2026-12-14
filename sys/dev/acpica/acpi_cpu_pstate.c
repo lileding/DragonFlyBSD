@@ -261,6 +261,8 @@ acpi_pst_probe(device_t dev)
 
 	if (acpi_pst_md == NULL)
 		acpi_pst_md = acpi_pst_md_probe();
+	if (acpi_pst_md == NULL)
+		return ENXIO;
 
 	handle = acpi_get_handle(dev);
 
@@ -754,9 +756,12 @@ proc_pdl:
 	 * hyperthread to its own P-state domain; allow user to override.
 	 */
 	if (LIST_EMPTY(&dom->pd_pstlist) &&
-	    (acpi_pst_force_pkg_domain ||
-	     (cpu_vendor_id == CPU_VENDOR_INTEL &&
-	      acpi_pst_intel_pkg_domain))) {
+	    (acpi_pst_force_pkg_domain
+#ifdef __x86_64__
+	     || (cpu_vendor_id == CPU_VENDOR_INTEL &&
+	      acpi_pst_intel_pkg_domain)
+#endif
+	    )) {
 		cpumask_t mask;
 
 		mask = get_cpumask_from_level(sc->pst_cpuid, CHIP_LEVEL);

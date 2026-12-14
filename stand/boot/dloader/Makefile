@@ -11,7 +11,10 @@ CFLAGS+=	-fno-stack-protector
 
 # For i386, dloader32/Makefile takes care of the extra CFLAGS
 .if ${MACHINE_ARCH} != "i386"
-CFLAGS+=	-fPIC -mno-red-zone
+CFLAGS+=	-fPIC
+.if ${MACHINE_ARCH} == "x86_64"
+CFLAGS+=	-mno-red-zone
+.endif
 CFLAGS+=	-ffreestanding
 CFLAGS+=	-D_STANDALONE
 .endif

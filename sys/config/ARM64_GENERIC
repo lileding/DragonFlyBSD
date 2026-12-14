@@ -1,0 +1,42 @@
+# Minimal ARM64 kernel config for bring-up
+
+platform	arm64
+machine		arm64
+machine_arch	aarch64
+cpu		AARCH64
+ident		ARM64_GENERIC
+
+options		PL011
+options		INET
+options		INET6		# IPv6
+options		FFS
+options		PROCFS
+options		TMPFS		# rc mounts one on /var/run/shm
+device		kbdmux
+device		sc0	at nexus? flags 0x500
+options		SC_PIXEL_MODE
+options		SC_DFLT_FONT
+makeoptions	SC_DFLT_FONT=cp437
+device		pci
+device		acpi
+device		efirt
+device		nvme
+device		ahci
+device		scbus
+device		da
+device		ig_hal
+device		em
+device		usb
+device		xhci
+device		umass
+device		uhid
+device		ukbd
+device		ums
+device		evdev
+options		EVDEV_SUPPORT
+pseudo-device	pty
+pseudo-device	bpf
+pseudo-device	ether
+pseudo-device	loop		# Network loopback
+
+makeoptions	DEBUG=-g

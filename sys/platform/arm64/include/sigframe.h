@@ -34,9 +34,14 @@
 #ifndef _MACHINE_SIGFRAME_H_
 #define _MACHINE_SIGFRAME_H_
 
+/*
+ * The frame sendsig() puts on the user stack.  The handler gets
+ * pointers to both parts; the trampoline (sigcode) passes sf_uc to
+ * sigreturn(2).  The order is FreeBSD/arm64's.
+ */
 struct sigframe {
-	void *sf_ucp;
-	int sf_signum;
+	siginfo_t	sf_si;		/* siginfo for SA_SIGINFO handlers */
+	ucontext_t	sf_uc;		/* = *sf_ucontext */
 };
 
 #endif /* _MACHINE_SIGFRAME_H_ */

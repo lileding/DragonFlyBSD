@@ -39,7 +39,9 @@
 #include <sys/sbuf.h>
 #include <sys/serialize.h>
 #include <sys/msgport2.h>
+#ifdef __x86_64__
 #include <sys/microtime_pcpu.h>
+#endif
 #include <sys/cpu_topology.h>
 
 #include <bus/pci/pcivar.h>
@@ -132,7 +134,9 @@ static int	acpi_cst_shutdown(device_t);
 
 static void	acpi_cst_notify(device_t);
 static void	acpi_cst_postattach(void *);
+#ifdef __x86_64__
 static void	acpi_cst_idle(void);
+#endif
 static void	acpi_cst_copy(struct acpi_cst_softc *,
 		    const struct acpi_cst_softc *);
 
@@ -783,7 +787,9 @@ acpi_cst_postattach(void *arg)
     acpi_cst_disable_idle = FALSE;
 
     cpu_sfence();
+#ifdef __x86_64__
     cpu_idle_hook = acpi_cst_idle;
+#endif
 }
 
 static void
@@ -877,6 +883,7 @@ acpi_cst_startup(struct acpi_cst_softc *sc)
 #endif
 }
 
+#ifdef __x86_64__
 /*
  * Idle the CPU in the lowest state possible.  This function is called with
  * interrupts disabled.  Note that once it re-enables interrupts, a task
@@ -982,6 +989,7 @@ acpi_cst_idle(void)
     tdiff = microtime_pcpu_diff(&start, &end);
     sc->cst_prev_sleep = (sc->cst_prev_sleep * 3 + tdiff) / 4;
 }
+#endif /* __x86_64__ */
 
 /*
  * Re-evaluate the _CST object when we are notified that it changed.
@@ -1277,7 +1285,11 @@ acpi_cst_global_lowest_use_sysctl(SYSCTL_HANDLER_ARGS)
 static void
 acpi_cst_c1_halt(void)
 {
+#ifdef __x86_64__
     cpu_idle_halt();
+#else
+    cpu_halt();
+#endif
 }
 
 static void

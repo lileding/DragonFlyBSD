@@ -61,7 +61,8 @@ SRCS+=	strcasecmp.c
 
 # string functions from libc
 .PATH:	${LIBC_SRC}/string
-.if ${LIBSTAND_ARCH} == "x86_64" || ${LIBSTAND_ARCH} == "i386"
+.if ${LIBSTAND_ARCH} == "x86_64" || ${LIBSTAND_ARCH} == "i386" || \
+    ${LIBSTAND_ARCH} == "aarch64"
 SRCS+=	bcmp.c bcopy.c bzero.c ffs.c index.c memccpy.c memchr.c memcmp.c \
         memcpy.c memmove.c memset.c qdivrem.c rindex.c strcat.c strchr.c \
         strcmp.c strcpy.c strcspn.c strlen.c strncat.c strncmp.c strncpy.c \
@@ -77,8 +78,8 @@ qdivrem.o:	qdivrem.c
 .if ${LIBSTAND_ARCH} == "x86_64" || ${LIBSTAND_ARCH} == "i386"
 # really only required for i386
 CFLAGS+=-I${LIBC_SRC}/${MACHINE_ARCH}
-.endif
 SRCS+=	_setjmp.S
+.endif
 
 # decompression functionality from libz
 # NOTE: crc32.c is used from libz and not libkern

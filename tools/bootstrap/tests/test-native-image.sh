@@ -6,7 +6,7 @@ test "$(sh build.sh -f Makefile.inc1 TARGET_ARCH=aarch64 -v _build_compilers)" =
 for arch in x86_64 aarch64; do
 	sh build.sh -N TARGET_ARCH=$arch world-image >/dev/null
 	for target in bios-image uefi-image; do
-		if [ "$arch" = x86_64 ]; then
+		if [ "$arch" = x86_64 ] || [ "$target" = uefi-image ]; then
 			sh build.sh -N TARGET_ARCH=$arch "$target" >/dev/null
 		elif sh build.sh -N TARGET_ARCH=$arch "$target" >/dev/null 2>&1; then
 			echo "Unexpected $target on $arch" >&2
