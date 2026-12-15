@@ -46,7 +46,7 @@ Commands:
   verify       check the ABI and origin metadata of every built package
   image DIR    install built packages in a staged IMAGE and repack its disk
 
-Environment: DPORTS_ARCH (aarch64 or x86_64), DPORTS_OBJ, DPORTS_WORK,
+Environment: DPORTS_ARCH (aarch64, x86_64 or riscv64), DPORTS_OBJ, DPORTS_WORK,
 CROSSWORLD, DPORTS_HOSTTOOLS, DPORTS_TREE, DPORTS_PACKAGES, DPORTS_DESTDIR,
 DPORTS_DISTDIR, DPORTS_LOCALBASE, DPORTS_WRKDIRPREFIX, JOBS.
 EOF

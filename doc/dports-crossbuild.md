@@ -2,9 +2,10 @@
 
 This is the macOS arm64 implementation for building DPorts on top of the
 crossbuild work: compose DPorts from DeltaPorts, cross-compile a small set of
-ports for DragonFly/aarch64 and x86_64, then test the aarch64 binaries in
-the upstream arm64 kernel under QEMU and the x86_64 binaries in dfly's
-VKERNEL64.
+ports for DragonFly/aarch64, x86_64 and riscv64, then test the aarch64
+binaries in the upstream arm64 kernel under QEMU, the x86_64 binaries in
+dfly's VKERNEL64, and the riscv64 binaries in a riscv64 world chroot under
+qemu-riscv64-static inside the x86_64 vkernel.
 
 ## Worktree and branches
 
@@ -18,7 +19,7 @@ VKERNEL64.
 - Generated state stays in the ignored `obj/` and `.dports/` directories.
   The driver is `tools/bootstrap/dports.sh`.
 
-## 1. Crossworld for aarch64 and x86_64
+## 1. Crossworld for aarch64, x86_64 and riscv64
 
 ```sh
 MAKEOBJDIRPREFIX=$PWD/obj sh build.sh -j16 TARGET_ARCH=aarch64 buildcrossworld
@@ -39,6 +40,11 @@ The same commands with `TARGET_ARCH=x86_64` produced
 `x86_64-pc-dragonflybsd`.  The crossbuild x86_64 commit supplies
 VKERNEL64 support.  dfly already has a bootable VKERNEL64, so no local
 kernel build is needed for the x86_64 DPorts test.
+
+The same commands with `TARGET_ARCH=riscv64` produced
+`obj$PWD/crossworld_riscv64`; its `bin/cc -dumpmachine` is
+`riscv64-pc-dragonflybsd`, and pkg reports the ABI as
+`dragonfly:6.6:riscv64`.
 
 ## 2. Compose DPorts from DeltaPorts
 
@@ -75,10 +81,11 @@ applied_ops 6921, total_ops 7644, port_total 31475).
 `sh tools/bootstrap/dports.sh setup` writes the toolchain file and host
 helpers, then `dports.sh build ORIGIN...` runs the normal ports
 `extract build stage package` targets.  `DPORTS_ARCH` selects the target and
-defaults to `aarch64`; use `DPORTS_ARCH=x86_64` for x86_64.  Non-default
-architectures get an `-x86_64` suffix on their state paths
+defaults to `aarch64`; use `DPORTS_ARCH=x86_64` or `DPORTS_ARCH=riscv64`.
+Non-default architectures get a `-$DPORTS_ARCH` suffix on their state paths
 (`obj/dports-packages-x86_64`, `obj/dports-root-x86_64`,
-`obj/dports-work-x86_64`, `.dports/localbase-x86_64`), so both builds coexist:
+`obj/dports-work-x86_64`, `.dports/localbase-x86_64`, and the matching
+`-riscv64` paths), so all three builds coexist:
 
 - `$LOCALBASE/share/toolchains/$DPORTS_ARCH.mk` sets XCC/XCXX/XCPP and
   CROSS_BINUTILS_PREFIX; bsd.port.mk's existing CROSS_TOOLCHAIN support sets
@@ -86,7 +93,7 @@ architectures get an `-x86_64` suffix on their state paths
 - `$LOCALBASE/bin/uname` answers DragonFly and the selected architecture for
   configure and make (otherwise configure detects Darwin and adds
   `-install_name` etc).  It is in the architecture-specific localbase so the
-  two builds cannot overwrite each other.
+  builds cannot overwrite each other.
 - `CPPFLAGS -I$SYSROOT/usr/include/priv` and
   `LIBRARY_PATH=$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib` bridge DragonFly's
   /usr/include/priv and /usr/lib/priv private-SSL paths to the sysroot.
@@ -124,8 +131,8 @@ was rerun successfully.
 AppleDouble `._*` tar members.  DragonFly UFS cannot restore them and pkg
 add rejects those members as not present in the manifest.
 `filter_pkg_archive` drops those members after `pkg create` and rewrites the
-archive as zstd.  The aarch64 and x86_64 packages below all have zero `._*`
-members.
+archive as zstd.  The packages for all three architectures below have zero
+`._*` members.
 
 Results (`sh tools/bootstrap/dports.sh verify`):
 
@@ -146,13 +153,25 @@ For x86_64 (`DPORTS_ARCH=x86_64 sh tools/bootstrap/dports.sh verify`):
 | tcl86-8.6.18_2 | lang/tcl86 | dragonfly:6.6:x86:64 |
 | indexinfo-0.3.1_1 | print/indexinfo | dragonfly:6.6:x86:64 |
 
-The packages are `obj/dports-packages/All/*.pkg` (aarch64) and
-`obj/dports-packages-x86_64/All/*.pkg` (x86_64), with SHA256 files beside
-them.  `obj/dports-root` and `obj/dports-root-x86_64` are the private
-installed roots (four and five packages registered, respectively).  `pkg`
-spells the x86_64 ABI as `x86:64`.
+For riscv64 (`DPORTS_ARCH=riscv64 sh tools/bootstrap/dports.sh verify`):
 
-## 4. aarch64 kernel, image and QEMU
+| package | origin | ABI |
+| --- | --- | --- |
+| gmake-4.4.1_1 | devel/gmake | dragonfly:6.6:riscv64 |
+| zstd-1.6.0_1 | archivers/zstd | dragonfly:6.6:riscv64 |
+| pkg-2.9.4_1 | ports-mgmt/pkg | dragonfly:6.6:riscv64 |
+| tcl86-8.6.18_2 | lang/tcl86 | dragonfly:6.6:riscv64 |
+| indexinfo-0.3.1_1 | print/indexinfo | dragonfly:6.6:riscv64 |
+
+The packages are `obj/dports-packages/All/*.pkg` (aarch64),
+`obj/dports-packages-x86_64/All/*.pkg` and
+`obj/dports-packages-riscv64/All/*.pkg`, with SHA256 files beside them.
+`obj/dports-root`, `obj/dports-root-x86_64` and `obj/dports-root-riscv64`
+are the private installed roots (four, five and five packages registered,
+respectively).  `pkg` spells the x86_64 ABI as `x86:64`; the riscv64 ABI is
+`riscv64`.
+
+## 4. Kernel, image and boot proofs
 
 ```sh
 MAKEOBJDIRPREFIX=$PWD/obj sh build.sh -j16 TARGET_ARCH=aarch64 KERNCONF=ARM64_GENERIC buildkernel
@@ -251,5 +270,44 @@ ABI, package list, Tcl output and the absence of POST-INSTALL failures:
 
 ```sh
 sh tools/bootstrap/tests/test-x86_64-dports.sh obj/dports-x64-vkernel.log
+```
+
+### riscv64 proof via qemu-riscv64-static (on dfly)
+
+After building the riscv64 crossworld, setup and packages:
+
+```sh
+MAKEOBJDIRPREFIX=$PWD/obj sh build.sh -j16 TARGET_ARCH=riscv64 buildcrossworld
+MAKEOBJDIRPREFIX=$PWD/obj sh build.sh TARGET_ARCH=riscv64 installcrossworld
+DPORTS_ARCH=riscv64 sh tools/bootstrap/dports.sh setup
+DPORTS_ARCH=riscv64 sh tools/bootstrap/dports.sh build \
+    devel/gmake archivers/zstd ports-mgmt/pkg lang/tcl86 print/indexinfo
+DPORTS_ARCH=riscv64 sh tools/bootstrap/dports.sh verify
+```
+
+DragonFly's riscv64 userland is exercised in a chroot on the x86_64
+vkernel, with binmisc invoking qemu-riscv64-static.  The test uses a copy
+of the existing riscv64 world (`world-final.img` from
+`/var/tmp/dfly-riscv64.H6pXVqD8`) in `~/dports-vkernel-riscv64/world.img`.
+The world disk is attached with vkernel `-r`, not `-R`: writes to the latter
+are discarded when the vkernel halts.  The guest registers riscv64 binmisc,
+mounts the world read-write, mounts
+tmpfs on /tmp and devfs on /dev, copies the packages and the riscv64
+sysroot `/bin/sh` ABI probe into the chroot, bootstraps pkg-static by
+extracting the pkg package with tar --no-xattrs, and installs indexinfo
+first and then tcl86, gmake, zstd and pkg.  It runs the same tclsh
+file/HTTP proof with `ABI_FILE` set to the probe (so pkg reports
+`dragonfly:6.6:riscv64` rather than the x86_64 host kernel's ABI).
+
+The transcript contains `rcng_ldconfig: Function not implemented` warnings
+from pkg's ldconfig trigger inside the emulated chroot, but no
+POST-INSTALL failure, and ends in `DPORTS_RISCV64_TCL_OK`.  The transcript
+on dfly is `~/dports-vkernel-riscv64/logs/dports-rv64-tcl2.log`, copied
+locally to `obj/dports-rv64-vkernel.log`.  A later boot of the same image
+(read-only) still reports `tcl86-8.6.18_2` and runs tclsh successfully
+(`DPORTS_RISCV64_PERSIST_OK`, log `dports-rv64-persist3.log`).
+
+```sh
+sh tools/bootstrap/tests/test-riscv64-dports.sh obj/dports-rv64-vkernel.log
 ```
 
