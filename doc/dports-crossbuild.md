@@ -84,6 +84,10 @@ host helpers, then `dports.sh build ORIGIN...` runs the normal ports
   `INSTALL_AS_USER=1` and a target `ABI_FILE=$SYSROOT/bin/sh` keep port
   dependency records in the private `obj/dports-root`, never in host
   `/var/db/pkg` or `/usr/local`.
+  `setup` compiles a tiny aarch64 ELF at `$SYSROOT/bin/sh` when it is
+  missing: bsd.port.mk sets `PKG_ENV ABI_FILE=${CROSS_SYSROOT}/bin/sh` for
+  CROSS_TOOLCHAIN, but installcrossworld installs libraries and headers only.
+  pkg reads the probe to identify the ABI; it is never executed on the host.
 - `OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4'` avoids host-only documentation/NLS
   tools and liblz4; `PKG_DEPENDS=` disables the implicit dependency on
   ports-mgmt/pkg (there is no pkg in a macOS host prefix).

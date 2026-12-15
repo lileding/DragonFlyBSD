@@ -48,7 +48,7 @@ EOF
 
 die() { echo "dports: $*" >&2; exit 1; }
 
-check_setup() {
+check_host() {
 	[ -x "$BMAKE" ] || die "missing bootstrap bmake: $BMAKE (run build.sh buildcrossworld first)"
 	[ -x "$CROSSWORLD/bin/cc" ] || die "missing aarch64 crossworld: $CROSSWORLD (run installcrossworld)"
 	[ -f "$SYSROOT/usr/include/sys/param.h" ] || die "the crossworld has no sysroot: $SYSROOT"
@@ -56,6 +56,12 @@ check_setup() {
 	[ -x "$HOSTTOOLS/bin/indexinfo" ] || die "missing host indexinfo in $HOSTTOOLS/bin"
 	[ -x "$HOSTTOOLS/sbin/pkg-static" ] || die "missing host pkg in $HOSTTOOLS/sbin"
 	[ -d "$DPORTS_TREE/Mk" ] || die "no composed DPorts tree: $DPORTS_TREE"
+}
+
+check_setup() {
+	check_host
+	[ -f "$LOCALBASE/share/toolchains/aarch64.mk" ] || die "missing aarch64 toolchain file; run dports.sh setup"
+	[ -e "$SYSROOT/bin/sh" ] || die "missing target ABI probe $SYSROOT/bin/sh; run dports.sh setup"
 }
 
 # Export the target compiler and the host-side helpers used by the ports build.
@@ -80,7 +86,7 @@ dports_env() {
 	# target copies when the compiler runs on the host.
 	export CPPFLAGS="-I$SYSROOT/usr/include/priv"
 	export LIBRARY_PATH="$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib"
-	export LDFLAGS="-L$SYSROOT/usr/lib/priv -L$OBJ/dports-linklibs"
+	export LDFLAGS="-L$SYSROOT/usr/lib/priv"
 	# do-build uses env -i; MAKE_ENV/CONFIGURE_ENV carry the path that GCC
 	# needs to resolve DragonFly private SSL libraries.
 	export MAKE_ENV="LIBRARY_PATH=$LIBRARY_PATH" CONFIGURE_ENV="LIBRARY_PATH=$LIBRARY_PATH"
@@ -91,7 +97,7 @@ dports_env() {
 }
 
 setup() {
-	check_setup
+	check_host
 	mkdir -p "$LOCALBASE/share/toolchains" "$LOCALBASE/bin"
 	mkdir -p "$PKGDIR/All" "$DISTDIR" "$TARGET_ROOT/var/db/pkg"
 	cat > "$LOCALBASE/share/toolchains/aarch64.mk" <<EOF
@@ -100,6 +106,14 @@ XCXX=$CROSSWORLD/bin/c++
 XCPP=$CROSSWORLD/bin/cpp
 CROSS_BINUTILS_PREFIX=$CROSSWORLD/bin/
 EOF
+	if [ ! -e "$SYSROOT/bin/sh" ]; then
+		# bsd.port.mk sets PKG_ENV ABI_FILE=$CROSS_SYSROOT/bin/sh for
+		# CROSS_TOOLCHAIN.  installcrossworld installs libraries and headers
+		# only, so provide a target ELF for pkg's ABI check (never executed).
+		mkdir -p "$SYSROOT/bin"
+		printf 'int main(void) { return 0; }\n' | \
+		    "$CROSSWORLD/bin/cc" --sysroot="$SYSROOT" -x c - -o "$SYSROOT/bin/sh"
+	fi
 	ln -sf "$HOSTTOOLS/bin/gmake" "$LOCALBASE/bin/gmake"
 	ln -sf "$HOSTTOOLS/bin/indexinfo" "$LOCALBASE/bin/indexinfo"
 	# DPorts links OpenSSL as -lssl/-lcrypto; DragonFly keeps those
@@ -149,7 +163,7 @@ export PATH='$CROSSWORLD/bin:$OBJ/bootstrap$ROOT/bin:$HOSTTOOLS/bin':\$PATH
 export MAKESYSPATH='$DPORTS_TREE/Mk:$ROOT/share/mk:$ROOT/tools/bootstrap/mk'
 export OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4'
 unset CPPFLAGS LDFLAGS PKG_CONFIG_PATH
-export CPPFLAGS='-I$SYSROOT/usr/include/priv' LDFLAGS='-L$SYSROOT/usr/lib/priv -L$OBJ/dports-linklibs'
+export CPPFLAGS='-I$SYSROOT/usr/include/priv' LDFLAGS='-L$SYSROOT/usr/lib/priv'
 export LIBRARY_PATH='$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib'
 export MAKE_ENV="LIBRARY_PATH=$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib" CONFIGURE_ENV="LIBRARY_PATH=$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib"
 export PKG_BIN='$HOSTTOOLS/sbin/pkg-static' PKG_DBDIR='$TARGET_ROOT/var/db/pkg'
@@ -187,7 +201,8 @@ build() {
 			wrksrc=$("$BMAKE" -C "$DPORTS_TREE/$port" -V WRKSRC | tail -1)
 			# binutils 2.34 ld does not know --no-pie, and configure
 			# does not see sysroot-private zstd through env -i.
-			sed -e 's/ -Wl,--no-pie//' -e 's/@ZSTDLIB@/-lprivate_zstd/' 			    "$wrksrc/src/Makefile.in" > "$wrksrc/src/Makefile.in.dports"
+			sed -e 's/ -Wl,--no-pie//' -e 's/@ZSTDLIB@/-lprivate_zstd/' \
+			    "$wrksrc/src/Makefile.in" > "$wrksrc/src/Makefile.in.dports"
 			mv "$wrksrc/src/Makefile.in.dports" "$wrksrc/src/Makefile.in"
 			"$BMAKE" -C "$DPORTS_TREE/$port" EXTRA_PATCHES= build stage package
 		else
