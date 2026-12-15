@@ -1,9 +1,10 @@
-# aarch64 DPorts cross-build from macOS
+# DragonFly DPorts cross-build from macOS
 
 This is the macOS arm64 implementation for building DPorts on top of the
 crossbuild work: compose DPorts from DeltaPorts, cross-compile a small set of
-ports for DragonFly/aarch64, then boot the upstream arm64 kernel in QEMU and
-run the resulting binaries.
+ports for DragonFly/aarch64 and x86_64, then test the aarch64 binaries in
+the upstream arm64 kernel under QEMU and the x86_64 binaries in dfly's
+VKERNEL64.
 
 ## Worktree and branches
 
@@ -17,7 +18,7 @@ run the resulting binaries.
 - Generated state stays in the ignored `obj/` and `.dports/` directories.
   The driver is `tools/bootstrap/dports.sh`.
 
-## 1. aarch64 crossworld
+## 1. Crossworld for aarch64 and x86_64
 
 ```sh
 MAKEOBJDIRPREFIX=$PWD/obj sh build.sh -j16 TARGET_ARCH=aarch64 buildcrossworld
@@ -32,6 +33,12 @@ ARM aarch64 for DragonFly.
 `sh build.sh -j16 TARGET_ARCH=aarch64 buildworld` was also run after the
 merge.  The UEFI image target performs its own installworld into
 `obj$PWD/images/aarch64/uefi/root`.
+
+The same commands with `TARGET_ARCH=x86_64` produced
+`obj$PWD/crossworld_x86_64`; its `bin/cc -dumpmachine` is
+`x86_64-pc-dragonflybsd`.  The crossbuild x86_64 commit supplies
+VKERNEL64 support.  dfly already has a bootable VKERNEL64, so no local
+kernel build is needed for the x86_64 DPorts test.
 
 ## 2. Compose DPorts from DeltaPorts
 
@@ -59,21 +66,27 @@ Result: `.dports/DPorts-composed` has 31,475 origins (5,526 DeltaPorts
 overlays).  The 2026-12-14 freebsd-ports main has drifted from the 2026-12-12
 DeltaPorts tip: compose exits 2 with 70 pre-existing overlay errors across
 29 origins, while `--prune-stale-overlays` handles 182 stale origins.  Those
-are unrelated to the cross build; all three ports built below have 0 compose
+are unrelated to the cross build; the ports built below have 0 compose
 errors.  The JSON report is `.dports/compose.json` (summary: errors 70,
 applied_ops 6921, total_ops 7644, port_total 31475).
 
 ## 3. Cross-build environment for ports
 
-`sh tools/bootstrap/dports.sh setup` writes the aarch64 toolchain file and
-host helpers, then `dports.sh build ORIGIN...` runs the normal ports
-`extract build stage package` targets:
+`sh tools/bootstrap/dports.sh setup` writes the toolchain file and host
+helpers, then `dports.sh build ORIGIN...` runs the normal ports
+`extract build stage package` targets.  `DPORTS_ARCH` selects the target and
+defaults to `aarch64`; use `DPORTS_ARCH=x86_64` for x86_64.  Non-default
+architectures get an `-x86_64` suffix on their state paths
+(`obj/dports-packages-x86_64`, `obj/dports-root-x86_64`,
+`obj/dports-work-x86_64`, `.dports/localbase-x86_64`), so both builds coexist:
 
-- `$WORK/localbase/share/toolchains/aarch64.mk` sets XCC/XCXX/XCPP and
+- `$LOCALBASE/share/toolchains/$DPORTS_ARCH.mk` sets XCC/XCXX/XCPP and
   CROSS_BINUTILS_PREFIX; bsd.port.mk's existing CROSS_TOOLCHAIN support sets
   `CC=... --sysroot=$SYSROOT` and the target binutils.
-- `$OBJ/hosttools/bin/uname` answers DragonFly/aarch64 for configure and make
-  (otherwise configure detects Darwin and adds `-install_name` etc).
+- `$LOCALBASE/bin/uname` answers DragonFly and the selected architecture for
+  configure and make (otherwise configure detects Darwin and adds
+  `-install_name` etc).  It is in the architecture-specific localbase so the
+  two builds cannot overwrite each other.
 - `CPPFLAGS -I$SYSROOT/usr/include/priv` and
   `LIBRARY_PATH=$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib` bridge DragonFly's
   /usr/include/priv and /usr/lib/priv private-SSL paths to the sysroot.
@@ -84,13 +97,15 @@ host helpers, then `dports.sh build ORIGIN...` runs the normal ports
   `INSTALL_AS_USER=1` and a target `ABI_FILE=$SYSROOT/bin/sh` keep port
   dependency records in the private `obj/dports-root`, never in host
   `/var/db/pkg` or `/usr/local`.
-  `setup` compiles a tiny aarch64 ELF at `$SYSROOT/bin/sh` when it is
+  `setup` compiles a tiny `$DPORTS_ARCH` ELF at `$SYSROOT/bin/sh` when it is
   missing: bsd.port.mk sets `PKG_ENV ABI_FILE=${CROSS_SYSROOT}/bin/sh` for
   CROSS_TOOLCHAIN, but installcrossworld installs libraries and headers only.
   pkg reads the probe to identify the ABI; it is never executed on the host.
-- `OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4'` avoids host-only documentation/NLS
-  tools and liblz4; `PKG_DEPENDS=` disables the implicit dependency on
-  ports-mgmt/pkg (there is no pkg in a macOS host prefix).
+- `OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4 DTRACE'` avoids host-only
+  documentation/NLS tools and liblz4.  DTRACE is an x86_64 default option, but
+  the macOS host DTrace is not usable for the target.  `PKG_DEPENDS=` disables
+  the implicit dependency on ports-mgmt/pkg (there is no pkg in a macOS host
+  prefix).
 
 Host programs were built for macOS from source: indexinfo 0.3.1,
 GNU make 4.4.1 (host gmake for the gmake build dependency), and FreeBSD pkg
@@ -105,6 +120,13 @@ libarchive (`@ZSTDLIB@`).  The helper applies these after `extract`/`patch`
 and before `build`.  A clean `dports.sh clean pkg && dports.sh build pkg`
 was rerun successfully.
 
+`pkg create` on macOS also archives `com.apple.provenance` xattrs as
+AppleDouble `._*` tar members.  DragonFly UFS cannot restore them and pkg
+add rejects those members as not present in the manifest.
+`filter_pkg_archive` drops those members after `pkg create` and rewrites the
+archive as zstd.  The aarch64 and x86_64 packages below all have zero `._*`
+members.
+
 Results (`sh tools/bootstrap/dports.sh verify`):
 
 | package | origin | ABI |
@@ -112,12 +134,25 @@ Results (`sh tools/bootstrap/dports.sh verify`):
 | gmake-4.4.1_1 | devel/gmake | dragonfly:6.6:aarch64 |
 | zstd-1.6.0_1 | archivers/zstd | dragonfly:6.6:aarch64 |
 | pkg-2.9.4_1 | ports-mgmt/pkg | dragonfly:6.6:aarch64 |
+| tcl86-8.6.18_2 | lang/tcl86 | dragonfly:6.6:aarch64 |
 
-The packages are `obj/dports-packages/All/*.pkg` with SHA256 in
-`obj/dports-packages/SHA256`.  `obj/dports-root` is the private installed
-root (three packages registered in its pkg database).
+For x86_64 (`DPORTS_ARCH=x86_64 sh tools/bootstrap/dports.sh verify`):
 
-## 4. Kernel, image and QEMU
+| package | origin | ABI |
+| --- | --- | --- |
+| gmake-4.4.1_1 | devel/gmake | dragonfly:6.6:x86:64 |
+| zstd-1.6.0_1 | archivers/zstd | dragonfly:6.6:x86:64 |
+| pkg-2.9.4_1 | ports-mgmt/pkg | dragonfly:6.6:x86:64 |
+| tcl86-8.6.18_2 | lang/tcl86 | dragonfly:6.6:x86:64 |
+| indexinfo-0.3.1_1 | print/indexinfo | dragonfly:6.6:x86:64 |
+
+The packages are `obj/dports-packages/All/*.pkg` (aarch64) and
+`obj/dports-packages-x86_64/All/*.pkg` (x86_64), with SHA256 files beside
+them.  `obj/dports-root` and `obj/dports-root-x86_64` are the private
+installed roots (four and five packages registered, respectively).  `pkg`
+spells the x86_64 ABI as `x86:64`.
+
+## 4. aarch64 kernel, image and QEMU
 
 ```sh
 MAKEOBJDIRPREFIX=$PWD/obj sh build.sh -j16 TARGET_ARCH=aarch64 KERNCONF=ARM64_GENERIC buildkernel
@@ -133,7 +168,7 @@ was needed in `tools/bootstrap/image/metalog.sh`: mtree's account database
 lookup now uses `$root/etc` instead of the relative `etc`, because bmake
 runs the recipe from the object directory while cross-building.
 
-`dports.sh image`: pkg-adds the three packages into `uefi/root` (with the
+`dports.sh image`: pkg-adds the four packages into `uefi/root` (with the
 target ABI and a root-local pkg database), appends mtree records for the new
 paths to root.METALOG, regenerates image.spec with metalog.sh, and repacks
 the UFS filesystem into the same UEFI GPT disk.  The current image is
@@ -155,6 +190,7 @@ mount
 /usr/local/sbin/pkg-static info
 make a Makefile with gmake and run it
 zstd compress/decompress round trip
+run a Tcl script with tclsh8.6: version, arithmetic, file round trip, HTTP
 ```
 
 Final transcript excerpt (`obj/dports-qemu.log`; all __DPORTS_* markers are 0):
@@ -167,13 +203,53 @@ GNU Make 4.4.1
 2.9.4
 gmake-4.4.1_1                  GNU version of 'make' utility
 pkg-2.9.4_1                    Package manager
+tcl86-8.6.18_2                 Tool Command Language
 zstd-1.6.0_1                   Fast real-time compression algorithm
 gmake-ok-42
 hello-from-dports
+tcl-version=8.6.18
+tcl-ok-42
+tcl-file=hello-from-tcl
+tcl-http=2.9.9
+tcl-library=/usr/local/lib/tcl8.6
 ```
 
 `sh tools/bootstrap/tests/test-aarch64-dports.sh obj/dports-qemu.log` passes
 and rejects any `panic:`.  The other arm64 image tests remain in
 `tools/bootstrap/tests/test-arm64-*.sh`; the serial log also contains the
 normal `Mounting root from ufs:nvme0s1a` and root login/`id -u` = 0 evidence.
+
+### x86_64 vkernel proof (on dfly)
+
+After building the x86_64 crossworld, setup and packages:
+
+```sh
+MAKEOBJDIRPREFIX=$PWD/obj sh build.sh -j16 TARGET_ARCH=x86_64 buildcrossworld
+MAKEOBJDIRPREFIX=$PWD/obj sh build.sh TARGET_ARCH=x86_64 installcrossworld
+DPORTS_ARCH=x86_64 sh tools/bootstrap/dports.sh setup
+DPORTS_ARCH=x86_64 sh tools/bootstrap/dports.sh build \
+    devel/gmake archivers/zstd ports-mgmt/pkg lang/tcl86 print/indexinfo
+DPORTS_ARCH=x86_64 sh tools/bootstrap/dports.sh verify
+```
+
+The dfly test uses an isolated copy of the existing x86_64 vkernel root:
+`~/dports-vkernel-x86_64/root.img` (copied from
+`/var/tmp/arm-binutils.DHYbrcw2/root.img`), `swap.img` and the
+`~/arm64/vkernel` binary.  A payload ISO has the five x86_64 packages plus
+the crossworld's x86_64 `sysroot/bin/sh` as the pkg ABI probe.  The guest
+script mounts the ISO, bootstraps `pkg-static` by extracting the pkg package
+with `tar --no-xattrs`, sets `ABI_FILE` to the probe and `PATH` to include
+`/usr/local`, then installs indexinfo first (so gmake's post-install script
+finds it) and the other packages.  It runs the same tclsh file/HTTP proof.
+
+The vkernel console tty drops a multi-kilobyte guest script written in one
+go, so the copy of `vkernel_run.py` sends the script one line per write with
+a 20 ms pause.  The transcript on dfly is
+`~/dports-vkernel-x86_64/logs/dports-x64-tcl2.log` (local copy
+`obj/dports-x64-vkernel.log`); `test-x86_64-dports.sh` checks the uname,
+ABI, package list, Tcl output and the absence of POST-INSTALL failures:
+
+```sh
+sh tools/bootstrap/tests/test-x86_64-dports.sh obj/dports-x64-vkernel.log
+```
 

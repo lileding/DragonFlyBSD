@@ -1,8 +1,9 @@
 #!/bin/sh
-# Cross-build and inspect aarch64 DPorts from a macOS arm64 host.
+# Cross-build and inspect DragonFly DPorts from a macOS arm64 host.
+# DPORTS_ARCH selects the target architecture (default aarch64).
 #
 # The source and object layout follows tools/bootstrap/mk/crossworld.mk.
-# The aarch64 crossworld is the sysroot for the target compilers; host
+# The crossworld is the sysroot for the target compilers; host
 # helpers (GNU make, indexinfo and pkg) are runnable macOS programs.
 #
 # Typical use:
@@ -14,17 +15,21 @@
 set -eu
 
 ROOT=$(CDPATH= cd -P "$(dirname "$0")/../.." && pwd)
+DPORTS_ARCH=${DPORTS_ARCH:-aarch64}
+# Keep the original aarch64 state paths and use a suffix for other targets.
+arch_suffix=
+[ "$DPORTS_ARCH" = aarch64 ] || arch_suffix=-$DPORTS_ARCH
 OBJ=${DPORTS_OBJ:-$ROOT/obj}
 WORK=${DPORTS_WORK:-$ROOT/.dports}
-CROSSWORLD=${CROSSWORLD:-$OBJ$ROOT/crossworld_aarch64}
+CROSSWORLD=${CROSSWORLD:-$OBJ$ROOT/crossworld_$DPORTS_ARCH}
 SYSROOT=$CROSSWORLD/sysroot
 HOSTTOOLS=${DPORTS_HOSTTOOLS:-$OBJ/hosttools}
-LOCALBASE=${DPORTS_LOCALBASE:-$WORK/localbase}
+LOCALBASE=${DPORTS_LOCALBASE:-$WORK/localbase$arch_suffix}
 DPORTS_TREE=${DPORTS_TREE:-$WORK/DPorts-composed}
 DISTDIR=${DPORTS_DISTDIR:-$WORK/distfiles}
-PKGDIR=${DPORTS_PACKAGES:-$OBJ/dports-packages}
-TARGET_ROOT=${DPORTS_DESTDIR:-$OBJ/dports-root}
-WRKDIRPREFIX=${DPORTS_WRKDIRPREFIX:-$OBJ/dports-work}
+PKGDIR=${DPORTS_PACKAGES:-$OBJ/dports-packages$arch_suffix}
+TARGET_ROOT=${DPORTS_DESTDIR:-$OBJ/dports-root$arch_suffix}
+WRKDIRPREFIX=${DPORTS_WRKDIRPREFIX:-$OBJ/dports-work$arch_suffix}
 BMAKE=$OBJ/bootstrap$ROOT/bin/bmake
 JOBS=${JOBS:-16}
 
@@ -33,7 +38,7 @@ usage() {
 Usage: sh tools/bootstrap/dports.sh COMMAND [ARGS]
 
 Commands:
-  setup        Check the host tools and write the aarch64 ports make.conf data
+  setup        Check the host tools and write the target ports make.conf data
   env          Print shell exports for a manual ports build shell
   build PORT.. extract, build, stage and package the named origin directories
   clean PORT.. run the clean target for the named origin directories
@@ -41,8 +46,9 @@ Commands:
   verify       check the ABI and origin metadata of every built package
   image DIR    install built packages in a staged IMAGE and repack its disk
 
-Environment: DPORTS_OBJ, DPORTS_WORK, CROSSWORLD, DPORTS_HOSTTOOLS,
-DPORTS_TREE, DPORTS_PACKAGES, DPORTS_DESTDIR, DPORTS_DISTDIR, JOBS.
+Environment: DPORTS_ARCH (aarch64 or x86_64), DPORTS_OBJ, DPORTS_WORK,
+CROSSWORLD, DPORTS_HOSTTOOLS, DPORTS_TREE, DPORTS_PACKAGES, DPORTS_DESTDIR,
+DPORTS_DISTDIR, DPORTS_LOCALBASE, DPORTS_WRKDIRPREFIX, JOBS.
 EOF
 }
 
@@ -50,7 +56,7 @@ die() { echo "dports: $*" >&2; exit 1; }
 
 check_host() {
 	[ -x "$BMAKE" ] || die "missing bootstrap bmake: $BMAKE (run build.sh buildcrossworld first)"
-	[ -x "$CROSSWORLD/bin/cc" ] || die "missing aarch64 crossworld: $CROSSWORLD (run installcrossworld)"
+	[ -x "$CROSSWORLD/bin/cc" ] || die "missing $DPORTS_ARCH crossworld: $CROSSWORLD (run installcrossworld)"
 	[ -f "$SYSROOT/usr/include/sys/param.h" ] || die "the crossworld has no sysroot: $SYSROOT"
 	[ -x "$HOSTTOOLS/bin/gmake" ] || die "missing host gmake in $HOSTTOOLS/bin"
 	[ -x "$HOSTTOOLS/bin/indexinfo" ] || die "missing host indexinfo in $HOSTTOOLS/bin"
@@ -60,7 +66,7 @@ check_host() {
 
 check_setup() {
 	check_host
-	[ -f "$LOCALBASE/share/toolchains/aarch64.mk" ] || die "missing aarch64 toolchain file; run dports.sh setup"
+	[ -f "$LOCALBASE/share/toolchains/$DPORTS_ARCH.mk" ] || die "missing $DPORTS_ARCH toolchain file; run dports.sh setup"
 	[ -e "$SYSROOT/bin/sh" ] || die "missing target ABI probe $SYSROOT/bin/sh; run dports.sh setup"
 }
 
@@ -72,15 +78,15 @@ dports_env() {
 	export WRKDIRPREFIX="$WRKDIRPREFIX"
 	export DISTDIR="$DISTDIR" PACKAGES="$PKGDIR"
 	export BATCH=yes PKG_DEPENDS=
-	export OPSYS=DragonFly OSVERSION=9999999 ARCH=aarch64 HOSTARCH=aarch64
-	export CROSS_TOOLCHAIN=aarch64 CROSS_SYSROOT="$SYSROOT"
+	export OPSYS=DragonFly OSVERSION=9999999 ARCH="$DPORTS_ARCH" HOSTARCH="$DPORTS_ARCH"
+	export CROSS_TOOLCHAIN="$DPORTS_ARCH" CROSS_SYSROOT="$SYSROOT"
 	export LOCALBASE="$LOCALBASE" PREFIX=/usr/local
 	export BINMODE=555 NOBINMODE=444 SHAREMODE=444 MANMODE=444 LIBMODE=444
 	export SYSCTL="$OBJ/bootstrap$ROOT/bin/sysctl"
 	export MAKE_JOBS_NUMBER="$JOBS"
-	export PATH="$CROSSWORLD/bin:$OBJ/bootstrap$ROOT/bin:$HOSTTOOLS/bin:$PATH"
+	export PATH="$LOCALBASE/bin:$CROSSWORLD/bin:$OBJ/bootstrap$ROOT/bin:$HOSTTOOLS/bin:$PATH"
 	export MAKESYSPATH="$DPORTS_TREE/Mk:$ROOT/share/mk:$ROOT/tools/bootstrap/mk"
-	export OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4'
+	export OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4 DTRACE'
 	unset CPPFLAGS LDFLAGS PKG_CONFIG_PATH
 	# DPorts patches use DragonFly's private SSL paths.  They need the
 	# target copies when the compiler runs on the host.
@@ -100,7 +106,7 @@ setup() {
 	check_host
 	mkdir -p "$LOCALBASE/share/toolchains" "$LOCALBASE/bin"
 	mkdir -p "$PKGDIR/All" "$DISTDIR" "$TARGET_ROOT/var/db/pkg"
-	cat > "$LOCALBASE/share/toolchains/aarch64.mk" <<EOF
+	cat > "$LOCALBASE/share/toolchains/$DPORTS_ARCH.mk" <<EOF
 XCC=$CROSSWORLD/bin/cc
 XCXX=$CROSSWORLD/bin/c++
 XCPP=$CROSSWORLD/bin/cpp
@@ -124,28 +130,28 @@ EOF
 		ln -sf "libprivate_$lib.a" "$SYSROOT/usr/lib/priv/lib$lib.a"
 	done
 	# configure and make expect the target uname, not the macOS host's.
-	cat > "$HOSTTOOLS/bin/uname" <<'EOF'
+	cat > "$LOCALBASE/bin/uname" <<EOF
 #!/bin/sh
-case "${1-}" in
+case "\${1-}" in
 -s) echo DragonFly ;;
--m|-p) echo aarch64 ;;
+-m|-p) echo $DPORTS_ARCH ;;
 -r) echo 6.5-DPORTS ;;
--a) echo "DragonFly localhost 6.5-DPORTS DragonFly 6.5-DPORTS aarch64" ;;
-''|-n) if [ -n "${1-}" ]; then exec /usr/bin/uname "$@"; else echo "DragonFly localhost 6.5-DPORTS DragonFly 6.5-DPORTS aarch64"; fi ;;
-*) exec /usr/bin/uname "$@" ;;
+-a) echo "DragonFly localhost 6.5-DPORTS DragonFly 6.5-DPORTS $DPORTS_ARCH" ;;
+''|-n) if [ -n "\${1-}" ]; then exec /usr/bin/uname "$@"; else echo "DragonFly localhost 6.5-DPORTS DragonFly 6.5-DPORTS $DPORTS_ARCH"; fi ;;
+*) exec /usr/bin/uname "$@";;
 esac
 EOF
-	chmod +x "$HOSTTOOLS/bin/uname"
+	chmod +x "$LOCALBASE/bin/uname"
 	# The shell has to find the target pkg database without a host install.
-	cat > "$WORK/pkg-root-wrapper.sh" <<EOF
+	cat > "$WORK/pkg-root-wrapper-$DPORTS_ARCH.sh" <<EOF
 #!/bin/sh
 exec "$HOSTTOOLS/sbin/pkg-static" --rootdir="$TARGET_ROOT" "\$@"
 EOF
-	chmod +x "$WORK/pkg-root-wrapper.sh"
+	chmod +x "$WORK/pkg-root-wrapper-$DPORTS_ARCH.sh"
 	cat <<EOF
 setup: $CROSSWORLD
 setup: $DPORTS_TREE
-setup: write $LOCALBASE/share/toolchains/aarch64.mk
+setup: write $LOCALBASE/share/toolchains/$DPORTS_ARCH.mk
 EOF
 }
 
@@ -154,14 +160,15 @@ print_env() {
 export PORTSDIR='$DPORTS_TREE'
 export WRKDIRPREFIX='$WRKDIRPREFIX' DISTDIR='$DISTDIR' PACKAGES='$PKGDIR'
 export BATCH=yes PKG_DEPENDS=
-export OPSYS=DragonFly OSVERSION=9999999 ARCH=aarch64 HOSTARCH=aarch64
-export CROSS_TOOLCHAIN=aarch64 CROSS_SYSROOT='$SYSROOT'
+export DPORTS_ARCH='$DPORTS_ARCH'
+export OPSYS=DragonFly OSVERSION=9999999 ARCH='$DPORTS_ARCH' HOSTARCH='$DPORTS_ARCH'
+export CROSS_TOOLCHAIN='$DPORTS_ARCH' CROSS_SYSROOT='$SYSROOT'
 export LOCALBASE='$LOCALBASE' PREFIX=/usr/local
 export BINMODE=555 NOBINMODE=444 SHAREMODE=444 MANMODE=444 LIBMODE=444
 export SYSCTL='$OBJ/bootstrap$ROOT/bin/sysctl' MAKE_JOBS_NUMBER='$JOBS'
-export PATH='$CROSSWORLD/bin:$OBJ/bootstrap$ROOT/bin:$HOSTTOOLS/bin':\$PATH
+export PATH='$LOCALBASE/bin:$CROSSWORLD/bin:$OBJ/bootstrap$ROOT/bin:$HOSTTOOLS/bin':\$PATH
 export MAKESYSPATH='$DPORTS_TREE/Mk:$ROOT/share/mk:$ROOT/tools/bootstrap/mk'
-export OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4'
+export OPTIONS_UNSET='NLS DOCS EXAMPLES LZ4 DTRACE'
 unset CPPFLAGS LDFLAGS PKG_CONFIG_PATH
 export CPPFLAGS='-I$SYSROOT/usr/include/priv' LDFLAGS='-L$SYSROOT/usr/lib/priv'
 export LIBRARY_PATH='$SYSROOT/usr/lib/priv:$SYSROOT/usr/lib'
@@ -187,6 +194,29 @@ register_package() {
 	    "$HOSTTOOLS/sbin/pkg-static" --rootdir="$TARGET_ROOT" add -f -M "$pkgfile"
 }
 
+# On macOS pkg create may archive file xattrs as AppleDouble (._*) entries.
+# DragonFly UFS cannot restore them and pkg add rejects those members as
+# files missing from the manifest.  Drop those archive-only metadata entries
+# without touching the package manifest.
+filter_pkg_archive() {
+	python3 - "$1" <<'PY'
+import os, tarfile, sys
+
+path = sys.argv[1]
+with tarfile.open(path, "r:*") as src:
+    if not any("/._" in name for name in src.getnames()):
+        raise SystemExit(0)
+    tmp = path + ".dports-tmp"
+    with tarfile.open(tmp, "w:zst") as dst:
+        for member in src:
+            if "/._" in member.name:
+                continue
+            data = src.extractfile(member) if member.isfile() else None
+            dst.addfile(member, data)
+    os.replace(tmp, path)
+PY
+}
+
 build() {
 	[ $# -gt 0 ] || die "build needs at least one origin directory"
 	dports_env
@@ -209,6 +239,7 @@ build() {
 			"$BMAKE" -C "$DPORTS_TREE/$port" extract build stage package
 		fi
 		set -- $(package_for_port "$port")
+		filter_pkg_archive "$1"
 		register_package "$1"
 	done
 }
@@ -263,14 +294,16 @@ install_all() {
 
 verify() {
 	dports_env
+	abi=$($PKG_BIN -vv 2>/dev/null | sed -n 's/^ABI = "\(.*\)";$/\1/p' | head -1)
+	[ -n "$abi" ] || die "could not determine target ABI from $SYSROOT/bin/sh"
 	status=0
 	for pkgfile in "$PKGDIR"/All/*.pkg; do
 		[ -e "$pkgfile" ] || continue
 		line=$($PKG_BIN query -F "$pkgfile" '%n %v %q %o' || true)
 		echo "$line"
 		case "$line" in
-		*:aarch64\ *) ;;
-		*) echo "dports: not aarch64: $pkgfile" >&2; status=1 ;;
+		*" $abi "*) ;;
+		*) echo "dports: not $abi: $pkgfile" >&2; status=1 ;;
 		esac
 	done
 	exit $status

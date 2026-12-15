@@ -67,6 +67,23 @@ def main():
         wait_for('login: ', 600)
         send('root\r')
         wait_for(r'#\s*$', 300)
+        tcl_lines = [
+            'puts "tcl-version=[info patchlevel]"',
+            'puts "tcl-ok-[expr {6*7}]"',
+            'set f /tmp/tcl-dports-test.txt',
+            'set o [open $f w]',
+            'puts -nonewline $o "hello-from-tcl"',
+            'close $o',
+            'set i [open $f r]',
+            'set d [read $i]',
+            'close $i',
+            'puts "tcl-file=$d"',
+            'puts "tcl-http=[package require http]"',
+            'puts "tcl-library=[info library]"',
+        ]
+        tcl_words = " ".join("'" + line + "'" for line in tcl_lines)
+        tcl_cmd = ("printf '%s\\n' " + tcl_words +
+                   " > /tmp/tcltest.tcl; /usr/local/bin/tclsh8.6 /tmp/tcltest.tcl")
         steps = [
             ('uname -a', 'uname'),
             ('id -u', 'id'),
@@ -79,6 +96,7 @@ def main():
              "> /tmp/gmtest/Makefile; /usr/local/bin/gmake -C /tmp/gmtest", 'gmaketest'),
             ('echo hello-from-dports > /tmp/hello; /usr/local/bin/zstd -q -c '
              '/tmp/hello | /usr/local/bin/zstd -q -d', 'zstdtest'),
+            (tcl_cmd, 'tcltest'),
         ]
         for cmd, name in steps:
             send(cmd + '; echo __DPORTS_' + name + '=$?\r')
