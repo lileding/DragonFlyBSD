@@ -1386,7 +1386,9 @@ static bool amdgpu_atcs_pci_probe_handle(struct pci_dev *pdev)
 	return true;
 }
 
+#ifndef __DragonFly__ /* The vgapci attachment supplies the PCI device. */
 extern struct cfdriver amdgpu_cd;
+#endif
 
 
 /**
@@ -1428,6 +1430,12 @@ bool amdgpu_acpi_should_gpu_reset(struct amdgpu_device *adev)
  * Check if we have the ATIF/ATCS methods and populate
  * the structures in the driver.
  */
+#ifdef __DragonFly__ /* Share ATIF setup after probing the attached device. */
+static void amdgpu_acpi_detect_finish(void)
+{
+	struct amdgpu_atif *atif = &amdgpu_acpi_priv.atif;
+	int ret;
+#else
 void amdgpu_acpi_detect(void)
 {
 	struct amdgpu_atif *atif = &amdgpu_acpi_priv.atif;
@@ -1457,6 +1465,7 @@ void amdgpu_acpi_detect(void)
 	}
 #endif
 
+#endif
 	if (atif->functions.sbios_requests && !atif->functions.system_params) {
 		/* XXX check this workraround, if sbios request function is
 		 * present we have to see how it's configured in the system
@@ -1488,6 +1497,27 @@ void amdgpu_acpi_detect(void)
 
 	amdgpu_acpi_enumerate_xcc();
 }
+
+#ifdef __DragonFly__ /* native/amdgpu/amdgpu_vgapci.inc passes the newbus device. */
+void amdgpu_acpi_detect_device(struct pci_dev *pdev)
+{
+	struct amdgpu_atif *atif = &amdgpu_acpi_priv.atif;
+	struct amdgpu_atcs *atcs = &amdgpu_acpi_priv.atcs;
+
+	if (pdev != NULL) {
+		if (!atif->handle)
+			amdgpu_atif_pci_probe_handle(pdev);
+		if (!atcs->handle)
+			amdgpu_atcs_pci_probe_handle(pdev);
+	}
+	amdgpu_acpi_detect_finish();
+}
+
+void amdgpu_acpi_detect(void)
+{
+	amdgpu_acpi_detect_finish();
+}
+#endif
 
 void amdgpu_acpi_release(void)
 {

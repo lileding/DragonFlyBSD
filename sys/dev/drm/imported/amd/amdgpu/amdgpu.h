@@ -1753,6 +1753,9 @@ int amdgpu_acpi_get_mem_info(struct amdgpu_device *adev, int xcc_id,
 void amdgpu_acpi_get_backlight_caps(struct amdgpu_dm_backlight_caps *caps);
 bool amdgpu_acpi_should_gpu_reset(struct amdgpu_device *adev);
 void amdgpu_acpi_detect(void);
+#ifdef __DragonFly__ /* Probe ACPI on the attached PCI device. */
+void amdgpu_acpi_detect_device(struct pci_dev *pdev);
+#endif
 void amdgpu_acpi_release(void);
 #else
 static inline int amdgpu_acpi_init(struct amdgpu_device *adev) { return 0; }
@@ -1770,6 +1773,9 @@ static inline int amdgpu_acpi_get_mem_info(struct amdgpu_device *adev,
 static inline void amdgpu_acpi_fini(struct amdgpu_device *adev) { }
 static inline bool amdgpu_acpi_should_gpu_reset(struct amdgpu_device *adev) { return false; }
 static inline void amdgpu_acpi_detect(void) { }
+#ifdef __DragonFly__ /* Keep the PCI attach hook callable without ACPI. */
+static inline void amdgpu_acpi_detect_device(struct pci_dev *pdev) { }
+#endif
 static inline void amdgpu_acpi_release(void) { }
 static inline bool amdgpu_acpi_is_power_shift_control_supported(void) { return false; }
 static inline int amdgpu_acpi_power_shift_control(struct amdgpu_device *adev,
