@@ -40,7 +40,7 @@
 #include <linux/delay.h>
 #include <linux/completion.h>
 
-#include <drm/drmP.h>
+#include <linux/slab.h>
 #ifndef VGA_SWITCHEROO
 #define	VGA_SWITCHEROO	1	/* Must be always defined */
 #endif
