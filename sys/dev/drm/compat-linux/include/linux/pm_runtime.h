@@ -34,6 +34,13 @@
 
 extern void pm_runtime_enable(struct device *dev);
 
+/* DragonFly keeps the device active while runtime PM is disabled. */
+static inline bool
+pm_runtime_suspended(struct device *dev)
+{
+	return false;
+}
+
 static inline void
 pm_runtime_disable(struct device *dev)
 {
@@ -59,6 +66,12 @@ pm_runtime_forbid(struct device *dev)
 	/* pm_runtime_forbid not implemented */
 }
 
+static inline void
+pm_runtime_get_noresume(struct device *dev)
+{
+	/* Runtime PM is disabled, so there is no suspend to prevent. */
+}
+
 static inline int
 pm_runtime_get_sync(struct device *dev)
 {
@@ -70,6 +83,59 @@ static inline void
 pm_runtime_put_autosuspend(struct device *dev)
 {
 	/* pm_runtime_put_autosuspend not implemented */
+}
+
+
+static inline int
+pm_runtime_put(struct device *dev)
+{
+	(void)dev;
+	return 0;
+}
+
+static inline void
+pm_runtime_put_noidle(struct device *dev)
+{
+	(void)dev;
+}
+
+static inline int
+pm_runtime_get_if_in_use(struct device *dev)
+{
+	(void)dev;
+	return 1;
+}
+
+static inline int
+pm_runtime_get_if_active(struct device *dev)
+{
+	(void)dev;
+	return 1;
+}
+
+static inline void
+pm_runtime_set_autosuspend_delay(struct device *dev, int delay)
+{
+	(void)dev;
+	(void)delay;
+}
+
+static inline void
+pm_runtime_use_autosuspend(struct device *dev)
+{
+	(void)dev;
+}
+
+static inline void
+pm_runtime_dont_use_autosuspend(struct device *dev)
+{
+	(void)dev;
+}
+
+static inline void
+pm_runtime_allow(struct device *dev)
+{
+	(void)dev;
 }
 
 #endif /* LINUX_PM_RUNTIME_H */
