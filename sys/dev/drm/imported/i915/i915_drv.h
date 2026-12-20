@@ -37,7 +37,9 @@
 
 #include <drm/ttm/ttm_device.h>
 
+#ifndef __DragonFly__ /* VGA access uses the early register mapping. */
 #include "vga.h"
+#endif
 
 #include "gem/i915_gem_context_types.h"
 #include "gem/i915_gem_shrinker.h"
@@ -62,6 +64,7 @@
 #include "intel_step.h"
 #include "intel_uncore.h"
 
+#ifndef __DragonFly__ /* newbus and syscons replace the wscons attachment. */
 #include "drm.h"
 
 #include <dev/ic/mc6845reg.h>
@@ -74,6 +77,7 @@
 #include <dev/wscons/wsconsio.h>
 #include <dev/wscons/wsdisplayvar.h>
 #include <dev/rasops/rasops.h>
+#endif
 
 struct dram_info;
 struct drm_i915_clock_gating_funcs;
@@ -199,6 +203,10 @@ struct drm_i915_private {
 #endif
 
 	struct drm_device drm;
+#ifdef __DragonFly__ /* Keep early MMIO and the newbus device for native/i915/i915_dfly.c. */
+	struct i915_early_regs *vga_regs;
+	device_t tag;
+#endif
 
 	struct intel_display *display;
 
@@ -264,7 +272,12 @@ struct drm_i915_private {
 
 	struct {
 		struct pci_dev *pdev;
+#ifdef __DragonFly__ /* Track the newbus resource and its release ID. */
+		struct dfly_resource *mch_res;
+		int mch_rid;
+#else
 		struct resource mch_res;
+#endif
 		bool mchbar_need_disable;
 	} gmch;
 
@@ -695,7 +708,11 @@ IS_SUBPLATFORM(const struct drm_i915_private *i915,
 
 #define HAS_HECI_GSC(i915) (HAS_HECI_PXP(i915) || HAS_HECI_GSCFI(i915))
 
+#ifdef __DragonFly__ /* Require a configured PM backend as well as hardware support. */
+#define HAS_RUNTIME_PM(i915) (IS_ENABLED(CONFIG_PM) && INTEL_INFO(i915)->has_runtime_pm)
+#else
 #define HAS_RUNTIME_PM(i915) (INTEL_INFO(i915)->has_runtime_pm)
+#endif
 #define HAS_64BIT_RELOC(i915) (INTEL_INFO(i915)->has_64bit_reloc)
 
 #define HAS_OA_BPC_REPORTING(i915) \
