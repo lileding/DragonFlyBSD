@@ -66,6 +66,12 @@ struct va_format {
 #define pr_warning(fmt, ...) \
 	printk(KERN_WARNING pr_fmt(fmt), ##__VA_ARGS__)
 #define pr_warn pr_warning
+#define pr_warn_ratelimited(fmt, ...) do { \
+	static struct timeval __last; \
+	static int __count; \
+	if (ppsratecheck(&__last, &__count, 10)) \
+		pr_warn(fmt, ##__VA_ARGS__); \
+} while (0)
 #define pr_notice(fmt, ...) \
 	printk(KERN_NOTICE pr_fmt(fmt), ##__VA_ARGS__)
 #define pr_info(fmt, ...) \
