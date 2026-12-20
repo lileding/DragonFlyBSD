@@ -59,6 +59,9 @@
 #include "i915_scatterlist.h"
 #include "i915_sysfs.h"
 #include "i915_utils.h"
+#ifdef __DragonFly__ /* Use the system declaration of machine. */
+#include <sys/sysctl.h>
+#endif
 
 #define ALLOW_FAIL (__GFP_KSWAPD_RECLAIM | __GFP_RETRY_MAYFAIL | __GFP_NOWARN)
 #define ATOMIC_MAYFAIL (GFP_ATOMIC | __GFP_NOWARN)
@@ -194,6 +197,7 @@ i915_error_printer(struct drm_i915_error_state_buf *e)
 	return p;
 }
 
+#ifndef __DragonFly__ /* The emergency VMA capture pool is unavailable. */
 /* single threaded page allocator with a reserved stash for emergencies */
 static void pool_fini(struct folio_batch *fbatch)
 {
@@ -465,6 +469,7 @@ static void err_compression_marker(struct drm_i915_error_state_buf *m)
 
 #endif
 
+#endif
 static void error_print_instdone(struct drm_i915_error_state_buf *m,
 				 const struct intel_engine_coredump *ee)
 {
@@ -940,7 +945,9 @@ static void __err_print_to_sgl(struct drm_i915_error_state_buf *m,
 		   init_utsname()->release,
 		   init_utsname()->machine);
 #else
+#ifndef __DragonFly__ /* sys/sysctl.h declares machine. */
 	extern char machine[];
+#endif
 	err_printf(m, "Kernel: %s %s\n",
 		   osrelease,
 		   machine);
@@ -1812,7 +1819,9 @@ gt_record_engines(struct intel_gt_coredump *gt,
 		struct intel_engine_coredump *ee;
 
 		/* Refill our page pool before entering atomic section */
+#ifndef __DragonFly__ /* No emergency capture pool to refill. */
 		pool_refill(&compress->pool, ALLOW_FAIL);
+#endif
 
 		ee = capture_engine(engine, compress, dump_flags);
 		if (!ee)
@@ -2200,6 +2209,7 @@ intel_gt_coredump_alloc(struct intel_gt *gt, gfp_t gfp, u32 dump_flags)
 struct i915_vma_compress *
 i915_vma_capture_prepare(struct intel_gt_coredump *gt)
 {
+#ifndef __DragonFly__ /* Skip VMA capture without a backing pool. */
 	struct i915_vma_compress *compress;
 
 	compress = kmalloc(sizeof(*compress), ALLOW_FAIL);
@@ -2212,16 +2222,21 @@ i915_vma_capture_prepare(struct intel_gt_coredump *gt)
 	}
 
 	return compress;
+#else
+	return NULL;
+#endif
 }
 
 void i915_vma_capture_finish(struct intel_gt_coredump *gt,
 			     struct i915_vma_compress *compress)
 {
+#ifndef __DragonFly__ /* No captured VMAs need releasing. */
 	if (!compress)
 		return;
 
 	compress_fini(compress);
 	kfree(compress);
+#endif
 }
 
 static struct i915_gpu_coredump *
