@@ -68,7 +68,7 @@ dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
 	if (error != 0) {
 		kfree(dmah);
 		return NULL;
-	}	
+	}
 	return dmah;
 #endif
 }
@@ -78,5 +78,7 @@ dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
     dma_addr_t dma_handle)
 {
 
-	kmem_free(kernel_map, (vm_offset_t)cpu_addr, size);
+	/* kmem_alloc_contig() uses contigmalloc_map() with M_DEVBUF. */
+	if (cpu_addr)
+		contigfree(cpu_addr, size, M_DEVBUF);
 }

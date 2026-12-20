@@ -55,7 +55,7 @@
 
 struct scatterlist {
 	union {
-		struct page		*page;
+		struct vm_page		*page;
 		struct scatterlist	*sg;
 	} sl_un;
 	unsigned long	offset;
@@ -72,8 +72,7 @@ struct sg_table {
 
 struct sg_page_iter {
 	struct scatterlist	*sg;
-	unsigned int		sg_pgoffset;	/* page index */
-	unsigned int		maxents;
+	unsigned long		sg_pgoffset;	/* page index */
 	unsigned int		__nents;
 	int			__pg_advance;
 };
@@ -95,10 +94,16 @@ struct sg_page_iter {
 #define	SG_CHAIN	0x02
 
 static inline void
-sg_set_page(struct scatterlist *sg, struct page *page, unsigned int len,
-    unsigned int offset)
+sg_assign_page(struct scatterlist *sg, struct vm_page *page)
 {
 	sg_page(sg) = page;
+}
+
+static inline void
+sg_set_page(struct scatterlist *sg, struct vm_page *page, unsigned int len,
+    unsigned int offset)
+{
+	sg_assign_page(sg, page);
 	sg_dma_len(sg) = len;
 	sg->offset = offset;
 	if (offset > PAGE_SIZE)
@@ -126,7 +131,7 @@ sg_next(struct scatterlist *sg)
 static inline vm_paddr_t
 sg_phys(struct scatterlist *sg)
 {
-	return ((struct vm_page *)sg_page(sg))->phys_addr + sg->offset;
+	return sg_page(sg)->phys_addr + sg->offset;
 }
 
 /**
@@ -245,34 +250,10 @@ __sg_page_iter_start(struct sg_page_iter *piter,
 	piter->sg_pgoffset = pgoffset;
 }
 
-/*
- * Iterate pages in sg list.
- */
-static inline void
-_sg_iter_next(struct sg_page_iter *iter)
-{
-	struct scatterlist *sg;
-	unsigned int pgcount;
-
-	sg = iter->sg;
-	pgcount = (sg->offset + sg->length + PAGE_MASK) >> PAGE_SHIFT;
-
-	++iter->sg_pgoffset;
-	while (iter->sg_pgoffset >= pgcount) {
-		iter->sg_pgoffset -= pgcount;
-		sg = sg_next(sg);
-		--iter->maxents;
-		if (sg == NULL || iter->maxents == 0)
-			break;
-		pgcount = (sg->offset + sg->length + PAGE_MASK) >> PAGE_SHIFT;
-	}
-	iter->sg = sg;
-}
-
 static inline int
 sg_page_count(struct scatterlist *sg)
 {
-	return PAGE_ALIGN(sg->offset + sg->length) >> PAGE_SHIFT;
+	return PAGE_ALIGN((unsigned long)sg->offset + sg->length) >> PAGE_SHIFT;
 }
 
 static inline bool
@@ -288,42 +269,18 @@ __sg_page_iter_next(struct sg_page_iter *piter)
 
 	while (piter->sg_pgoffset >= sg_page_count(piter->sg)) {
 		piter->sg_pgoffset -= sg_page_count(piter->sg);
-		piter->sg = sg_next(piter->sg);
-		if (--piter->__nents == 0)
+		if (--piter->__nents == 0) {
+			piter->sg = NULL;
 			return (false);
+		}
+		piter->sg = sg_next(piter->sg);
 		if (piter->sg == NULL)
 			return (false);
 	}
 	return (true);
 }
 
-/*
- * NOTE: pgoffset is really a page index, not a byte offset.
- */
-static inline void
-_sg_iter_init(struct scatterlist *sgl, struct sg_page_iter *iter,
-	      unsigned int nents, unsigned long pgoffset)
-{
-	if (nents) {
-		/*
-		 * Nominal case.  Note subtract 1 from starting page index
-		 * for initial _sg_iter_next() call.
-		 */
-		iter->sg = sgl;
-		iter->sg_pgoffset = pgoffset - 1;
-		iter->maxents = nents;
-		_sg_iter_next(iter);
-	} else {
-		/*
-		 * Degenerate case
-		 */
-		iter->sg = NULL;
-		iter->sg_pgoffset = 0;
-		iter->maxents = 0;
-	}
-}
-
-static inline struct page *
+static inline struct vm_page *
 sg_page_iter_page(struct sg_page_iter *piter)
 {
 	return nth_page(sg_page(piter->sg), piter->sg_pgoffset);
@@ -335,9 +292,20 @@ sg_page_iter_dma_address(struct sg_page_iter *spi)
 	return spi->sg->dma_address + (spi->sg_pgoffset << PAGE_SHIFT);
 }
 
-#define for_each_sg_page(sgl, iter, nents, pgoffset)			\
-	for (_sg_iter_init(sgl, iter, nents, pgoffset);			\
-	     (iter)->sg; _sg_iter_next(iter))
+#define for_each_sg_page(sgl, iter, nents, pgoffset)                    \
+	for (__sg_page_iter_start((iter), (sgl), (nents), (pgoffset)); \
+	     __sg_page_iter_next(iter); )
+
+#define for_each_sgtable_page(st, iter, pgoffset) \
+	for_each_sg_page((st)->sgl, iter, (st)->orig_nents, pgoffset)
+
+/* sg_dma_len and length share storage on DragonFly. DMA iteration uses
+ * the mapped entry count, while CPU page iteration uses the original count. */
+#define sg_dma_page_iter sg_page_iter
+#define for_each_sgtable_dma_page(st, iter, pgoffset) \
+	for_each_sg_page((st)->sgl, iter, (st)->nents, pgoffset)
+#define for_each_sgtable_dma_sg(st, sg, i) \
+	for_each_sg((st)->sgl, sg, (st)->nents, i)
 
 #define	for_each_sg(sglist, sg, sgmax, _itr)				\
 	for (_itr = 0, sg = (sglist); _itr < (sgmax); _itr++, sg = sg_next(sg))
@@ -385,18 +353,15 @@ sg_chain_ptr(struct scatterlist *sg)
 	return sg->sl_un.sg;
 }
 
-static inline int
-sg_alloc_table_from_pages(struct sg_table *sgt,
-	struct page **pages, unsigned int n_pages,
-	unsigned long offset, unsigned long size, gfp_t gfp_mask)
-{
-	kprintf("sg_alloc_table_from_pages: Not implemented\n");
-	return -EINVAL;
-}
+int sg_alloc_table_from_pages_segment(struct sg_table *, struct vm_page **,
+    unsigned int, unsigned long, unsigned long, unsigned int, gfp_t);
 
-int __sg_alloc_table_from_pages(struct sg_table *sgt, struct page **pages,
-				unsigned int n_pages, unsigned int offset,
-				unsigned long size, unsigned int max_segment,
-				gfp_t gfp_mask);
+static inline int
+sg_alloc_table_from_pages(struct sg_table *sgt, struct vm_page **pages,
+    unsigned int n_pages, unsigned long offset, unsigned long size, gfp_t flags)
+{
+	return sg_alloc_table_from_pages_segment(sgt, pages, n_pages, offset,
+	    size, PAGE_SIZE, flags);
+}
 
 #endif	/* _LINUX_SCATTERLIST_H_ */

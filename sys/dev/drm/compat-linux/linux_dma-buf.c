@@ -27,12 +27,13 @@
 #include <linux/fs.h>
 #include <linux/slab.h>
 #include <linux/dma-buf.h>
+#include <linux/file.h>
+#include <linux/dma-resv.h>
 #include <linux/dma-fence.h>
 #include <linux/export.h>
 #include <linux/module.h>
 #include <linux/seq_file.h>
 #include <linux/poll.h>
-#include <linux/reservation.h>
 #include <linux/mm.h>
 
 struct fileops dmabuf_fileops;
@@ -104,7 +105,7 @@ dmabuf_seek(struct file *fp, off_t offset, int whence, off_t *res)
 	spin_unlock(&fp->f_spin);
 	*res = newoff;
 	return 0;
-	
+
 }
 
 struct fileops dmabuf_fileops = {
@@ -131,10 +132,12 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 	fp->f_type = DTYPE_DMABUF;
 	fp->f_ops = &dmabuf_fileops;
 	fp->private_data = dmabuf;
+	dmabuf->resv = exp_info->resv;
 	dmabuf->priv = exp_info->priv;
 	dmabuf->ops = exp_info->ops;
 	dmabuf->size = exp_info->size;
 	dmabuf->file = fp;
+	INIT_LIST_HEAD(&dmabuf->attachments);
 
 	return dmabuf;
 }
@@ -142,28 +145,14 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 int
 dma_buf_fd(struct dma_buf *dmabuf, int flags)
 {
-	int fd, error;
+	int fd;
 
-	if (dmabuf == NULL)
+	if (!dmabuf || !dmabuf->file)
 		return -EINVAL;
-
-	if (dmabuf->file == NULL)
-		return -EINVAL;
-
-	error = fdalloc(curproc, 0, &fd);
-	if (error != 0)
-		return -error;
-
-	if (flags & O_CLOEXEC)
-		curproc->p_fd->fd_files[fd].fileflags |= UF_EXCLOSE;
-
-	/*
-	 * fsetfd() installs the fp and adds a ref.  We must
-	 * drop the ref we obtained from fdalloc() to finish up.
-	 */
-	fsetfd(curproc->p_fd, dmabuf->file, fd);
-	fdrop(dmabuf->file);
-
+	fd = get_unused_fd_flags(flags);
+	if (fd < 0)
+		return fd;
+	fd_install(fd, dmabuf->file);
 	return fd;
 }
 
@@ -189,30 +178,83 @@ dma_buf_get(int fd)
 	return dmabuf;
 }
 
+struct dma_buf_attachment *
+dma_buf_attach(struct dma_buf *buf, struct device *dev)
+{
+	struct dma_buf_attachment *attach;
+	int ret;
+
+	if (!buf || !dev || !buf->resv)
+		return ERR_PTR(-EINVAL);
+	if (!buf->ops->map_dma_buf || !buf->ops->unmap_dma_buf)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	attach = kzalloc(sizeof(*attach), GFP_KERNEL);
+	if (!attach)
+		return ERR_PTR(-ENOMEM);
+	attach->dmabuf = buf;
+	attach->dev = dev;
+	if (buf->ops->attach) {
+		ret = buf->ops->attach(buf, attach);
+		if (ret) {
+			kfree(attach);
+			return ERR_PTR(ret);
+		}
+	}
+	return attach;
+}
+
+void
+dma_buf_detach(struct dma_buf *buf, struct dma_buf_attachment *attach)
+{
+	if (buf->ops->detach)
+		buf->ops->detach(buf, attach);
+	kfree(attach);
+}
+
 struct sg_table *
 dma_buf_map_attachment(struct dma_buf_attachment *attach,
-				enum dma_data_direction direction)
+    enum dma_data_direction dir)
 {
-STUB();
-	struct sg_table *sg_table;
+	struct sg_table *sgt;
 
-	if (attach == NULL)
+	if (!attach || !attach->dmabuf || dir == DMA_NONE)
 		return ERR_PTR(-EINVAL);
-
-	if (attach->dmabuf == NULL)
-		return ERR_PTR(-EINVAL);
-
-	sg_table = attach->dmabuf->ops->map_dma_buf(attach, direction);
-	if (sg_table == NULL)
-		return ERR_PTR(-ENOMEM);
-
-	return sg_table;
+	sgt = attach->dmabuf->ops->map_dma_buf(attach, dir);
+	return sgt ? sgt : ERR_PTR(-ENOMEM);
 }
 
-void dma_buf_unmap_attachment(struct dma_buf_attachment *attach,
-				struct sg_table *sg_table,
-				enum dma_data_direction direction)
+void
+dma_buf_unmap_attachment(struct dma_buf_attachment *attach,
+    struct sg_table *sgt, enum dma_data_direction dir)
 {
-STUB();
+	attach->dmabuf->ops->unmap_dma_buf(attach, sgt, dir);
 }
 
+struct sg_table *
+dma_buf_map_attachment_unlocked(struct dma_buf_attachment *attach,
+    enum dma_data_direction dir)
+{
+	struct dma_resv *resv = attach->dmabuf->resv;
+	struct sg_table *sgt;
+	int ret;
+
+	ret = dma_resv_lock(resv, NULL);
+	if (ret)
+		return ERR_PTR(ret);
+	sgt = dma_buf_map_attachment(attach, dir);
+	dma_resv_unlock(resv);
+	return sgt;
+}
+
+void
+dma_buf_unmap_attachment_unlocked(struct dma_buf_attachment *attach,
+    struct sg_table *sgt, enum dma_data_direction dir)
+{
+	struct dma_resv *resv = attach->dmabuf->resv;
+
+	/* No acquire context and no interruptible wait during teardown. */
+	dma_resv_lock(resv, NULL);
+	dma_buf_unmap_attachment(attach, sgt, dir);
+	dma_resv_unlock(resv);
+}
