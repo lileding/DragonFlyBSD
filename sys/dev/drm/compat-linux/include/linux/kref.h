@@ -87,6 +87,8 @@ static inline int __must_check kref_get_unless_zero(struct kref *kref)
 	return atomic_add_unless(&kref->refcount.refs, 1, 0);
 }
 
+#define kref_put_lock kref_put_mutex
+
 static inline int kref_put_mutex(struct kref *kref,
 				 void (*release)(struct kref *kref),
 				 struct lock *lock)

@@ -27,14 +27,14 @@
 #ifndef _LINUX_RWLOCK_H_
 #define _LINUX_RWLOCK_H_
 
-#include <sys/lock.h>
+#include <sys/drm_mutex.h>
+#include <linux/rwlock_types.h>
 
-typedef struct lock rwlock_t;
+#define rwlock_init(lock)	lockinit(drm_lock_ptr(lock), "lrwlock", 0, LK_CANRECURSE)
 
-#define rwlock_init(lock)	lockinit((lock), "lrwlock", 0, LK_CANRECURSE)
-#define read_lock(lock)		lockmgr((lock), LK_SHARED)
-#define read_unlock(lock)	lockmgr((lock), LK_RELEASE)
-#define write_lock(lock)	lockmgr((lock), LK_EXCLUSIVE)
-#define write_unlock(lock)	lockmgr((lock), LK_RELEASE)
+#define read_lock(lock)		lockmgr(drm_lock_ptr(lock), LK_SHARED)
+#define read_unlock(lock)	lockmgr(drm_lock_ptr(lock), LK_RELEASE)
+#define write_lock(lock)	lockmgr(drm_lock_ptr(lock), LK_EXCLUSIVE)
+#define write_unlock(lock)	lockmgr(drm_lock_ptr(lock), LK_RELEASE)
 
 #endif	/* _LINUX_RWLOCK_H_ */
