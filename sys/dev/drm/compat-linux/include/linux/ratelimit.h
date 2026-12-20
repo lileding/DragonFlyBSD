@@ -38,4 +38,24 @@
 struct ratelimit_state {
 };
 
+
+#ifndef RATELIMIT_MSG_ON_RELEASE
+#define RATELIMIT_MSG_ON_RELEASE	(1UL << 0)
+#endif
+
+static inline void
+ratelimit_state_init(struct ratelimit_state *rs, int interval, int burst)
+{
+	(void)rs;
+	(void)interval;
+	(void)burst;
+}
+
+static inline void
+ratelimit_set_flags(struct ratelimit_state *rs, unsigned long flags)
+{
+	(void)rs;
+	(void)flags;
+}
+
 #endif	/* _LINUX_RATELIMIT_H_ */

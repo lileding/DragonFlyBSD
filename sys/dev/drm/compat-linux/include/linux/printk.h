@@ -66,6 +66,12 @@ struct va_format {
 #define pr_warning(fmt, ...) \
 	printk(KERN_WARNING pr_fmt(fmt), ##__VA_ARGS__)
 #define pr_warn pr_warning
+#define pr_warn_ratelimited(fmt, ...) do { \
+	static struct timeval __last; \
+	static int __count; \
+	if (ppsratecheck(&__last, &__count, 10)) \
+		pr_warn(fmt, ##__VA_ARGS__); \
+} while (0)
 #define pr_notice(fmt, ...) \
 	printk(KERN_NOTICE pr_fmt(fmt), ##__VA_ARGS__)
 #define pr_info(fmt, ...) \
@@ -73,8 +79,8 @@ struct va_format {
 #define pr_cont(fmt, ...) \
 	printk(KERN_CONT fmt, ##__VA_ARGS__)
 
-/* pr_devel() should produce zero code unless DEBUG is defined */
-#ifdef DEBUG
+/* linux/compiler.h clears the kernel's DEBUG option. */
+#if defined(DEBUG) || defined(DRMDEBUG)
 #define pr_devel(fmt, ...) \
 	printk(KERN_DEBUG pr_fmt(fmt), ##__VA_ARGS__)
 #else
@@ -82,8 +88,7 @@ struct va_format {
 	({ if (0) printk(KERN_DEBUG pr_fmt(fmt), ##__VA_ARGS__); 0; })
 #endif
 
-#define pr_debug(fmt, ...) \
-	printk(KERN_DEBUG pr_fmt(fmt), ##__VA_ARGS__)
+#define pr_debug pr_devel
 
 /*
  * Print a one-time message (analogous to WARN_ONCE() et al):

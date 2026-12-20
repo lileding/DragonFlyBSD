@@ -25,8 +25,25 @@
  */
 
 #include <linux/seq_file.h>
+#include <linux/seq_buf.h>
 
 #include <sys/sbuf.h>
+
+void
+seq_vprintf(struct seq_file *m, const char *fmt, __va_list args)
+{
+	int n;
+
+	if (!m->size)
+		return;
+	n = kvsnprintf(m->buf, m->size, fmt, args);
+	if (n < 0 || (size_t)n >= m->size) {
+		m->size = 0;
+		return;
+	}
+	m->buf += n;
+	m->size -= n;
+}
 
 void
 seq_printf(struct seq_file *m, const char *f, ...)
@@ -34,6 +51,25 @@ seq_printf(struct seq_file *m, const char *f, ...)
 	__va_list ap;
 
 	__va_start(ap, f);
-	ksnprintf(m->buf, m->size, f, ap);
+	seq_vprintf(m, f, ap);
 	__va_end(ap);
+}
+
+void
+seq_buf_printf(struct seq_buf *s, const char *fmt, ...)
+{
+	va_list ap;
+	int n;
+
+	if (s->pos >= s->size || s->overflowed)
+		return;
+	va_start(ap, fmt);
+	n = kvsnprintf(s->buf + s->pos, s->size - s->pos, fmt, ap);
+	va_end(ap);
+	if (n < 0 || (size_t)n >= s->size - s->pos) {
+		s->pos = s->size - 1;
+		s->overflowed = true;
+	} else {
+		s->pos += n;
+	}
 }

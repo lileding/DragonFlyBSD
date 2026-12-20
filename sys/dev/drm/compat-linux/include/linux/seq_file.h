@@ -35,12 +35,29 @@
 #include <linux/cpumask.h>
 
 struct seq_file {
+	void	*private;
 	char	*buf;
 	size_t	size;
 };
 
+static inline int
+seq_write(struct seq_file *m, const void *buf, size_t len)
+{
+	if (len > m->size)
+		return -1;
+	memcpy(m->buf, buf, len);
+	m->buf += len;
+	m->size -= len;
+	return 0;
+}
+
+void seq_vprintf(struct seq_file *, const char *, __va_list);
 void seq_printf(struct seq_file *m, const char *f, ...);
 
-#define seq_puts(m, str)	ksnprintf((m)->buf, (m)->size, str)
+#define DEFINE_SHOW_ATTRIBUTE(name) \
+	static __typeof__(name##_show) * const name##_fops __unused = name##_show
+
+#define seq_putc(m, ch) seq_printf((m), "%c", (ch))
+#define seq_puts(m, str) seq_printf((m), "%s", (str))
 
 #endif	/* _LINUX_SEQ_FILE_H_ */
