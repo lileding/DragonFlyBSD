@@ -2284,7 +2284,7 @@ struct drm_connector {
 	/** @tile_v_size: vertical size of this tile. */
 	uint16_t tile_h_size, tile_v_size;
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__) /* Share the KMS backlight property. */
 	struct backlight_device *backlight_device;
 	struct drm_property *backlight_property;
 #endif
