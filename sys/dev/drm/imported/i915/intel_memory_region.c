@@ -62,9 +62,11 @@ static int iopagetest(struct intel_memory_region *mem,
 		      resource_size_t offset,
 		      const void *caller)
 {
+#ifndef __DragonFly__ /* Run the WC aperture test below. */
 	STUB();
 	return -ENOSYS;
-#ifdef notyet
+#endif
+#if defined(notyet) || defined(__DragonFly__) /* Use the native WC mapping path. */
 	const u8 val[] = { 0x0, 0xa5, 0xc3, 0xf0 };
 	void __iomem *va;
 	int err;
@@ -96,7 +98,11 @@ static int iopagetest(struct intel_memory_region *mem,
 static resource_size_t random_page(resource_size_t last)
 {
 	/* Limited to low 44b (16TiB), but should suffice for a spot check */
+#ifdef __DragonFly__ /* Widen before shifting offsets beyond 4 GiB. */
+	return (resource_size_t)get_random_u32_below(last >> PAGE_SHIFT) << PAGE_SHIFT;
+#else
 	return get_random_u32_below(last >> PAGE_SHIFT) << PAGE_SHIFT;
+#endif
 }
 
 static int iomemtest(struct intel_memory_region *mem,
