@@ -83,15 +83,10 @@ SYSINIT(boot_cpu_data_init, SI_SUB_DRIVERS, SI_ORDER_MIDDLE, init_boot_cpu_data,
 
 #include <linux/sched.h>
 
-pid_t get_task_pid(struct task_struct *task, enum pid_type type)
+pid_t
+get_task_pid(struct thread *td, enum pid_type type)
 {
-	if (task->dfly_td == NULL)
-		return -1;
-
-	if (task->dfly_td->td_proc == NULL)
-		return -1;
-
-	return task->dfly_td->td_proc->p_pid;
+	return task_pid_nr(td);
 }
 
 #include <linux/mm.h>

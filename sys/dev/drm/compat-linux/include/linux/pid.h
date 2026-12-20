@@ -46,6 +46,7 @@ pid_nr(pid_t pid)
 	return pid;
 }
 
-pid_t get_task_pid(struct task_struct *task, enum pid_type type);
+struct thread;
+pid_t get_task_pid(struct thread *, enum pid_type);
 
 #endif	/* _LINUX_PID_H_ */

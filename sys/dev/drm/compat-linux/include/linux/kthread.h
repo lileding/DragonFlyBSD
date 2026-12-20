@@ -35,11 +35,25 @@ kthread_run(int (*fn)(void *lfnarg), void *data, const char *namefmt, ...);
 
 int kthread_stop(struct task_struct *k);
 
-bool kthread_should_stop(void);
+#include <linux/workqueue.h>
 
-int kthread_park(struct task_struct *k);
-void kthread_unpark(struct task_struct *k);
-bool kthread_should_park(void);
-void kthread_parkme(void);
+/* Each vblank worker has a dedicated single-consumer DragonFly queue. */
+struct kthread_worker {
+	struct workqueue_struct *queue;
+};
+
+struct kthread_work {
+	struct work_struct work;
+	void (*func)(struct kthread_work *);
+};
+
+struct kthread_worker *kthread_run_worker(unsigned int, const char *, ...)
+    __printflike(2, 3);
+void kthread_destroy_worker(struct kthread_worker *);
+void kthread_init_work(struct kthread_work *, void (*)(struct kthread_work *));
+bool kthread_queue_work(struct kthread_worker *, struct kthread_work *);
+bool kthread_cancel_work_sync(struct kthread_work *);
+void kthread_flush_work(struct kthread_work *);
+void kthread_flush_worker(struct kthread_worker *);
 
 #endif	/* _LINUX_KTHREAD_H_ */

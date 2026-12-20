@@ -31,103 +31,129 @@
 #include <sys/kthread.h>
 
 /*
-   All Linux threads/processes have an associated task_struct
-   a kthread is a pure kernel thread without userland context
-*/
+ * Only kthread_run() callers need a persistent handle.  The RAS thread
+ * exits on its own and may have finished before kthread_run() returns.
+ */
+struct task_struct {
+	int (*fn)(void *);
+	void *data;
+	int result;
+	struct completion exited;
+};
 
 static void
 linux_ktfn_wrapper(void *arg)
 {
 	struct task_struct *task = arg;
 
-	task->kt_exitvalue = task->kt_fn(task->kt_fndata);
+	task->result = task->fn(task->data);
+	complete(&task->exited);
 }
 
 struct task_struct *
 kthread_run(int (*lfn)(void *), void *data, const char *namefmt, ...)
 {
 	struct task_struct *task;
+	char name[MAXCOMLEN + 1];
 	struct thread *td;
 	__va_list args;
-	int ret;
 
-	task = kzalloc(sizeof(*task), GFP_KERNEL);
+	task = kzalloc(sizeof(*task), GFP_KERNEL | M_NULLOK);
+	if (task == NULL)
+		return ERR_PTR(-ENOMEM);
 
 	__va_start(args, namefmt);
-	ret = kthread_alloc(linux_ktfn_wrapper, task, &td, namefmt, args);
+	kvsnprintf(name, sizeof(name), namefmt, args);
 	__va_end(args);
-	if (ret) {
+	if (kthread_alloc(linux_ktfn_wrapper, task, &td, "%s", name)) {
 		kfree(task);
 		return ERR_PTR(-ENOMEM);
 	}
-
-	task->dfly_td = td;
-	td->td_linux_task = task;
-
-	task->mm = NULL;	/* kthreads have no userland address space */
-
-	task->kt_fn = lfn;
-	task->kt_fndata = data;
-	spin_init(&task->kt_spin, "tspin1");
-
-	/* Start the thread here */
+	task->fn = lfn;
+	task->data = data;
+	init_completion(&task->exited);
 	lwkt_schedule(td);
-
 	return task;
 }
 
-#define KTHREAD_SHOULD_STOP 1
-#define KTHREAD_SHOULD_PARK 2
-
-bool
-kthread_should_stop(void)
+/* Join a self-terminating thread.  No caller polls a stop flag. */
+int
+kthread_stop(struct task_struct *task)
 {
-	return test_bit(KTHREAD_SHOULD_STOP, &current->kt_flags);
+	int result;
+
+	wait_for_completion(&task->exited);
+	result = task->result;
+	lockuninit(&task->exited.wait.lock);
+	kfree(task);
+	return result;
 }
 
-int
-kthread_stop(struct task_struct *ts)
+struct kthread_worker *
+kthread_run_worker(unsigned int flags, const char *fmt, ...)
 {
-	set_bit(KTHREAD_SHOULD_STOP, &ts->kt_flags);
+	struct kthread_worker *worker;
+	char name[MAXCOMLEN + 1];
+	va_list ap;
 
-	kthread_unpark(ts);
-	wake_up_process(ts);
-
-	/* XXX use a better mechanism to wait for the thread to finish running */
-	tsleep(kthread_stop, 0, "kstop", hz);
-	lwkt_free_thread(ts->dfly_td);
-
-	return ts->kt_exitvalue;
+	if (flags)
+		return ERR_PTR(-EINVAL);
+	va_start(ap, fmt);
+	kvsnprintf(name, sizeof(name), fmt, ap);
+	va_end(ap);
+	worker = kzalloc(sizeof(*worker), GFP_KERNEL | M_NULLOK);
+	if (!worker)
+		return ERR_PTR(-ENOMEM);
+	worker->queue = create_singlethread_workqueue(name);
+	if (!worker->queue) {
+		kfree(worker);
+		return ERR_PTR(-ENOMEM);
+	}
+	return worker;
 }
 
-int
-kthread_park(struct task_struct *ts)
+static void
+kthread_do_work(struct work_struct *work)
 {
-	set_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags);
-	wake_up_process(ts);
+	struct kthread_work *kw = container_of(work, struct kthread_work, work);
 
-	return ts->kt_exitvalue;
+	kw->func(kw);
 }
 
 void
-kthread_unpark(struct task_struct *ts)
+kthread_init_work(struct kthread_work *kw, void (*func)(struct kthread_work *))
 {
-	clear_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags);
-	lwkt_schedule(ts->dfly_td);
-	wake_up_process(ts);
+	kw->func = func;
+	INIT_WORK(&kw->work, kthread_do_work);
 }
 
 bool
-kthread_should_park(void)
+kthread_queue_work(struct kthread_worker *worker, struct kthread_work *kw)
 {
-	return test_bit(KTHREAD_SHOULD_PARK, &current->kt_flags);
+	return queue_work(worker->queue, &kw->work);
+}
+
+bool
+kthread_cancel_work_sync(struct kthread_work *kw)
+{
+	return cancel_work_sync(&kw->work);
 }
 
 void
-kthread_parkme(void)
+kthread_flush_work(struct kthread_work *kw)
 {
-	if (test_bit(KTHREAD_SHOULD_PARK, &current->kt_flags) == 0)
-		return;
+	flush_work(&kw->work);
+}
 
-	lwkt_deschedule_self(curthread);
+void
+kthread_flush_worker(struct kthread_worker *worker)
+{
+	flush_workqueue(worker->queue);
+}
+
+void
+kthread_destroy_worker(struct kthread_worker *worker)
+{
+	destroy_workqueue(worker->queue);
+	kfree(worker);
 }

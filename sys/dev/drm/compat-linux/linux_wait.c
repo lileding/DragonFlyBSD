@@ -26,12 +26,24 @@
 
 #include <linux/wait.h>
 #include <linux/wait_bit.h>
+#include <linux/jiffies.h>
 #include <linux/sched.h>
+
+DECLARE_WAIT_QUEUE_HEAD(linux_var_waitq);
 
 int
 default_wake_function(wait_queue_entry_t *q, unsigned mode, int wake_flags, void *key)
 {
-	return wake_up_process(q->private);
+	return wake_up_process(&q->waiter);
+}
+
+int
+woken_wake_function(wait_queue_entry_t *wait, unsigned int mode, int sync,
+    void *key)
+{
+	smp_mb();
+	atomic_set_int(&wait->flags, WQ_FLAG_WOKEN);
+	return default_wake_function(wait, mode, sync, key);
 }
 
 int
@@ -53,24 +65,79 @@ __wake_up_core(wait_queue_head_t *q, int num_to_wake_up)
 	int mode = TASK_NORMAL;
 
 	list_for_each_entry_safe(curr, next, &q->head, entry) {
-		if (curr->func(curr, mode, 0, NULL))
-			num_to_wake_up--;
-
-		if (num_to_wake_up == 0)
+		/* Zero means broadcast, including past already running tasks. */
+		if (curr->func(curr, mode, 0, NULL) && num_to_wake_up > 0 &&
+		    --num_to_wake_up == 0)
 			break;
 	}
 }
 
+/*
+ * Publish the wait before checking the condition.  A concurrent wakeup
+ * either clears the state before ssleep() or finds us on the sleep queue.
+ */
 void
-__wait_event_prefix(wait_queue_head_t *wq, int flags)
+linux_waiter_set(struct linux_waiter *w, int state)
 {
-	lockmgr(&wq->lock, LK_EXCLUSIVE);
-	if (flags & PCATCH) {
-		set_current_state(TASK_INTERRUPTIBLE);
-	} else {
-		set_current_state(TASK_UNINTERRUPTIBLE);
+	spin_lock(&w->lock);
+	w->state = state;
+	spin_unlock(&w->lock);
+	mb();
+}
+
+int
+wake_up_process(struct linux_waiter *w)
+{
+	int state;
+
+	smp_wmb();
+	spin_lock(&w->lock);
+	state = w->state;
+	w->state = TASK_RUNNING;
+	spin_unlock(&w->lock);
+	if (state != TASK_RUNNING)
+		wakeup(w);
+	return state != TASK_RUNNING;
+}
+
+/* Wait events recheck the condition and account for elapsed time themselves. */
+int
+linux_waiter_sleep(struct linux_waiter *w, long timeout)
+{
+	int error = 0;
+
+	spin_lock(&w->lock);
+	if (w->state != TASK_RUNNING) {
+		int flags = w->state == TASK_INTERRUPTIBLE ? PCATCH : 0;
+
+		error = ssleep(w, &w->lock, flags, "lwe",
+		    linux_timeout_slice(timeout));
+		if (error == EWOULDBLOCK && w->state == TASK_RUNNING)
+			error = 0;
 	}
-	lockmgr(&wq->lock, LK_RELEASE);
+	spin_unlock(&w->lock);
+	return error;
+}
+
+/* Return remaining jiffies, including one for a wakeup at the deadline. */
+long
+linux_waiter_timeout(struct linux_waiter *w, long timeout)
+{
+	while (timeout > 0) {
+		u64 start = get_jiffies_64();
+		int error = linux_waiter_sleep(w, timeout);
+
+		if (timeout == MAX_SCHEDULE_TIMEOUT)
+			break;
+		timeout -= min((u64)timeout, get_jiffies_64() - start);
+		if (error != EWOULDBLOCK) {
+			if (!timeout)
+				timeout = 1;
+			break;
+		}
+	}
+	linux_waiter_set(w, TASK_RUNNING);
+	return max(timeout, 0L);
 }
 
 void
@@ -79,14 +146,14 @@ prepare_to_wait(wait_queue_head_t *q, wait_queue_entry_t *wait, int state)
 	lockmgr(&q->lock, LK_EXCLUSIVE);
 	if (list_empty(&wait->entry))
 		__add_wait_queue(q, wait);
-	set_current_state(state);
+	linux_waiter_set(&wait->waiter, state);
 	lockmgr(&q->lock, LK_RELEASE);
 }
 
 void
 finish_wait(wait_queue_head_t *q, wait_queue_entry_t *wait)
 {
-	set_current_state(TASK_RUNNING);
+	linux_waiter_set(&wait->waiter, TASK_RUNNING);
 
 	lockmgr(&q->lock, LK_EXCLUSIVE);
 	if (!list_empty(&wait->entry))
@@ -97,7 +164,7 @@ finish_wait(wait_queue_head_t *q, wait_queue_entry_t *wait)
 void
 wake_up_bit(void *addr, int bit)
 {
-	wakeup_one(addr);
+	wakeup(addr);
 }
 
 /* Wait for a bit to be cleared or a timeout to expire */
@@ -105,29 +172,29 @@ int
 wait_on_bit_timeout(unsigned long *word, int bit, unsigned mode,
 		    unsigned long timeout)
 {
-	int rv, awakened = 0, timeout_expired = 0;
-	long start_time;
+	unsigned long start = jiffies;
+	int flags = (mode & TASK_INTERRUPTIBLE) ? PCATCH : 0;
+	int error, timo;
 
-	if (!test_bit(bit, word))
-		return 0;
+	while (test_bit(bit, word)) {
+		if (timeout == MAX_SCHEDULE_TIMEOUT) {
+			timo = 0;
+		} else {
+			unsigned long elapsed = jiffies - start;
 
-	start_time = ticks;
-	set_current_state(mode);
-
-	do {
-		rv = tsleep(word, mode, "lwobt", timeout);
-		if (rv == 0)
-			awakened = 1;
-		if (time_after_eq(start_time, timeout))
-			timeout_expired = 1;
-	} while (test_bit(bit, word) && !timeout_expired);
-
-	set_current_state(TASK_RUNNING);
-
-	if (awakened)
-		return 0;
-
-	return 1;
+			if (elapsed >= timeout)
+				return -EAGAIN;
+			timo = min_t(unsigned long, timeout - elapsed, INT_MAX);
+		}
+		/* Pair the recheck with clear_and_wake_up_bit(). */
+		tsleep_interlock(word, flags);
+		if (!test_bit(bit, word))
+			break;
+		error = tsleep(word, flags | PINTERLOCKED, "lwobt", timo);
+		if (error && error != EWOULDBLOCK)
+			return -EINTR;
+	}
+	return 0;
 }
 
 void __init_waitqueue_head(wait_queue_head_t *q,
@@ -148,6 +215,8 @@ init_wait_entry(struct wait_queue_entry *wq_entry, int flags)
 {
 	INIT_LIST_HEAD(&wq_entry->entry);
 	wq_entry->flags = flags;
-	wq_entry->private = current;
+	wq_entry->private = NULL;
+	spin_init(&wq_entry->waiter.lock, "wait");
+	wq_entry->waiter.state = TASK_RUNNING;
 	wq_entry->func = autoremove_wake_function;
 }

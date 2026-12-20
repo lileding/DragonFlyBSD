@@ -79,139 +79,38 @@ struct seq_file;
 
 #define TASK_COMM_LEN	MAXCOMLEN
 
-struct task_struct {
-	struct thread    *dfly_td;
-	volatile long     state;
-	struct mm_struct *mm;	/* mirror copy in p->p_linux_mm */
-	int               prio;
+struct task_struct;
 
-	/* kthread-specific data */
-	unsigned long     kt_flags;
-	int             (*kt_fn)(void *data);
-	void             *kt_fndata;
-	int               kt_exitvalue;
-
-	/* executable name without path */
-	char              comm[TASK_COMM_LEN];
-
-	atomic_t          usage_counter;
-	pid_t             pid;
-	struct spinlock   kt_spin;
-};
-
-/*
- * DragonFly has one task_struct per thread and no pid namespaces: the pid
- * stored at allocation time is the process id, -1 for kernel threads.
- */
-#define task_pid_nr(task)	((task)->pid)
-#define task_pid_vnr(task)	((task)->pid)
-
-#define __set_current_state(state_value)	current->state = (state_value);
-
-#define set_current_state(state_value)		\
-do {						\
-	__set_current_state(state_value);	\
-	mb();					\
-} while (0)
-
-/*
- * schedule_timeout: puts the current thread to sleep until timeout
- * if its state allows it to.
- */
-static inline long
-schedule_timeout(signed long timeout)
+/* DragonFly has no PID namespaces.  Kernel threads have no process. */
+static inline pid_t
+task_pid_nr(struct thread *td)
 {
-	int timo, flags, error;
-	unsigned long time_before, time_after;
-	long slept, ret = 0;
+	return td && td->td_proc ? td->td_proc->p_pid : -1;
+}
 
-	if (timeout < 0) {
-		kprintf("schedule_timeout(): timeout cannot be negative\n");
-		current->state = TASK_RUNNING;
-		return 0;
-	}
+#define task_pid_vnr(td)	task_pid_nr(td)
 
-	/*
-	 * Indefinite wait if timeout is MAX_SCHEDULE_TIMEOUT, but we are
-	 * also translating to an integer.  The first conditional will
-	 * cover both but to code defensively test both.
-	 */
-	timo = timeout >= INT_MAX || timeout == MAX_SCHEDULE_TIMEOUT
-		? 0
-		: timeout;
-
-	spin_lock(&current->kt_spin);
-
-	switch (current->state) {
-	case TASK_INTERRUPTIBLE:
-		flags = PCATCH;
-		break;
-	case TASK_UNINTERRUPTIBLE:
-		flags = 0;
-		break;
-
-	case TASK_RUNNING:
-		/* bail early, timeout strictly >= 0 */
-		spin_unlock(&current->kt_spin);
-		return timeout;
-
-	default:
-		/*
-		 * do not handle currently not ported:
-		 * __TASK_STOPPED and __TASK_TRACED
-		 */
-		panic("unreachable state %ld\n", current->state);
-	}
-	time_before = ticks;
-	error = ssleep(current, &current->kt_spin, flags, "lstim", timo);
-	time_after = ticks;
-
-	/* assume timeout actually expired */
-	ret = 0;
-
-	/*
-	 * timeout is not expired
-	 * ERESTART, EINTR, or wakeup have to result in non-zero return code
-	 */
-	if (error != EWOULDBLOCK) {
-		if (timeout == MAX_SCHEDULE_TIMEOUT) {
-			ret = MAX_SCHEDULE_TIMEOUT;
-		} else {
-			slept = time_after - time_before;
-			ret = timeout - slept;
-
-			/*
-			 * differentiate between timeout expiration and
-			 * signal/wakeup delivery
-			 */
-			if (ret <= 0)
-				ret = 1;
-		}
-	}
-
-	spin_unlock(&current->kt_spin);
-
-	current->state = TASK_RUNNING;
-	return ret;
+/* Both ssleep and lksleep reserve zero for an indefinite sleep. */
+static inline int
+linux_timeout_slice(long remaining)
+{
+	return remaining == MAX_SCHEDULE_TIMEOUT ? 0 :
+	    min(remaining, (long)INT_MAX / 2);
 }
 
 static inline void
 schedule(void)
 {
-	(void)schedule_timeout(MAX_SCHEDULE_TIMEOUT);
-}
-
-static inline signed long
-schedule_timeout_uninterruptible(signed long timeout)
-{
-	__set_current_state(TASK_UNINTERRUPTIBLE);
-	return schedule_timeout(timeout);
+	lwkt_yield();
 }
 
 static inline long
-io_schedule_timeout(signed long timeout)
+schedule_timeout_uninterruptible(long timeout)
 {
-	return schedule_timeout(timeout);
+	struct linux_waiter waiter = { 0 };
+
+	linux_waiter_set(&waiter, TASK_UNINTERRUPTIBLE);
+	return linux_waiter_timeout(&waiter, timeout);
 }
 
 /*
@@ -233,30 +132,8 @@ yield(void)
 }
 
 static inline int
-wake_up_process(struct task_struct *tsk)
+signal_pending(struct thread *t)
 {
-	long ostate;
-
-	/*
-	 * Among other things, this function is supposed to act as
-	 * a barrier
-	 */
-	smp_wmb();
-	spin_lock(&tsk->kt_spin);
-	ostate = tsk->state;
-	tsk->state = TASK_RUNNING;
-	spin_unlock(&tsk->kt_spin);
-	if (ostate != TASK_RUNNING)
-		wakeup(tsk);
-
-	return 1;	/* Always indicate the process was woken up */
-}
-
-static inline int
-signal_pending(struct task_struct *p)
-{
-	struct thread *t = p->dfly_td;
-
 	/* Some kernel threads do not have lwp, t->td_lwp can be NULL */
 	if (t->td_lwp == NULL)
 		return 0;
@@ -265,9 +142,8 @@ signal_pending(struct task_struct *p)
 }
 
 static inline int
-fatal_signal_pending(struct task_struct *p)
+fatal_signal_pending(struct thread *t)
 {
-	struct thread *t = p->dfly_td;
 	sigset_t pending_set;
 
 	/* Some kernel threads do not have lwp, t->td_lwp can be NULL */
@@ -279,7 +155,7 @@ fatal_signal_pending(struct task_struct *p)
 }
 
 static inline int
-signal_pending_state(long state, struct task_struct *p)
+signal_pending_state(long state, struct thread *p)
 {
 	if (state & TASK_INTERRUPTIBLE)
 		return (signal_pending(p));
@@ -293,6 +169,16 @@ cond_resched(void)
 {
 	lwkt_yield();
 	return 0;
+}
+
+/* A dropped lock invalidates the iterator even if nobody else ran. */
+static inline int
+cond_resched_lock(spinlock_t *lock)
+{
+	spin_unlock(lock);
+	cond_resched();
+	spin_lock(lock);
+	return 1;
 }
 
 static inline int
@@ -334,5 +220,8 @@ mmgrab(struct mm_struct *mm)
 {
 	atomic_inc(&mm->mm_count);
 }
+
+
+#define drm_need_resched()	need_resched()
 
 #endif	/* _LINUX_SCHED_H_ */
