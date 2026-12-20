@@ -4940,7 +4940,11 @@ static long must_wait_woken(struct wait_queue_entry *wq_entry, long timeout)
 	 */
 	do {
 		set_current_state(TASK_UNINTERRUPTIBLE);
+#ifdef __DragonFly__ /* Sample the wake flag shared with the waker. */
+		if (READ_ONCE(wq_entry->flags) & WQ_FLAG_WOKEN)
+#else
 		if (wq_entry->flags & WQ_FLAG_WOKEN)
+#endif
 			break;
 
 		timeout = schedule_timeout(timeout);
@@ -4994,9 +4998,14 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 		/* Under severe memory pressure? Serialise TLB allocations */
 		xa_lock_irq(&guc->tlb_lookup);
 		wq = xa_load(&guc->tlb_lookup, guc->serial_slot);
+#ifdef __DragonFly__ /* Sleep atomically with the xarray lock released. */
+		while (wq->busy)
+			lksleep(&wq->busy, &guc->tlb_lookup.xa_lock, 0, "guctlb", 0);
+#else
 		wait_event_lock_irq(wq->wq,
 				    !READ_ONCE(wq->busy),
 				    guc->tlb_lookup.xa_lock);
+#endif
 		/*
 		 * Update wq->busy under lock to ensure only one waiter can
 		 * issue the TLB invalidation command using the serial slot at a
@@ -5032,8 +5041,19 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 	}
 out:
 	remove_wait_queue(&wq->wq, &wait);
+#ifdef __DragonFly__ /* Return the serial slot and wake one blocked sender. */
+	if (seqno != guc->serial_slot) {
+		xa_erase_irq(&guc->tlb_lookup, seqno);
+	} else {
+		xa_lock_irq(&guc->tlb_lookup);
+		wq->busy = false;
+		wakeup_one(&wq->busy);
+		xa_unlock_irq(&guc->tlb_lookup);
+	}
+#else
 	if (seqno != guc->serial_slot)
 		xa_erase_irq(&guc->tlb_lookup, seqno);
+#endif
 
 	return err;
 }
