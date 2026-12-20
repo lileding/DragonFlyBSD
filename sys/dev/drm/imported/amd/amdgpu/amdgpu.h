@@ -50,6 +50,9 @@
 #include <linux/hashtable.h>
 #include <linux/dma-fence.h>
 #include <linux/pci.h>
+#ifdef __DragonFly__ /* Use the native power management definitions. */
+#include <linux/suspend.h>
+#endif
 
 #include <drm/ttm/ttm_bo.h>
 #include <drm/ttm/ttm_placement.h>
@@ -58,9 +61,11 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_ioctl.h>
 
+#ifndef __DragonFly__ /* syscons replaces wscons and rasops. */
 #include <dev/wscons/wsconsio.h>
 #include <dev/wscons/wsdisplayvar.h>
 #include <dev/rasops/rasops.h>
+#endif
 
 #include <kgd_kfd_interface.h>
 #include "dm_pp_interface.h"
@@ -959,6 +964,7 @@ struct amdgpu_device {
 	struct pci_dev			*pdev;
 	struct drm_device		ddev;
 
+#ifndef __DragonFly__ /* Use the PCI attachment in native/amdgpu/amdgpu_vgapci.inc. */
 	pci_chipset_tag_t		pc;
 	pcitag_t			pa_tag;
 	pci_intr_handle_t		intrh;
@@ -979,6 +985,7 @@ struct amdgpu_device {
 
 	struct task			burner_task;
 	int				burner_fblank;
+#endif
 
 	unsigned long			fb_aper_offset;
 	unsigned long			fb_aper_size;

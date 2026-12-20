@@ -563,7 +563,11 @@ struct amdgpu_ras {
 #ifdef __linux__
 	struct task_struct *page_retirement_thread;
 #else
+#ifdef __DragonFly__ /* compat-linux/linux_kthread.c returns a task wrapper. */
+	struct task_struct *page_retirement_thread;
+#else
 	struct proc *page_retirement_thread;
+#endif
 #endif
 	wait_queue_head_t page_retirement_wq;
 	struct rwlock page_retirement_lock;
