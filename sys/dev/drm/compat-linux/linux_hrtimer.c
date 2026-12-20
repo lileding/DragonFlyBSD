@@ -1,3 +1,4 @@
+#define _LINUX_HRTIMER_IMPL_
 /*
  * Copyright (c) 2017-2019 François Tigeot <ftigeot@wolfpond.org>
  * All rights reserved.
@@ -29,6 +30,7 @@
 
 #include <sys/systimer.h>
 #include <sys/taskqueue.h>
+#include <sys/thread2.h>
 
 static void
 __hrtimer_function(systimer_t info, int in_ipi, struct intrframe *frame)
@@ -79,7 +81,6 @@ void hrtimer_init(struct hrtimer *timer, clockid_t clock_id,
 	timer->active = false;
 	timer->running = false;
 	timer->cancel = false;
-	timer->gd = NULL;
 	TASK_INIT(&timer->task, 1, __hrtimer_task, timer);
 	lwkt_token_init(&timer->timer_token, "timer token");
 }
@@ -111,42 +112,81 @@ hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 	timer->cancel = false;
 	timer->running = false;
 	timer->active = true;
-	timer->gd = mycpu;
 	systimer_init_oneshot(&timer->st, __hrtimer_function, timer,
 	    timer->timeout_us);
 
 	lwkt_reltoken(&timer->timer_token);
 }
 
+/*
+ * Only the owning CPU may dequeue a systimer.  A short IPI avoids moving
+ * the caller (and dropping its token) in the non-sleeping try path.
+ */
+static void
+hrtimer_disarm(void *arg)
+{
+	struct systimer **st = arg;
+
+	if (mycpu->gd_systimer_inprog == *st)
+		return;		/* The interrupt is handing off to the task. */
+	systimer_del(*st);
+	*st = NULL;
+}
+
+/* Called with timer_token held. Never wait for the callback here. */
+static int
+hrtimer_try_cancel_locked(struct hrtimer *timer)
+{
+	struct systimer *st = &timer->st;
+	struct globaldata *gd;
+	int seq;
+
+	if (!timer->active)
+		return 0;
+	if (timer->running)
+		return -1;
+
+	gd = st->gd;
+	crit_enter();
+	seq = lwkt_send_ipiq(gd, hrtimer_disarm, &st);
+	lwkt_wait_ipiq(gd, seq);
+	crit_exit();
+	if (st || taskqueue_cancel(taskqueue_thread[gd->gd_cpuid],
+	    &timer->task, NULL))
+		return -1;
+	timer->active = false;
+	return 1;
+}
+
+int
+hrtimer_try_to_cancel(struct hrtimer *timer)
+{
+	int ret;
+
+	if (!lwkt_trytoken(&timer->timer_token))
+		return -1;
+	ret = hrtimer_try_cancel_locked(timer);
+	lwkt_reltoken(&timer->timer_token);
+	return ret;
+}
+
 int
 hrtimer_cancel(struct hrtimer *timer)
 {
-	int ret = 0;
+	struct taskqueue *tq;
+	int active;
 
 	lwkt_gettoken(&timer->timer_token);
-	if (timer->active) {
-		struct taskqueue *tq = taskqueue_thread[timer->gd->gd_cpuid];
-		bool running = timer->running;
-
-		ret = 1;
-		timer->cancel = true;
+	active = timer->active;
+	while (hrtimer_try_cancel_locked(timer) < 0) {
+		timer->cancel = true;	/* Suppress restart while draining. */
+		tq = taskqueue_thread[timer->st.gd->gd_cpuid];
 		lwkt_reltoken(&timer->timer_token);
-		if (running) {
-			/* Nothing */
-		} else if (timer->gd == mycpu) {
-			systimer_del(&timer->st);
-		} else {
-			struct globaldata *oldcpu = mycpu;
-			lwkt_setcpu_self(timer->gd);
-			systimer_del(&timer->st);
-			lwkt_setcpu_self(oldcpu);
-		}
-		while (taskqueue_cancel(tq, &timer->task, NULL))
-			taskqueue_drain(tq, &timer->task);
-	} else {
-		lwkt_reltoken(&timer->timer_token);
+		taskqueue_drain(tq, &timer->task);
+		lwkt_gettoken(&timer->timer_token);
 	}
-	return ret;
+	lwkt_reltoken(&timer->timer_token);
+	return active;
 }
 
 /* Returns non-zero if the timer is queued or running */
