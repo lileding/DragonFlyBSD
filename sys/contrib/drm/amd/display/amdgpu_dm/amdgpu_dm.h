@@ -1130,6 +1130,9 @@ bool amdgpu_dm_is_headless(struct amdgpu_device *adev);
 
 void hdmi_cec_set_edid(struct amdgpu_dm_connector *aconnector);
 void hdmi_cec_unset_edid(struct amdgpu_dm_connector *aconnector);
+#ifdef __DragonFly__
+void amdgpu_dm_register_backlight_device(struct amdgpu_dm_connector *aconnector);
+#endif
 int amdgpu_dm_initialize_hdmi_connector(struct amdgpu_dm_connector *aconnector);
 
 void retrieve_dmi_info(struct amdgpu_display_manager *dm);
