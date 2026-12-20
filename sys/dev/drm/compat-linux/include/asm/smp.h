@@ -30,4 +30,8 @@
 #include <linux/cpumask.h>
 #include <asm/thread_info.h>
 
+#include <machine/cpufunc.h>
+
+#define wbinvd_on_all_cpus() cpu_wbinvd_on_all_cpus()
+
 #endif /* _ASM_SMP_H */

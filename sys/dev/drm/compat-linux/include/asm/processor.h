@@ -42,6 +42,15 @@
 
 #include <machine/cpufunc.h>
 
+#define CPUID_LEAF(leaf, subleaf, a, b, c, d) do {	\
+	unsigned int __regs[4];				\
+	cpuid_count((leaf), (subleaf), __regs);		\
+	(a) = __regs[0];				\
+	(b) = __regs[1];				\
+	(c) = __regs[2];				\
+	(d) = __regs[3];				\
+} while (0)
+
 #define cpu_relax()	cpu_pause()
 
 struct cpuinfo_x86 {

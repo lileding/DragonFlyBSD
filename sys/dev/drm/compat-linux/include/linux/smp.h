@@ -34,6 +34,7 @@
 #include <linux/init.h>
 #include <linux/llist.h>
 
+#include <sys/thread2.h>
 #include <linux/preempt.h>
 #include <linux/kernel.h>
 #include <linux/compiler.h>
@@ -46,12 +47,10 @@ static inline uint32_t smp_processor_id(void)
 
 static inline uint32_t get_cpu(void)
 {
-	preempt_disable();
-
-	/* Regular DragonFly kernel threads always run on the same CPU */
-	return 0;
+	crit_enter();
+	return smp_processor_id();
 }
 
-#define put_cpu()	preempt_enable()
+#define put_cpu()	crit_exit()
 
 #endif	/* _LINUX_SMP_H_ */
