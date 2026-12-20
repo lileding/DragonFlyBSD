@@ -142,6 +142,159 @@ nvgsp_vmm_zero_bar1_page(struct nvgsp_state *sc, const struct nvgsp_bar1_page *p
 }
 
 static void
+nvgsp_vmm_sparse_bar1_page(struct nvgsp_state *sc,
+    const struct nvgsp_bar1_page *p, uint64_t pte)
+{
+	nvgsp_bar_set_bar1_region64(sc, p->bar1_gva, pte,
+	    NVGSP_GMMU_PT_PAGE_SIZE / sizeof(uint64_t));
+	nvgsp_bar_flush_bar1(sc);
+}
+
+/*
+ * nvgsp_vmm_sparse_region_overlaps_range()
+ *
+ * Ownership:
+ *   Borrows a sparse-region record and caller-owned scalar range.  It does
+ *   not take sparse ownership, mutate the list, or inspect page tables.
+ *
+ * Lifetime:
+ *   The returned value is valid only while the caller's sparse-list walk keeps
+ *   the region record alive.  Corrupt or overflowing ranges are reported as
+ *   overlapping so direct valid/invalid writers fail closed instead of
+ *   treating broken sparse metadata as absence.
+ *
+ * Threading:
+ *   Caller owns the required VMM serialization.  This helper is pure scalar
+ *   arithmetic and performs no allocation, BAR1 access, or GPU wait.
+ */
+static int
+nvgsp_vmm_sparse_region_overlaps_range(
+    const struct nvgsp_vmm_sparse_region *region, uint64_t va,
+    uint64_t size)
+{
+	uint64_t end, region_end;
+
+	if (size == 0)
+		return (0);
+	if (region == NULL || va > UINT64_MAX - size ||
+	    region->size == 0 ||
+	    region->addr > UINT64_MAX - region->size)
+		return (1);
+	end = va + size;
+	region_end = region->addr + region->size;
+	return (region->addr < end && region_end > va);
+}
+
+static int
+nvgsp_vmm_range_has_sparse_region(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t size)
+{
+	struct nvgsp_vmm_sparse_region *region;
+
+	LIST_FOREACH(region, &vmm->sparse_regions, link) {
+		if (nvgsp_vmm_sparse_region_overlaps_range(region, va,
+		    size))
+			return (1);
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_has_sparse_region()
+ *
+ * Ownership:
+ *   Borrows the VMM and caller-owned scalar range.  It does not acquire,
+ *   release, insert, remove, or retain sparse-region ownership.
+ *
+ * Lifetime:
+ *   The result is a read-only snapshot for the caller's current serialized
+ *   VM_BIND prepare decision.  Corrupt sparse metadata is reported as present
+ *   through nvgsp_vmm_sparse_region_overlaps_range(), so callers fail
+ *   closed instead of skipping required sparse cleanup.
+ *
+ * Threading:
+ *   Acquires vmm->tok for the sparse-list walk.  This helper is prepare-stage
+ *   read-only code; it performs no allocation, BAR1 write, flush, or GPU wait.
+ */
+int
+nvgsp_vmm_has_sparse_region(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	int has_sparse;
+
+	lwkt_gettoken(&vmm->tok);
+	has_sparse = nvgsp_vmm_range_has_sparse_region(vmm, va, size);
+	lwkt_reltoken(&vmm->tok);
+	return (has_sparse);
+}
+
+/*
+ * nvgsp_vmm_sparse_state_run_locked()
+ *
+ * Ownership:
+ *   Borrows vmm's sparse-region list and the caller-owned VA cursor.  It does
+ *   not acquire, release, insert, or remove sparse-region ownership.
+ *
+ * Lifetime:
+ *   The result is valid while the caller keeps vmm->tok and VM remap
+ *   serialization held.  *run_size is bounded by [va, limit) and stops at the
+ *   next sparse-state transition, so callers can batch one same-state PTE run.
+ *   Corrupt sparse records create a fail-closed transition: callers either see
+ *   sparse state or an invalid run boundary before mutating PTEs.
+ *
+ * Threading:
+ *   Callers hold vmm->tok.  The helper only scans linked sparse records and
+ *   does not write PTEs, allocate memory, or wait on GPU work.
+ */
+static int
+nvgsp_vmm_sparse_state_run_locked(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t limit, uint64_t *run_size)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	uint64_t boundary = limit;
+	int sparse = 0;
+
+	LIST_FOREACH(region, &vmm->sparse_regions, link) {
+		uint64_t region_end;
+
+		if (region->size == 0 ||
+		    region->addr > UINT64_MAX - region->size) {
+			if (region->addr >= limit)
+				continue;
+			if (region->addr <= va) {
+				sparse = 1;
+				boundary = limit;
+			} else if (region->addr < boundary) {
+				boundary = region->addr;
+			}
+			continue;
+		}
+		region_end = region->addr + region->size;
+
+		if (region_end <= va || region->addr >= limit)
+			continue;
+		if (region->addr <= va && region_end > va) {
+			sparse = 1;
+			if (region_end < boundary)
+				boundary = region_end;
+		} else if (region->addr > va && region->addr < boundary) {
+			boundary = region->addr;
+		}
+	}
+	if (boundary <= va || boundary > limit)
+		boundary = limit;
+	*run_size = boundary - va;
+	return (sparse);
+}
+
+static int nvgsp_vmm_sparse_region_page_size(uint8_t page_shift,
+    uint64_t *page_size);
+static int nvgsp_vmm_sparse_region_insert_preflight_locked(
+    struct nvgsp_vmm *vmm, const struct nvgsp_vmm_sparse_region *region);
+static void nvgsp_vmm_sparse_regions_merge_locked(
+    struct nvgsp_vmm *vmm, struct nvgsp_vmm_sparse_region *region);
+
+static void
 nvgsp_vmm_pd0_write_slot(struct nvgsp_state *sc,
     const struct nvgsp_vmm_pd0 *pd0, uint32_t pd0_idx,
     uint64_t big_pde, uint64_t small_pde)
@@ -1897,6 +2050,204 @@ nvgsp_vmm_unmap_existing_pte(struct nvgsp_vmm *vmm, uint64_t va,
 	}
 	(void)nvgsp_vmm_write_pt_pte(vmm, pt, va, pte);
 	nvgsp_vmm_reclaim_empty_pt(vmm, pt, empty_pde);
+}
+
+/*
+ * nvgsp_vmm_write_sparse_prepared()
+ *
+ * Ownership:
+ *   Borrows vmm and consumes no sparse-region ownership.  The caller owns the
+ *   region record and is responsible for linking or unlinking it around this
+ *   writer.
+ *
+ * Lifetime:
+ *   All PTs covering [va, va + size) must have been created by prepare before
+ *   commit.  This helper only borrows those PTs by direct lookup and never
+ *   calls the legacy lazy allocation path.
+ *
+ * Threading:
+ *   Callers hold vmm->tok and are already in the VM_BIND commit section.  BAR1
+ *   writes complete synchronously here; the caller owns the final VMM flush/TLB
+ *   invalidate boundary.
+ */
+static int
+nvgsp_vmm_write_sparse_spt_prepared(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	struct nvgsp_vmm_user_pt *pt;
+	uint64_t cur, chunk, off, sparse_pte;
+	uint32_t spt_idx, count;
+	int err;
+
+	if ((va | size) & (NVGSP_GMMU_PT_PAGE_SIZE - 1))
+		return (EINVAL);
+
+	sparse_pte = nvgsp_pte_to_sparse();
+	err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va, size,
+	    NVGSP_GMMU_SPT_SHIFT);
+	if (err != 0)
+		return (err);
+	for (off = 0; off < size; off += chunk) {
+		cur = va + off;
+		chunk = nvgsp_vmm_user_pt_chunk_size(cur, size - off);
+		pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+		if (pt == NULL)
+			return (ENOENT);
+
+		spt_idx = nvgsp_vmm_spt_idx(cur);
+		count = (uint32_t)(chunk / NVGSP_GMMU_PT_PAGE_SIZE);
+		nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx, count);
+		nvgsp_vmm_mark_spt_range_from_pte(pt, spt_idx, count,
+		    sparse_pte);
+		nvgsp_bar_set_bar1_region64(sc,
+		    pt->spt.bar1_gva + (uint64_t)spt_idx * 8, sparse_pte,
+		    count);
+		vmm->stats.pte_fast_clear_count += count;
+		vmm->stats.pte_fast_sparse_clear_count += count;
+		nvgsp_vmm_note_bulk_clear(vmm, NVGSP_GMMU_SPT_SHIFT,
+		    count);
+		vmm->stats.pte_leaf_clear_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)] +=
+		    count;
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_write_sparse_lpt_prepared()
+ *
+ * Ownership:
+ *   Borrows vmm and consumes no sparse-region ownership.  It only rewrites the
+ *   prepared child LPT/SPT storage that the caller already owns through the
+ *   enclosing sparse-region commit.
+ *
+ * Lifetime:
+ *   All PTs covering [va, va + size) must remain linked until the paired LPT
+ *   sparse writes and SPT clears are published by the caller's final flush.
+ *
+ * Threading:
+ *   Callers hold vmm->tok.  This is the large-page sparse backend path; the
+ *   current DRM VM_BIND planner still calls the 4 KiB sparse path until the
+ *   large-sparse enable gate is deliberately opened.
+ */
+static int
+nvgsp_vmm_write_sparse_lpt_prepared(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	struct nvgsp_vmm_user_pt *pt;
+	uint64_t cur, off, sparse_pte;
+	uint32_t lpt_idx, count;
+	int err;
+
+	if ((va | size) & (NVGSP_GMMU_LPT_PAGE_SIZE - 1))
+		return (EINVAL);
+
+	sparse_pte = nvgsp_pte_to_sparse();
+	err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va, size,
+	    NVGSP_GMMU_LPT_SHIFT);
+	if (err != 0)
+		return (err);
+	for (off = 0; off < size;) {
+		cur = va + off;
+		pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+		if (pt == NULL)
+			return (ENOENT);
+
+		lpt_idx = nvgsp_vmm_lpt_idx(cur);
+		count = nvgsp_vmm_lpt_chunk_count(cur, size - off);
+		nvgsp_vmm_clear_spt_for_lpt_range(vmm, pt, lpt_idx,
+		    count);
+		nvgsp_vmm_lpt_mark_range_state(pt, lpt_idx, count, 0,
+		    1);
+		nvgsp_bar_set_bar1_region64(sc,
+		    pt->lpt.bar1_gva + (uint64_t)lpt_idx * 8, sparse_pte,
+		    count);
+		vmm->stats.pte_fast_clear_count += count;
+		vmm->stats.pte_fast_sparse_clear_count += count;
+		nvgsp_vmm_note_bulk_clear(vmm, NVGSP_GMMU_LPT_SHIFT,
+		    count);
+		vmm->stats.pte_leaf_clear_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_LPT_SHIFT)] +=
+		    count;
+		off += (uint64_t)count * NVGSP_GMMU_LPT_PAGE_SIZE;
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_write_sparse_pd0_prepared()
+ *
+ * Ownership:
+ *   Borrows vmm and consumes no sparse-region ownership.  It writes only PD0
+ *   slots whose parent PD0 pages were prepared earlier by
+ *   ensure_pd0_range().
+ *
+ * Lifetime:
+ *   The target slots must not contain child PT ownership from the prepared
+ *   range check through the PD0 sparse writes.  Existing same-size valid or
+ *   sparse PD0 leaves are overwritten directly in the same remap commit.
+ *
+ * Threading:
+ *   Callers hold vmm->tok and are in the no-fail commit section.  This helper
+ *   does not allocate PD0 pages, create child LPT/SPT tables, or call any
+ *   legacy lazy page-table helper.
+ */
+static int
+nvgsp_vmm_write_sparse_pd0_prepared(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	uint64_t off, sparse_pde;
+	uint64_t page_size = 1ULL << NVGSP_GMMU_PD0_SHIFT;
+	uint64_t count = 0;
+	int err;
+
+	if ((va | size) & (page_size - 1))
+		return (EINVAL);
+
+	err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va, size,
+	    NVGSP_GMMU_PD0_SHIFT);
+	if (err != 0)
+		return (err);
+
+	sparse_pde = nvgsp_pde_to_sparse();
+	for (off = 0; off < size; off += page_size) {
+		struct nvgsp_vmm_pd0 *pd0;
+		uint32_t pd0_idx;
+
+		pd0 = nvgsp_vmm_pd0_find_va(vmm, va + off, &pd0_idx);
+		if (pd0 == NULL)
+			return (ENOENT);
+		if (pd0->slot_state[pd0_idx] == NVGSP_VMM_PD0_SLOT_CHILD)
+			return (EBUSY);
+		nvgsp_vmm_pd0_write_sparse_2m_slot(sc, pd0, pd0_idx,
+		    sparse_pde);
+		count++;
+	}
+	vmm->stats.pte_fast_clear_count += count;
+	vmm->stats.pte_fast_sparse_clear_count += count;
+	nvgsp_vmm_note_bulk_clear(vmm, NVGSP_GMMU_PD0_SHIFT, count);
+	vmm->stats.pte_leaf_clear_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_PD0_SHIFT)] += count;
+	return (0);
+}
+
+static int
+nvgsp_vmm_write_sparse_prepared(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size, uint8_t page_shift)
+{
+	if (page_shift == NVGSP_GMMU_SPT_SHIFT)
+		return (nvgsp_vmm_write_sparse_spt_prepared(vmm, va,
+		    size));
+	if (page_shift == NVGSP_GMMU_LPT_SHIFT)
+		return (nvgsp_vmm_write_sparse_lpt_prepared(vmm, va,
+		    size));
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT)
+		return (nvgsp_vmm_write_sparse_pd0_prepared(vmm, va,
+		    size));
+	return (EINVAL);
 }
 
 static void
@@ -4081,6 +4432,1793 @@ nvgsp_vmm_unmap(struct nvgsp_vmm *vmm, uint64_t va, uint64_t size)
 		nvgsp_vmm_flush(vmm);
 	return (err);
 }
+
+/*
+ * nvgsp_vmm_alloc_sparse_region()
+ *
+ * Ownership:
+ *   Allocates an unlinked sparse-region record and transfers it to *pregion.
+ *   It does not allocate or validate any page-table storage.  The default
+ *   helper creates a 4 KiB sparse region; page-aware callers use
+ *   alloc_sparse_region_page() to keep the target page size with the region.
+ *
+ * Lifetime:
+ *   The returned region is private until commit_sparse_noflush() links it into
+ *   vmm.  A failed or abandoned prepare must release it with
+ *   abort_sparse_region().
+ *
+ * Threading:
+ *   May sleep while allocating the region record.  Callers that need prepared PTs
+ *   must ensure them separately before entering the no-fail commit section.
+ */
+static int
+nvgsp_vmm_alloc_sparse_region_page(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size, uint8_t page_shift,
+    struct nvgsp_vmm_sparse_region **pregion)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	uint64_t page_size;
+
+	(void)vmm;
+	*pregion = NULL;
+	if (page_shift == NVGSP_GMMU_SPT_SHIFT)
+		page_size = NVGSP_GMMU_PT_PAGE_SIZE;
+	else if (page_shift == NVGSP_GMMU_LPT_SHIFT)
+		page_size = NVGSP_GMMU_LPT_PAGE_SIZE;
+	else if (page_shift == NVGSP_GMMU_PD0_SHIFT)
+		page_size = 1ULL << NVGSP_GMMU_PD0_SHIFT;
+	else
+		return (EINVAL);
+	if ((va | size) & (page_size - 1))
+		return (EINVAL);
+
+	region = kmalloc(sizeof(*region), M_NVGSP_VMM, M_WAITOK | M_ZERO);
+	region->addr = va;
+	region->size = size;
+	region->page_shift = page_shift;
+	*pregion = region;
+	return (0);
+}
+
+static int
+nvgsp_vmm_alloc_sparse_region(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size, struct nvgsp_vmm_sparse_region **pregion)
+{
+	return (nvgsp_vmm_alloc_sparse_region_page(vmm, va, size,
+	    NVGSP_GMMU_SPT_SHIFT, pregion));
+}
+
+/*
+ * nvgsp_vmm_prepare_sparse_region()
+ *
+ * Ownership:
+ *   Allocates an unlinked sparse-region record and transfers it to *pregion.
+ *   It also ensures all target page-table storage for the sparse range exists
+ *   before commit.  The default helper prepares 4 KiB sparse storage; 2 MiB
+ *   callers prepare only PD0 parent pages and do not allocate child LPT/SPT
+ *   tables.
+ *
+ * Lifetime:
+ *   The returned region is private until commit_sparse_noflush() links it into
+ *   vmm.  A failed or abandoned prepare must be released with
+ *   abort_sparse_region().
+ *
+ * Threading:
+ *   May sleep and allocate, so VM_BIND callers run it in prepare before the
+ *   no-fail commit section.  It does not publish sparse PTEs.
+ */
+int
+nvgsp_vmm_prepare_sparse_region_page(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size, uint8_t page_shift,
+    struct nvgsp_vmm_sparse_region **pregion)
+{
+	uint64_t page_size;
+	int err;
+
+	*pregion = NULL;
+	if (page_shift == NVGSP_GMMU_SPT_SHIFT)
+		page_size = NVGSP_GMMU_PT_PAGE_SIZE;
+	else if (page_shift == NVGSP_GMMU_LPT_SHIFT)
+		page_size = NVGSP_GMMU_LPT_PAGE_SIZE;
+	else if (page_shift == NVGSP_GMMU_PD0_SHIFT)
+		page_size = 1ULL << NVGSP_GMMU_PD0_SHIFT;
+	else
+		return (EINVAL);
+	if ((va | size) & (page_size - 1))
+		return (EINVAL);
+
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT)
+		err = nvgsp_vmm_ensure_pd0_range(vmm, va, size);
+	else
+		err = nvgsp_vmm_ensure_pt_range(vmm, va, size);
+	if (err != 0)
+		return (err);
+
+	return (nvgsp_vmm_alloc_sparse_region_page(vmm, va, size,
+	    page_shift, pregion));
+}
+
+static int
+nvgsp_vmm_prepare_sparse_region(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size, struct nvgsp_vmm_sparse_region **pregion)
+{
+	return (nvgsp_vmm_prepare_sparse_region_page(vmm, va, size,
+	    NVGSP_GMMU_SPT_SHIFT, pregion));
+}
+
+/*
+ * nvgsp_vmm_commit_sparse_noflush()
+ *
+ * Ownership:
+ *   Consumes region on success and links it into vmm.  On failure the region
+ *   remains unlinked and caller-owned so abort_sparse_region() can release it.
+ *
+ * Lifetime:
+ *   Sparse PTEs become visible to the GPU only after the caller performs the
+ *   enclosing VMM flush/TLB invalidate.  region->page_shift selects the
+ *   backend sparse writer; existing DRM VM_BIND callers still pass 4 KiB
+ *   regions until the large-sparse gate is explicitly enabled.
+ *
+ * Threading:
+ *   Runs in the VM_BIND commit section.  It does not allocate page tables or
+ *   sparse records; prepare_sparse_region() already did that work.
+ */
+int
+nvgsp_vmm_commit_sparse_noflush(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_region *region)
+{
+	int err;
+
+	if (region == NULL)
+		return (EINVAL);
+
+	lwkt_gettoken(&vmm->tok);
+	err = nvgsp_vmm_sparse_region_insert_preflight_locked(vmm,
+	    region);
+	if (err != 0) {
+		lwkt_reltoken(&vmm->tok);
+		return (err);
+	}
+	LIST_INSERT_HEAD(&vmm->sparse_regions, region, link);
+	err = nvgsp_vmm_write_sparse_prepared(vmm, region->addr,
+	    region->size, region->page_shift);
+	if (err != 0) {
+		LIST_REMOVE(region, link);
+		lwkt_reltoken(&vmm->tok);
+		return (err);
+	}
+	nvgsp_vmm_sparse_regions_merge_locked(vmm, region);
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_abort_sparse_region()
+ *
+ * Ownership:
+ *   Consumes an unlinked sparse region returned by prepare_sparse_region().
+ *   Passing NULL is allowed.
+ *
+ * Lifetime:
+ *   Only call this for regions that commit_sparse_noflush() did not consume.
+ *   Linked sparse regions are owned by vmm and removed by unmap_sparse.
+ *
+ * Threading:
+ *   No vmm token is required because the region is not linked in vmm.
+ */
+void
+nvgsp_vmm_abort_sparse_region(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_region *region)
+{
+	(void)vmm;
+
+	if (region != NULL)
+		_kfree(region, M_NVGSP_VMM);
+}
+
+static int
+nvgsp_vmm_map_sparse_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	int err;
+
+	err = nvgsp_vmm_prepare_sparse_region(vmm, va, size, &region);
+	if (err != 0)
+		return (err);
+	err = nvgsp_vmm_commit_sparse_noflush(vmm, region);
+	if (err != 0) {
+		nvgsp_vmm_abort_sparse_region(vmm, region);
+		return (err);
+	}
+	return (0);
+}
+
+static int
+nvgsp_vmm_map_sparse(struct nvgsp_vmm *vmm, uint64_t va, uint64_t size)
+{
+	int err = nvgsp_vmm_map_sparse_noflush(vmm, va, size);
+
+	if (err == 0)
+		nvgsp_vmm_flush(vmm);
+	return (err);
+}
+
+static int
+nvgsp_vmm_unmap_sparse_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	return (nvgsp_vmm_unmap_sparse_range_noflush(vmm, va, size));
+}
+
+/*
+ * nvgsp_vmm_sparse_region_page_size()
+ *
+ * Ownership:
+ *   Borrows a sparse-region page_shift by value and returns the semantic leaf
+ *   size used by the sparse backend writer.
+ *
+ * Lifetime:
+ *   The computed size is a scalar and has no lifetime dependency on the
+ *   region object.
+ *
+ * Threading:
+ *   Pure helper.  It does not read or mutate VMM state.
+ */
+static int
+nvgsp_vmm_sparse_region_page_size(uint8_t page_shift, uint64_t *page_size)
+{
+	if (page_shift == NVGSP_GMMU_SPT_SHIFT) {
+		*page_size = NVGSP_GMMU_PT_PAGE_SIZE;
+		return (0);
+	}
+	if (page_shift == NVGSP_GMMU_LPT_SHIFT) {
+		*page_size = NVGSP_GMMU_LPT_PAGE_SIZE;
+		return (0);
+	}
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT) {
+		*page_size = 1ULL << NVGSP_GMMU_PD0_SHIFT;
+		return (0);
+	}
+	return (EINVAL);
+}
+
+static int
+nvgsp_vmm_sparse_region_end(
+    const struct nvgsp_vmm_sparse_region *region, uint64_t *pend)
+{
+	uint64_t page_size;
+	int err;
+
+	if (region == NULL || region->size == 0 ||
+	    region->addr > UINT64_MAX - region->size)
+		return (EINVAL);
+	err = nvgsp_vmm_sparse_region_page_size(region->page_shift,
+	    &page_size);
+	if (err != 0)
+		return (err);
+	if (((region->addr | region->size) & (page_size - 1)) != 0)
+		return (EINVAL);
+	*pend = region->addr + region->size;
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_sparse_region_insert_preflight_locked()
+ *
+ * Ownership:
+ *   Borrows a caller-owned, unlinked sparse region and the VMM sparse-region
+ *   list.  It does not take ownership of the new region and does not mutate
+ *   the live list.
+ *
+ * Lifetime:
+ *   The check is valid while VM remap serialization and vmm->tok remain held
+ *   until commit links the region.  Adjacent regions are allowed because the
+ *   later metadata-only normalize pass may merge them.
+ *
+ * Threading:
+ *   Caller holds vmm->tok.  This is a read-only preflight; it performs no
+ *   allocation, BAR1 writes, sparse-list mutation, or GPU waits.
+ */
+static int
+nvgsp_vmm_sparse_region_insert_preflight_locked(
+    struct nvgsp_vmm *vmm, const struct nvgsp_vmm_sparse_region *region)
+{
+	const struct nvgsp_vmm_sparse_region *old;
+	uint64_t end;
+	int err;
+
+	err = nvgsp_vmm_sparse_region_end(region, &end);
+	if (err != 0)
+		return (err);
+	LIST_FOREACH(old, &vmm->sparse_regions, link) {
+		uint64_t old_end;
+
+		err = nvgsp_vmm_sparse_region_end(old, &old_end);
+		if (err != 0)
+			return (err);
+		if (old_end <= region->addr || old->addr >= end)
+			continue;
+		return (EBUSY);
+	}
+	return (0);
+}
+
+static int
+nvgsp_vmm_sparse_region_writer_preflight_locked(
+    struct nvgsp_vmm *vmm, const struct nvgsp_vmm_sparse_region *region)
+{
+	uint64_t end;
+	int err;
+
+	err = nvgsp_vmm_sparse_region_end(region, &end);
+	if (err != 0)
+		return (err);
+	return (nvgsp_vmm_check_prepared_pt_range_locked(vmm,
+	    region->addr, end - region->addr, region->page_shift));
+}
+
+/*
+ * nvgsp_vmm_check_sparse_regions_commit()
+ *
+ * Ownership:
+ *   Borrows a caller-owned array of prepared, unlinked sparse regions.  It
+ *   does not consume region ownership, link records, mutate sparse metadata,
+ *   or write PTE/PDE contents.
+ *
+ * Lifetime:
+ *   The result is valid while VM remap serialization is held until the caller
+ *   commits the paired sparse clear and sparse insert operations.  replace_*,
+ *   when non-empty, names the VM_BIND range whose old sparse regions are
+ *   already covered by the caller's prepared sparse-clear plan, so live sparse
+ *   overlap inside that range is allowed during this preflight.
+ *
+ * Threading:
+ *   Acquires vmm->tok and performs a read-only validation pass.  It checks
+ *   live sparse overlap, overlap among new regions, and prepared backend writer
+ *   targets before the first sparse region is linked or sparse PTE is written.
+ */
+int
+nvgsp_vmm_check_sparse_regions_commit(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_region **regions, uint32_t region_count,
+    uint64_t replace_addr, uint64_t replace_size)
+{
+	uint64_t replace_end = 0;
+	int has_replace = replace_size != 0;
+	int err = 0;
+
+	if (region_count == 0)
+		return (0);
+	if (regions == NULL)
+		return (EINVAL);
+	if (has_replace) {
+		if (replace_addr > UINT64_MAX - replace_size)
+			return (EINVAL);
+		replace_end = replace_addr + replace_size;
+	}
+
+	lwkt_gettoken(&vmm->tok);
+	for (uint32_t i = 0; i < region_count; i++) {
+		const struct nvgsp_vmm_sparse_region *region = regions[i];
+		const struct nvgsp_vmm_sparse_region *old;
+		uint64_t end;
+
+		err = nvgsp_vmm_sparse_region_end(region, &end);
+		if (err != 0)
+			break;
+		if (has_replace &&
+		    (region->addr < replace_addr || end > replace_end)) {
+			err = EINVAL;
+			break;
+		}
+		err = nvgsp_vmm_sparse_region_writer_preflight_locked(vmm,
+		    region);
+		if (err != 0)
+			break;
+
+		LIST_FOREACH(old, &vmm->sparse_regions, link) {
+			uint64_t old_end;
+
+			err = nvgsp_vmm_sparse_region_end(old, &old_end);
+			if (err != 0)
+				break;
+			if (old_end <= region->addr || old->addr >= end)
+				continue;
+			if (has_replace)
+				continue;
+			err = EBUSY;
+			break;
+		}
+		if (err != 0)
+			break;
+
+		for (uint32_t j = 0; j < i; j++) {
+			const struct nvgsp_vmm_sparse_region *other =
+			    regions[j];
+			uint64_t other_end;
+
+			err = nvgsp_vmm_sparse_region_end(other,
+			    &other_end);
+			if (err != 0)
+				break;
+			if (other_end <= region->addr || other->addr >= end)
+				continue;
+			err = EBUSY;
+			break;
+		}
+		if (err != 0)
+			break;
+	}
+	lwkt_reltoken(&vmm->tok);
+	return (err);
+}
+
+/*
+ * nvgsp_vmm_sparse_regions_merge_locked()
+ *
+ * Ownership:
+ *   Borrows one already-linked sparse region and may consume adjacent linked
+ *   sparse-region records with the same page_shift.  The kept region remains
+ *   owned by vmm; merged neighbor records are unlinked and freed.
+ *
+ * Lifetime:
+ *   This is metadata-only normalize.  Hardware sparse PTE/PDE contents already
+ *   describe the same sparse state on both sides of the boundary, so merging
+ *   records does not require additional PTE writes or invalidate work.
+ *
+ * Threading:
+ *   Caller holds vmm->tok after a no-fail sparse commit.  The helper performs
+ *   no allocation, user lookup, BO work, BAR1 writes, or GPU waits.
+ */
+static void
+nvgsp_vmm_sparse_regions_merge_locked(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_region *region)
+{
+	struct nvgsp_vmm_sparse_region *other, *other_next;
+	uint64_t region_end;
+	int err;
+
+restart:
+	err = nvgsp_vmm_sparse_region_end(region, &region_end);
+	if (err != 0)
+		return;
+	LIST_FOREACH_MUTABLE(other, &vmm->sparse_regions, link,
+	    other_next) {
+		uint64_t other_end;
+
+		if (other == region || other->page_shift != region->page_shift)
+			continue;
+		err = nvgsp_vmm_sparse_region_end(other, &other_end);
+		if (err != 0)
+			continue;
+		if (region_end == other->addr) {
+			region->size = other_end - region->addr;
+			LIST_REMOVE(other, link);
+			_kfree(other, M_NVGSP_VMM);
+			goto restart;
+		}
+		if (other_end == region->addr) {
+			region->addr = other->addr;
+			region->size = region_end - other->addr;
+			LIST_REMOVE(other, link);
+			_kfree(other, M_NVGSP_VMM);
+			goto restart;
+		}
+	}
+}
+
+struct nvgsp_vmm_sparse_unmap_entry {
+	struct nvgsp_vmm_sparse_region *old_region;
+	uint64_t cut_addr;
+	uint64_t cut_size;
+	uint8_t page_shift;
+	LIST_HEAD(, nvgsp_vmm_sparse_unmap_keep) keep_regions;
+	LIST_HEAD(, nvgsp_vmm_sparse_unmap_clear) clear_ranges;
+	LIST_HEAD(, nvgsp_vmm_sparse_unmap_split) split_pts;
+};
+
+struct nvgsp_vmm_sparse_unmap_keep {
+	LIST_ENTRY(nvgsp_vmm_sparse_unmap_keep) link;
+	struct nvgsp_vmm_sparse_region *region;
+	int write_pte;
+};
+
+struct nvgsp_vmm_sparse_unmap_clear {
+	LIST_ENTRY(nvgsp_vmm_sparse_unmap_clear) link;
+	uint64_t addr;
+	uint64_t size;
+	uint8_t page_shift;
+	int preserve_target_pts;
+	int write_pte;
+};
+
+struct nvgsp_vmm_sparse_unmap_split {
+	LIST_ENTRY(nvgsp_vmm_sparse_unmap_split) link;
+	uint64_t va;
+	struct nvgsp_vmm_user_pt *pt;
+};
+
+struct nvgsp_vmm_sparse_unmap_plan {
+	struct nvgsp_vmm_sparse_unmap_entry *entries;
+	uint32_t entry_count;
+	uint64_t addr;
+	uint64_t size;
+	int wrote_hw;
+};
+
+/*
+ * nvgsp_vmm_sparse_unmap_plan_wrote_hw()
+ *
+ * Ownership:
+ *   Borrows a sparse-unmap plan after commit.  The caller keeps ownership of the
+ *   plan and must still release it with fini_unmap_sparse_range().
+ *
+ * Lifetime:
+ *   The returned value is copied from the successful commit path and remains
+ *   valid until the plan is released.  It reports whether the plan wrote any
+ *   PTE/PDE storage itself; a following target writer may still write the same
+ *   remap range and own its own dirty accounting.
+ *
+ * Threading:
+ *   Does not take vmm->tok and does not mutate state.  The caller must serialize
+ *   against the plan commit/fini lifetime.
+ */
+int
+nvgsp_vmm_sparse_unmap_plan_wrote_hw(
+    const struct nvgsp_vmm_sparse_unmap_plan *plan)
+{
+	return (plan != NULL && plan->wrote_hw != 0);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_entries_have_hw_writes(
+    const struct nvgsp_vmm_sparse_unmap_entry *entries, uint32_t entry_count)
+{
+	for (uint32_t i = 0; i < entry_count; i++) {
+		const struct nvgsp_vmm_sparse_unmap_clear *clear;
+		const struct nvgsp_vmm_sparse_unmap_keep *keep;
+
+		if (!LIST_EMPTY(&entries[i].split_pts))
+			return (1);
+		LIST_FOREACH(clear, &entries[i].clear_ranges, link) {
+			if (clear->write_pte)
+				return (1);
+		}
+		LIST_FOREACH(keep, &entries[i].keep_regions, link) {
+			if (keep->write_pte)
+				return (1);
+		}
+	}
+	return (0);
+}
+
+static uint64_t
+nvgsp_vmm_sparse_unmap_round_down(uint64_t value, uint64_t align)
+{
+	return (value & ~(align - 1));
+}
+
+static uint64_t
+nvgsp_vmm_sparse_unmap_next_boundary(uint64_t addr, uint64_t align)
+{
+	uint64_t mask = align - 1;
+
+	return ((addr + mask) & ~mask);
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_add_split()
+ *
+ * Ownership:
+ *   Allocates a caller-owned split-plan node for one 2 MiB PD0 sparse leaf.
+ *   The node later owns an unlinked child PT after prepare succeeds.
+ *
+ * Lifetime:
+ *   The split node lives inside the unmap entry until commit consumes its PT or
+ *   fini aborts it.  Duplicate windows share one split node.
+ *
+ * Threading:
+ *   Runs in prepare/build context before the no-fail commit section.  It does
+ *   not mutate the live VMM page tables.
+ */
+static int
+nvgsp_vmm_sparse_unmap_add_split(
+    struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t va)
+{
+	struct nvgsp_vmm_sparse_unmap_split *split;
+	uint64_t base = nvgsp_vmm_sparse_unmap_round_down(va,
+	    1ULL << NVGSP_GMMU_PD0_SHIFT);
+
+	LIST_FOREACH(split, &entry->split_pts, link) {
+		if (split->va == base)
+			return (0);
+	}
+	split = kmalloc(sizeof(*split), M_NVGSP_VMM, M_WAITOK | M_ZERO);
+	if (split == NULL)
+		return (ENOMEM);
+	split->va = base;
+	split->pt = NULL;
+	LIST_INSERT_HEAD(&entry->split_pts, split, link);
+	return (0);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_add_splits_for_range(
+    struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t va, uint64_t size)
+{
+	uint64_t cur, end;
+	int err;
+
+	if (entry->page_shift != NVGSP_GMMU_PD0_SHIFT)
+		return (0);
+	end = va + size;
+	for (cur = nvgsp_vmm_sparse_unmap_round_down(va,
+	    1ULL << NVGSP_GMMU_PD0_SHIFT); cur < end;
+	    cur += 1ULL << NVGSP_GMMU_PD0_SHIFT) {
+		err = nvgsp_vmm_sparse_unmap_add_split(entry, cur);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_append_keep(
+    struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t addr,
+    uint64_t size, uint8_t page_shift)
+{
+	struct nvgsp_vmm_sparse_unmap_keep *keep;
+	int err;
+
+	keep = kmalloc(sizeof(*keep), M_NVGSP_VMM, M_WAITOK | M_ZERO);
+	if (keep == NULL)
+		return (ENOMEM);
+	keep->write_pte = page_shift != entry->page_shift;
+	err = nvgsp_vmm_alloc_sparse_region_page(NULL, addr, size,
+	    page_shift, &keep->region);
+	if (err != 0) {
+		_kfree(keep, M_NVGSP_VMM);
+		return (err);
+	}
+	if (keep->write_pte) {
+		err = nvgsp_vmm_sparse_unmap_add_splits_for_range(entry,
+		    addr, size);
+		if (err != 0) {
+			nvgsp_vmm_abort_sparse_region(NULL, keep->region);
+			_kfree(keep, M_NVGSP_VMM);
+			return (err);
+		}
+	}
+	LIST_INSERT_HEAD(&entry->keep_regions, keep, link);
+	return (0);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_append_clear(
+    struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t addr,
+    uint64_t size, uint8_t page_shift, int preserve_target_pts,
+    int prepare_target_storage, int write_pte)
+{
+	struct nvgsp_vmm_sparse_unmap_clear *clear;
+	int err;
+
+	clear = kmalloc(sizeof(*clear), M_NVGSP_VMM, M_WAITOK | M_ZERO);
+	if (clear == NULL)
+		return (ENOMEM);
+	clear->addr = addr;
+	clear->size = size;
+	clear->page_shift = page_shift;
+	clear->write_pte = write_pte;
+	clear->preserve_target_pts =
+	    page_shift < entry->page_shift &&
+	    (preserve_target_pts || prepare_target_storage || write_pte);
+	if (clear->preserve_target_pts) {
+		err = nvgsp_vmm_sparse_unmap_add_splits_for_range(entry,
+		    addr, size);
+		if (err != 0) {
+			_kfree(clear, M_NVGSP_VMM);
+			return (err);
+		}
+	}
+	LIST_INSERT_HEAD(&entry->clear_ranges, clear, link);
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_append_segments()
+ *
+ * Ownership:
+ *   Allocates caller-owned keep or clear plan nodes for [addr, addr+size).
+ *   Keep nodes own unlinked sparse-region records; clear nodes own only scalar
+ *   range data.  No live VMM state is mutated.
+ *
+ * Lifetime:
+ *   The generated segments use the largest page size allowed by the old sparse
+ *   leaf, max_page_shift, and the current alignment.  Segments below an old
+ *   PD0 sparse leaf add a split plan so commit has child PT storage before
+ *   lower sparse/invalid writes.
+ *
+ * Threading:
+ *   Runs in prepare/build context and may sleep for allocation.  Commit later
+ *   consumes the prepared segment lists without allocating.
+ */
+static int
+nvgsp_vmm_sparse_unmap_append_segments(
+    struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t addr,
+    uint64_t size, int keep, uint8_t max_page_shift, int preserve_target_pts,
+    int prepare_target_storage, int write_target_pte)
+{
+	uint64_t cur = addr;
+	uint64_t end = addr + size;
+	int err;
+
+	if (max_page_shift > entry->page_shift)
+		max_page_shift = entry->page_shift;
+	while (cur < end) {
+		uint64_t remaining = end - cur;
+		uint64_t chunk, next;
+		uint8_t shift;
+
+		if (max_page_shift >= NVGSP_GMMU_PD0_SHIFT &&
+		    (cur & ((1ULL << NVGSP_GMMU_PD0_SHIFT) - 1)) == 0 &&
+		    remaining >= (1ULL << NVGSP_GMMU_PD0_SHIFT)) {
+			shift = NVGSP_GMMU_PD0_SHIFT;
+			chunk = nvgsp_vmm_sparse_unmap_round_down(
+			    remaining, 1ULL << NVGSP_GMMU_PD0_SHIFT);
+		} else if (max_page_shift >= NVGSP_GMMU_LPT_SHIFT &&
+		    (cur & (NVGSP_GMMU_LPT_PAGE_SIZE - 1)) == 0 &&
+		    remaining >= NVGSP_GMMU_LPT_PAGE_SIZE) {
+			shift = NVGSP_GMMU_LPT_SHIFT;
+			chunk = nvgsp_vmm_sparse_unmap_round_down(
+			    remaining, NVGSP_GMMU_LPT_PAGE_SIZE);
+			if (entry->page_shift >= NVGSP_GMMU_PD0_SHIFT) {
+				next = nvgsp_vmm_sparse_unmap_next_boundary(
+				    cur, 1ULL << NVGSP_GMMU_PD0_SHIFT);
+				if (next > cur && chunk > next - cur)
+					chunk = next - cur;
+			}
+		} else {
+			shift = NVGSP_GMMU_SPT_SHIFT;
+			next = nvgsp_vmm_sparse_unmap_next_boundary(cur,
+			    NVGSP_GMMU_LPT_PAGE_SIZE);
+			chunk = remaining;
+			if (next > cur && chunk > next - cur)
+				chunk = next - cur;
+			chunk = nvgsp_vmm_sparse_unmap_round_down(chunk,
+			    NVGSP_GMMU_PT_PAGE_SIZE);
+			if (chunk == 0)
+				chunk = NVGSP_GMMU_PT_PAGE_SIZE;
+		}
+		if (cur > UINT64_MAX - chunk || cur + chunk > end)
+			return (EINVAL);
+		err = keep ?
+		    nvgsp_vmm_sparse_unmap_append_keep(entry, cur, chunk,
+		    shift) :
+		    nvgsp_vmm_sparse_unmap_append_clear(entry, cur, chunk,
+		    shift, preserve_target_pts, prepare_target_storage,
+		    write_target_pte);
+		if (err != 0)
+			return (err);
+		cur += chunk;
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_prepare_split_sparse_2m()
+ *
+ * Ownership:
+ *   Allocates an unlinked child PT for one existing PD0 sparse leaf.  The
+ *   caller owns *ppt until commit_split_sparse_2m_locked() consumes it or fini
+ *   aborts it.
+ *
+ * Lifetime:
+ *   The old PD0 sparse leaf remains installed throughout prepare.  The child
+ *   PT is private and prepared-empty; split only prepares child-table
+ *   ownership.  Keep ranges and final target ranges are written by their own
+ *   remap writers in commit, so prepare failure leaves the live page table
+ *   unchanged.
+ *
+ * Threading:
+ *   May allocate and therefore runs before the no-fail commit section.  It
+ *   only borrows vmm->tok while checking that the target PD0 slot is still a
+ *   sparse 2 MiB leaf.
+ */
+static int
+nvgsp_vmm_prepare_split_sparse_2m(struct nvgsp_vmm *vmm, uint64_t va,
+    struct nvgsp_vmm_user_pt **ppt)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	struct nvgsp_vmm_user_pt *existing;
+	struct nvgsp_vmm_user_pt *pt;
+	struct nvgsp_vmm_pd0 *pd0;
+	uint32_t pd2_idx, pd1_idx, pd0_idx;
+	int err;
+
+	*ppt = NULL;
+	if (va & ((1ULL << NVGSP_GMMU_PD0_SHIFT) - 1))
+		return (EINVAL);
+
+	pd2_idx = (uint32_t)((va >> NVGSP_GMMU_PD2_SHIFT) &
+	    (NVGSP_GMMU_PD2_ENTRIES - 1));
+	pd1_idx = (uint32_t)((va >> NVGSP_GMMU_PD1_SHIFT) &
+	    (NVGSP_GMMU_PD1_ENTRIES - 1));
+	pd0_idx = (uint32_t)((va >> NVGSP_GMMU_PD0_SHIFT) &
+	    (NVGSP_GMMU_PD0_ENTRIES - 1));
+
+	lwkt_gettoken(&vmm->tok);
+	existing = nvgsp_vmm_user_pt_find(vmm, pd2_idx, pd1_idx,
+	    pd0_idx);
+	if (existing != NULL) {
+		lwkt_reltoken(&vmm->tok);
+		return (0);
+	}
+	pd0 = nvgsp_vmm_pd0_find(vmm, pd2_idx, pd1_idx);
+	if (pd0 == NULL ||
+	    pd0->slot_state[pd0_idx] != NVGSP_VMM_PD0_SLOT_SPARSE_2M) {
+		lwkt_reltoken(&vmm->tok);
+		return (ENOENT);
+	}
+	lwkt_reltoken(&vmm->tok);
+
+	pt = kmalloc(sizeof(*pt), M_NVGSP_VMM, M_WAITOK | M_ZERO);
+	if (pt == NULL)
+		return (ENOMEM);
+	pt->pd0 = pd0;
+	pt->pd2_idx = pd2_idx;
+	pt->pd1_idx = pd1_idx;
+	pt->pd0_idx = pd0_idx;
+
+	err = nvgsp_bar_alloc_bar1_page_kind(sc, &pt->lpt,
+	    NVGSP_VRAM_VMM_PT, pt);
+	if (err != 0)
+		goto fail;
+	err = nvgsp_bar_alloc_bar1_page_kind(sc, &pt->spt,
+	    NVGSP_VRAM_VMM_PT, pt);
+	if (err != 0)
+		goto fail;
+
+	nvgsp_vmm_zero_bar1_page(sc, &pt->lpt);
+	nvgsp_vmm_zero_bar1_page(sc, &pt->spt);
+	*ppt = pt;
+	return (0);
+
+fail:
+	nvgsp_vmm_abort_split_vram_2m(vmm, pt);
+	return (err);
+}
+
+/*
+ * nvgsp_vmm_commit_split_sparse_2m_locked()
+ *
+ * Ownership:
+ *   Consumes pt on success and links it as the child table for va's old PD0
+ *   sparse leaf.  If pt is NULL, the slot must already be materialized.
+ *
+ * Lifetime:
+ *   The old PD0 sparse leaf stops being the hardware owner of this 2 MiB
+ *   window.  Lower sparse/invalid writers in the same commit can then project
+ *   the kept sparse regions and cut invalid leaves into the child table.  The
+ *   split itself does not prefill lower sparse leaves and does not charge lower
+ *   LPT/SPT clear counters.
+ *
+ * Threading:
+ *   Caller holds vmm->tok and is in the no-fail commit section.  This helper
+ *   only writes the PD0 child slot, links the prepared PT, and flushes BAR1 so
+ *   following lower-leaf writes can use the child tables immediately.
+ */
+static int
+nvgsp_vmm_commit_split_sparse_2m_locked(struct nvgsp_vmm *vmm,
+    uint64_t va, struct nvgsp_vmm_user_pt *pt)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	struct nvgsp_vmm_user_pt *existing;
+	struct nvgsp_vmm_pd0 *pd0;
+	uint32_t pd2_idx, pd1_idx, pd0_idx;
+
+	if (va & ((1ULL << NVGSP_GMMU_PD0_SHIFT) - 1))
+		return (EINVAL);
+
+	pd2_idx = (uint32_t)((va >> NVGSP_GMMU_PD2_SHIFT) &
+	    (NVGSP_GMMU_PD2_ENTRIES - 1));
+	pd1_idx = (uint32_t)((va >> NVGSP_GMMU_PD1_SHIFT) &
+	    (NVGSP_GMMU_PD1_ENTRIES - 1));
+	pd0_idx = (uint32_t)((va >> NVGSP_GMMU_PD0_SHIFT) &
+	    (NVGSP_GMMU_PD0_ENTRIES - 1));
+
+	existing = nvgsp_vmm_user_pt_find(vmm, pd2_idx, pd1_idx,
+	    pd0_idx);
+	if (existing != NULL)
+		return (pt == NULL ? 0 : EEXIST);
+	if (pt == NULL || pt->pd2_idx != pd2_idx || pt->pd1_idx != pd1_idx ||
+	    pt->pd0_idx != pd0_idx)
+		return (EINVAL);
+	pd0 = nvgsp_vmm_pd0_find(vmm, pd2_idx, pd1_idx);
+	if (pd0 == NULL || pd0 != pt->pd0 ||
+	    pd0->slot_state[pd0_idx] != NVGSP_VMM_PD0_SLOT_SPARSE_2M)
+		return (EIO);
+
+	nvgsp_vmm_pd0_write_child_slot(sc, pd0, pd0_idx,
+	    nvgsp_pde_to_vram(pt->lpt.vram_paddr),
+	    nvgsp_pde_to_vram(pt->spt.vram_paddr));
+	nvgsp_bar_flush_bar1(sc);
+	LIST_INSERT_HEAD(&vmm->user_pt_pages, pt, link);
+	nvgsp_vmm_user_pt_lookup_insert(vmm, pt);
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_count_locked()
+ *
+ * Ownership:
+ *   Borrows sparse-region records and validates which records overlap the
+ *   target range.  It does not allocate or mutate the VMM.
+ *
+ * Lifetime:
+ *   *pcount is a scalar count used to size the caller-owned prepare plan.
+ *
+ * Threading:
+ *   Caller holds vmm->tok.  The caller must also hold the higher-level VM
+ *   remap serialization so the sparse-region list stays stable between count,
+ *   build, and commit.
+ */
+static int
+nvgsp_vmm_sparse_unmap_count_locked(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t end, uint32_t *pcount)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	uint32_t count = 0;
+
+	LIST_FOREACH(region, &vmm->sparse_regions, link) {
+		uint64_t region_end, cut_start, cut_end, page_size;
+		int err;
+
+		if (region->size == 0 ||
+		    region->addr > UINT64_MAX - region->size)
+			return (EINVAL);
+		region_end = region->addr + region->size;
+		if (region_end <= va || region->addr >= end)
+			continue;
+
+		err = nvgsp_vmm_sparse_region_page_size(
+		    region->page_shift, &page_size);
+		if (err != 0)
+			return (err);
+		if (((region->addr | region->size) & (page_size - 1)) != 0)
+			return (EINVAL);
+
+		cut_start = region->addr > va ? region->addr : va;
+		cut_end = region_end < end ? region_end : end;
+		if (cut_start >= cut_end)
+			continue;
+		if (count == UINT32_MAX)
+			return (ENOMEM);
+		count++;
+	}
+	if (count == 0)
+		return (ENOENT);
+	*pcount = count;
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_build_locked()
+ *
+ * Ownership:
+ *   Fills caller-owned entries with borrowed old-region pointers and scalar
+ *   cut ranges.  Keep/clear/split lists are initialized but not populated; the
+ *   later prepare step owns all allocations.
+ *
+ * Lifetime:
+ *   Borrowed old-region pointers remain valid until commit because the caller
+ *   holds VM remap serialization.  Keep-region ownership is attached by the
+ *   later allocation step.
+ *
+ * Threading:
+ *   Caller holds vmm->tok.
+ */
+static int
+nvgsp_vmm_sparse_unmap_build_locked(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t end, struct nvgsp_vmm_sparse_unmap_entry *entries,
+    uint32_t entry_count)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	uint32_t idx = 0;
+
+	LIST_FOREACH(region, &vmm->sparse_regions, link) {
+		struct nvgsp_vmm_sparse_unmap_entry *entry;
+		uint64_t region_end, cut_start, cut_end, page_size;
+		int err;
+
+		region_end = region->addr + region->size;
+		if (region_end <= va || region->addr >= end)
+			continue;
+		if (idx >= entry_count)
+			return (EIO);
+
+		err = nvgsp_vmm_sparse_region_page_size(
+		    region->page_shift, &page_size);
+		if (err != 0)
+			return (err);
+		cut_start = region->addr > va ? region->addr : va;
+		cut_end = region_end < end ? region_end : end;
+		if (cut_start >= cut_end)
+			return (EIO);
+
+		entry = &entries[idx++];
+		entry->old_region = region;
+		entry->cut_addr = cut_start;
+		entry->cut_size = cut_end - cut_start;
+		entry->page_shift = region->page_shift;
+		LIST_INIT(&entry->keep_regions);
+		LIST_INIT(&entry->clear_ranges);
+		LIST_INIT(&entry->split_pts);
+	}
+	return (idx == entry_count ? 0 : EIO);
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_entries_fini()
+ *
+ * Ownership:
+ *   Releases any prepared keep regions, clear nodes, and split PTs that were
+ *   not consumed by a successful commit.  Old linked sparse regions are never
+ *   freed here.
+ *
+ * Lifetime:
+ *   Called on abort or after commit; consumed region/PT pointers are NULL.
+ *
+ * Threading:
+ *   No VMM token is required because only unlinked prepared regions are freed.
+ */
+static void
+nvgsp_vmm_sparse_unmap_entries_fini(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_unmap_entry *entries, uint32_t entry_count)
+{
+	for (uint32_t i = 0; i < entry_count; i++) {
+		struct nvgsp_vmm_sparse_unmap_keep *keep;
+		struct nvgsp_vmm_sparse_unmap_clear *clear;
+		struct nvgsp_vmm_sparse_unmap_split *split;
+
+		while ((keep = LIST_FIRST(&entries[i].keep_regions)) != NULL) {
+			LIST_REMOVE(keep, link);
+			nvgsp_vmm_abort_sparse_region(vmm, keep->region);
+			_kfree(keep, M_NVGSP_VMM);
+		}
+		while ((clear = LIST_FIRST(&entries[i].clear_ranges)) != NULL) {
+			LIST_REMOVE(clear, link);
+			_kfree(clear, M_NVGSP_VMM);
+		}
+		while ((split = LIST_FIRST(&entries[i].split_pts)) != NULL) {
+			LIST_REMOVE(split, link);
+			nvgsp_vmm_abort_split_vram_2m(vmm, split->pt);
+			_kfree(split, M_NVGSP_VMM);
+		}
+	}
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_entries_prepare()
+ *
+ * Ownership:
+ *   Allocates unlinked keep-region records, clear nodes, and any child PTs
+ *   needed to materialize old PD0 sparse leaves into lower sparse leaves.
+ *   Ownership stays in entries until commit links/consumes them or fini aborts
+ *   them.
+ *
+ * Lifetime:
+ *   Prepared keep records mirror old sparse leaves outside the cut range.  If
+ *   their page_shift is smaller than the old region's page_shift, commit will
+ *   write matching lower sparse PTEs before publishing the new region record.
+ *   clear_page_shift caps the cut range so a following lower-page valid or
+ *   sparse writer can consume prepared child PT storage in the same remap plan.
+ *
+ * Threading:
+ *   May sleep while allocating.  It deliberately runs before commit mutates the
+ *   sparse-region list or writes invalid PTEs.
+ */
+static int
+nvgsp_vmm_sparse_unmap_entries_prepare(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_unmap_entry *entries, uint32_t entry_count,
+    uint8_t clear_page_shift, int preserve_target_pts,
+    int prepare_target_storage, int write_target_pte)
+{
+	int err;
+
+	for (uint32_t i = 0; i < entry_count; i++) {
+		struct nvgsp_vmm_sparse_unmap_entry *entry = &entries[i];
+		struct nvgsp_vmm_sparse_unmap_split *split;
+		uint64_t old_end, head_size, tail_addr, tail_size;
+
+		old_end = entry->old_region->addr + entry->old_region->size;
+		head_size = entry->cut_addr - entry->old_region->addr;
+		tail_addr = entry->cut_addr + entry->cut_size;
+		tail_size = old_end - tail_addr;
+		if (head_size != 0) {
+			err = nvgsp_vmm_sparse_unmap_append_segments(entry,
+			    entry->old_region->addr, head_size, 1,
+			    entry->page_shift, 0, 0, 1);
+			if (err != 0)
+				return (err);
+		}
+		err = nvgsp_vmm_sparse_unmap_append_segments(entry,
+		    entry->cut_addr, entry->cut_size, 0, clear_page_shift,
+		    preserve_target_pts, prepare_target_storage, write_target_pte);
+		if (err != 0)
+			return (err);
+		if (tail_size != 0) {
+			err = nvgsp_vmm_sparse_unmap_append_segments(entry,
+			    tail_addr, tail_size, 1, entry->page_shift, 0, 0, 1);
+			if (err != 0)
+				return (err);
+		}
+		LIST_FOREACH(split, &entry->split_pts, link) {
+			err = nvgsp_vmm_prepare_split_sparse_2m(vmm,
+			    split->va, &split->pt);
+			if (err != 0)
+				return (err);
+		}
+	}
+	return (0);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_old_linked_locked(struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_sparse_unmap_entry *entry)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	uint64_t cut_end;
+
+	LIST_FOREACH(region, &vmm->sparse_regions, link) {
+		if (region == entry->old_region) {
+			uint64_t page_size, region_end;
+			int err;
+
+			if (region->size == 0 ||
+			    region->addr > UINT64_MAX - region->size ||
+			    entry->cut_size == 0 ||
+			    entry->cut_addr > UINT64_MAX - entry->cut_size)
+				return (EIO);
+			err = nvgsp_vmm_sparse_region_page_size(
+			    region->page_shift, &page_size);
+			if (err != 0)
+				return (err);
+			region_end = region->addr + region->size;
+			cut_end = entry->cut_addr + entry->cut_size;
+			if (region->page_shift != entry->page_shift ||
+			    ((region->addr | region->size) &
+			    (page_size - 1)) != 0 ||
+			    entry->cut_addr < region->addr ||
+			    cut_end > region_end)
+				return (EIO);
+			return (0);
+		}
+	}
+	return (ENOENT);
+}
+
+static const struct nvgsp_vmm_sparse_unmap_split *
+nvgsp_vmm_sparse_unmap_find_split(
+    const struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t va)
+{
+	const struct nvgsp_vmm_sparse_unmap_split *split;
+	uint64_t base = nvgsp_vmm_sparse_unmap_round_down(va,
+	    1ULL << NVGSP_GMMU_PD0_SHIFT);
+
+	LIST_FOREACH(split, &entry->split_pts, link) {
+		if (split->va == base)
+			return (split);
+	}
+	return (NULL);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_split_preflight_locked(
+    struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_sparse_unmap_split *split)
+{
+	struct nvgsp_vmm_user_pt *existing;
+	struct nvgsp_vmm_pd0 *pd0;
+	uint32_t pd2_idx, pd1_idx, pd0_idx;
+
+	if (split->va & ((1ULL << NVGSP_GMMU_PD0_SHIFT) - 1))
+		return (EINVAL);
+	pd2_idx = (uint32_t)((split->va >> NVGSP_GMMU_PD2_SHIFT) &
+	    (NVGSP_GMMU_PD2_ENTRIES - 1));
+	pd1_idx = (uint32_t)((split->va >> NVGSP_GMMU_PD1_SHIFT) &
+	    (NVGSP_GMMU_PD1_ENTRIES - 1));
+	pd0_idx = (uint32_t)((split->va >> NVGSP_GMMU_PD0_SHIFT) &
+	    (NVGSP_GMMU_PD0_ENTRIES - 1));
+
+	existing = nvgsp_vmm_user_pt_find(vmm, pd2_idx, pd1_idx,
+	    pd0_idx);
+	if (split->pt == NULL)
+		return (existing != NULL ? 0 : ENOENT);
+	if (existing != NULL)
+		return (EEXIST);
+	if (split->pt->pd2_idx != pd2_idx ||
+	    split->pt->pd1_idx != pd1_idx ||
+	    split->pt->pd0_idx != pd0_idx)
+		return (EINVAL);
+	pd0 = nvgsp_vmm_pd0_find(vmm, pd2_idx, pd1_idx);
+	if (pd0 == NULL || pd0 != split->pt->pd0 ||
+	    pd0->slot_state[pd0_idx] != NVGSP_VMM_PD0_SLOT_SPARSE_2M)
+		return (EIO);
+	return (0);
+}
+
+static int
+nvgsp_vmm_sparse_unmap_check_lower_prepared_locked(
+    struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_sparse_unmap_entry *entry, uint64_t va,
+    uint64_t size, uint8_t page_shift)
+{
+	uint64_t cur, end;
+
+	if (entry->page_shift == NVGSP_GMMU_PD0_SHIFT &&
+	    page_shift < NVGSP_GMMU_PD0_SHIFT) {
+		end = va + size;
+		for (cur = nvgsp_vmm_sparse_unmap_round_down(va,
+		    1ULL << NVGSP_GMMU_PD0_SHIFT); cur < end;
+		    cur += 1ULL << NVGSP_GMMU_PD0_SHIFT) {
+			if (nvgsp_vmm_sparse_unmap_find_split(entry,
+			    cur) == NULL)
+				return (ENOENT);
+		}
+		return (0);
+	}
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT) {
+		if ((va | size) & ((1ULL << NVGSP_GMMU_PD0_SHIFT) - 1))
+			return (EINVAL);
+		return (0);
+	}
+	return (nvgsp_vmm_check_prepared_pt_range_locked(vmm, va,
+	    size, page_shift));
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_entries_preflight_locked()
+ *
+ * Ownership:
+ *   Borrows a fully prepared sparse-unmap plan and validates every live
+ *   sparse-region pointer, planned PD0 split, and lower-table writer target
+ *   before commit mutates the sparse list or page tables.
+ *
+ * Lifetime:
+ *   The check is valid while VM remap serialization is held until commit.
+ *   It intentionally mirrors commit's plan consumption so an invariant break
+ *   is reported before the first live region is removed.
+ *
+ * Threading:
+ *   Caller holds vmm->tok.  This helper is read-only and performs no
+ *   allocation, BAR1 writes, sparse-list mutation, or GPU waits.
+ */
+static int
+nvgsp_vmm_sparse_unmap_entries_preflight_locked(
+    struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_sparse_unmap_entry *entries,
+    uint32_t entry_count)
+{
+	for (uint32_t i = 0; i < entry_count; i++) {
+		const struct nvgsp_vmm_sparse_unmap_entry *entry =
+		    &entries[i];
+		const struct nvgsp_vmm_sparse_unmap_clear *clear;
+		const struct nvgsp_vmm_sparse_unmap_keep *keep;
+		const struct nvgsp_vmm_sparse_unmap_split *split;
+		int err;
+
+		if (entry->old_region == NULL)
+			return (EIO);
+		err = nvgsp_vmm_sparse_unmap_old_linked_locked(vmm,
+		    entry);
+		if (err != 0)
+			return (err);
+		LIST_FOREACH(split, &entry->split_pts, link) {
+			err = nvgsp_vmm_sparse_unmap_split_preflight_locked(
+			    vmm, split);
+			if (err != 0)
+				return (err);
+		}
+		LIST_FOREACH(clear, &entry->clear_ranges, link) {
+			err =
+			    nvgsp_vmm_sparse_unmap_check_lower_prepared_locked(
+			    vmm, entry, clear->addr, clear->size,
+			    clear->page_shift);
+			if (err != 0)
+				return (err);
+		}
+		LIST_FOREACH(keep, &entry->keep_regions, link) {
+			if (!keep->write_pte)
+				continue;
+			err =
+			    nvgsp_vmm_sparse_unmap_check_lower_prepared_locked(
+			    vmm, entry, keep->region->addr,
+			    keep->region->size, keep->region->page_shift);
+			if (err != 0)
+				return (err);
+		}
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_check_unmap_sparse_range_prepared()
+ *
+ * Ownership:
+ *   Borrows vmm, a caller-owned sparse-unmap plan, and the scalar target
+ *   range.  It does not consume the plan, mutate sparse-region ownership, or
+ *   write PTE/PDE state.
+ *
+ * Lifetime:
+ *   The result is valid only while VM remap serialization keeps the live
+ *   sparse-region tree paired with the prepared plan.  A successful result
+ *   proves that committing the plan will clear the requested target range and
+ *   provide the lower-table storage needed by a following prepared writer.
+ *
+ * Threading:
+ *   Acquires vmm->tok for a read-only plan/live-state validation.  No memory
+ *   allocation, BAR1 write, sparse-list mutation, BO lookup, or GPU wait occurs.
+ */
+int
+nvgsp_vmm_check_unmap_sparse_range_prepared(struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_sparse_unmap_plan *plan, uint64_t va,
+    uint64_t size, uint8_t page_shift)
+{
+	uint64_t end, plan_end, page_size, cur;
+	int err;
+
+	if (plan == NULL)
+		return (ENOENT);
+	if (size == 0 || va > UINT64_MAX - size)
+		return (EINVAL);
+	if (plan->size == 0 || plan->addr > UINT64_MAX - plan->size)
+		return (EINVAL);
+	err = nvgsp_vmm_sparse_region_page_size(page_shift, &page_size);
+	if (err != 0)
+		return (err);
+	if (((va | size) & (page_size - 1)) != 0)
+		return (EINVAL);
+
+	end = va + size;
+	plan_end = plan->addr + plan->size;
+	if (va < plan->addr || end > plan_end)
+		return (ENOENT);
+
+	lwkt_gettoken(&vmm->tok);
+	err = nvgsp_vmm_sparse_unmap_entries_preflight_locked(vmm,
+	    plan->entries, plan->entry_count);
+	if (err != 0)
+		goto out;
+
+	cur = va;
+	while (cur < end) {
+		const struct nvgsp_vmm_sparse_unmap_clear *clear;
+		const struct nvgsp_vmm_sparse_unmap_entry *entry;
+		uint64_t next = cur;
+
+		for (uint32_t i = 0; i < plan->entry_count; i++) {
+			entry = &plan->entries[i];
+			LIST_FOREACH(clear, &entry->clear_ranges, link) {
+				uint64_t clear_end;
+
+				if (clear->addr > UINT64_MAX - clear->size) {
+					err = EINVAL;
+					goto out;
+				}
+				clear_end = clear->addr + clear->size;
+				if (clear->addr > cur || clear_end <= cur)
+					continue;
+				if (clear->page_shift > page_shift)
+					continue;
+				if (clear_end > next)
+					next = clear_end;
+			}
+		}
+		if (next == cur) {
+			err = ENOENT;
+			goto out;
+		}
+		cur = next < end ? next : end;
+	}
+
+out:
+	lwkt_reltoken(&vmm->tok);
+	return (err);
+}
+
+/*
+ * nvgsp_vmm_sparse_unmap_entries_commit_locked()
+ *
+ * Ownership:
+ *   Consumes old sparse-region records covered by the target range, prepared
+ *   split PTs, clear ranges, and prepared keep regions.  On success old
+ *   records are freed and keep regions are linked into vmm.
+ *
+ * Lifetime:
+ *   Invalid PTE/PDE writes become visible only after the caller's final VMM
+ *   flush.  The sparse-region tree is kept semantically aligned with those
+ *   writes throughout the no-fail commit.
+ *
+ * Threading:
+ *   Caller holds vmm->tok.  The function performs no allocation, user lookup,
+ *   BO pinning, or GPU waits.
+ */
+static int
+nvgsp_vmm_sparse_unmap_entries_commit_locked(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_unmap_entry *entries, uint32_t entry_count,
+    enum nvgsp_vmm_clear_purpose purpose)
+{
+	int err;
+
+	err = nvgsp_vmm_sparse_unmap_entries_preflight_locked(vmm,
+	    entries, entry_count);
+	if (err != 0)
+		return (err);
+
+	for (uint32_t i = 0; i < entry_count; i++) {
+		struct nvgsp_vmm_sparse_unmap_entry *entry = &entries[i];
+		struct nvgsp_vmm_sparse_region *old = entry->old_region;
+		struct nvgsp_vmm_sparse_unmap_clear *clear;
+		struct nvgsp_vmm_sparse_unmap_keep *keep;
+		struct nvgsp_vmm_sparse_unmap_split *split;
+
+		LIST_FOREACH(split, &entry->split_pts, link) {
+			err = nvgsp_vmm_commit_split_sparse_2m_locked(vmm,
+			    split->va, split->pt);
+			if (err != 0)
+				return (err);
+			split->pt = NULL;
+		}
+		LIST_FOREACH(clear, &entry->clear_ranges, link) {
+			if (!clear->write_pte)
+				continue;
+			err =
+			    nvgsp_vmm_write_invalid_prepared_locked_purpose(
+			    vmm, clear->addr, clear->size, clear->page_shift,
+			    clear->preserve_target_pts, purpose);
+			if (err != 0)
+				return (err);
+		}
+		LIST_FOREACH(keep, &entry->keep_regions, link) {
+			if (!keep->write_pte)
+				continue;
+			err = nvgsp_vmm_write_sparse_prepared(vmm,
+			    keep->region->addr, keep->region->size,
+			    keep->region->page_shift);
+			if (err != 0)
+				return (err);
+		}
+
+		LIST_REMOVE(old, link);
+		LIST_FOREACH(keep, &entry->keep_regions, link) {
+			LIST_INSERT_HEAD(&vmm->sparse_regions,
+			    keep->region, link);
+			nvgsp_vmm_sparse_regions_merge_locked(vmm,
+			    keep->region);
+			keep->region = NULL;
+		}
+		_kfree(old, M_NVGSP_VMM);
+		entry->old_region = NULL;
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_prepare_unmap_sparse_range_page()
+ *
+ * Ownership:
+ *   Allocates a caller-owned sparse-unmap plan for every linked sparse-region
+ *   record overlapped by [va, va+size).  The plan owns prepared keep-region
+ *   records and any child PTs needed to materialize old PD0 sparse leaves.  It
+ *   does not mutate live sparse-region ownership or hardware PTEs.
+ *
+ * Lifetime:
+ *   The caller must keep VM remap serialization until commit or fini because
+ *   the plan borrows old linked sparse-region pointers.  A range with no
+ *   sparse regions returns success with *pplan == NULL.  clear_page_shift caps
+ *   the page size used for the cut range; this lets a later lower-page target
+ *   writer rely on this plan for child PT storage even when the old sparse
+ *   region is fully covered.  preserve_target_pts keeps lower target storage
+ *   for a following prepared valid/sparse writer instead of reclaiming it as
+ *   part of the sparse clear.
+ *
+ * Threading:
+ *   May allocate and may briefly take vmm->tok for count/build checks.  Use it
+ *   before any no-fail VM_BIND commit step that writes PTEs or splices mapping
+ *   state.
+ */
+static int
+nvgsp_vmm_prepare_unmap_sparse_range_page_ex(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t size, uint8_t clear_page_shift,
+    int preserve_target_pts, int prepare_target_storage, int write_target_pte,
+    struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	struct nvgsp_vmm_sparse_unmap_plan *plan;
+	struct nvgsp_vmm_sparse_unmap_entry *entries;
+	uint64_t end;
+	uint64_t page_size;
+	uint32_t entry_count = 0;
+	int err;
+
+	*pplan = NULL;
+	err = nvgsp_vmm_sparse_region_page_size(clear_page_shift,
+	    &page_size);
+	if (err != 0)
+		return (err);
+	if ((va | size) & (NVGSP_GMMU_PT_PAGE_SIZE - 1))
+		return (EINVAL);
+	if (size == 0 || va > UINT64_MAX - size)
+		return (EINVAL);
+	end = va + size;
+
+	lwkt_gettoken(&vmm->tok);
+	err = nvgsp_vmm_sparse_unmap_count_locked(vmm, va, end,
+	    &entry_count);
+	lwkt_reltoken(&vmm->tok);
+	if (err == ENOENT)
+		return (0);
+	if (err != 0)
+		return (err);
+
+	if (entry_count > SIZE_MAX / sizeof(*entries))
+		return (ENOMEM);
+	plan = kmalloc(sizeof(*plan), M_NVGSP_VMM, M_WAITOK | M_ZERO);
+	if (plan == NULL)
+		return (ENOMEM);
+	entries = kmalloc(entry_count * sizeof(*entries), M_NVGSP_VMM,
+	    M_WAITOK | M_ZERO);
+	if (entries == NULL) {
+		_kfree(plan, M_NVGSP_VMM);
+		return (ENOMEM);
+	}
+	for (uint32_t i = 0; i < entry_count; i++) {
+		LIST_INIT(&entries[i].keep_regions);
+		LIST_INIT(&entries[i].clear_ranges);
+		LIST_INIT(&entries[i].split_pts);
+	}
+
+	lwkt_gettoken(&vmm->tok);
+	err = nvgsp_vmm_sparse_unmap_build_locked(vmm, va, end, entries,
+	    entry_count);
+	lwkt_reltoken(&vmm->tok);
+	if (err != 0)
+		goto out;
+
+	err = nvgsp_vmm_sparse_unmap_entries_prepare(vmm, entries,
+	    entry_count, clear_page_shift, preserve_target_pts,
+	    prepare_target_storage, write_target_pte);
+	if (err != 0)
+		goto out;
+
+	plan->entries = entries;
+	plan->entry_count = entry_count;
+	plan->addr = va;
+	plan->size = size;
+	*pplan = plan;
+	return (0);
+
+out:
+	nvgsp_vmm_sparse_unmap_entries_fini(vmm, entries, entry_count);
+	_kfree(entries, M_NVGSP_VMM);
+	_kfree(plan, M_NVGSP_VMM);
+	return (err);
+}
+
+int
+nvgsp_vmm_prepare_unmap_sparse_range_page(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t size, uint8_t clear_page_shift,
+    int preserve_target_pts,
+    struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	return (nvgsp_vmm_prepare_unmap_sparse_range_page_ex(vmm, va, size,
+	    clear_page_shift, preserve_target_pts, preserve_target_pts, 1,
+	    pplan));
+}
+
+/*
+ * nvgsp_vmm_prepare_overwrite_sparse_range_page()
+ *
+ * Ownership:
+ *   Prepares removal of sparse-region metadata that will be covered by a final
+ *   valid/sparse target writer.  The returned plan owns sparse keep records and
+ *   any child PT storage needed by that following writer.
+ *
+ * Lifetime:
+ *   Commit removes old sparse metadata and may split a PD0 sparse parent to
+ *   prepared-empty child storage, but it does not write invalid PTEs for the
+ *   target-middle W range.  The final target writer owns those PTE/PDE writes.
+ *
+ * Threading:
+ *   May allocate and must run before the serialized no-fail VM_BIND commit
+ *   section.  It performs no GEM lookup, BO pinning, or GPU wait.
+ */
+int
+nvgsp_vmm_prepare_overwrite_sparse_range_page(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t size, uint8_t clear_page_shift,
+    struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	return (nvgsp_vmm_prepare_unmap_sparse_range_page_ex(vmm, va, size,
+	    clear_page_shift, 1, 1, 0, pplan));
+}
+
+/*
+ * nvgsp_vmm_prepare_metadata_sparse_range()
+ *
+ * Ownership:
+ *   Prepares removal of sparse-region records only.  The plan owns replacement
+ *   sparse keep records but does not prepare target PTE writes or child storage.
+ *
+ * Lifetime:
+ *   This mode is for exact valid-map no-op cleanup where hardware already holds
+ *   the final valid PTEs and only stale sparse metadata must be retired.  Commit
+ *   therefore must not dirty page tables or require a VMM invalidate.
+ *
+ * Threading:
+ *   May allocate sparse keep records during prepare; commit is deterministic and
+ *   performs no allocation, GEM lookup, BO pinning, or GPU wait.
+ */
+int
+nvgsp_vmm_prepare_metadata_sparse_range(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t size,
+    struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	return (nvgsp_vmm_prepare_unmap_sparse_range_page_ex(vmm, va, size,
+	    NVGSP_GMMU_PD0_SHIFT, 0, 0, 0, pplan));
+}
+
+static int
+nvgsp_vmm_prepare_unmap_sparse_range(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size, struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	return (nvgsp_vmm_prepare_unmap_sparse_range_page(vmm, va, size,
+	    NVGSP_GMMU_PD0_SHIFT, 0, pplan));
+}
+
+/*
+ * nvgsp_vmm_commit_unmap_sparse_range_noflush()
+ *
+ * Ownership:
+ *   Consumes the live sparse-region records described by plan and publishes
+ *   prepared keep-regions.  The caller still owns plan storage and must call
+ *   fini_unmap_sparse_range() after commit returns.
+ *
+ * Lifetime:
+ *   Hardware visibility of invalid/sparse writes belongs to the caller's final
+ *   VMM flush/TLB invalidate.  Passing NULL is a no-op prepared by a sparse
+ *   range that had no linked regions.
+ *
+ * Threading:
+ *   Takes vmm->tok and performs no allocation, GEM lookup, BO pinning, or GPU
+ *   waits.  This is the no-fail commit half for DRM VM_BIND sparse replace.
+ */
+int
+nvgsp_vmm_commit_unmap_sparse_range_noflush(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_unmap_plan *plan)
+{
+	int err;
+
+	if (plan == NULL)
+		return (0);
+
+	lwkt_gettoken(&vmm->tok);
+	plan->wrote_hw = 0;
+	err = nvgsp_vmm_sparse_unmap_entries_commit_locked(vmm,
+	    plan->entries, plan->entry_count,
+	    NVGSP_VMM_CLEAR_FINAL_INVALID);
+	if (err == 0)
+		plan->wrote_hw = nvgsp_vmm_sparse_unmap_entries_have_hw_writes(
+		    plan->entries, plan->entry_count);
+	lwkt_reltoken(&vmm->tok);
+	return (err);
+}
+
+/*
+ * nvgsp_vmm_commit_unmap_sparse_range_conflict_noflush()
+ *
+ * Ownership:
+ *   Consumes the same prepared sparse-unmap plan shape as the final-unmap
+ *   wrapper, but classifies its PTE/PDE invalid writes as conflict resolution
+ *   for a following valid/sparse target writer.
+ *
+ * Lifetime:
+ *   The sparse clear and following target install are published by the
+ *   caller's enclosing remap flush/invalidate.  The plan storage remains owned
+ *   by the caller and must still be released with fini_unmap_sparse_range().
+ *
+ * Threading:
+ *   Takes vmm->tok and performs no allocation or GPU waits.
+ */
+int
+nvgsp_vmm_commit_unmap_sparse_range_conflict_noflush(
+    struct nvgsp_vmm *vmm, struct nvgsp_vmm_sparse_unmap_plan *plan)
+{
+	int err;
+
+	if (plan == NULL)
+		return (0);
+
+	lwkt_gettoken(&vmm->tok);
+	plan->wrote_hw = 0;
+	err = nvgsp_vmm_sparse_unmap_entries_commit_locked(vmm,
+	    plan->entries, plan->entry_count, NVGSP_VMM_CLEAR_CONFLICT);
+	if (err == 0)
+		plan->wrote_hw = nvgsp_vmm_sparse_unmap_entries_have_hw_writes(
+		    plan->entries, plan->entry_count);
+	lwkt_reltoken(&vmm->tok);
+	return (err);
+}
+
+/*
+ * nvgsp_vmm_fini_unmap_sparse_range()
+ *
+ * Ownership:
+ *   Releases a sparse-unmap plan created by prepare_unmap_sparse_range().
+ *   Unconsumed keep-regions and split PTs are aborted; already committed
+ *   entries have NULL ownership fields and are skipped.
+ *
+ * Lifetime:
+ *   Safe after either prepare failure cleanup by the caller, successful commit,
+ *   or abort before commit.  Passing NULL is allowed.
+ *
+ * Threading:
+ *   Does not require vmm->tok because only unlinked prepared objects remain in
+ *   the plan.  It never mutates live sparse-region lists.
+ */
+void
+nvgsp_vmm_fini_unmap_sparse_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_sparse_unmap_plan *plan)
+{
+	if (plan == NULL)
+		return;
+	nvgsp_vmm_sparse_unmap_entries_fini(vmm, plan->entries,
+	    plan->entry_count);
+	_kfree(plan->entries, M_NVGSP_VMM);
+	_kfree(plan, M_NVGSP_VMM);
+}
+
+/*
+ * nvgsp_vmm_unmap_sparse_range_noflush()
+ *
+ * Ownership:
+ *   Compatibility wrapper that prepares, commits, and releases one sparse
+ *   range in a single call.  New VM_BIND paths should call the split
+ *   prepare/commit API so allocation failures happen before other PTE writes.
+ *
+ * Lifetime:
+ *   Returns ENOENT when no sparse region overlaps the range, preserving the
+ *   historical helper contract for callers that distinguish no-op clears.
+ *
+ * Threading:
+ *   May allocate during prepare and takes vmm->tok during commit.  It performs
+ *   no final VMM flush; callers own the enclosing invalidate boundary.
+ */
+int
+nvgsp_vmm_unmap_sparse_range_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t size)
+{
+	struct nvgsp_vmm_sparse_unmap_plan *plan;
+	int err;
+
+	err = nvgsp_vmm_prepare_unmap_sparse_range(vmm, va, size, &plan);
+	if (err != 0)
+		return (err);
+	if (plan == NULL)
+		return (ENOENT);
+	err = nvgsp_vmm_commit_unmap_sparse_range_noflush(vmm, plan);
+	nvgsp_vmm_fini_unmap_sparse_range(vmm, plan);
+	return (err);
+}
+
+static int
+nvgsp_vmm_unmap_sparse(struct nvgsp_vmm *vmm, uint64_t va, uint64_t size)
+{
+	int err = nvgsp_vmm_unmap_sparse_range_noflush(vmm, va, size);
+
+	if (err == 0)
+		nvgsp_vmm_flush(vmm);
+	return (err);
+}
+
 
 static void
 nvgsp_vmm_snapshot(struct nvgsp_vmm *vmm, uint32_t *pd0_count,
