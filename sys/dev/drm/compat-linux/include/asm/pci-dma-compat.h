@@ -28,25 +28,26 @@
 #ifndef _ASM_PCI_DMA_COMPAT_H_
 #define _ASM_PCI_DMA_COMPAT_H_
 
-#include <vm/vm_page.h>
+#include <linux/dma-mapping.h>
 
 static inline dma_addr_t
-pci_map_page(struct pci_dev *hwdev, struct page *page,
+pci_map_page(struct pci_dev *hwdev, struct vm_page *page,
 	     unsigned long offset, size_t size, int direction)
 {
-	return VM_PAGE_TO_PHYS((struct vm_page *)page) + offset;
+	return dma_map_page(NULL, page, offset, size, direction);
 }
 
 static inline void
 pci_unmap_page(struct pci_dev *hwdev, dma_addr_t dma_address,
 	       size_t size, int direction)
 {
+	dma_unmap_page(NULL, dma_address, size, direction);
 }
 
 static inline int
 pci_dma_mapping_error(struct pci_dev *hwdev, dma_addr_t dma_address)
 {
-	return (dma_address == 0);
+	return dma_mapping_error(NULL, dma_address);
 }
 
 #endif	/* _ASM_PCI_DMA_COMPAT_H_ */
