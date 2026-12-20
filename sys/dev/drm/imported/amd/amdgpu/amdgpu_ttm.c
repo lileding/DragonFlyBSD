@@ -1246,8 +1246,10 @@ static void amdgpu_ttm_tt_unpopulate(struct ttm_device *bdev,
 	struct amdgpu_ttm_tt *gtt = ttm_to_amdgpu_ttm_tt(ttm);
 	struct amdgpu_device *adev;
 	struct ttm_pool *pool;
+#ifndef __DragonFly__ /* native/ttm/ttm_pool.c owns the backing pages. */
 	pgoff_t i;
 	struct vm_page *page;
+#endif
 
 	amdgpu_ttm_backend_unbind(bdev, ttm);
 
@@ -1261,12 +1263,14 @@ static void amdgpu_ttm_tt_unpopulate(struct ttm_device *bdev,
 	if (ttm->page_flags & TTM_TT_FLAG_EXTERNAL)
 		return;
 
+#ifndef __DragonFly__ /* Leave page release to native/ttm/ttm_pool.c. */
 	for (i = 0; i < ttm->num_pages; ++i) {
 		page = ttm->pages[i];
 		if (unlikely(page == NULL))
 			continue;
 		pmap_page_protect(page, PROT_NONE);
 	}
+#endif
 
 	adev = amdgpu_ttm_adev(bdev);
 
@@ -1992,7 +1996,13 @@ int amdgpu_ttm_init(struct amdgpu_device *adev)
 
 	dma_set_max_seg_size(adev->dev, UINT_MAX);
 	/* No others user of address space so set it to 0 */
-#ifdef notyet
+#ifdef __DragonFly__ /* pc64 uses direct DMA and has no inode mapping. */
+	r = ttm_device_init(&adev->mman.bdev, &amdgpu_bo_driver, adev->dev,
+			       NULL,
+			       adev_to_drm(adev)->vma_offset_manager,
+			       adev->need_swiotlb,
+			       false);
+#elif defined(notyet)
 	r = ttm_device_init(&adev->mman.bdev, &amdgpu_bo_driver, adev->dev,
 			       adev_to_drm(adev)->anon_inode->i_mapping,
 			       adev_to_drm(adev)->vma_offset_manager,
@@ -2016,9 +2026,11 @@ int amdgpu_ttm_init(struct amdgpu_device *adev)
 		dev_err(adev->dev, "failed to init ttm pools(%d).\n", r);
 		return r;
 	}
+#ifndef __DragonFly__ /* Native TTM uses PCI resources without bus tags. */
 	adev->mman.bdev.iot = adev->iot;
 	adev->mman.bdev.memt = adev->memt;
 	adev->mman.bdev.dmat = adev->dmat;
+#endif
 	adev->mman.initialized = true;
 
 	if (!adev->gmc.is_app_apu) {
@@ -2032,8 +2044,8 @@ int amdgpu_ttm_init(struct amdgpu_device *adev)
 
 	/* Change the size here instead of the init above so only lpfn is affected */
 	amdgpu_ttm_set_buffer_funcs_status(adev, false);
-#if defined(CONFIG_64BIT) && defined(__linux__)
-#ifdef CONFIG_X86
+#if defined(CONFIG_64BIT) && (defined(__linux__) || defined(__DragonFly__)) /* Map the visible VRAM aperture. */
+#if defined(CONFIG_X86) && !defined(__DragonFly__) /* Use WC for the PCI aperture. */
 	if (adev->gmc.xgmi.connected_to_cpu)
 		adev->mman.aper_base_kaddr = ioremap_cache(adev->gmc.aper_base,
 				adev->gmc.visible_vram_size);
@@ -2265,7 +2277,7 @@ void amdgpu_ttm_fini(struct amdgpu_device *adev)
 	amdgpu_ttm_drv_reserve_vram_fini(adev);
 
 	if (adev->mman.aper_base_kaddr) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Balance the native aperture mapping. */
 		iounmap(adev->mman.aper_base_kaddr);
 #else
 		bus_space_unmap(adev->memt, adev->mman.aper_bsh,
