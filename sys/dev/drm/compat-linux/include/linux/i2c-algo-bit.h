@@ -27,6 +27,8 @@
 #ifndef _LINUX_I2C_ALGO_BIT_H_
 #define _LINUX_I2C_ALGO_BIT_H_
 
+struct i2c_adapter;
+
 struct i2c_algo_bit_data {
 	void *data;
 	void (*setsda) (void *data, int state);
