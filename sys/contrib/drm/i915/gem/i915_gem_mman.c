@@ -10,12 +10,17 @@
 #include <drm/drm_cache.h>
 
 #include "gt/intel_gt.h"
+#ifdef __DragonFly__ /* Declare the native anonymous object and VM helpers. */
+#include "gt/shmem_utils.h"
+#include "i915_vm.h"
+#endif
 #include "gt/intel_gt_requests.h"
 
 #include "i915_drv.h"
 #include "i915_gem_evict.h"
 #include "i915_gem_gtt.h"
 #include "i915_gem_ioctls.h"
+#include "i915_gem_lmem.h"
 #include "i915_gem_object.h"
 #include "i915_gem_mman.h"
 #include "i915_mm.h"
@@ -68,8 +73,13 @@ i915_gem_mmap_ioctl(struct drm_device *dev, void *data,
 	vsize_t size;
 	int ret;
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__) /* Validate the rounded BSD mapping. */
+#ifdef __DragonFly__ /* Reject overflow before round_page. */
+	if (args->size == 0 || args->size > SIZE_MAX - PAGE_MASK ||
+	    args->offset & PAGE_MASK)
+#else
 	if (args->size == 0 || args->offset & PAGE_MASK)
+#endif
 		return -EINVAL;
 	size = round_page(args->size);
 	if (args->offset + size < args->offset)
@@ -137,6 +147,13 @@ i915_gem_mmap_ioctl(struct drm_device *dev, void *data,
 		mmap_write_unlock(mm);
 		if (IS_ERR_VALUE(addr))
 			goto err;
+	}
+	i915_gem_object_put(obj);
+#elif defined(__DragonFly__) /* sys/dev/drm/i915/i915_gem_dfly.c maps the anonymous VM object. */
+	ret = i915_dfly_mmap_ioctl_map(obj, args, size, &addr);
+	if (ret) {
+		addr = ret;
+		goto err;
 	}
 	i915_gem_object_put(obj);
 #else
@@ -225,7 +242,11 @@ static unsigned int tile_row_pages(const struct drm_i915_gem_object *obj)
  */
 int i915_gem_mmap_gtt_version(void)
 {
+#ifdef __DragonFly__ /* The native pager requires the exact MMAP_OFFSET. */
+	return 4;
+#else
 	return 5;
+#endif
 }
 
 static inline struct i915_gtt_view
@@ -590,7 +611,7 @@ out:
 	return len;
 }
 
-#else /* !__linux__ */
+#elif !defined(__DragonFly__) /* The native pager does not use UVM faults. */
 
 static int i915_error_to_vmf_fault(int err)
 {
@@ -1004,6 +1025,7 @@ out:
 
 void i915_gem_object_runtime_pm_release_mmap_offset(struct drm_i915_gem_object *obj)
 {
+#ifndef __DragonFly__ /* GGTT user mappings are rejected at offset creation. */
 	struct ttm_buffer_object *bo = i915_gem_to_ttm(obj);
 	struct ttm_device *bdev = bo->bdev;
 
@@ -1018,6 +1040,7 @@ void i915_gem_object_runtime_pm_release_mmap_offset(struct drm_i915_gem_object *
 	GEM_BUG_ON(!obj->userfault_count);
 	list_del(&obj->userfault_link);
 	obj->userfault_count = 0;
+#endif
 }
 
 void i915_gem_object_release_mmap_offset(struct drm_i915_gem_object *obj)
@@ -1130,6 +1153,9 @@ mmap_offset_attach(struct drm_i915_gem_object *obj,
 	mmo->obj = obj;
 	mmo->mmap_type = mmap_type;
 	drm_vma_node_reset(&mmo->vma_node);
+#ifdef __DragonFly__ /* sys/dev/drm/i915/i915_gem_dfly.c looks up the offset owner. */
+	mmo->vma_node.driver_private = mmo;
+#endif
 
 	err = drm_vma_offset_add(obj->base.dev->vma_offset_manager,
 				 &mmo->vma_node, obj->base.size / PAGE_SIZE);
@@ -1152,8 +1178,16 @@ insert:
 	mmo = insert_mmo(obj, mmo);
 	GEM_BUG_ON(lookup_mmo(obj, mmap_type) != mmo);
 out:
+#ifdef __DragonFly__ /* Propagate per-file access grant failures. */
+	if (file) {
+		err = drm_vma_node_allow_once(&mmo->vma_node, file);
+		if (err)
+			return ERR_PTR(err);
+	}
+#else
 	if (file)
 		drm_vma_node_allow_once(&mmo->vma_node, file);
+#endif
 	return mmo;
 
 err:
@@ -1171,6 +1205,11 @@ __assign_mmap_offset(struct drm_i915_gem_object *obj,
 	if (i915_gem_object_never_mmap(obj))
 		return -ENODEV;
 
+#ifdef __DragonFly__
+	if (mmap_type == I915_MMAP_TYPE_FIXED && i915_dfly_mmap_needs_lmem(obj))
+		return -EOPNOTSUPP;
+#endif
+
 	if (obj->ops->mmap_offset)  {
 		if (mmap_type != I915_MMAP_TYPE_FIXED)
 			return -ENODEV;
@@ -1181,6 +1220,10 @@ __assign_mmap_offset(struct drm_i915_gem_object *obj,
 
 	if (mmap_type == I915_MMAP_TYPE_FIXED)
 		return -ENODEV;
+#ifdef __DragonFly__ /* The native pager supports anonymous backing only. */
+	if (mmap_type == I915_MMAP_TYPE_GTT || !obj->base.uao)
+		return -EOPNOTSUPP;
+#endif
 
 	if (mmap_type != I915_MMAP_TYPE_GTT &&
 	    !i915_gem_object_has_struct_page(obj) &&
@@ -1508,7 +1551,7 @@ int i915_gem_mmap(struct file *filp, struct vm_area_struct *vma)
 	return i915_gem_object_mmap(obj, mmo, vma);
 }
 
-#else /* !__linux__ */
+#elif !defined(__DragonFly__) /* See sys/dev/drm/i915/i915_gem_dfly.c for mmap. */
 
 /*
  * This overcomes the limitation in drm_gem_mmap's assignment of a
