@@ -208,13 +208,22 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_print.h>
 #include <drm/drm_syncobj.h>
+#ifdef __DragonFly__ /* Collect multiple waits in a fence array. */
+#include <linux/dma-fence-array.h>
+#endif
 #include <drm/drm_utils.h>
 
 #include "drm_internal.h"
+#ifdef __DragonFly__ /* FD lookup lives in sys/dev/drm/drm/drm_syncobj_dfly.c. */
+int drm_syncobj_dfly_fd_to_handle(struct drm_file *file_private,
+    int fd, u32 *handle);
+#endif
 
 struct syncobj_wait_entry {
 	struct list_head node;
-#ifdef __linux__
+#ifdef __DragonFly__
+	struct linux_waiter *task;
+#elif defined(__linux__)
 	struct task_struct *task;
 #else
 	struct proc *task;
@@ -445,6 +454,9 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 {
 	struct drm_syncobj *syncobj = drm_syncobj_find(file_private, handle);
 	struct syncobj_wait_entry wait;
+#ifdef __DragonFly__
+	struct linux_waiter waiter = { 0 };
+#endif
 	u64 timeout = nsecs_to_jiffies64(DRM_SYNCOBJ_WAIT_FOR_SUBMIT_TIMEOUT);
 	int ret;
 
@@ -489,7 +501,9 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 		goto out;
 
 	memset(&wait, 0, sizeof(wait));
-#ifdef __linux__
+#ifdef __DragonFly__
+	wait.task = &waiter;
+#elif defined(__linux__)
 	wait.task = current;
 #else
 	wait.task = curproc;
@@ -498,7 +512,11 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 	drm_syncobj_fence_add_wait(syncobj, &wait);
 
 	do {
+#ifdef __DragonFly__
+		linux_waiter_set(&waiter, TASK_INTERRUPTIBLE);
+#else
 		set_current_state(TASK_INTERRUPTIBLE);
+#endif
 		if (wait.fence) {
 			ret = 0;
 			break;
@@ -513,10 +531,16 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 			break;
 		}
 
+#ifdef __DragonFly__
+		timeout = linux_waiter_timeout(&waiter, timeout);
+#else
                 timeout = schedule_timeout(timeout);
+#endif
 	} while (1);
 
+#ifndef __DragonFly__
 	__set_current_state(TASK_RUNNING);
+#endif
 	*fence = wait.fence;
 
 	if (wait.node.next)
@@ -684,6 +708,7 @@ static const struct file_operations drm_syncobj_file_fops = {
  *
  * Returns 0 on success or a negative error value on failure.
  */
+#ifndef __DragonFly__ /* sys/dev/drm/drm/drm_syncobj_dfly.c creates the file. */
 int drm_syncobj_get_fd(struct drm_syncobj *syncobj, int *p_fd)
 {
 	STUB();
@@ -712,6 +737,7 @@ int drm_syncobj_get_fd(struct drm_syncobj *syncobj, int *p_fd)
 #endif
 }
 EXPORT_SYMBOL(drm_syncobj_get_fd);
+#endif
 
 static int drm_syncobj_handle_to_fd(struct drm_file *file_private,
 				    u32 handle, int *p_fd)
@@ -730,6 +756,7 @@ static int drm_syncobj_handle_to_fd(struct drm_file *file_private,
 static int drm_syncobj_fd_to_handle(struct drm_file *file_private,
 				    int fd, u32 *handle)
 {
+#ifndef __DragonFly__ /* Delegate to sys/dev/drm/drm/drm_syncobj_dfly.c. */
 	STUB();
 	return -ENOSYS;
 #ifdef notyet
@@ -760,6 +787,9 @@ static int drm_syncobj_fd_to_handle(struct drm_file *file_private,
 		drm_syncobj_put(syncobj);
 
 	return ret;
+#endif
+#else
+	return drm_syncobj_dfly_fd_to_handle(file_private, fd, handle);
 #endif
 }
 
@@ -1128,6 +1158,9 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 						  ktime_t *deadline)
 {
 	struct syncobj_wait_entry *entries;
+#ifdef __DragonFly__
+	struct linux_waiter waiter = { 0 };
+#endif
 	struct dma_fence *fence;
 	uint64_t *points;
 	uint32_t signaled_count, i;
@@ -1165,7 +1198,9 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 	for (i = 0; i < count; ++i) {
 		struct dma_fence *fence;
 
-#ifdef __linux__
+#ifdef __DragonFly__
+		entries[i].task = &waiter;
+#elif defined(__linux__)
 		entries[i].task = current;
 #else
 		entries[i].task = curproc;
@@ -1224,7 +1259,11 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 	}
 
 	do {
+#ifdef __DragonFly__
+		linux_waiter_set(&waiter, TASK_INTERRUPTIBLE);
+#else
 		set_current_state(TASK_INTERRUPTIBLE);
+#endif
 
 		signaled_count = 0;
 		for (i = 0; i < count; ++i) {
@@ -1262,11 +1301,17 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 			goto done_waiting;
 		}
 
+#ifdef __DragonFly__
+		timeout = linux_waiter_timeout(&waiter, timeout);
+#else
 		timeout = schedule_timeout(timeout);
+#endif
 	} while (1);
 
 done_waiting:
+#ifndef __DragonFly__
 	__set_current_state(TASK_RUNNING);
+#endif
 
 cleanup_entries:
 	for (i = 0; i < count; ++i) {

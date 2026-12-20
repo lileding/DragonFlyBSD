@@ -126,7 +126,9 @@ void drm_syncobj_replace_fence(struct drm_syncobj *syncobj,
 int drm_syncobj_find_fence(struct drm_file *file_private,
 			   u32 handle, u64 point, u64 flags,
 			   struct dma_fence **fence);
+#ifndef __DragonFly__ /* Already declared above drm_syncobj_put(). */
 void drm_syncobj_free(struct kref *kref);
+#endif
 int drm_syncobj_create(struct drm_syncobj **out_syncobj, uint32_t flags,
 		       struct dma_fence *fence);
 int drm_syncobj_get_handle(struct drm_file *file_private,
