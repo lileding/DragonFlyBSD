@@ -17,7 +17,7 @@
 #include "gt/intel_gt_mcr.h"
 #include "gt/intel_gt_regs.h"
 
-#ifdef CONFIG_64BIT
+#if defined(CONFIG_64BIT) && !defined(__DragonFly__) /* newbus retains ownership of BAR sizing. */
 static void _release_bars(struct pci_dev *pdev)
 {
 	STUB();
@@ -142,8 +142,10 @@ region_lmem_release(struct intel_memory_region *mem)
 	int ret;
 
 	ret = intel_region_ttm_fini(mem);
+#ifndef __DragonFly__ /* Release the mapping below. */
 	STUB();
-#ifdef notyet
+#endif
+#if defined(notyet) || defined(__DragonFly__) /* Balance WC mapping initialization. */
 	io_mapping_fini(&mem->iomap);
 #endif
 
@@ -155,7 +157,7 @@ region_lmem_init(struct intel_memory_region *mem)
 {
 	int ret;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Manage WC mappings via compat-linux/linux_iomapping.c. */
 	if (!io_mapping_init_wc(&mem->iomap,
 				mem->io.start,
 				resource_size(&mem->io)))
@@ -191,7 +193,7 @@ region_lmem_init(struct intel_memory_region *mem)
 	return 0;
 
 out_no_buddy:
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Manage WC mappings via compat-linux/linux_iomapping.c. */
 	io_mapping_fini(&mem->iomap);
 #endif
 
@@ -251,7 +253,7 @@ static struct intel_memory_region *setup_lmem(struct intel_gt *gt)
 	if (!IS_DGFX(i915))
 		return ERR_PTR(-ENODEV);
 
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Validate the local memory aperture. */
 	if (!i915_pci_resource_valid(pdev, GEN12_LMEM_BAR))
 		return ERR_PTR(-ENXIO);
 #endif
@@ -290,7 +292,7 @@ static struct intel_memory_region *setup_lmem(struct intel_gt *gt)
 				  mul_u32_u32(i915->params.lmem_size, SZ_1M));
 	}
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Get the aperture from native PCI resources. */
 	io_start = pci_resource_start(pdev, GEN12_LMEM_BAR);
 	io_size = min(pci_resource_len(pdev, GEN12_LMEM_BAR), lmem_size);
 #else
