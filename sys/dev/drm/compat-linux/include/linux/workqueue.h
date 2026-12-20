@@ -51,6 +51,8 @@ struct work_struct {
 };
 
 struct workqueue_worker {
+	SLIST_ENTRY(workqueue_worker) live_entry;
+	bool stopping;
 	STAILQ_HEAD(ws_list, work_struct) ws_list_head;
 	struct thread *worker_thread;
 	struct lock worker_lock;
@@ -139,6 +141,7 @@ static inline bool schedule_delayed_work(struct delayed_work *dwork,
         return queue_delayed_work(system_wq, dwork, delay);
 }
 
+bool cancel_work(struct work_struct *work);
 bool cancel_work_sync(struct work_struct *work);
 bool cancel_delayed_work(struct delayed_work *dwork);
 bool cancel_delayed_work_sync(struct delayed_work *dwork);
@@ -181,5 +184,35 @@ void destroy_workqueue(struct workqueue_struct *wq);
 void destroy_work_on_stack(struct work_struct *work);
 
 void destroy_delayed_work_on_stack(struct delayed_work *work);
+
+
+#include <linux/rcupdate.h>
+
+struct rcu_work {
+	struct work_struct work;
+	struct rcu_head rcu;
+	struct workqueue_struct *wq;
+};
+
+static inline void
+INIT_RCU_WORK(struct rcu_work *work, void (*func)(struct work_struct *))
+{
+	INIT_WORK(&work->work, func);
+	work->wq = NULL;
+}
+
+bool queue_rcu_work(struct workqueue_struct *wq, struct rcu_work *rwork);
+
+
+#ifndef WQ_MEM_RECLAIM
+#define WQ_MEM_RECLAIM	0
+#endif
+
+static inline bool
+queue_work_node(int node, struct workqueue_struct *wq, struct work_struct *work)
+{
+	(void)node;
+	return queue_work(wq, work);
+}
 
 #endif	/* _LINUX_WORKQUEUE_H_ */
