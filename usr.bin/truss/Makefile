@@ -4,7 +4,7 @@ PROG=	truss
 SRCS=	main.c setup.c syscalls.c syscalls.h ioctl.c ${MACHINE_ARCH}-fbsd.c
 
 CFLAGS+= -I${.CURDIR} -I${.CURDIR}/../../sys
-CFLAGS+= -I${.CURDIR}/../../sys/dev/drm/include -I.
+CFLAGS+= -I${.CURDIR}/../../sys/dev/drm/imported/include -I.
 CFLAGS+= -I${.CURDIR}/../../sys/contrib/dev/acpica/source/include
 
 CLEANFILES+=syscalls.master syscalls.h ioctl.c

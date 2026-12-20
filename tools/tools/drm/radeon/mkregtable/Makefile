@@ -8,8 +8,8 @@ NOMAN=
 
 MKREGTABLE=	${PROG}
 KERNSRCDIR=	${.CURDIR}/../../../../../sys
-REG_SRCS_DIR=	${KERNSRCDIR}/dev/drm/radeon/reg_srcs
-REG_DEST_DIR=	${KERNSRCDIR}/dev/drm/radeon
+REG_SRCS_DIR=	${KERNSRCDIR}/dev/drm/imported/radeon/reg_srcs
+REG_DEST_DIR=	${KERNSRCDIR}/dev/drm/imported/radeon
 
 regtables:					\
 	${REG_DEST_DIR}/rn50_reg_safe.h		\

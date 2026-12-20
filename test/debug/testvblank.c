@@ -1,6 +1,6 @@
 
 /*
- * cc testvblank.c -o ~/bin/testvblank -I/usr/src/sys/dev/drm/include
+ * cc testvblank.c -o ~/bin/testvblank -I/usr/src/sys/dev/drm/imported/include
  *
  * Should print one 'x' every 10 vblanks (6/sec @ 60Hz, 3/sec @ 30Hz).
  * Uses DRM ioctl.
@@ -8,7 +8,7 @@
 #include <sys/types.h>
 #include <sys/ioctl.h>
 #include <sys/file.h>
-#include <uapi_drm/drm.h>
+#include <uapi/drm/drm.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
