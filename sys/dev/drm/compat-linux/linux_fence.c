@@ -72,7 +72,7 @@ dma_fence_context_alloc(unsigned num)
 
 struct default_wait_cb {
 	struct dma_fence_cb base;
-	struct task_struct *task;
+	void *waiter;
 };
 
 static void
@@ -81,7 +81,18 @@ dma_fence_default_wait_cb(struct dma_fence *fence, struct dma_fence_cb *cb)
 	struct default_wait_cb *wait =
 		container_of(cb, struct default_wait_cb, base);
 
-	wake_up_process(wait->task);
+	wakeup(wait->waiter);
+}
+
+/* A single sleep may cover only part of a finite 64-bit timeout. */
+static long
+dma_fence_wait_remaining(long remaining, u64 start, int error)
+{
+	if (error == EINTR || error == ERESTART)
+		return -ERESTARTSYS;
+	if (remaining == MAX_SCHEDULE_TIMEOUT)
+		return remaining;
+	return remaining - min((u64)remaining, get_jiffies_64() - start);
 }
 
 long
@@ -118,40 +129,24 @@ dma_fence_default_wait(struct dma_fence *fence, bool intr, signed long timeout)
 	}
 
 	cb.base.func = dma_fence_default_wait_cb;
-	cb.task = current;
+	cb.waiter = &cb;
 	list_add(&cb.base.node, &fence->cb_list);
 
-	while (ret > 0) {
-		if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
-			break;
-		}
-		if (intr) {
-			__set_current_state(TASK_INTERRUPTIBLE);
-		}
-		else {
-			__set_current_state(TASK_UNINTERRUPTIBLE);
-		}
+	/* lksleep interlocks the waiter before dropping the fence lock. */
+	while (ret > 0 &&
+	    !test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
 		crit_exit();
-		/* wake_up_process() directly uses task_struct pointers as sleep identifiers */
 		start = get_jiffies_64();
-		err = lksleep(current, fence->lock, intr ? PCATCH : 0,
+		err = lksleep(&cb, fence->lock, intr ? PCATCH : 0,
 		    "dmafence", linux_timeout_slice(ret));
 		crit_enter();
-		if (err == EINTR || err == ERESTART) {
-			ret = -ERESTARTSYS;
-			break;
-		}
-		if (ret != MAX_SCHEDULE_TIMEOUT) {
-			ret -= min((u64)ret, get_jiffies_64() - start);
-			if (!ret && test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
-			    &fence->flags))
-				ret = 1;
-		}
+		ret = dma_fence_wait_remaining(ret, start, err);
 	}
+	if (!ret && test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
+		ret = 1;
 
 	if (!list_empty(&cb.base.node))
 		list_del(&cb.base.node);
-	__set_current_state(TASK_RUNNING);
 out:
 	crit_exit();
 	lockmgr(fence->lock, LK_RELEASE);
@@ -181,7 +176,9 @@ dma_fence_wait_any_timeout(struct dma_fence **fences, uint32_t count,
 {
 	struct default_wait_cb *cb;
 	long ret = timeout;
-	int i;
+	int flags = intr ? PCATCH : 0;
+	int i, err;
+	u64 start;
 
 	if (timeout < 0 || !count)
 		return -EINVAL;
@@ -202,7 +199,7 @@ dma_fence_wait_any_timeout(struct dma_fence **fences, uint32_t count,
 
 	for (i = 0; i < count; i++) {
 		struct dma_fence *fence = fences[i];
-		cb[i].task = current;
+		cb[i].waiter = cb;
 		if (dma_fence_add_callback(fence, &cb[i].base,
 		    dma_fence_default_wait_cb)) {
 			if (idx)
@@ -212,26 +209,24 @@ dma_fence_wait_any_timeout(struct dma_fence **fences, uint32_t count,
 	}
 
 	/*
-	 * Publish the sleep state before testing the fences.  A callback
-	 * between the test and schedule_timeout() sets TASK_RUNNING under
-	 * kt_spin, interlocking with the latter's ssleep().
+	 * The fences need not share a lock.  Interlock before rechecking
+	 * their completion bits so a callback cannot race us into sleep.
 	 */
-	for (;;) {
-		set_current_state(intr ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE);
+	while (ret > 0) {
+		tsleep_interlock(cb, flags);
 		if (dma_fence_test_signaled_any(fences, count, idx)) {
-			if (!ret)
-				ret = 1;
+			crit_enter();
+			tsleep_remove(curthread);
+			crit_exit();
 			break;
 		}
-		if (!ret)
-			break;
-		if (intr && signal_pending(current)) {
-			ret = -ERESTARTSYS;
-			break;
-		}
-		ret = schedule_timeout(ret);
+		start = get_jiffies_64();
+		err = tsleep(cb, flags | PINTERLOCKED, "dfwat",
+		    linux_timeout_slice(ret));
+		ret = dma_fence_wait_remaining(ret, start, err);
 	}
-	__set_current_state(TASK_RUNNING);
+	if (!ret && dma_fence_test_signaled_any(fences, count, idx))
+		ret = 1;
 
 cb_cleanup:
 	while (i-- > 0)
