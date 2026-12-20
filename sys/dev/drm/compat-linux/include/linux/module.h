@@ -40,26 +40,34 @@
 #include <linux/jump_label.h>
 #include <linux/export.h>
 
+#ifndef MODULE_AUTHOR
 #define MODULE_AUTHOR(name)
-#define MODULE_DESCRIPTION(name)
+#endif
 
 #ifndef MODULE_VERSION
 #define MODULE_VERSION(name)
-#endif
-
-#ifndef MODULE_LICENSE
-#define MODULE_LICENSE(name)
 #endif
 
 #define	THIS_MODULE	((struct module *)0)
 
 #define MODULE_FIRMWARE(name)
 
+#ifdef DRM_INIT_ON_ATTACH
+#define module_init(fname) \
+	_Static_assert(__builtin_strcmp(#fname, DRM_INIT_ON_ATTACH) == 0, \
+	    "unexpected module_init in attach-initialized driver")
+#else
 #define module_init(fname)	\
 	SYSINIT(fname, SI_SUB_DRIVERS, SI_ORDER_FIRST, fname, NULL);
+#endif
 #define module_exit(fname)	\
 	SYSUNINIT(fname, SI_SUB_DRIVERS, SI_ORDER_SECOND, fname, NULL);
 
 #define MODULE_DEVICE_TABLE(type, name)
+
+
+#ifndef MODULE_IMPORT_NS
+#define MODULE_IMPORT_NS(ns)
+#endif
 
 #endif	/* _LINUX_MODULE_H_ */

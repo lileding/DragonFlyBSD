@@ -27,6 +27,22 @@
 #ifndef _LINUX_EXPORT_H_
 #define _LINUX_EXPORT_H_
 
+/* These metadata annotations accompany exported DRM code. */
+#ifndef MODULE_AUTHOR
+#define MODULE_AUTHOR(name)
+
+#ifndef EXPORT_SYMBOL_FOR_TESTS_ONLY
+#define EXPORT_SYMBOL_FOR_TESTS_ONLY(x)
+#endif
+
+#endif
+#ifndef MODULE_DESCRIPTION
+#define MODULE_DESCRIPTION(name)
+#endif
+#ifndef MODULE_LICENSE
+#define MODULE_LICENSE(name)
+#endif
+
 #define EXPORT_SYMBOL(name)
 #define EXPORT_SYMBOL_GPL(name)
 

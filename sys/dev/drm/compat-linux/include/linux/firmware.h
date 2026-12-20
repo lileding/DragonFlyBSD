@@ -31,6 +31,7 @@
 #include <sys/bus.h>
 #include <sys/firmware.h>
 #include <linux/types.h>
+#include <linux/module.h>
 #include <linux/compiler.h>
 #include <linux/gfp.h>
 #include <linux/device.h>
@@ -42,6 +43,13 @@ request_firmware(const struct firmware **fw, const char *name, __unused struct d
 		return 0;
 	}
 	return -ENOENT;
+}
+
+static inline int
+firmware_request_nowarn(const struct firmware **fw, const char *name,
+    struct device *dev)
+{
+	return request_firmware(fw, name, dev);
 }
 
 static inline int

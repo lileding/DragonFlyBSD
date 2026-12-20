@@ -47,10 +47,12 @@ enum kobject_action {
 	KOBJ_MAX
 };
 
+struct kobj_attribute { };
+
 struct kobject {
 	const char *name;
 	struct kref kref;
-	struct kobj_type *ktype;
+	const struct kobj_type *ktype;
 };
 
 struct kobj_type {
@@ -59,15 +61,12 @@ struct kobj_type {
 	struct attribute **default_attrs;
 };
 
-static inline int
-kobject_uevent_env(struct kobject *kobj, enum kobject_action action, char *envp[])
-{
-	return 0;
-}
+static inline int __kobject_noop(void) { return 0; }
+#define kobject_uevent_env(kobj, action, envp)	__kobject_noop()
 
 extern __printf(4, 5) __must_check
 int kobject_init_and_add(struct kobject *kobj,
-			 struct kobj_type *ktype, struct kobject *parent,
+			 const struct kobj_type *ktype, struct kobject *parent,
 			 const char *fmt, ...);
 
 extern void kobject_release(struct kref *kref);
@@ -75,7 +74,8 @@ extern void kobject_release(struct kref *kref);
 static inline void
 kobject_put(struct kobject *kobj)
 {
-	if (kobj != NULL)
+	/* Drivers may skip sysfs setup but still put embedded objects. */
+	if (kobj != NULL && kobj->ktype != NULL)
 		kref_put(&kobj->kref, kobject_release);
 }
 
