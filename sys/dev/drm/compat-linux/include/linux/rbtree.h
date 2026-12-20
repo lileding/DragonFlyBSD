@@ -150,6 +150,20 @@ rb_link_node(struct rb_node *node, struct rb_node *parent,
 }
 
 static inline void
+rb_add(struct rb_node *node, struct rb_root *root,
+    bool (*less)(struct rb_node *, const struct rb_node *))
+{
+	struct rb_node **link = &root->rb_node, *parent = NULL;
+
+	while (*link) {
+		parent = *link;
+		link = less(node, parent) ? &parent->rb_left : &parent->rb_right;
+	}
+	rb_link_node(node, parent, link);
+	rb_insert_color(node, root);
+}
+
+static inline void
 rb_replace_node(struct rb_node *victim, struct rb_node *new,
     struct rb_root *root)
 {
@@ -173,5 +187,18 @@ rb_replace_node(struct rb_node *victim, struct rb_node *new,
 #define LINUX_RB_ROOT		(struct rb_root) { NULL }
 
 #define LINUX_RB_ROOT_CACHED (struct rb_root_cached) { {NULL, }, NULL }
+
+/* The BSD RB_ROOT(head) macro can coexist with a bare initializer name. */
+static const struct rb_root RB_ROOT = LINUX_RB_ROOT;
+#define RB_ROOT_CACHED LINUX_RB_ROOT_CACHED
+
+
+static inline struct rb_node *
+rb_add_cached(struct rb_node *node, struct rb_root_cached *tree,
+	      bool (*less)(struct rb_node *, const struct rb_node *))
+{
+	rb_add(node, &tree->rb_root, less);
+	return NULL;
+}
 
 #endif	/* _LINUX_RBTREE_H_ */

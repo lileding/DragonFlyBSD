@@ -47,7 +47,7 @@ struct list_head {
 #define	LIST_HEAD_INIT(name)	{ .prev = &(name), .next = &(name) }
 
 #define DRM_LIST_HEAD(name) \
-	struct list_head name = LIST_HEAD_INIT(name) 
+	struct list_head name = LIST_HEAD_INIT(name)
 
 static inline void
 INIT_LIST_HEAD(struct list_head *list)
@@ -55,11 +55,22 @@ INIT_LIST_HEAD(struct list_head *list)
 
 	list->next = list->prev = list;
 }
- 
+
 static inline struct list_head *
 list_first(const struct list_head *head)
 {
 	return head->next;
+}
+
+static inline size_t
+list_count_nodes(const struct list_head *head)
+{
+	const struct list_head *node;
+	size_t count = 0;
+
+	for (node = head->next; node != head; node = node->next)
+		count++;
+	return count;
 }
 
 static inline struct list_head *
@@ -143,6 +154,10 @@ list_del_init(struct list_head *entry)
 
 #define list_first_entry_or_null(ptr, type, member) \
 	(list_empty(ptr) ? NULL: list_first_entry(ptr, type, member))
+
+#define list_is_first(entry, head) ((entry)->prev == (head))
+#define list_last_entry_or_null(head, type, member) \
+	(list_empty(head) ? NULL : list_last_entry(head, type, member))
 
 #define list_last_entry(ptr, type, field) \
 	list_entry(list_last((ptr)), type, field)
@@ -236,6 +251,13 @@ list_move_tail(struct list_head *entry, struct list_head *head)
 }
 
 static inline void
+list_rotate_to_front(struct list_head *entry, struct list_head *head)
+{
+	if (entry != head && !list_is_first(entry, head))
+		list_move_tail(head, entry);
+}
+
+static inline void
 list_bulk_move_tail(struct list_head *head, struct list_head *first,
     struct list_head *last)
 {
@@ -248,7 +270,7 @@ list_bulk_move_tail(struct list_head *head, struct list_head *first,
 }
 
 static inline void
-_list_splice(const struct list_head *list, struct list_head *prev,  
+_list_splice(const struct list_head *list, struct list_head *prev,
     struct list_head *next)
 {
 	struct list_head *first;
@@ -269,7 +291,7 @@ list_splice(const struct list_head *list, struct list_head *head)
 {
 
 	_list_splice(list, head, head->next);
-} 
+}
 
 static inline void
 list_splice_tail(struct list_head *list, struct list_head *head)
@@ -277,7 +299,7 @@ list_splice_tail(struct list_head *list, struct list_head *head)
 
 	_list_splice(list, head->prev, head);
 }
- 
+
 static inline void
 list_splice_init(struct list_head *list, struct list_head *head)
 {
@@ -285,7 +307,7 @@ list_splice_init(struct list_head *list, struct list_head *head)
 	_list_splice(list, head, head->next);
 	INIT_LIST_HEAD(list);
 }
- 
+
 static inline void
 list_splice_tail_init(struct list_head *list, struct list_head *head)
 {
@@ -367,7 +389,7 @@ hlist_add_before(struct hlist_node *n, struct hlist_node *next)
 	next->pprev = &n->next;
 	*(n->pprev) = n;
 }
- 
+
 static inline void
 hlist_add_after(struct hlist_node *n, struct hlist_node *next)
 {
@@ -378,7 +400,7 @@ hlist_add_after(struct hlist_node *n, struct hlist_node *next)
 	if (next->next)
 		next->next->pprev = &next->next;
 }
- 
+
 static inline void
 hlist_move_list(struct hlist_head *old, struct hlist_head *new)
 {
@@ -448,7 +470,7 @@ static inline int list_is_last(const struct list_head *list,
 {
         return list->next == head;
 }
- 
+
 #define	hlist_entry(ptr, type, field)	container_of(ptr, type, field)
 
 #define	hlist_for_each(p, head)						\

@@ -37,7 +37,8 @@ struct llist_head {
 };
 
 #define llist_entry(ptr, type, member) \
-	((ptr) ? container_of(ptr, type, member) : NULL)
+	({ struct llist_node *__entry = (ptr); \
+	   __entry ? container_of(__entry, type, member) : NULL; })
 
 static inline struct llist_node *
 llist_del_all(struct llist_head *head)
@@ -83,6 +84,23 @@ llist_empty(struct llist_head *head)
 {
 	return (head->first == NULL);
 }
+
+static inline bool
+llist_add_batch(struct llist_node *first, struct llist_node *last,
+    struct llist_head *head)
+{
+	struct llist_node *old;
+
+	do {
+		old = head->first;
+		last->next = old;
+	} while (!atomic_cmpset_ptr(&head->first, old, first));
+	return old == NULL;
+}
+
+#define llist_for_each_safe(pos, nextp, first) \
+	for ((pos) = (first); (pos) && (((nextp) = (pos)->next), true); \
+	    (pos) = (nextp))
 
 #define llist_for_each_entry_safe(pos, n, node, member) 		\
 	for (pos = llist_entry((node), __typeof(*pos), member); 	\
