@@ -162,7 +162,11 @@ void amdgpu_irq_disable_all(struct amdgpu_device *adev)
  * Returns:
  * result of handling the IRQ, as defined by &irqreturn_t
  */
+#ifdef __DragonFly__ /* Match the compat-linux/linux_irq.c handler signature. */
+static irqreturn_t amdgpu_irq_handler(int irq, void *arg)
+#else
 irqreturn_t amdgpu_irq_handler(void *arg)
+#endif
 {
 	struct drm_device *dev = (struct drm_device *) arg;
 	struct amdgpu_device *adev = drm_to_adev(dev);
@@ -300,6 +304,9 @@ int amdgpu_irq_init(struct amdgpu_device *adev)
 		adev->irq.msi_enabled = true;
 		dev_dbg(adev->dev, "using MSI/MSI-X.\n");
 	}
+#elif defined(__DragonFly__) /* Enable MSI through the native PCI API. */
+	adev->irq.msi_enabled = amdgpu_msi_ok(adev) &&
+		pci_enable_msi(adev->pdev) == 0;
 #endif
 
 	INIT_WORK(&adev->irq.ih1_work, amdgpu_irq_handle_ih1);
