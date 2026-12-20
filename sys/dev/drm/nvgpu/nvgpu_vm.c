@@ -951,6 +951,230 @@ nvgpu_vm_bind_segment_add_sysmem_mem(
 }
 
 /*
+ * nvgpu_vm_bind_2m_split_plan_*()
+ *
+ * Ownership:
+ *   Owns prepared, unlinked child PTs returned by the VMM prepare helper.
+ *   Once a split is committed, ownership transfers to vmm and the plan drops
+ *   its pointer.
+ *
+ * Lifetime:
+ *   The plan spans the prepare and commit halves of one 2 MiB materialize.
+ *   Fini releases only PTs that were prepared but never committed.
+ *
+ * Threading:
+ *   Used while vm->vm_lock serializes the VM.  Prepare may allocate; commit
+ *   only links already prepared PTs and performs deterministic VMM writes.
+ */
+static void
+nvgpu_vm_bind_2m_split_plan_init(
+    struct nvgpu_vm_bind_2m_split_plan *plan)
+{
+	plan->splits = NULL;
+	plan->count = 0;
+	plan->capacity = 0;
+}
+
+static void
+nvgpu_vm_bind_2m_split_plan_fini(struct nvgsp_vmm *vmm,
+    struct nvgpu_vm_bind_2m_split_plan *plan)
+{
+	for (uint32_t i = 0; i < plan->count; i++) {
+		if (!plan->splits[i].committed)
+			nvgsp_vmm_abort_split_vram_2m(vmm,
+			    plan->splits[i].pt);
+	}
+	if (plan->splits != NULL)
+		_kfree(plan->splits, M_NVGPU_VM);
+	plan->splits = NULL;
+	plan->count = 0;
+	plan->capacity = 0;
+}
+
+static int
+nvgpu_vm_bind_2m_split_plan_reserve(
+    struct nvgpu_vm_bind_2m_split_plan *plan, uint32_t required)
+{
+	struct nvgpu_vm_bind_2m_split *splits;
+	uint32_t capacity;
+
+	if (required <= plan->capacity)
+		return (0);
+
+	capacity = plan->capacity != 0 ? plan->capacity : 4;
+	while (capacity < required) {
+		if (capacity > UINT32_MAX / 2)
+			return (ENOMEM);
+		capacity *= 2;
+	}
+
+	splits = kmalloc((size_t)capacity * sizeof(*splits), M_NVGPU_VM,
+	    M_WAITOK);
+	if (splits == NULL)
+		return (ENOMEM);
+	if (plan->splits != NULL) {
+		memcpy(splits, plan->splits,
+		    plan->count * sizeof(*splits));
+		_kfree(plan->splits, M_NVGPU_VM);
+	}
+	plan->splits = splits;
+	plan->capacity = capacity;
+	return (0);
+}
+
+static int
+nvgpu_vm_bind_2m_split_plan_prepare(struct nvgsp_vmm *vmm,
+    struct nvgpu_vm_bind_2m_split_plan *plan, uint64_t addr)
+{
+	struct nvgsp_vmm_user_pt *pt;
+	int err;
+
+	for (uint32_t i = 0; i < plan->count; i++) {
+		if (plan->splits[i].addr == addr)
+			return (0);
+	}
+
+	err = nvgpu_vm_bind_2m_split_plan_reserve(plan, plan->count + 1);
+	if (err != 0)
+		return (err);
+
+	err = nvgsp_vmm_prepare_split_vram_2m(vmm, addr, &pt);
+	if (err != 0)
+		return (err);
+
+	plan->splits[plan->count].addr = addr;
+	plan->splits[plan->count].pt = pt;
+	plan->splits[plan->count].committed = false;
+	plan->count++;
+	return (0);
+}
+
+static int
+nvgpu_vm_bind_2m_split_plan_commit(struct nvgsp_vmm *vmm,
+    struct nvgpu_vm_bind_2m_split_plan *plan, uint64_t addr)
+{
+	int err;
+
+	for (uint32_t i = 0; i < plan->count; i++) {
+		if (plan->splits[i].addr != addr)
+			continue;
+		if (plan->splits[i].committed)
+			return (0);
+		err = nvgsp_vmm_commit_split_vram_2m_noflush(vmm, addr,
+		    plan->splits[i].pt);
+		if (err != 0)
+			return (err);
+		plan->splits[i].committed = true;
+		plan->splits[i].pt = NULL;
+		return (0);
+	}
+	return (ENOENT);
+}
+
+/*
+ * nvgpu_vm_bind_2m_split_plan_preflight()
+ *
+ * Ownership:
+ *   Borrows the caller-owned split plan and VMM.  It does not consume prepared
+ *   PTs, link child tables, write PD0 slots, or mutate the split plan.
+ *
+ * Lifetime:
+ *   A successful result proves every uncommitted split in the plan can be
+ *   consumed by the later commit pass while VM_BIND serialization is held.
+ *
+ * Threading:
+ *   Runs before materialize plan commit starts writing hardware state.  It may
+ *   acquire vmm->tok through the VMM check helper, but performs only read-only
+ *   validation.
+ */
+static int
+nvgpu_vm_bind_2m_split_plan_preflight(struct nvgsp_vmm *vmm,
+    const struct nvgpu_vm_bind_2m_split_plan *plan)
+{
+	int err;
+
+	for (uint32_t i = 0; i < plan->count; i++) {
+		if (plan->splits[i].committed)
+			continue;
+		err = nvgsp_vmm_check_split_vram_2m(vmm,
+		    plan->splits[i].addr, plan->splits[i].pt);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+/*
+ * nvgpu_vm_materialize_entry_*()
+ *
+ * Ownership:
+ *   The entry owns all detached bindings, split PTs, and paddr snapshots
+ *   prepared for one large live binding.  On commit, detached binding ownership
+ *   moves into the live VM tracker and committed split PTs move into the VMM.
+ *
+ * Lifetime:
+ *   Entries live inside one outer materialize plan.  Fini releases only
+ *   resources that were prepared but not consumed by a successful commit.
+ *
+ * Threading:
+ *   Prepare runs before the no-fail materialize commit and may allocate or pin.
+ *   Commit runs while VM_BIND and GSP serialization are held and only consumes
+ *   prepared resources.
+ */
+static void
+nvgpu_vm_materialize_entry_init(
+    struct nvgpu_vm_materialize_entry *entry)
+{
+	entry->binding = NULL;
+	nvgpu_vm_bind_segment_plan_init(&entry->segments);
+	nvgpu_vm_bind_2m_split_plan_init(&entry->split_plan);
+	LIST_INIT(&entry->new_bindings);
+	entry->is_2m = false;
+	entry->committed = false;
+}
+
+static void
+nvgpu_vm_materialize_entry_fini(struct nvgsp_vmm *vmm,
+    struct nvgpu_vm_materialize_entry *entry)
+{
+	if (!entry->committed)
+		nvgpu_vm_bindings_free_prepared(&entry->new_bindings);
+	nvgpu_vm_bind_2m_split_plan_fini(vmm, &entry->split_plan);
+	nvgpu_vm_bind_segment_plan_fini(&entry->segments);
+	entry->binding = NULL;
+}
+
+static uint32_t
+nvgpu_vm_bind_page_shift_bucket(uint8_t page_shift)
+{
+	switch (page_shift) {
+	case NVGPU_VM_PAGE_SHIFT_4K:
+		return (NVGPU_VM_BIND_PAGE_SHIFT_4K);
+	case NVGPU_VM_PAGE_SHIFT_64K:
+		return (NVGPU_VM_BIND_PAGE_SHIFT_64K);
+	case NVGPU_VM_PAGE_SHIFT_2M:
+		return (NVGPU_VM_BIND_PAGE_SHIFT_2M);
+	default:
+		return (NVGPU_VM_BIND_PAGE_SHIFT_4K);
+	}
+}
+
+static uint32_t
+nvgpu_vm_bind_domain_bucket(const struct nvgpu_bo *bo)
+{
+	if (bo != NULL && nvgpu_bo_is_vram(bo))
+		return (NVGPU_VM_BIND_DOMAIN_VRAM);
+	return (NVGPU_VM_BIND_DOMAIN_HOST);
+}
+
+static void
+nvgpu_vm_bind_note_reject(struct nvgpu_device *gpu, uint32_t reason,
+    uint64_t size)
+{
+	return;
+}
+
+/*
  * nvgpu_vm_bind_note_dirty_range()
  *
  * Ownership:
@@ -2242,6 +2466,719 @@ nvgpu_vm_binding_unlink_retire(struct nvgpu_vm_binding *binding,
 }
 
 /*
+ * nvgpu_vm_bindings_can_merge()
+ *
+ * Ownership:
+ *   Borrows two live binding records.  It does not acquire, transfer, or drop
+ *   GEM references, BO pins, or VMM ownership.
+ *
+ * Lifetime:
+ *   The result is valid only while both bindings stay linked in the same VM
+ *   tracker and no caller mutates their VA or BO-offset ranges.
+ *
+ * Threading:
+ *   Requires vm->vm_lock through the caller.  This is a pure predicate for
+ *   software mapping coalescing and does not inspect or write hardware PTEs.
+ */
+static bool
+nvgpu_vm_bindings_can_merge(const struct nvgpu_vm_binding *left,
+    const struct nvgpu_vm_binding *right)
+{
+	if (left == NULL || right == NULL)
+		return (false);
+	if (left->owner != right->owner)
+		return (false);
+	if (!left->pte_installed || !right->pte_installed)
+		return (false);
+	if (!left->bo_pinned || !right->bo_pinned)
+		return (false);
+	if (left->addr > UINT64_MAX - left->size ||
+	    left->bo_offset > UINT64_MAX - left->size)
+		return (false);
+	if (right->addr > UINT64_MAX - right->size ||
+	    right->bo_offset > UINT64_MAX - right->size)
+		return (false);
+	if (left->size > UINT64_MAX - right->size)
+		return (false);
+	if (left->addr + left->size != right->addr)
+		return (false);
+	if (left->bo_offset + left->size != right->bo_offset)
+		return (false);
+	if (left->bo != right->bo)
+		return (false);
+	if (left->pte_kind != right->pte_kind)
+		return (false);
+	if (left->page_shift != right->page_shift)
+		return (false);
+	return (true);
+}
+
+/*
+ * nvgpu_vm_bindings_merge_neighbors()
+ *
+ * Ownership:
+ *   Mutates vm's live mapping tracker and moves merged-away right-hand
+ *   bindings to retired_bindings.  The surviving left binding keeps one GEM
+ *   reference and one VM_BIND BO pin for the merged VA interval; retired
+ *   bindings keep their original ownership until the VM_BIND done fence is
+ *   visible.
+ *
+ * Lifetime:
+ *   The helper never changes hardware PTEs.  It only coalesces adjacent
+ *   software mappings whose PTE representation is already identical, so the
+ *   mapping tree remains isomorphic with the existing page table leaves.
+ *
+ * Threading:
+ *   Requires vm->vm_lock.  Call after the enclosing remap has installed
+ *   PTEs and spliced new mappings, before publishing the VM_BIND done fence.
+ */
+static void
+nvgpu_vm_bindings_merge_neighbors(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, uint64_t addr, uint64_t size,
+    struct nvgpu_vm_binding_list *retired_bindings)
+{
+	struct nvgpu_vm_binding *binding, *prev, *right;
+	uint64_t end = addr + size;
+	uint64_t merged_pages = 0;
+	uint64_t merged_count = 0;
+
+	if (size == 0 || LIST_FIRST(&vm->vm_bindings) == NULL)
+		return;
+	if (addr > UINT64_MAX - size)
+		return;
+
+	binding = nvgpu_vm_binding_tree_lower_bound(vm, addr);
+	if (binding != NULL) {
+		prev = nvgpu_vm_binding_tree_RB_PREV(binding);
+		if (prev != NULL)
+			binding = prev;
+	} else {
+		binding = nvgpu_vm_binding_tree_RB_MINMAX(
+		    &vm->vm_binding_tree, 1);
+	}
+
+	while (binding != NULL) {
+		uint64_t right_size;
+
+		if (binding->addr > end)
+			break;
+		right = nvgpu_vm_binding_tree_RB_NEXT(binding);
+		if (right == NULL)
+			break;
+		if (!nvgpu_vm_bindings_can_merge(binding, right)) {
+			binding = right;
+			continue;
+		}
+
+		right_size = right->size;
+		right->pte_installed = false;
+		nvgpu_vm_binding_unlink_retire(right, retired_bindings);
+		binding->size += right_size;
+		merged_count++;
+		merged_pages += right_size / NVGPU_VM_PAGE_SIZE_4K;
+	}
+
+	if (merged_count == 0)
+		return;
+	nvgpu_vm_bindings_recalc_max_end(vm);
+	nvgpu_log(NVGPU_LOG_DEBUG,
+	    "nvgpu vm: VM_BIND merged mappings count=%ju pages=%ju range=0x%016jx+0x%016jx\n",
+	    (uintmax_t)merged_count, (uintmax_t)merged_pages,
+	    (uintmax_t)addr, (uintmax_t)size);
+}
+
+static void
+nvgpu_vm_bind_note_promote(struct nvgpu_device *gpu, uint8_t page_shift,
+    uint64_t size)
+{
+	return;
+}
+
+static void
+nvgpu_vm_bind_note_promote_split(struct nvgpu_device *gpu, uint64_t size)
+{
+	return;
+}
+
+/*
+ * nvgpu_vm_binding_find_promote_64k()
+ *
+ * Ownership:
+ *   Borrows one live binding and its BO.  It does not acquire or release GEM
+ *   references, BO pins, or VMM ownership.
+ *
+ * Lifetime:
+ *   The predicate is valid only while the caller holds vm->vm_lock and the
+ *   binding remains live.  Returned ranges are immediate values copied from
+ *   the binding and BO.  The binding's existing VM_BIND pin keeps the BO
+ *   physical run stable for the promotion decision.
+ *
+ * Threading:
+ *   Pure VM_BIND normalize helper.  Hardware PTEs are not inspected here; the
+ *   mapping tree is the software source of truth.
+ */
+static bool
+nvgpu_vm_binding_find_promote_64k(
+    const struct nvgpu_vm_binding *binding, bool allow_host_large,
+    uint64_t *pmid_addr, uint64_t *pmid_size, uint64_t *pmid_bo_offset,
+    uint64_t *ppaddr)
+{
+	const struct nvgpu_bo *bo;
+	vm_paddr_t paddr;
+	uint64_t mask = NVGPU_VM_PAGE_SIZE_64K - 1;
+	uint64_t old_end, mid_start, mid_end, mid_size, mid_bo_offset;
+	uint64_t run_size;
+	int err;
+
+	if (binding == NULL || !binding->pte_installed ||
+	    !binding->bo_pinned)
+		return (false);
+	if (binding->page_shift != NVGPU_VM_PAGE_SHIFT_4K)
+		return (false);
+	if (binding->addr > UINT64_MAX - binding->size)
+		return (false);
+	if (binding->addr > UINT64_MAX - mask)
+		return (false);
+	old_end = binding->addr + binding->size;
+	mid_start = (binding->addr + mask) & ~mask;
+	mid_end = old_end & ~mask;
+	if (mid_end <= mid_start)
+		return (false);
+	mid_size = mid_end - mid_start;
+	if ((mid_start - binding->addr) > UINT64_MAX - binding->bo_offset)
+		return (false);
+	mid_bo_offset = binding->bo_offset + (mid_start - binding->addr);
+	if (mid_bo_offset > nvgpu_bo_get_size(binding->bo) ||
+	    mid_size > nvgpu_bo_get_size(binding->bo) - mid_bo_offset)
+		return (false);
+	bo = binding->bo;
+	if (!nvgpu_bo_is_vram(bo) &&
+	    !allow_host_large)
+		return (false);
+	err = nvgpu_bo_get_paddr_run_at(bo, mid_bo_offset, mid_size, &paddr,
+	    &run_size);
+	if (err != 0 || run_size < mid_size)
+		return (false);
+	if (paddr & mask)
+		return (false);
+	if ((mid_bo_offset | mid_size) & mask)
+		return (false);
+	*pmid_addr = mid_start;
+	*pmid_size = mid_size;
+	*pmid_bo_offset = mid_bo_offset;
+	*ppaddr = paddr;
+	return (true);
+}
+
+/*
+ * nvgpu_vm_binding_prepare_clone()
+ *
+ * Ownership:
+ *   Takes one GEM reference and one VM_BIND BO pin for the cloned live
+ *   mapping.  The source binding is borrowed and keeps its own ownership.
+ *
+ * Lifetime:
+ *   On success, *pbinding owns a detached binding node.  The caller must
+ *   either insert it into vm's live VM tracker after hardware promotion
+ *   succeeds, or free it with nvgpu_vm_binding_free().
+ *
+ * Threading:
+ *   Called from VM_BIND normalize while vm->vm_lock is held.  It may sleep
+ *   while pinning the BO, so callers must run it before the promotion commit
+ *   point that rewrites hardware PTEs.
+ */
+static int
+nvgpu_vm_binding_prepare_clone(struct nvgpu_vm *vm,
+    const struct nvgpu_vm_binding *source, uint64_t addr, uint64_t size,
+    uint64_t bo_offset, uint8_t page_shift,
+    struct nvgpu_vm_binding **pbinding)
+{
+	struct nvgpu_vm_binding *binding;
+	int err;
+
+	*pbinding = NULL;
+	if (size == 0)
+		return (0);
+	nvgpu_bo_addref(source->bo);
+	binding = nvgpu_vm_binding_alloc(vm, addr, size, source->bo,
+	    bo_offset, source->pte_kind, page_shift);
+	if (binding == NULL) {
+		nvgpu_bo_release(source->bo);
+		return (ENOMEM);
+	}
+	err = nvgpu_vm_binding_pin(binding);
+	if (err != 0) {
+		nvgpu_vm_binding_free(binding);
+		return (err);
+	}
+	*pbinding = binding;
+	return (0);
+}
+
+/*
+ * nvgpu_vm_binding_promote_64k_one()
+ *
+ * Ownership:
+ *   Mutates one live binding and may insert cloned middle/suffix bindings.
+ *   Any clone takes its own GEM reference and VM_BIND pin before hardware PTEs
+ *   are changed.  On VMM failure, all clones are freed and the source binding
+ *   remains unchanged.
+ *
+ * Lifetime:
+ *   The source binding stays live for the whole call.  After success, the
+ *   software mapping ranges match the hardware shape: 4 KiB prefix/suffix
+ *   remain SPT mappings and the promoted middle is an LPT mapping.
+ *
+ * Threading:
+ *   Requires vm->vm_lock and the caller's GSP/VMM serialization.  All
+ *   fallible ownership work is complete before nvgsp_vmm_promote_* writes
+ *   hardware PTEs; after that point, only deterministic tracker splices occur.
+ */
+static int
+nvgpu_vm_binding_promote_64k_one(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, struct nvgpu_vm_binding *binding,
+    uint64_t mid_addr, uint64_t mid_size, uint64_t mid_bo_offset,
+    uint64_t paddr)
+{
+	struct nvgpu_bo *bo = binding->bo;
+	struct nvgpu_vm_bind_segment_plan sysmem_plan;
+	struct nvgpu_vm_binding *middle = NULL, *suffix = NULL;
+	uint64_t old_start = binding->addr;
+	uint64_t old_end = binding->addr + binding->size;
+	uint64_t mid_end = mid_addr + mid_size;
+	uint64_t prefix_size = mid_addr - old_start;
+	uint64_t suffix_size = old_end - mid_end;
+	uint64_t suffix_bo_offset = mid_bo_offset + mid_size;
+	bool is_vram = nvgpu_bo_is_vram(bo);
+	int err;
+
+	nvgpu_vm_bind_segment_plan_init(&sysmem_plan);
+	if (!is_vram) {
+		err = nvgpu_vm_bind_segment_add_sysmem(&sysmem_plan, bo,
+		    mid_addr, mid_size, mid_bo_offset, NVGPU_VM_PAGE_SHIFT_64K);
+		if (err != 0)
+			goto fail;
+		KASSERT(sysmem_plan.count == 1,
+		    ("nvgpu vm: sysmem promote64 segment count %u",
+		    sysmem_plan.count));
+	}
+
+	if (prefix_size != 0) {
+		err = nvgpu_vm_binding_prepare_clone(vm, binding,
+		    mid_addr, mid_size, mid_bo_offset, NVGPU_VM_PAGE_SHIFT_64K,
+		    &middle);
+		if (err != 0)
+			goto fail;
+	}
+	if (suffix_size != 0) {
+		err = nvgpu_vm_binding_prepare_clone(vm, binding,
+		    mid_end, suffix_size, suffix_bo_offset,
+		    NVGPU_VM_PAGE_SHIFT_4K, &suffix);
+		if (err != 0)
+			goto fail;
+	}
+
+	if (is_vram) {
+		err = nvgsp_vmm_promote_vram_64k_noflush(vm->backend,
+		    mid_addr, paddr, mid_size, 0, 0, binding->pte_kind);
+	} else {
+		struct nvgpu_vm_bind_segment *segment =
+		    &sysmem_plan.segments[0];
+
+		err =
+		    nvgsp_vmm_map_sysmem_paddrs_page_prepared_noflush(
+		    vm->backend, segment->addr, segment->sysmem_paddrs,
+		    segment->sysmem_page_count, binding->pte_kind,
+		    NVGPU_VM_PAGE_SHIFT_64K);
+	}
+	if (err != 0)
+		goto fail;
+
+	if (prefix_size != 0) {
+		binding->size = prefix_size;
+		nvgpu_vm_binding_insert_sorted(vm, middle);
+	} else {
+		binding->size = mid_size;
+		binding->page_shift = NVGPU_VM_PAGE_SHIFT_64K;
+	}
+	if (suffix != NULL)
+		nvgpu_vm_binding_insert_sorted(vm, suffix);
+	nvgpu_vm_bind_note_promote(gpu, NVGPU_VM_PAGE_SHIFT_64K, mid_size);
+	if (prefix_size != 0 || suffix_size != 0)
+		nvgpu_vm_bind_note_promote_split(gpu, mid_size);
+	nvgpu_log(NVGPU_LOG_DEBUG,
+	    "nvgpu vm: VM_BIND promote64 addr=0x%016jx size=0x%016jx bo=%p split=%u\n",
+	    (uintmax_t)mid_addr, (uintmax_t)mid_size, binding->bo,
+	    prefix_size != 0 || suffix_size != 0);
+	nvgpu_vm_bind_segment_plan_fini(&sysmem_plan);
+	return (0);
+
+fail:
+	if (middle != NULL)
+		nvgpu_vm_binding_free(middle);
+	if (suffix != NULL)
+		nvgpu_vm_binding_free(suffix);
+	nvgpu_vm_bind_segment_plan_fini(&sysmem_plan);
+	return (err);
+}
+
+/*
+ * nvgpu_vm_bindings_promote_64k()
+ *
+ * Ownership:
+ *   Mutates eligible live bindings in vm's VM tracker.  Whole-binding
+ *   promotion keeps ownership on the same binding; split-promotion allocates
+ *   cloned middle/suffix bindings with independent GEM references and BO pins
+ *   before hardware PTEs are changed.
+ *
+ * Lifetime:
+ *   On success for a middle range, the hardware representation has been
+ *   rewritten from 4 KiB SPT leaves to 64 KiB LPT leaves and the live mapping
+ *   tree is split/updated before the enclosing VM_BIND publishes its final
+ *   flush/fence.
+ *
+ * Threading:
+ *   Requires vm->vm_lock and the caller's GSP/VMM serialization.  This is
+ *   a best-effort normalize step; fallible preparation or unexpected VMM
+ *   mismatch is counted and skipped without changing the VM_BIND UAPI result.
+ */
+static bool
+nvgpu_vm_bindings_promote_64k(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, uint64_t addr, uint64_t size)
+{
+	struct nvgpu_vm_binding *binding, *next;
+	uint64_t raw_end, start, end;
+	bool promoted = false;
+
+	if (size == 0 || addr > UINT64_MAX - size)
+		return (false);
+	raw_end = addr + size;
+	start = addr & ~(NVGPU_VM_PAGE_SIZE_64K - 1);
+	if (raw_end > UINT64_MAX - (NVGPU_VM_PAGE_SIZE_64K - 1))
+		end = raw_end;
+	else
+		end = (raw_end + NVGPU_VM_PAGE_SIZE_64K - 1) &
+		    ~(NVGPU_VM_PAGE_SIZE_64K - 1);
+	if (end <= start)
+		return (false);
+
+	for (binding = nvgpu_vm_binding_first_overlap(vm, start,
+	    end - start); binding != NULL; binding = next) {
+		uint64_t mid_addr = 0, mid_size = 0, mid_bo_offset = 0;
+		uint64_t paddr = 0;
+		int err;
+
+		next = nvgpu_vm_binding_next_overlap(vm, binding,
+		    start, end - start);
+		if (!nvgpu_vm_binding_find_promote_64k(binding,
+		    1 != 0,
+		    &mid_addr, &mid_size, &mid_bo_offset, &paddr))
+			continue;
+
+		err = nvgpu_vm_binding_promote_64k_one(gpu, vm,
+		    binding, mid_addr, mid_size, mid_bo_offset, paddr);
+		if (err != 0) {
+			nvgpu_log(NVGPU_LOG_DEBUG,
+			    "nvgpu vm: VM_BIND promote64 skipped addr=0x%016jx size=0x%016jx err=%d\n",
+			    (uintmax_t)binding->addr,
+			    (uintmax_t)binding->size, err);
+			continue;
+		}
+		promoted = true;
+	}
+	return (promoted);
+}
+
+/*
+ * nvgpu_vm_binding_find_promote_2m()
+ *
+ * Ownership:
+ *   Borrows one live 64 KiB binding and its BO.  It takes no GEM reference,
+ *   BO pin, or VMM ownership; the binding's existing VM_BIND pin keeps the
+ *   physical run stable while the caller holds VM_BIND serialization.
+ *
+ * Lifetime:
+ *   Returned range values are immediate copies.  The binding pointer remains
+ *   borrowed and must stay live until the caller either skips promotion or
+ *   completes the corresponding tracker splice.
+ *
+ * Threading:
+ *   Pure normalize predicate under vm->vm_lock.  It uses the BO physical
+ *   run helper so a 2 MiB promotion never crosses a discontiguous backing run.
+ */
+static bool
+nvgpu_vm_binding_find_promote_2m(
+    const struct nvgpu_vm_binding *binding, bool allow_host_large,
+    uint64_t *pmid_addr, uint64_t *pmid_size, uint64_t *pmid_bo_offset,
+    uint64_t *ppaddr)
+{
+	const struct nvgpu_bo *bo;
+	vm_paddr_t paddr;
+	uint64_t mask = (1ULL << NVGPU_VM_PAGE_SHIFT_2M) - 1;
+	uint64_t old_end, mid_start, mid_end, mid_size, mid_bo_offset;
+	uint64_t run_size;
+	int err;
+
+	if (binding == NULL || !binding->pte_installed ||
+	    !binding->bo_pinned)
+		return (false);
+	if (binding->page_shift != NVGPU_VM_PAGE_SHIFT_64K)
+		return (false);
+	if (binding->addr > UINT64_MAX - binding->size)
+		return (false);
+	if (binding->addr > UINT64_MAX - mask)
+		return (false);
+	old_end = binding->addr + binding->size;
+	mid_start = (binding->addr + mask) & ~mask;
+	mid_end = old_end & ~mask;
+	if (mid_end <= mid_start)
+		return (false);
+	mid_size = mid_end - mid_start;
+	if ((mid_start - binding->addr) > UINT64_MAX - binding->bo_offset)
+		return (false);
+	mid_bo_offset = binding->bo_offset + (mid_start - binding->addr);
+	if (mid_bo_offset > nvgpu_bo_get_size(binding->bo) ||
+	    mid_size > nvgpu_bo_get_size(binding->bo) - mid_bo_offset)
+		return (false);
+	bo = binding->bo;
+	if (!nvgpu_bo_is_vram(bo) &&
+	    !allow_host_large)
+		return (false);
+	err = nvgpu_bo_get_paddr_run_at(bo, mid_bo_offset, mid_size, &paddr,
+	    &run_size);
+	if (err != 0 || run_size < mid_size)
+		return (false);
+	if (paddr & mask)
+		return (false);
+	if ((mid_bo_offset | mid_size) & mask)
+		return (false);
+
+	*pmid_addr = mid_start;
+	*pmid_size = mid_size;
+	*pmid_bo_offset = mid_bo_offset;
+	*ppaddr = paddr;
+	return (true);
+}
+
+/*
+ * nvgpu_vm_binding_promote_2m_one()
+ *
+ * Ownership:
+ *   Mutates one live 64 KiB binding and may insert cloned middle/suffix
+ *   bindings.  Any clone takes its own GEM reference and VM_BIND pin before
+ *   hardware page tables are changed.  On VMM failure, all clones are freed
+ *   and the source binding remains unchanged.
+ *
+ * Lifetime:
+ *   After success, software mapping shape and hardware page-table shape are
+ *   isomorphic: LPT prefix/suffix remain 64 KiB mappings, and the promoted
+ *   middle is a 2 MiB PD0 mapping.
+ *
+ * Threading:
+ *   Requires vm->vm_lock and VM_BIND serialization.  Fallible ownership
+ *   work finishes before the VMM promote writer rewrites the child table into
+ *   a PD0 leaf.  HOST/GART promotion snapshots paddr runs here and remains
+ *   behind the host-large gate.
+ */
+static int
+nvgpu_vm_binding_promote_2m_one(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, struct nvgpu_vm_binding *binding,
+    uint64_t mid_addr, uint64_t mid_size, uint64_t mid_bo_offset,
+    uint64_t paddr)
+{
+	struct nvgpu_bo *bo = binding->bo;
+	struct nvgpu_vm_bind_segment_plan sysmem_plan;
+	struct nvgpu_vm_binding *middle = NULL, *suffix = NULL;
+	uint64_t old_start = binding->addr;
+	uint64_t old_end = binding->addr + binding->size;
+	uint64_t mid_end = mid_addr + mid_size;
+	uint64_t prefix_size = mid_addr - old_start;
+	uint64_t suffix_size = old_end - mid_end;
+	uint64_t suffix_bo_offset = mid_bo_offset + mid_size;
+	bool is_vram = nvgpu_bo_is_vram(bo);
+	int err;
+
+	nvgpu_vm_bind_segment_plan_init(&sysmem_plan);
+	if (!is_vram) {
+		err = nvgpu_vm_bind_segment_add_sysmem(&sysmem_plan, bo,
+		    mid_addr, mid_size, mid_bo_offset, NVGPU_VM_PAGE_SHIFT_2M);
+		if (err != 0)
+			goto fail;
+		KASSERT(sysmem_plan.count == 1,
+		    ("nvgpu vm: sysmem promote2m segment count %u",
+		    sysmem_plan.count));
+	}
+
+	if (prefix_size != 0) {
+		err = nvgpu_vm_binding_prepare_clone(vm, binding,
+		    mid_addr, mid_size, mid_bo_offset, NVGPU_VM_PAGE_SHIFT_2M,
+		    &middle);
+		if (err != 0)
+			goto fail;
+	}
+	if (suffix_size != 0) {
+		err = nvgpu_vm_binding_prepare_clone(vm, binding,
+		    mid_end, suffix_size, suffix_bo_offset,
+		    NVGPU_VM_PAGE_SHIFT_64K, &suffix);
+		if (err != 0)
+			goto fail;
+	}
+
+	if (is_vram) {
+		err = nvgsp_vmm_promote_vram_2m_noflush(vm->backend,
+		    mid_addr, paddr, mid_size, 0, 0, binding->pte_kind);
+	} else {
+		struct nvgpu_vm_bind_segment *segment =
+		    &sysmem_plan.segments[0];
+
+		err = nvgsp_vmm_promote_sysmem_2m_noflush(vm->backend,
+		    segment->addr, segment->sysmem_paddrs,
+		    segment->sysmem_page_count, binding->pte_kind);
+	}
+	if (err != 0)
+		goto fail;
+
+	if (prefix_size != 0) {
+		binding->size = prefix_size;
+		nvgpu_vm_binding_insert_sorted(vm, middle);
+	} else {
+		binding->size = mid_size;
+		binding->page_shift = NVGPU_VM_PAGE_SHIFT_2M;
+	}
+	if (suffix != NULL)
+		nvgpu_vm_binding_insert_sorted(vm, suffix);
+	nvgpu_vm_bind_note_promote(gpu, NVGPU_VM_PAGE_SHIFT_2M, mid_size);
+	if (prefix_size != 0 || suffix_size != 0)
+		nvgpu_vm_bind_note_promote_split(gpu, mid_size);
+	nvgpu_log(NVGPU_LOG_DEBUG,
+	    "nvgpu vm: VM_BIND promote2m addr=0x%016jx size=0x%016jx bo=%p split=%u\n",
+	    (uintmax_t)mid_addr, (uintmax_t)mid_size, binding->bo,
+	    prefix_size != 0 || suffix_size != 0);
+	nvgpu_vm_bind_segment_plan_fini(&sysmem_plan);
+	return (0);
+
+fail:
+	if (middle != NULL)
+		nvgpu_vm_binding_free(middle);
+	if (suffix != NULL)
+		nvgpu_vm_binding_free(suffix);
+	nvgpu_vm_bind_segment_plan_fini(&sysmem_plan);
+	return (err);
+}
+
+/*
+ * nvgpu_vm_bindings_promote_2m()
+ *
+ * Ownership:
+ *   Mutates eligible live mappings when explicitly enabled.  It is part of
+ *   the 2 MiB feature gate: the code is compiled and type-checked, but the
+ *   caller keeps it out of the hot path until partial 2 MiB materialize and
+ *   runtime validation are complete.
+ *
+ * Lifetime:
+ *   Successful ranges are converted from 64 KiB LPT mappings to 2 MiB PD0
+ *   mappings before the enclosing VM_BIND publishes its final flush/fence.
+ *
+ * Threading:
+ *   Requires vm->vm_lock and VM_BIND serialization.  Promotion is
+ *   best-effort; failures increment diagnostics and preserve VM_BIND UAPI
+ *   result semantics.
+ */
+static bool
+nvgpu_vm_bindings_promote_2m(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, uint64_t addr, uint64_t size)
+{
+	struct nvgpu_vm_binding *binding, *next;
+	uint64_t page_size = 1ULL << NVGPU_VM_PAGE_SHIFT_2M;
+	uint64_t raw_end, start, end;
+	bool promoted = false;
+
+	if (size == 0 || addr > UINT64_MAX - size)
+		return (false);
+	raw_end = addr + size;
+	start = addr & ~(page_size - 1);
+	if (raw_end > UINT64_MAX - (page_size - 1))
+		end = raw_end;
+	else
+		end = (raw_end + page_size - 1) & ~(page_size - 1);
+	if (end <= start)
+		return (false);
+
+	for (binding = nvgpu_vm_binding_first_overlap(vm, start,
+	    end - start); binding != NULL; binding = next) {
+		uint64_t mid_addr = 0, mid_size = 0, mid_bo_offset = 0;
+		uint64_t paddr = 0;
+		int err;
+
+		next = nvgpu_vm_binding_next_overlap(vm, binding,
+		    start, end - start);
+		if (!nvgpu_vm_binding_find_promote_2m(binding,
+		    1 != 0,
+		    &mid_addr, &mid_size, &mid_bo_offset, &paddr))
+			continue;
+
+		err = nvgpu_vm_binding_promote_2m_one(gpu, vm,
+		    binding, mid_addr, mid_size, mid_bo_offset, paddr);
+		if (err != 0) {
+			nvgpu_log(NVGPU_LOG_DEBUG,
+			    "nvgpu vm: VM_BIND promote2m skipped addr=0x%016jx size=0x%016jx err=%d\n",
+			    (uintmax_t)binding->addr,
+			    (uintmax_t)binding->size, err);
+			continue;
+		}
+		promoted = true;
+	}
+	return (promoted);
+}
+
+/*
+ * nvgpu_vm_bindings_normalize()
+ *
+ * Ownership:
+ *   Borrows the VM_BIND remap range and mutates vm's live mapping tracker
+ *   only when an already-installed valid mapping can be merged or promoted.
+ *   Merged-away bindings are moved to retired_bindings and keep their BO/GEM
+ *   ownership until the caller publishes the VM_BIND completion fence.
+ *
+ * Lifetime:
+ *   Call after the current remap has made hardware PTE/PDE state and software
+ *   mappings isomorphic.  The helper may rewrite eligible valid PTEs to a
+ *   larger page class before the caller's final flush/invalidate boundary.
+ *
+ * Threading:
+ *   Requires vm->vm_lock and the caller's VMM/GSP serialization.  This is
+ *   the common remap normalize tail for MAP, UNMAP, MAP_NULL, and MAP_SPARSE.
+ */
+static bool
+nvgpu_vm_bindings_normalize(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, uint64_t addr, uint64_t size,
+    struct nvgpu_vm_dirty_set *dirty_set,
+    struct nvgpu_vm_binding_list *retired_bindings)
+{
+	bool promoted = false;
+
+	if (size == 0 || addr > UINT64_MAX - size)
+		return (false);
+
+	nvgpu_vm_bindings_merge_neighbors(gpu, vm, addr, size,
+	    retired_bindings);
+	if (nvgpu_vm_bindings_promote_64k(gpu, vm, addr, size)) {
+		nvgpu_vm_bind_note_dirty_range(gpu, dirty_set, addr, size);
+		promoted = true;
+		nvgpu_vm_bindings_merge_neighbors(gpu, vm, addr, size,
+		    retired_bindings);
+	}
+	if (1 != 0 &&
+	    nvgpu_vm_bindings_promote_2m(gpu, vm, addr, size)) {
+		nvgpu_vm_bind_note_dirty_range(gpu, dirty_set, addr, size);
+		promoted = true;
+		nvgpu_vm_bindings_merge_neighbors(gpu, vm, addr, size,
+		    retired_bindings);
+	}
+	return (promoted);
+}
+
+/*
  * nvgpu_vm_binding_reclaim_noflush()
  *
  * Ownership:
@@ -2497,6 +3434,1123 @@ nvgpu_vm_bind_note_clear(struct nvgpu_device *gpu, uint32_t action,
     uint64_t size)
 {
 	return;
+}
+
+/*
+ * nvgpu_vm_bind_clear_is_conflict()
+ *
+ * Ownership:
+ *   Consumes only the scalar VM trace action.  It does not inspect or retain
+ *   VM, BO, sparse-plan, or mapping ownership.
+ *
+ * Lifetime:
+ *   The returned boolean is valid for the caller's current remap operation:
+ *   MAP and MAP_SPARSE clear old state only to make room for a final target
+ *   leaf, while UNMAP, MAP_NULL, and UNMAP_SPARSE are semantic final invalid.
+ *
+ * Threading:
+ *   Pure helper; no locks, waits, or side effects.
+ */
+static bool
+nvgpu_vm_bind_clear_is_conflict(uint32_t action)
+{
+	return (action == NVGPU_VM_TRACE_MAP ||
+	    action == NVGPU_VM_TRACE_MAP_SPARSE);
+}
+
+/*
+ * nvgpu_vm_bind_segments_min_page_shift()
+ *
+ * Ownership:
+ *   Borrows a caller-owned segment plan and returns a scalar page class.  It
+ *   does not retain the plan or inspect BO/VMM state.
+ *
+ * Lifetime:
+ *   The returned shift is valid only for the current remap plan.  It is used
+ *   to cap sparse-clear page size so later prepared target writers can consume
+ *   child PT storage produced by the same plan.
+ *
+ * Threading:
+ *   Pure helper.  The caller owns VM_BIND serialization and segment lifetime.
+ */
+static uint8_t
+nvgpu_vm_bind_segments_min_page_shift(
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count)
+{
+	uint8_t page_shift = NVGPU_VM_PAGE_SHIFT_2M;
+
+	for (uint32_t i = 0; i < segment_count; i++) {
+		if (segments[i].page_shift < page_shift)
+			page_shift = segments[i].page_shift;
+	}
+	return (page_shift);
+}
+
+enum nvgpu_vm_sparse_clear_mode {
+	NVGPU_VM_SPARSE_CLEAR_FINAL,
+	NVGPU_VM_SPARSE_CLEAR_TARGET_OVERWRITE,
+	NVGPU_VM_SPARSE_CLEAR_METADATA_ONLY,
+};
+
+/*
+ * nvgpu_vm_bind_prepare_sparse_clear()
+ *
+ * Ownership:
+ *   Prepares a caller-owned sparse clear/removal plan for the range.  FINAL
+ *   plans own invalid PTE writes; TARGET_OVERWRITE plans own only sparse
+ *   metadata removal plus child storage needed by the following target writer;
+ *   METADATA_ONLY plans own stale sparse metadata removal only.
+ *
+ * Lifetime:
+ *   The caller must keep VM remap serialization until commit or fini because
+ *   the plan borrows old sparse-region pointers from the VMM.  A range with no
+ *   sparse regions returns success with *pplan == NULL.  clear_page_shift caps
+ *   the cut range page size when a later valid/sparse target writer needs
+ *   lower child PT storage from the same plan.  METADATA_ONLY is used only
+ *   after exact valid-map no-op proof, so it must not dirty hardware PTE/PDEs.
+ *
+ * Threading:
+ *   Called before PTE/PDE mutation for the enclosing op.  It may allocate
+ *   inside the VMM prepare path, but performs no GEM lookup, BO pinning, or
+ *   fence waits.
+ */
+static int
+nvgpu_vm_bind_prepare_sparse_clear(struct nvgpu_vm *vm,
+	    uint64_t addr, uint64_t size, uint8_t clear_page_shift,
+	    enum nvgpu_vm_sparse_clear_mode mode,
+	    struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	int err;
+
+	switch (mode) {
+	case NVGPU_VM_SPARSE_CLEAR_FINAL:
+		err = nvgsp_vmm_prepare_unmap_sparse_range_page(vm->backend,
+		    addr, size, clear_page_shift, 0, pplan);
+		break;
+	case NVGPU_VM_SPARSE_CLEAR_TARGET_OVERWRITE:
+		err = nvgsp_vmm_prepare_overwrite_sparse_range_page(vm->backend,
+		    addr, size, clear_page_shift, pplan);
+		break;
+	case NVGPU_VM_SPARSE_CLEAR_METADATA_ONLY:
+		err = nvgsp_vmm_prepare_metadata_sparse_range(vm->backend,
+		    addr, size, pplan);
+		break;
+	default:
+		return (EINVAL);
+	}
+	if (err != 0)
+		return (err);
+	return (0);
+}
+
+/*
+ * nvgpu_vm_bind_commit_sparse_clear_noflush()
+ *
+ * Ownership:
+ *   Consumes the prepared sparse clear plan on success and releases plan
+ *   storage before return.  Passing a NULL plan is a no-op.
+ *
+ * Lifetime:
+ *   Sparse PTE/PDE clears become visible only after the enclosing VM_BIND
+ *   flush/TLB invalidate.  On failure, remaining prepared bos are released
+ *   before returning the negative errno.
+ *
+ * Threading:
+ *   Called in the nofail VM_BIND commit section.  It does not allocate, lookup
+ *   GEM handles, pin BOs, or wait on fences.
+ */
+static int
+nvgpu_vm_bind_commit_sparse_clear_noflush(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm,
+    struct nvgsp_vmm_sparse_unmap_plan **pplan, uint32_t action,
+    uint64_t addr, uint64_t size, struct nvgpu_vm_dirty_set *dirty_set)
+{
+	struct nvgsp_vmm_sparse_unmap_plan *plan = *pplan;
+	bool wrote_hw;
+	int err;
+
+	if (plan == NULL)
+		return (0);
+	if (nvgpu_vm_bind_clear_is_conflict(action)) {
+		err = nvgsp_vmm_commit_unmap_sparse_range_conflict_noflush(
+		    vm->backend, plan);
+	} else {
+		err = nvgsp_vmm_commit_unmap_sparse_range_noflush(
+		    vm->backend, plan);
+	}
+	if (err != 0) {
+		nvgsp_vmm_fini_unmap_sparse_range(vm->backend, plan);
+		*pplan = NULL;
+		return (err);
+	}
+	wrote_hw = nvgsp_vmm_sparse_unmap_plan_wrote_hw(plan);
+	if (wrote_hw)
+		nvgpu_vm_bind_note_sparse_clear_shapes(gpu, plan);
+	nvgsp_vmm_fini_unmap_sparse_range(vm->backend, plan);
+	*pplan = NULL;
+	if (wrote_hw) {
+		nvgpu_vm_bind_note_clear(gpu, action, size);
+		nvgpu_vm_bind_note_dirty_range(gpu, dirty_set, addr, size);
+	}
+	return (0);
+}
+
+static void
+nvgpu_vm_bind_abort_sparse_clear(struct nvgpu_vm *vm,
+    struct nvgsp_vmm_sparse_unmap_plan **pplan)
+{
+	if (*pplan == NULL)
+		return;
+	nvgsp_vmm_fini_unmap_sparse_range(vm->backend, *pplan);
+	*pplan = NULL;
+}
+
+/*
+ * nvgpu_vm_materialize_entry_add_4k_keep_range()
+ *
+ * Ownership:
+ *   Borrows one live large-page binding and appends a prepared SPT segment for
+ *   a target-outside keep range.  The helper does not publish mapping ownership
+ *   or write PTEs; the enclosing materialize entry owns the segment plan.
+ *
+ * Lifetime:
+ *   Only keep ranges may be passed here.  Target-middle ranges that will become
+ *   final valid, sparse, or invalid are deliberately skipped so split and final
+ *   install/clear do not rewrite the same VA.
+ *
+ * Threading:
+ *   Runs in VM_BIND prepare under vm->vm_lock.  It may snapshot BO backing
+ *   and allocate segment storage, but performs no BAR1 writes and waits on no
+ *   GPU work.
+ */
+static int
+nvgpu_vm_materialize_entry_add_4k_keep_range(
+    struct nvgpu_vm_materialize_entry *entry, struct nvgpu_bo *bo,
+    const struct nvgpu_vm_binding *binding, uint64_t keep_start,
+    uint64_t keep_end)
+{
+	uint64_t bo_offset, keep_size;
+	int err;
+
+	if (keep_start >= keep_end)
+		return (0);
+	if (keep_start < binding->addr)
+		return (EINVAL);
+	keep_size = keep_end - keep_start;
+	bo_offset = binding->bo_offset + (keep_start - binding->addr);
+	if ((keep_start | keep_size | bo_offset) &
+	    (NVGPU_VM_PAGE_SIZE_4K - 1))
+		return (EINVAL);
+
+	if (nvgpu_bo_is_vram(bo)) {
+		vm_paddr_t paddr;
+		uint64_t run_size;
+
+		err = nvgpu_bo_get_paddr_run_at(bo, bo_offset, keep_size, &paddr,
+		    &run_size);
+		if (err != 0 || run_size < keep_size)
+			return (err != 0 ? -err : -EIO);
+		return (nvgpu_vm_bind_segment_add(&entry->segments,
+		    keep_start, keep_size, bo_offset, paddr,
+		    NVGPU_VM_PAGE_SHIFT_4K));
+	}
+
+	return (nvgpu_vm_bind_segment_add_sysmem(&entry->segments, bo,
+	    keep_start, keep_size, bo_offset, NVGPU_VM_PAGE_SHIFT_4K));
+}
+
+static int
+nvgpu_vm_materialize_entry_prepare_4k(struct nvgpu_vm *vm,
+    struct nvgpu_vm_materialize_entry *entry,
+    struct nvgpu_vm_binding *binding, uint64_t target_addr,
+    uint64_t target_size)
+{
+	struct nvgpu_bo *bo = binding->bo;
+	uint64_t old_start, old_end, target_end, cut_start, cut_end;
+	int err;
+
+	entry->binding = binding;
+	entry->is_2m = false;
+	if (binding->page_shift <= NVGPU_VM_PAGE_SHIFT_4K)
+		return (0);
+	if (binding->size == 0 || target_size == 0 ||
+	    binding->addr > UINT64_MAX - binding->size ||
+	    target_addr > UINT64_MAX - target_size)
+		return (EINVAL);
+
+	old_start = binding->addr;
+	old_end = old_start + binding->size;
+	target_end = target_addr + target_size;
+	cut_start = old_start > target_addr ? old_start : target_addr;
+	cut_end = old_end < target_end ? old_end : target_end;
+	if (cut_start >= cut_end)
+		return (nvgpu_vm_materialize_entry_add_4k_keep_range(entry,
+		    bo, binding, old_start, old_end));
+
+	err = nvgpu_vm_materialize_entry_add_4k_keep_range(entry, bo,
+	    binding, old_start, cut_start);
+	if (err != 0)
+		return (err);
+	err = nvgpu_vm_materialize_entry_add_4k_keep_range(entry, bo,
+	    binding, cut_end, old_end);
+	if (err != 0)
+		return (err);
+	(void)vm;
+	return (0);
+}
+
+/*
+ * nvgpu_vm_materialize_entry_add_vram_keep_range()
+ *
+ * Ownership:
+ *   Borrows a live VRAM binding and appends prepared segment descriptors for
+ *   the old BO range that must survive a remap.  The helper does not pin,
+ *   retain, or publish mapping ownership; the enclosing materialize entry owns
+ *   the segment plan.
+ *
+ * Lifetime:
+ *   Generated segments describe only target-outside keep ranges.  Target-middle
+ *   ranges that will be overwritten by valid/sparse or cleared by final invalid
+ *   are deliberately skipped so split and install do not rewrite the same VA.
+ *
+ * Threading:
+ *   Runs in VM_BIND prepare while vm->vm_lock serializes the binding tree.
+ *   It only snapshots VRAM physical runs and may not write PTEs/PDEs.
+ */
+static int
+nvgpu_vm_materialize_entry_add_vram_keep_range(
+    struct nvgpu_vm_materialize_entry *entry, struct nvgpu_bo *bo,
+    const struct nvgpu_vm_binding *binding, uint64_t keep_start,
+    uint64_t keep_end)
+{
+	uint64_t page_64k = NVGPU_VM_PAGE_SIZE_64K;
+	uint64_t old_start = binding->addr;
+	uint64_t cur;
+	int err;
+
+	for (cur = keep_start; cur < keep_end;) {
+		uint64_t bo_offset = binding->bo_offset + (cur - old_start);
+		uint64_t remaining = keep_end - cur;
+		uint64_t chunk, next_64k;
+		uint8_t page_shift;
+		vm_paddr_t paddr;
+		uint64_t run_size;
+
+		if (((cur | bo_offset) & (page_64k - 1)) == 0 &&
+		    remaining >= page_64k) {
+			chunk = page_64k;
+			page_shift = NVGPU_VM_PAGE_SHIFT_64K;
+		} else {
+			next_64k = (cur + page_64k) & ~(page_64k - 1);
+			if (next_64k <= cur)
+				next_64k = cur + page_64k;
+			chunk = MIN(remaining, next_64k - cur);
+			chunk &= ~(NVGPU_VM_PAGE_SIZE_4K - 1);
+			if (chunk == 0)
+				chunk = NVGPU_VM_PAGE_SIZE_4K;
+			page_shift = NVGPU_VM_PAGE_SHIFT_4K;
+		}
+
+		err = nvgpu_bo_get_paddr_run_at(bo, bo_offset, chunk, &paddr,
+		    &run_size);
+		if (err != 0 || run_size < chunk)
+			return (err != 0 ? -err : -EIO);
+		err = nvgpu_vm_bind_segment_add(&entry->segments, cur,
+		    chunk, bo_offset, paddr, page_shift);
+		if (err != 0)
+			return (err);
+		cur += chunk;
+	}
+	return (0);
+}
+
+static int
+nvgpu_vm_materialize_entry_prepare_2m(struct nvgpu_vm *vm,
+    struct nvgpu_vm_materialize_entry *entry,
+    struct nvgpu_vm_binding *binding, uint64_t target_addr,
+    uint64_t target_size, bool materialize_full_cover)
+{
+	struct nvgpu_bo *bo = binding->bo;
+	uint64_t page_2m = 1ULL << NVGPU_VM_PAGE_SHIFT_2M;
+	uint64_t old_start = binding->addr;
+	uint64_t old_end;
+	uint64_t target_end;
+	uint64_t window;
+	int err;
+
+	entry->binding = binding;
+	entry->is_2m = true;
+	if (!nvgpu_bo_is_vram(bo))
+		return (nvgpu_vm_materialize_entry_prepare_4k(vm,
+		    entry, binding, target_addr, target_size));
+	if (binding->page_shift != NVGPU_VM_PAGE_SHIFT_2M)
+		return (nvgpu_vm_materialize_entry_prepare_4k(vm,
+		    entry, binding, target_addr, target_size));
+	if (binding->size == 0 || target_size == 0 ||
+	    old_start > UINT64_MAX - binding->size ||
+	    target_addr > UINT64_MAX - target_size)
+		return (EINVAL);
+	old_end = old_start + binding->size;
+	target_end = target_addr + target_size;
+	if ((old_start | binding->size | binding->bo_offset) &
+	    (page_2m - 1))
+		return (EINVAL);
+	(void)materialize_full_cover;
+
+	for (window = old_start; window < old_end; window += page_2m) {
+		uint64_t window_end = window + page_2m;
+		uint64_t cut_start = window > target_addr ? window :
+		    target_addr;
+		uint64_t cut_end = window_end < target_end ? window_end :
+		    target_end;
+		uint64_t window_bo_offset = binding->bo_offset +
+		    (window - old_start);
+
+		if (cut_start >= cut_end) {
+			vm_paddr_t paddr;
+			uint64_t run_size;
+
+			err = nvgpu_bo_get_paddr_run_at(bo, window_bo_offset,
+			    page_2m, &paddr, &run_size);
+			if (err != 0 || run_size < page_2m)
+				return (err != 0 ? -err : -EIO);
+			err = nvgpu_vm_bind_segment_add(&entry->segments,
+			    window, page_2m, window_bo_offset, paddr,
+			    NVGPU_VM_PAGE_SHIFT_2M);
+			if (err != 0)
+				return (err);
+			continue;
+		}
+
+		err = nvgpu_vm_bind_2m_split_plan_prepare(vm->backend,
+		    &entry->split_plan, window);
+		if (err != 0)
+			return (err);
+		if (window < cut_start) {
+			err = nvgpu_vm_materialize_entry_add_vram_keep_range(
+			    entry, bo, binding, window, cut_start);
+			if (err != 0)
+				return (err);
+		}
+		if (cut_end < window_end) {
+			err = nvgpu_vm_materialize_entry_add_vram_keep_range(
+			    entry, bo, binding, cut_end, window_end);
+			if (err != 0)
+				return (err);
+		}
+	}
+
+	err = nvgpu_vm_bind_prepare_segment_bindings(vm, binding->bo,
+	    entry->segments.segments, entry->segments.count,
+	    binding->pte_kind, &entry->new_bindings);
+	if (err != 0)
+		return (err);
+
+	for (uint32_t i = 0; i < entry->segments.count; i++) {
+		uint64_t split = entry->segments.segments[i].addr &
+		    ~(page_2m - 1);
+
+		if (entry->segments.segments[i].page_shift ==
+		    NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+		err = nvgpu_vm_bind_2m_split_plan_prepare(vm->backend,
+		    &entry->split_plan, split);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+static int
+nvgpu_vm_materialize_entry_prepare(struct nvgpu_vm *vm,
+    struct nvgpu_vm_materialize_entry *entry,
+    struct nvgpu_vm_binding *binding, uint64_t target_addr,
+    uint64_t target_size, bool materialize_full_cover)
+{
+	if (binding->page_shift == NVGPU_VM_PAGE_SHIFT_2M)
+		return (nvgpu_vm_materialize_entry_prepare_2m(vm,
+		    entry, binding, target_addr, target_size,
+		    materialize_full_cover));
+	return (nvgpu_vm_materialize_entry_prepare_4k(vm, entry,
+	    binding, target_addr, target_size));
+}
+
+/*
+ * nvgpu_vm_materialize_entry_preflight()
+ *
+ * Ownership:
+ *   Borrows one prepared materialize entry and the file VMM.  It does not
+ *   consume detached bindings, prepared split PTs, paddr snapshots, or live
+ *   mapping ownership.
+ *
+ * Lifetime:
+ *   The result is valid while VM_BIND serialization keeps the prepared entry
+ *   and live VMM page-table state stable.  A successful result means the
+ *   later entry commit should not discover missing target PTs or invalid 2 MiB
+ *   split state after another entry has already mutated hardware.
+ *
+ * Threading:
+ *   Runs before materialize plan commit starts.  It may acquire vmm->tok via
+ *   prepared-writer and split preflight helpers, but performs no PTE/PDE writes
+ *   and no software mapping splice.
+ */
+static int
+nvgpu_vm_materialize_entry_preflight(struct nvgpu_vm *vm,
+    struct nvgpu_vm_materialize_entry *entry)
+{
+	struct nvgpu_vm_binding *binding = entry->binding;
+	struct nvgpu_bo *bo = binding->bo;
+	int err;
+
+	if (!entry->is_2m) {
+		return (nvgpu_vm_bind_map_segments_preflight(vm,
+		    entry->segments.segments, entry->segments.count, bo));
+	}
+
+	err = nvgpu_vm_bind_2m_split_plan_preflight(vm->backend,
+	    &entry->split_plan);
+	if (err != 0)
+		return (err);
+
+	for (uint32_t i = 0; i < entry->segments.count; i++) {
+		struct nvgpu_vm_bind_segment *segment =
+		    &entry->segments.segments[i];
+
+		if (segment->page_shift == NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+		err = nvgpu_vm_bind_segment_check_writer_args(segment, bo);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+static int
+nvgpu_vm_materialize_entry_commit(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm,
+    struct nvgpu_vm_materialize_entry *entry,
+    struct nvgpu_vm_dirty_set *dirty_set,
+    struct nvgpu_vm_binding_list *retired_bindings)
+{
+	struct nvgpu_vm_binding *binding = entry->binding;
+	struct nvgpu_bo *bo = binding->bo;
+	uint64_t page_2m = 1ULL << NVGPU_VM_PAGE_SHIFT_2M;
+	uint64_t materialized = 0;
+	int err;
+
+	if (!entry->is_2m) {
+		err = nvgpu_vm_bind_map_segments_preflight(vm,
+		    entry->segments.segments, entry->segments.count, bo);
+		if (err != 0)
+			return (err);
+		for (uint32_t i = 0; i < entry->segments.count; i++) {
+			struct nvgpu_vm_bind_segment *segment =
+			    &entry->segments.segments[i];
+
+			if (nvgpu_bo_is_vram(bo)) {
+				err =
+				    nvgsp_vmm_map_vram_flags_page_prepared_noflush(
+				    vm->backend, segment->addr, segment->paddr,
+				    segment->size, 0, 0, binding->pte_kind,
+				    NVGPU_VM_PAGE_SHIFT_4K);
+			} else {
+				err =
+				    nvgsp_vmm_map_sysmem_paddrs_page_prepared_noflush(
+				    vm->backend, segment->addr,
+				    segment->sysmem_paddrs,
+				    segment->sysmem_page_count, binding->pte_kind,
+				    segment->page_shift);
+			}
+			if (err != 0)
+				return (err);
+		}
+		if (entry->segments.count != 0) {
+			nvgpu_vm_bind_note_materialize(gpu, dirty_set,
+			    binding->addr, binding->size);
+			binding->page_shift = NVGPU_VM_PAGE_SHIFT_4K;
+		}
+		entry->committed = true;
+		return (0);
+	}
+
+	for (uint32_t i = 0; i < entry->segments.count; i++) {
+		struct nvgpu_vm_bind_segment *segment =
+		    &entry->segments.segments[i];
+
+		if (segment->page_shift == NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+		err = nvgpu_vm_bind_segment_check_writer_args(segment, bo);
+		if (err != 0)
+			return (err);
+	}
+	for (uint32_t i = 0; i < entry->split_plan.count; i++) {
+		uint64_t split = entry->split_plan.splits[i].addr;
+		bool was_committed = entry->split_plan.splits[i].committed;
+
+		err = nvgpu_vm_bind_2m_split_plan_commit(vm->backend,
+		    &entry->split_plan, split);
+		if (err != 0)
+			return (err);
+		if (!was_committed)
+			materialized += page_2m;
+	}
+	for (uint32_t i = 0; i < entry->segments.count; i++) {
+		struct nvgpu_vm_bind_segment *segment =
+		    &entry->segments.segments[i];
+
+		if (segment->page_shift == NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+		err = nvgsp_vmm_map_vram_flags_page_prepared_noflush(
+		    vm->backend, segment->addr, segment->paddr,
+		    segment->size, 0, 0, binding->pte_kind,
+		    segment->page_shift);
+		if (err != 0)
+			return (err);
+	}
+
+	nvgpu_vm_binding_unlink_retire(binding, retired_bindings);
+	nvgpu_vm_bindings_insert_prepared(vm, &entry->new_bindings);
+	nvgpu_vm_bindings_recalc_max_end(vm);
+	if (materialized != 0)
+		nvgpu_vm_bind_note_materialize(gpu, dirty_set,
+		    binding->addr, materialized);
+	entry->committed = true;
+	return (0);
+}
+
+static void
+nvgpu_vm_materialize_plan_init(struct nvgpu_vm_materialize_plan *plan)
+{
+	plan->entries = NULL;
+	plan->count = 0;
+}
+
+static void
+nvgpu_vm_materialize_plan_fini(struct nvgsp_vmm *vmm,
+    struct nvgpu_vm_materialize_plan *plan)
+{
+	for (uint32_t i = 0; i < plan->count; i++)
+		nvgpu_vm_materialize_entry_fini(vmm, &plan->entries[i]);
+	if (plan->entries != NULL)
+		_kfree(plan->entries, M_NVGPU_VM);
+	plan->entries = NULL;
+	plan->count = 0;
+}
+
+static int
+nvgpu_vm_materialize_plan_alloc(
+    struct nvgpu_vm_materialize_plan *plan, uint32_t count)
+{
+	if (count == 0)
+		return (0);
+	plan->entries = kmalloc((size_t)count * sizeof(*plan->entries),
+	    M_NVGPU_VM, M_WAITOK);
+	if (plan->entries == NULL)
+		return (ENOMEM);
+	plan->count = count;
+	for (uint32_t i = 0; i < count; i++)
+		nvgpu_vm_materialize_entry_init(&plan->entries[i]);
+	return (0);
+}
+
+static bool
+nvgpu_vm_binding_needs_range_materialize(
+    const struct nvgpu_vm_binding *binding, uint64_t addr, uint64_t end,
+    bool materialize_full_cover)
+{
+	uint64_t old_start, old_end, cut_start, cut_end;
+
+	if (binding->page_shift <= NVGPU_VM_PAGE_SHIFT_4K)
+		return (false);
+	old_start = binding->addr;
+	old_end = binding->addr + binding->size;
+	cut_start = old_start > addr ? old_start : addr;
+	cut_end = old_end < end ? old_end : end;
+	if (cut_start >= cut_end)
+		return (false);
+	if (!materialize_full_cover && cut_start == old_start &&
+	    cut_end == old_end)
+		return (false);
+	return (true);
+}
+
+static int
+nvgpu_vm_materialize_plan_prepare_range(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, struct nvgpu_vm_materialize_plan *plan,
+    uint64_t addr, uint64_t size, bool materialize_full_cover)
+{
+	struct nvgpu_vm_binding *binding;
+	uint64_t end = addr + size;
+	uint32_t count = 0;
+	int err;
+
+	(void)gpu;
+	nvgpu_vm_materialize_plan_init(plan);
+	for (binding = nvgpu_vm_binding_first_overlap(vm, addr, size);
+	    binding != NULL; binding = nvgpu_vm_binding_next_overlap(vm,
+	    binding, addr, size)) {
+		if (nvgpu_vm_binding_needs_range_materialize(binding, addr,
+		    end, materialize_full_cover))
+			count++;
+	}
+	err = nvgpu_vm_materialize_plan_alloc(plan, count);
+	if (err != 0)
+		return (err);
+	if (count == 0)
+		return (0);
+
+	count = 0;
+	for (binding = nvgpu_vm_binding_first_overlap(vm, addr, size);
+	    binding != NULL; binding = nvgpu_vm_binding_next_overlap(vm,
+	    binding, addr, size)) {
+		if (!nvgpu_vm_binding_needs_range_materialize(binding, addr,
+		    end, materialize_full_cover))
+			continue;
+		err = nvgpu_vm_materialize_entry_prepare(vm,
+		    &plan->entries[count], binding, addr, size,
+		    materialize_full_cover);
+		if (err != 0) {
+			nvgpu_vm_materialize_plan_fini(vm->backend, plan);
+			return (err);
+		}
+		count++;
+	}
+	return (0);
+}
+
+static int
+nvgpu_vm_materialize_plan_preflight(struct nvgpu_vm *vm,
+    struct nvgpu_vm_materialize_plan *plan)
+{
+	int err;
+
+	for (uint32_t i = 0; i < plan->count; i++) {
+		err = nvgpu_vm_materialize_entry_preflight(vm,
+		    &plan->entries[i]);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+static int
+nvgpu_vm_materialize_plan_commit(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, struct nvgpu_vm_materialize_plan *plan,
+    struct nvgpu_vm_dirty_set *dirty_set,
+    struct nvgpu_vm_binding_list *retired_bindings)
+{
+	int err;
+
+	err = nvgpu_vm_materialize_plan_preflight(vm, plan);
+	if (err != 0)
+		return (err);
+
+	for (uint32_t i = 0; i < plan->count; i++) {
+		err = nvgpu_vm_materialize_entry_commit(gpu, vm,
+		    &plan->entries[i], dirty_set, retired_bindings);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+static int
+nvgpu_vm_bindings_materialize_large_partials(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, uint64_t addr, uint64_t size,
+    bool materialize_full_cover, struct nvgpu_vm_dirty_set *dirty_set,
+    struct nvgpu_vm_binding_list *retired_bindings)
+{
+	struct nvgpu_vm_materialize_plan plan;
+	int err;
+
+	if (addr >= vm->vm_bindings_max_end)
+		return (0);
+	err = nvgpu_vm_materialize_plan_prepare_range(gpu, vm, &plan,
+	    addr, size, materialize_full_cover);
+	if (err != 0)
+		return (err);
+	err = nvgpu_vm_materialize_plan_commit(gpu, vm, &plan,
+	    dirty_set, retired_bindings);
+	nvgpu_vm_materialize_plan_fini(vm->backend, &plan);
+	return (err);
+}
+
+static bool
+nvgpu_vm_bind_segments_overlap_lower(
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count,
+    uint64_t addr, uint64_t size, uint8_t old_page_shift)
+{
+	uint64_t end = addr + size;
+
+	for (uint32_t i = 0; i < segment_count; i++) {
+		uint64_t seg_start = segments[i].addr;
+		uint64_t seg_end = segments[i].addr + segments[i].size;
+
+		if (seg_start < end && addr < seg_end &&
+		    segments[i].page_shift < old_page_shift)
+			return (true);
+	}
+	return (false);
+}
+
+static bool
+nvgpu_vm_binding_needs_map_materialize(
+    struct nvgpu_vm *vm, const struct nvgpu_vm_bind_segment *segments,
+    uint32_t segment_count, const struct nvgpu_vm_binding *binding,
+    uint64_t addr, uint64_t end, bool *pmaterialize_full_cover)
+{
+	uint64_t old_start, old_end, cut_start, cut_end;
+	bool full_cover, lower_target;
+
+	(void)vm;
+	if (binding->page_shift <= NVGPU_VM_PAGE_SHIFT_4K)
+		return (false);
+	old_start = binding->addr;
+	old_end = binding->addr + binding->size;
+	cut_start = old_start > addr ? old_start : addr;
+	cut_end = old_end < end ? old_end : end;
+	if (cut_start >= cut_end)
+		return (false);
+	full_cover = (cut_start == old_start && cut_end == old_end);
+	lower_target = nvgpu_vm_bind_segments_overlap_lower(segments,
+	    segment_count, cut_start, cut_end, binding->page_shift);
+	if (pmaterialize_full_cover != NULL)
+		*pmaterialize_full_cover = lower_target;
+	if (full_cover && !lower_target)
+		return (false);
+	return (true);
+}
+
+static int
+nvgpu_vm_materialize_plan_prepare_map_conflicts(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm, struct nvgpu_vm_materialize_plan *plan,
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count,
+    uint64_t addr, uint64_t size)
+{
+	struct nvgpu_vm_binding *binding;
+	uint64_t end = addr + size;
+	uint32_t count = 0;
+	int err;
+
+	(void)gpu;
+	nvgpu_vm_materialize_plan_init(plan);
+	for (binding = nvgpu_vm_binding_first_overlap(vm, addr, size);
+	    binding != NULL; binding = nvgpu_vm_binding_next_overlap(vm,
+	    binding, addr, size)) {
+		if (nvgpu_vm_binding_needs_map_materialize(vm, segments,
+		    segment_count, binding, addr, end, NULL))
+			count++;
+	}
+	err = nvgpu_vm_materialize_plan_alloc(plan, count);
+	if (err != 0)
+		return (err);
+	if (count == 0)
+		return (0);
+
+	count = 0;
+	for (binding = nvgpu_vm_binding_first_overlap(vm, addr, size);
+	    binding != NULL; binding = nvgpu_vm_binding_next_overlap(vm,
+	    binding, addr, size)) {
+		bool materialize_full_cover = false;
+
+		if (!nvgpu_vm_binding_needs_map_materialize(vm, segments,
+		    segment_count, binding, addr, end,
+		    &materialize_full_cover))
+			continue;
+		err = nvgpu_vm_materialize_entry_prepare(vm,
+		    &plan->entries[count], binding, addr, size,
+		    materialize_full_cover);
+		if (err != 0) {
+			nvgpu_vm_materialize_plan_fini(vm->backend, plan);
+			return (err);
+		}
+		count++;
+	}
+	return (0);
+}
+
+/*
+ * nvgpu_vm_bindings_ensure_target_pts_except_2m()
+ *
+ * Ownership:
+ *   Borrows vm and the live binding tree.  It prepares lower LPT/SPT
+ *   storage for a non-2M MAP segment; it does not acquire GEM ownership, write
+ *   PTEs, or mutate mappings.
+ *
+ * Lifetime:
+ *   Allocated PT pages become owned by the VMM.  Windows currently covered by
+ *   a live 2 MiB leaf are skipped because the later materialize split plan
+ *   supplies their child PTs before lower-page writers run.  Windows covered
+ *   by a caller-owned sparse-clear plan are also skipped when that plan proves
+ *   it will split the old sparse parent and provide child PT storage before
+ *   the prepared writer runs.
+ *
+ * Threading:
+ *   Requires vm->vm_lock.  May allocate page-table pages and therefore
+ *   belongs to VM_BIND prepare, before any large-leaf materialize commit.
+ */
+static int
+nvgpu_vm_bindings_ensure_target_pts_except_2m(
+    struct nvgpu_vm *vm, uint64_t addr, uint64_t size,
+    uint8_t page_shift,
+    const struct nvgsp_vmm_sparse_unmap_plan *sparse_clear_plan)
+{
+	uint64_t page_2m = 1ULL << NVGPU_VM_PAGE_SHIFT_2M;
+	uint64_t end;
+	uint64_t cur;
+
+	if (size == 0)
+		return (0);
+	if (addr > UINT64_MAX - size)
+		return (EINVAL);
+	end = addr + size;
+
+	for (cur = addr; cur < end;) {
+		struct nvgpu_vm_binding *binding;
+		uint64_t chunk_end = (cur & ~(page_2m - 1)) + page_2m;
+		uint64_t chunk_size;
+		bool has_2m = false;
+
+		if (chunk_end < cur || chunk_end > end)
+			chunk_end = end;
+		chunk_size = chunk_end - cur;
+		for (binding = nvgpu_vm_binding_first_overlap(vm, cur,
+		    chunk_size); binding != NULL; binding =
+		    nvgpu_vm_binding_next_overlap(vm, binding, cur,
+		    chunk_size)) {
+			if (binding->page_shift == NVGPU_VM_PAGE_SHIFT_2M) {
+				has_2m = true;
+				break;
+			}
+		}
+		if (!has_2m) {
+			int err;
+
+			if (sparse_clear_plan != NULL) {
+				err =
+				    nvgsp_vmm_check_unmap_sparse_range_prepared(
+				    vm->backend, sparse_clear_plan, cur,
+				    chunk_size, page_shift);
+				if (err == 0) {
+					cur = chunk_end;
+					continue;
+				}
+				if (err != ENOENT)
+					return (err);
+			}
+			err = nvgsp_vmm_ensure_pt_range(vm->backend, cur,
+			    chunk_size);
+
+			if (err != 0)
+				return (err);
+		}
+		cur = chunk_end;
+	}
+	return (0);
+}
+
+/*
+ * nvgpu_vm_bindings_ensure_target_pd0_segments()
+ *
+ * Ownership:
+ *   Borrows the MAP segment plan and prepares PD0 parent storage for direct
+ *   2 MiB target segments.  It does not acquire GEM ownership, create child
+ *   LPT/SPT tables, write PTEs, or mutate live bindings.
+ *
+ * Lifetime:
+ *   Allocated PD0 pages become owned by the VMM.  The caller keeps VM_BIND
+ *   serialization until the matching prepared writer consumes those slots.
+ *
+ * Threading:
+ *   Requires vm->vm_lock.  This is prepare-stage work and may allocate
+ *   page-table pages; it must run before the no-fail MAP commit section.
+ */
+static int
+nvgpu_vm_bindings_ensure_target_pd0_segments(
+    struct nvgpu_vm *vm,
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count)
+{
+	int err;
+
+	for (uint32_t i = 0; i < segment_count; i++) {
+		if (segments[i].page_shift != NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+		err = nvgsp_vmm_ensure_pd0_range(vm->backend,
+		    segments[i].addr, segments[i].size);
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+/*
+ * nvgpu_vm_bindings_ensure_target_storage()
+ *
+ * Ownership:
+ *   Borrows the MAP segment plan, vm, and the live binding tree.  It only
+ *   prepares page-table storage selected by each segment's target page class;
+ *   it does not acquire GEM ownership, pin BOs, write PTEs, or mutate mappings.
+ *
+ * Lifetime:
+ *   PT pages allocated for 4 KiB/64 KiB target segments and PD0 pages allocated
+ *   for direct 2 MiB target segments become owned by the VMM.  Existing live
+ *   2 MiB leaves are skipped for lower-page target segments because the later
+ *   materialize split plan supplies their child PTs.  A non-NULL
+ *   sparse_clear_plan is borrowed only for this prepare call; if it proves the
+ *   sparse clear will materialize the child PTs, this helper does not allocate
+ *   duplicate live storage.  Direct 2 MiB target segments deliberately do not
+ *   allocate lower LPT/SPT storage.
+ *
+ * Threading:
+ *   Requires vm->vm_lock.  This is prepare-stage work and may allocate
+ *   page-table pages or take vmm->tok for read-only sparse-clear validation,
+ *   so it must finish before the no-fail MAP commit section.
+ */
+static int
+nvgpu_vm_bindings_ensure_target_storage(struct nvgpu_vm *vm,
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count,
+    const struct nvgsp_vmm_sparse_unmap_plan *sparse_clear_plan)
+{
+	int err;
+
+	for (uint32_t i = 0; i < segment_count; i++) {
+		if (segments[i].page_shift == NVGPU_VM_PAGE_SHIFT_2M) {
+			err = nvgsp_vmm_ensure_pd0_range(vm->backend,
+			    segments[i].addr, segments[i].size);
+		} else {
+			err = nvgpu_vm_bindings_ensure_target_pts_except_2m(
+			    vm, segments[i].addr, segments[i].size,
+			    segments[i].page_shift, sparse_clear_plan);
+		}
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+/*
+ * nvgpu_vm_bind_preflight_clear_pd0_target_segments()
+ *
+ * Ownership:
+ *   Borrows the direct-MAP segment plan and VMM.  It does not allocate, write
+ *   PTEs/PDEs, pin BOs, or mutate the software mapping tree.
+ *
+ * Lifetime:
+ *   The result is valid while VM_BIND serialization keeps the segment plan,
+ *   live binding tree, sparse-region tree, and VMM page-table state stable.
+ *   A successful result proves every direct 2 MiB target segment is either an
+ *   already prepared empty PD0 slot or can be cleared by the following commit
+ *   pass without discovering a later segment conflict.  If
+ *   allow_prepared_sparse_clear is true, the caller already owns a sparse-clear
+ *   plan covering this MAP op and will commit it before the PD0 clear writer.
+ *
+ * Threading:
+ *   Called before the no-fail direct-2M MAP clear commit.  It may acquire the
+ *   VMM token through the backend check helpers but performs only read-only
+ *   validation.
+ */
+static int
+nvgpu_vm_bind_preflight_clear_pd0_target_segments(
+    struct nvgpu_vm *vm,
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count,
+    bool allow_prepared_sparse_clear)
+{
+	int err;
+
+	for (uint32_t i = 0; i < segment_count; i++) {
+		if (segments[i].page_shift != NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+
+		err = nvgsp_vmm_check_prepared_pt_range(vm->backend,
+		    segments[i].addr, segments[i].size,
+		    NVGPU_VM_PAGE_SHIFT_2M);
+		if (err == 0)
+			continue;
+		if (err != EBUSY)
+			return (err);
+
+		if (allow_prepared_sparse_clear) {
+			err =
+			    nvgsp_vmm_check_clear_pd0_target_range_allow_sparse(
+			    vm->backend, segments[i].addr, segments[i].size);
+		} else {
+			err = nvgsp_vmm_check_clear_pd0_target_range(
+			    vm->backend, segments[i].addr, segments[i].size);
+		}
+		if (err != 0)
+			return (err);
+	}
+	return (0);
+}
+
+/*
+ * nvgpu_vm_bind_clear_pd0_target_segments_noflush()
+ *
+ * Ownership:
+ *   Borrows the MAP segment plan and clears only direct 2 MiB target windows
+ *   that still have old PD0 or lower-table ownership.  It does not mutate the
+ *   software mapping tree; commit_replace_range() retires old mappings after
+ *   all new target PTEs are installed.
+ *
+ * Lifetime:
+ *   This helper runs inside the no-fail MAP commit section after
+ *   nvgpu_vm_bind_preflight_clear_pd0_target_segments() has validated the
+ *   whole segment set.  Cleared hardware ownership is published by the
+ *   caller's final VMM flush/TLB invalidate.
+ *
+ * Threading:
+ *   Requires VM_BIND serialization and the surrounding GSP/VMM mutation
+ *   boundary.  It performs no allocation or BO lookup; any sparse-region or
+ *   partial-window conflict must have been rejected by the earlier preflight.
+ */
+static int
+nvgpu_vm_bind_clear_pd0_target_segments_noflush(struct nvgpu_device *gpu,
+    struct nvgpu_vm *vm,
+    const struct nvgpu_vm_bind_segment *segments, uint32_t segment_count,
+    struct nvgpu_vm_dirty_set *dirty_set)
+{
+	int err;
+
+	err = nvgpu_vm_bind_preflight_clear_pd0_target_segments(vm,
+	    segments, segment_count, false);
+	if (err != 0)
+		return (err);
+
+	for (uint32_t i = 0; i < segment_count; i++) {
+		if (segments[i].page_shift != NVGPU_VM_PAGE_SHIFT_2M)
+			continue;
+
+		err = nvgsp_vmm_check_prepared_pt_range(vm->backend,
+		    segments[i].addr, segments[i].size,
+		    NVGPU_VM_PAGE_SHIFT_2M);
+		if (err == 0)
+			continue;
+		if (err != EBUSY)
+			return (err);
+
+		err = nvgsp_vmm_clear_pd0_target_noflush(vm->backend,
+		    segments[i].addr, segments[i].size);
+		if (err != 0)
+			return (err);
+		nvgpu_vm_bind_note_dirty_range(gpu, dirty_set,
+		    segments[i].addr, segments[i].size);
+	}
+	return (0);
+}
+
+static bool
+nvgpu_vm_binding_range_has_2m_overlap(struct nvgpu_vm *vm,
+    uint64_t addr, uint64_t size)
+{
+	struct nvgpu_vm_binding *binding;
+
+	for (binding = nvgpu_vm_binding_first_overlap(vm, addr, size);
+	    binding != NULL; binding = nvgpu_vm_binding_next_overlap(vm,
+	    binding, addr, size)) {
+		if (binding->page_shift == NVGPU_VM_PAGE_SHIFT_2M)
+			return (true);
+	}
+	return (false);
 }
 
 static int
