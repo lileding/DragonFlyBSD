@@ -31,6 +31,24 @@
 
 #include <sys/libkern.h>
 
+static inline void
+get_random_bytes(void *buf, size_t size)
+{
+	karc4random_buf(buf, size);
+}
+
+static inline uint64_t
+get_random_u64(void)
+{
+	return karc4random64();
+}
+
+static inline uint32_t
+get_random_u32_below(uint32_t bound)
+{
+	return karc4random_uniform(bound);
+}
+
 static inline uint32_t
 get_random_u32(void)
 {
