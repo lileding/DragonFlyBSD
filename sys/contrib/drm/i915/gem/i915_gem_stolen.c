@@ -842,7 +842,7 @@ static int init_stolen_lmem(struct intel_memory_region *mem)
 		return 0;
 	}
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Pair the native WC mapping with failure cleanup. */
 	if (resource_size(&mem->io) &&
 	    !io_mapping_init_wc(&mem->iomap, mem->io.start, resource_size(&mem->io)))
 		goto err_cleanup;
@@ -873,10 +873,14 @@ static int init_stolen_lmem(struct intel_memory_region *mem)
 
 	return 0;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Pair the native WC mapping with failure cleanup. */
 err_cleanup:
 	i915_gem_cleanup_stolen(mem->i915);
+#ifdef __DragonFly__ /* The boolean mapping failure leaves err at zero. */
+	return -ENOMEM;
+#else
 	return err;
+#endif
 #endif
 }
 

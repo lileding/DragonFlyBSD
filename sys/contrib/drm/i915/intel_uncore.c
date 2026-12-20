@@ -35,6 +35,9 @@
 #include "i915_reg.h"
 #include "i915_vgpu.h"
 #include "i915_wait_util.h"
+#ifdef __DragonFly__ /* Get the generation-specific register BAR. */
+#include "intel_pci_config.h"
+#endif
 #include "intel_uncore_trace.h"
 
 #define FORCEWAKE_ACK_TIMEOUT_MS 50
@@ -2372,7 +2375,7 @@ static int i915_pmic_bus_access_notifier(struct notifier_block *nb,
 
 static void uncore_unmap_mmio(struct drm_device *drm, void *regs)
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Release the native MMIO mapping. */
 	iounmap((void __iomem *)regs);
 #endif
 }
@@ -2398,7 +2401,17 @@ int intel_uncore_setup_mmio(struct intel_uncore *uncore, phys_addr_t phys_addr)
 		mmio_size = 2 * 1024 * 1024;
 	else
 		mmio_size = 512 * 1024;
-#ifdef __linux__
+
+#ifdef __DragonFly__ /* Each GT register window must fit in the shared BAR. */
+	struct pci_dev *pdev = i915->drm.pdev;
+	int bar = intel_mmio_bar(GRAPHICS_VER(i915));
+	resource_size_t base = pci_resource_start(pdev, bar);
+
+	if (phys_addr < base ||
+	    !drm_pci_bar_range_valid(pdev, bar, phys_addr - base, mmio_size))
+		return -ENODEV;
+#endif
+#if defined(__linux__) || defined(__DragonFly__) /* Map the validated register window. */
 	uncore->regs = ioremap(phys_addr, mmio_size);
 	if (uncore->regs == NULL) {
 		drm_err(&i915->drm, "failed to map registers\n");
