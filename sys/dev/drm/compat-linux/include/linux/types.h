@@ -28,6 +28,10 @@
 
 #include <uapi/linux/types.h>
 #include <linux/compiler.h>
+#ifdef _KERNEL
+#include <sys/rwlock.h>
+struct device;
+#endif
 
 typedef unsigned int gfp_t;
 

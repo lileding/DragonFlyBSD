@@ -38,6 +38,9 @@
 #define IS_ENABLED3(x)			IS_ENABLED4(x 1, 0)
 #define IS_ENABLED4(one, two, ...)	two
 
+#define IS_MODULE(x)	0
+#define IS_BUILTIN(x)	IS_ENABLED(x)
+#define IS_REACHABLE(x)	IS_ENABLED(x)
 #define config_enabled(x)		IS_ENABLED(x)
 
 #endif /* LINUX_KCONFIG_H */

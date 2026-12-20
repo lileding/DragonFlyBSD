@@ -38,9 +38,9 @@ typedef uint16_t u16;
 typedef int32_t s32;
 typedef uint32_t u32;
 
-typedef signed long long s64;
-typedef unsigned long long u64;
+typedef int64_t s64;
+typedef uint64_t u64;
 
-#define U64_C(x) x ## ULL
+#define U64_C(x) x ## UL
 
 #endif	/* _ASM_GENERIC_INT_LL64_H_ */

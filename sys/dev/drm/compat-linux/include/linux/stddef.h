@@ -26,6 +26,8 @@
 #ifndef	_LINUX_STDDEF_H_
 #define	_LINUX_STDDEF_H_
 
+#include_next <linux/stddef.h>
+
 #undef NULL
 #define NULL	((void *)0)
 
