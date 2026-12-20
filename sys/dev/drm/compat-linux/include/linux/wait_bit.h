@@ -29,6 +29,23 @@
 
 #include <linux/wait.h>
 
+/* As in OpenBSD, waiters sharing this queue recheck their own condition. */
+extern wait_queue_head_t linux_var_waitq;
+
+#define __var_waitqueue(var)	(&linux_var_waitq)
+#define wake_up_var(var)	wake_up_all(__var_waitqueue(var))
+#define wait_var_event_killable(var, cond) \
+	wait_event_killable(linux_var_waitq, (cond))
+#define ___wait_var_event(var, cond, state, ex, ret, fn)		\
+({									\
+	long __ret = (ret);						\
+	if ((state) & TASK_INTERRUPTIBLE)				\
+		__ret = wait_event_interruptible(linux_var_waitq, (cond)); \
+	else								\
+		wait_event(linux_var_waitq, (cond));			\
+	__ret;								\
+})
+
 int wait_on_bit_timeout(unsigned long *word, int bit,
 			unsigned mode, unsigned long timeout);
 

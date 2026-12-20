@@ -79,40 +79,35 @@ static inline long
 __wait_for_completion_generic(struct completion *c,
 			      unsigned long timeout, int flags)
 {
-	int start_jiffies, elapsed_jiffies, remaining_jiffies;
-	bool timeout_expired = false, awakened = false;
-	long ret = 1;
-
-	start_jiffies = ticks;
+	/* Linux's MAX_SCHEDULE_TIMEOUT is LONG_MAX. lksleep uses 0. */
+	bool forever = timeout == LONG_MAX;
+	long left = min(timeout, (unsigned long)LONG_MAX);
+	int error;
 
 	lockmgr(&c->wait.lock, LK_EXCLUSIVE);
-	while (c->done == 0 && !timeout_expired) {
-		ret = lksleep(&c->wait, &c->wait.lock, flags, "lwfcg", timeout);
-		switch(ret) {
-		case EWOULDBLOCK:
-			timeout_expired = true;
-			ret = 0;
-			break;
-		case ERESTART:
-			ret = -ERESTARTSYS;
-			break;
-		case 0:
-			awakened = true;
+	while (c->done == 0 && left > 0) {
+		int timo = forever ? 0 : min(left, (long)(INT_MAX / 2));
+		unsigned int start = ticks;
+
+		error = lksleep(&c->wait, &c->wait.lock, flags, "lwfcg", timo);
+		if (!forever) {
+			unsigned int elapsed = (unsigned int)ticks - start;
+
+			left -= min((unsigned long)left, (unsigned long)elapsed);
+		}
+		if ((error == EINTR || error == ERESTART) && c->done == 0) {
+			left = -ERESTARTSYS;
 			break;
 		}
 	}
-	if (c->done && c->done != UINT_MAX)
-		--c->done;
-	lockmgr(&c->wait.lock, LK_RELEASE);
-
-	if (awakened) {
-		elapsed_jiffies = ticks - start_jiffies;
-		remaining_jiffies = timeout - elapsed_jiffies;
-		if (remaining_jiffies > 0)
-			ret = remaining_jiffies;
+	if (c->done) {
+		if (c->done != UINT_MAX)
+			--c->done;
+		if (left == 0)
+			left = 1;
 	}
-
-	return ret;
+	lockmgr(&c->wait.lock, LK_RELEASE);
+	return left;
 }
 
 int wait_for_completion_interruptible(struct completion *c);
@@ -149,7 +144,8 @@ try_wait_for_completion(struct completion *c)
 
 	lockmgr(&c->wait.lock, LK_EXCLUSIVE);
 	if (c->done > 0) {
-		c->done--;
+		if (c->done != UINT_MAX)
+			c->done--;
 		ret = true;
 	}
 	lockmgr(&c->wait.lock, LK_RELEASE);

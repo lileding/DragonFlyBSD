@@ -94,7 +94,6 @@ struct task_struct {
 	/* executable name without path */
 	char              comm[TASK_COMM_LEN];
 
-	atomic_t          usage_counter;
 	pid_t             pid;
 	struct spinlock   kt_spin;
 };
@@ -107,6 +106,14 @@ do {						\
 	mb();					\
 } while (0)
 
+/* Both ssleep and lksleep reserve zero for an indefinite sleep. */
+static inline int
+linux_timeout_slice(long remaining)
+{
+	return remaining == MAX_SCHEDULE_TIMEOUT ? 0 :
+	    min(remaining, (long)INT_MAX / 2);
+}
+
 /*
  * schedule_timeout: puts the current thread to sleep until timeout
  * if its state allows it to.
@@ -114,78 +121,46 @@ do {						\
 static inline long
 schedule_timeout(signed long timeout)
 {
-	int timo, flags, error;
-	unsigned long time_before, time_after;
-	long slept, ret = 0;
+	struct task_struct *task = current;
+	int flags, error;
 
-	if (timeout < 0) {
-		kprintf("schedule_timeout(): timeout cannot be negative\n");
-		current->state = TASK_RUNNING;
-		return 0;
+	spin_lock(&task->kt_spin);
+	if (timeout <= 0) {
+		timeout = 0;
+		goto out;
 	}
-
-	/*
-	 * Indefinite wait if timeout is MAX_SCHEDULE_TIMEOUT, but we are
-	 * also translating to an integer.  The first conditional will
-	 * cover both but to code defensively test both.
-	 */
-	timo = timeout >= INT_MAX || timeout == MAX_SCHEDULE_TIMEOUT
-		? 0
-		: timeout;
-
-	spin_lock(&current->kt_spin);
-
-	switch (current->state) {
+	switch (task->state) {
 	case TASK_INTERRUPTIBLE:
 		flags = PCATCH;
 		break;
 	case TASK_UNINTERRUPTIBLE:
 		flags = 0;
 		break;
-
 	case TASK_RUNNING:
-		/* bail early, timeout strictly >= 0 */
-		spin_unlock(&current->kt_spin);
-		return timeout;
-
+		goto out;
 	default:
-		/*
-		 * do not handle currently not ported:
-		 * __TASK_STOPPED and __TASK_TRACED
-		 */
-		panic("unreachable state %ld\n", current->state);
+		panic("unreachable state %ld\n", task->state);
 	}
-	time_before = ticks;
-	error = ssleep(current, &current->kt_spin, flags, "lstim", timo);
-	time_after = ticks;
 
-	/* assume timeout actually expired */
-	ret = 0;
+	do {
+		int slice = linux_timeout_slice(timeout);
+		u64 start = get_jiffies_64();
 
-	/*
-	 * timeout is not expired
-	 * ERESTART, EINTR, or wakeup have to result in non-zero return code
-	 */
-	if (error != EWOULDBLOCK) {
-		if (timeout == MAX_SCHEDULE_TIMEOUT) {
-			ret = MAX_SCHEDULE_TIMEOUT;
-		} else {
-			slept = time_after - time_before;
-			ret = timeout - slept;
-
-			/*
-			 * differentiate between timeout expiration and
-			 * signal/wakeup delivery
-			 */
-			if (ret <= 0)
-				ret = 1;
+		error = ssleep(task, &task->kt_spin, flags, "lstim", slice);
+		if (timeout == MAX_SCHEDULE_TIMEOUT)
+			break;
+		timeout -= min((u64)timeout, get_jiffies_64() - start);
+		if (error != EWOULDBLOCK || task->state == TASK_RUNNING) {
+			/* A wakeup or signal at the deadline is not a timeout. */
+			if (!timeout)
+				timeout = 1;
+			break;
 		}
-	}
-
-	spin_unlock(&current->kt_spin);
-
-	current->state = TASK_RUNNING;
-	return ret;
+	} while (timeout);
+out:
+	task->state = TASK_RUNNING;
+	spin_unlock(&task->kt_spin);
+	return timeout;
 }
 
 static inline void
@@ -242,7 +217,7 @@ wake_up_process(struct task_struct *tsk)
 	if (ostate != TASK_RUNNING)
 		wakeup(tsk);
 
-	return 1;	/* Always indicate the process was woken up */
+	return ostate != TASK_RUNNING;
 }
 
 static inline int
@@ -288,6 +263,16 @@ cond_resched(void)
 	return 0;
 }
 
+/* A dropped lock invalidates the iterator even if nobody else ran. */
+static inline int
+cond_resched_lock(spinlock_t *lock)
+{
+	spin_unlock(lock);
+	cond_resched();
+	spin_lock(lock);
+	return 1;
+}
+
 static inline int
 send_sig(int sig, struct proc *p, int priv)
 {
@@ -327,5 +312,8 @@ mmgrab(struct mm_struct *mm)
 {
 	atomic_inc(&mm->mm_count);
 }
+
+
+#define drm_need_resched()	need_resched()
 
 #endif	/* _LINUX_SCHED_H_ */
