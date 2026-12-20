@@ -1,0 +1,33 @@
+DragonFly DRM source layout
+===========================
+
+Build drm, i915, amdgpu and nvgpu from their top-level module directories.
+The makefiles compile the checked-in sources directly. Use a fresh object
+directory after changing the layout or updating the import.
+
+imported/       OpenBSD's DRM tree, including files.drm, i915/ and amd/.
+                Keep its relative paths and the upstream bodies of local
+                __DragonFly__ branches. Leave whole-file replacements'
+                upstream counterparts here for the next upgrade.
+compat-linux/   Linux interfaces provided by DragonFly, including the
+                linux_*.c implementations linked into drm.ko.
+compat-openbsd/ OpenBSD interfaces used by the imported code, including
+                rwlock, pool and PCI helpers. Share underlying primitives
+                with compat-linux/ whenever the contracts agree.
+native/         DragonFly DRM, TTM, scheduler and driver implementations.
+                Driver-specific code lives in i915/, amdgpu/ and nvgpu/.
+
+Choose a compatibility directory by the API the caller sees. Keep one
+implementation of each primitive. Put shared DragonFly headers and DRM
+overrides in native/include/. The shared drm.mk searches native headers,
+OpenBSD compatibility headers, Linux compatibility headers and imported
+headers in that order. A wrapper can use include_next to extend a header.
+
+The module makefiles select native sources before imported ones. Check
+the source lists and .PATH order when adding a replacement or when an
+upstream filename changes. i915 and amdgpu read imported/files.drm.
+
+Keep each verbatim import in a separate commit. Record the source commit,
+path and Git tree ID in OpenBSD-commit, OpenBSD-path and OpenBSD-tree
+trailers. Keep local changes inside __DragonFly__ conditionals and explain
+the platform requirement where the code diverges.
