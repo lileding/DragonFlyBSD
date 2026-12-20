@@ -1,0 +1,32 @@
+DragonFly DRM source layout
+===========================
+
+Start in the module directory under sys/dev/drm. Each Makefile lists
+the sources built into that module. DragonFly implementations live next
+to the Makefile. The OpenBSD sources live in sys/contrib/drm.
+
+drm/            DRM core, including GEM, PRIME and sync objects.
+ttm/            TTM memory management, linked into drm.ko.
+scheduler/      GPU scheduler, linked into drm.ko.
+i915/           Intel graphics.
+amdgpu/         AMD graphics and display.
+radeon/         Legacy Radeon graphics.
+nvgpu/          DragonFly's NVIDIA driver.
+include/        Shared DragonFly headers and DRM header overrides.
+compat-linux/   Linux interfaces, including linux_*.c linked into drm.ko.
+compat-openbsd/ OpenBSD interfaces, including rwlock, pool and PCI helpers.
+
+The i915, amdgpu and radeon Makefiles read sys/contrib/drm/files.drm.
+Check the source lists and .PATH order when replacing a file or updating
+the import. Keep the upstream originals of DragonFly replacements for
+future merges. Use a fresh object directory after changing the layout.
+
+The shared drm.mk searches include/, compat-openbsd/include/ and
+compat-linux/include/ before the imported headers. A wrapper can use
+include_next to extend a header. Choose a compatibility directory by
+the API the caller sees and share implementations where the interfaces
+have the same semantics.
+
+Keep local changes to upstream files inside __DragonFly__ conditionals
+and explain the platform requirement where the code diverges. See
+sys/contrib/drm/README.DRAGONFLY for the import and update procedure.
