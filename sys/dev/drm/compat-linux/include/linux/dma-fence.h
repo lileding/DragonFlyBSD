@@ -26,6 +26,7 @@
 #define _LINUX_DMA_FENCE_H_
 
 #include <linux/err.h>
+#include <linux/ktime.h>
 #include <linux/wait.h>
 #include <linux/list.h>
 #include <linux/bitops.h>
@@ -45,7 +46,7 @@ struct dma_fence {
 	struct rcu_head rcu;
 	struct list_head cb_list;
 	u64 context;
-	unsigned seqno;
+	u64 seqno;
 	unsigned long flags;
 	ktime_t timestamp;
 	int error;
@@ -74,6 +75,7 @@ struct dma_fence_ops {
 	signed long (*wait)(struct dma_fence *fence,
 			    bool intr, signed long timeout);
 	void (*release)(struct dma_fence *fence);
+	void (*set_deadline)(struct dma_fence *, ktime_t);
 
 	int (*fill_driver_data)(struct dma_fence *fence, void *data, int size);
 	void (*fence_value_str)(struct dma_fence *fence, char *str, int size);
@@ -81,8 +83,17 @@ struct dma_fence_ops {
 				   char *str, int size);
 };
 
+static inline void
+dma_fence_set_deadline(struct dma_fence *fence, ktime_t deadline)
+{
+	if (fence && fence->ops->set_deadline)
+		fence->ops->set_deadline(fence, deadline);
+}
+
+/* DragonFly fences store and compare the full 64-bit sequence. */
+#define dma_fence_init64 dma_fence_init
 void dma_fence_init(struct dma_fence *fence, const struct dma_fence_ops *ops,
-		    spinlock_t *lock, u64 context, unsigned seqno);
+		    spinlock_t *lock, u64 context, u64 seqno);
 
 void dma_fence_release(struct kref *kref);
 
@@ -97,8 +108,8 @@ dma_fence_get(struct dma_fence *fence)
 static inline struct dma_fence *
 dma_fence_get_rcu(struct dma_fence *fence)
 {
-	if (fence)
-		kref_get(&fence->refcount);
+	if (fence && !kref_get_unless_zero(&fence->refcount))
+		return NULL;
 	return fence;
 }
 
@@ -140,6 +151,17 @@ dma_fence_is_signaled_locked(struct dma_fence *fence)
 	return false;
 }
 
+static inline int
+dma_fence_get_status(struct dma_fence *fence)
+{
+	int status;
+
+	lockmgr(fence->lock, LK_EXCLUSIVE);
+	status = dma_fence_is_signaled_locked(fence) ? (fence->error ?: 1) : 0;
+	lockmgr(fence->lock, LK_RELEASE);
+	return status;
+}
+
 void dma_fence_enable_sw_signaling(struct dma_fence *fence);
 
 signed long dma_fence_default_wait(struct dma_fence *fence,
@@ -178,12 +200,18 @@ dma_fence_is_later(struct dma_fence *a, struct dma_fence *b)
 	return (a->seqno > b->seqno);
 }
 
+bool dma_fence_is_container(struct dma_fence *);
+
+static inline bool
+dma_fence_is_later_or_same(struct dma_fence *a, struct dma_fence *b)
+{
+	return a == b || dma_fence_is_later(a, b);
+}
+
 static inline void
 dma_fence_set_error(struct dma_fence *fence, int error)
 {
 	fence->error = error;
-kprintf("fence error: context=%llx, seqno=%d, error=%d\n", fence->context, fence->seqno, error);
-print_backtrace(-1);
 }
 
 static inline struct dma_fence *
@@ -192,12 +220,53 @@ dma_fence_get_rcu_safe(struct dma_fence **dfp)
 	struct dma_fence *fence;
 	if (dfp == NULL)
 		return NULL;
-	fence = *dfp;
-	if (fence)
-		kref_get(&fence->refcount);
-	return fence;
+	for (;;) {
+		fence = rcu_dereference(*dfp);
+		if (!fence)
+			return NULL;
+		if (!dma_fence_get_rcu(fence))
+			continue;
+		if (fence == rcu_access_pointer(*dfp))
+			return fence;
+		dma_fence_put(fence);
+	}
 }
 
+struct dma_fence *dma_fence_allocate_private_stub(ktime_t);
+struct dma_fence *dma_fence_get_stub(void);
+int dma_fence_signal_timestamp(struct dma_fence *, ktime_t);
+int dma_fence_signal_timestamp_locked(struct dma_fence *, ktime_t);
 void dma_fence_free(struct dma_fence *fence);
+
+/* OpenBSD compatibility helpers. Signalling annotations are for lockdep. */
+static inline bool
+dma_fence_begin_signalling(void)
+{
+	return true;
+}
+
+static inline void
+dma_fence_end_signalling(bool x)
+{
+}
+
+static inline const char *
+dma_fence_driver_name(struct dma_fence *fence)
+{
+	return fence->ops->get_driver_name(fence);
+}
+
+static inline const char *
+dma_fence_timeline_name(struct dma_fence *fence)
+{
+	return fence->ops->get_timeline_name(fence);
+}
+
+
+static inline ktime_t
+dma_fence_timestamp(struct dma_fence *fence)
+{
+	return fence->timestamp;
+}
 
 #endif	/* _LINUX_DMA_FENCE_H_ */

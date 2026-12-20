@@ -27,7 +27,7 @@
 
 void
 dma_fence_init(struct dma_fence *fence, const struct dma_fence_ops *ops,
-    spinlock_t *lock, u64 context, unsigned seqno)
+    spinlock_t *lock, u64 context, u64 seqno)
 {
 	fence->ops = ops;
 	fence->lock = lock;
@@ -47,7 +47,7 @@ dma_fence_release(struct kref *ref)
 	if (fence->ops && fence->ops->release)
 		fence->ops->release(fence);
 	else
-		kfree(fence);
+		kfree_rcu(fence, rcu);
 }
 
 long
@@ -88,7 +88,7 @@ long
 dma_fence_default_wait(struct dma_fence *fence, bool intr, signed long timeout)
 {
 	long ret = timeout ? timeout : 1;
-	unsigned long end;
+	u64 start;
 	int err;
 	struct default_wait_cb cb;
 	bool was_set;
@@ -121,8 +121,7 @@ dma_fence_default_wait(struct dma_fence *fence, bool intr, signed long timeout)
 	cb.task = current;
 	list_add(&cb.base.node, &fence->cb_list);
 
-	end = jiffies + timeout;
-	for (ret = timeout; ret > 0; ret = MAX(0, end - jiffies)) {
+	while (ret > 0) {
 		if (test_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
 			break;
 		}
@@ -134,11 +133,19 @@ dma_fence_default_wait(struct dma_fence *fence, bool intr, signed long timeout)
 		}
 		crit_exit();
 		/* wake_up_process() directly uses task_struct pointers as sleep identifiers */
-		err = lksleep(current, fence->lock, intr ? PCATCH : 0, "dmafence", ret);
+		start = get_jiffies_64();
+		err = lksleep(current, fence->lock, intr ? PCATCH : 0,
+		    "dmafence", linux_timeout_slice(ret));
 		crit_enter();
 		if (err == EINTR || err == ERESTART) {
 			ret = -ERESTARTSYS;
 			break;
+		}
+		if (ret != MAX_SCHEDULE_TIMEOUT) {
+			ret -= min((u64)ret, get_jiffies_64() - start);
+			if (!ret && test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
+			    &fence->flags))
+				ret = 1;
 		}
 	}
 
@@ -174,9 +181,10 @@ dma_fence_wait_any_timeout(struct dma_fence **fences, uint32_t count,
 {
 	struct default_wait_cb *cb;
 	long ret = timeout;
-	unsigned long end;
-	int i, err;
+	int i;
 
+	if (timeout < 0 || !count)
+		return -EINVAL;
 	if (timeout == 0) {
 		for (i = 0; i < count; i++) {
 			if (dma_fence_is_signaled(fences[i])) {
@@ -203,16 +211,27 @@ dma_fence_wait_any_timeout(struct dma_fence **fences, uint32_t count,
 		}
 	}
 
-	end = jiffies + timeout;
-	for (ret = timeout; ret > 0; ret = MAX(0, end - jiffies)) {
-		if (dma_fence_test_signaled_any(fences, count, idx))
+	/*
+	 * Publish the sleep state before testing the fences.  A callback
+	 * between the test and schedule_timeout() sets TASK_RUNNING under
+	 * kt_spin, interlocking with the latter's ssleep().
+	 */
+	for (;;) {
+		set_current_state(intr ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE);
+		if (dma_fence_test_signaled_any(fences, count, idx)) {
+			if (!ret)
+				ret = 1;
 			break;
-		err = tsleep(current, intr ? PCATCH : 0, "dfwat", ret);
-		if (err == EINTR || err == ERESTART) {
+		}
+		if (!ret)
+			break;
+		if (intr && signal_pending(current)) {
 			ret = -ERESTARTSYS;
 			break;
 		}
+		ret = schedule_timeout(ret);
 	}
+	__set_current_state(TASK_RUNNING);
 
 cb_cleanup:
 	while (i-- > 0)
@@ -224,6 +243,12 @@ cb_cleanup:
 int
 dma_fence_signal_locked(struct dma_fence *fence)
 {
+	return dma_fence_signal_timestamp_locked(fence, ktime_get());
+}
+
+int
+dma_fence_signal_timestamp_locked(struct dma_fence *fence, ktime_t ts)
+{
 	struct dma_fence_cb *cur, *tmp;
 	struct list_head cb_list;
 
@@ -233,9 +258,9 @@ dma_fence_signal_locked(struct dma_fence *fence)
 	if (test_and_set_bit(DMA_FENCE_FLAG_SIGNALED_BIT, &fence->flags))
 		return -EINVAL;
 
-	list_replace(&fence->cb_list, &cb_list);
+	list_replace_init(&fence->cb_list, &cb_list);
 
-	fence->timestamp = ktime_get();
+	fence->timestamp = ts;
 	set_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags);
 
 	list_for_each_entry_safe(cur, tmp, &cb_list, node) {
@@ -249,6 +274,12 @@ dma_fence_signal_locked(struct dma_fence *fence)
 int
 dma_fence_signal(struct dma_fence *fence)
 {
+	return dma_fence_signal_timestamp(fence, ktime_get());
+}
+
+int
+dma_fence_signal_timestamp(struct dma_fence *fence, ktime_t ts)
+{
 	int r;
 
 	if (fence == NULL)
@@ -256,7 +287,7 @@ dma_fence_signal(struct dma_fence *fence)
 
 	crit_enter();
 	lockmgr(fence->lock, LK_EXCLUSIVE);
-	r = dma_fence_signal_locked(fence);
+	r = dma_fence_signal_timestamp_locked(fence, ts);
 	lockmgr(fence->lock, LK_RELEASE);
 	crit_exit();
 
@@ -339,5 +370,46 @@ dma_fence_remove_callback(struct dma_fence *fence, struct dma_fence_cb *cb)
 void
 dma_fence_free(struct dma_fence *fence)
 {
-	kfree(fence);
+	kfree_rcu(fence, rcu);
+}
+
+static struct dma_fence dma_fence_stub;
+static struct lock dma_fence_stub_mtx = LOCK_INITIALIZER("dfstub", 0, 0);
+
+static const char *
+dma_fence_stub_get_name(struct dma_fence *fence)
+{
+	return "stub";
+}
+
+static const struct dma_fence_ops dma_fence_stub_ops = {
+	.get_driver_name = dma_fence_stub_get_name,
+	.get_timeline_name = dma_fence_stub_get_name,
+};
+
+struct dma_fence *
+dma_fence_get_stub(void)
+{
+	lockmgr(&dma_fence_stub_mtx, LK_EXCLUSIVE);
+	if (dma_fence_stub.ops == NULL) {
+		dma_fence_init(&dma_fence_stub, &dma_fence_stub_ops,
+		    &dma_fence_stub_mtx, 0, 0);
+		dma_fence_signal_locked(&dma_fence_stub);
+	}
+	lockmgr(&dma_fence_stub_mtx, LK_RELEASE);
+
+	return dma_fence_get(&dma_fence_stub);
+}
+
+
+struct dma_fence *
+dma_fence_allocate_private_stub(ktime_t ts)
+{
+	struct dma_fence *f = kzalloc(sizeof(*f), GFP_KERNEL);
+
+	if (f) {
+		dma_fence_init(f, &dma_fence_stub_ops, &dma_fence_stub_mtx, 0, 0);
+		dma_fence_signal_timestamp(f, ts);
+	}
+	return f;
 }
