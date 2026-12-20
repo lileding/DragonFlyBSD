@@ -37,32 +37,37 @@
 
 #include <asm/cacheflush.h>
 
-static inline struct page *
+static inline struct vm_page *
 kmap_to_page(void *addr)
 {
 	if (addr == NULL)
 		return NULL;
 
-	return (struct page *)PHYS_TO_VM_PAGE(vtophys(addr));
+	return PHYS_TO_VM_PAGE(vtophys(addr));
 }
 
-static inline void *kmap(struct page *pg)
+static inline void *kmap(struct vm_page *pg)
 {
-	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS( (struct vm_page *)pg ));
+	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(pg));
 }
 
-static inline void kunmap(struct page *pg)
+static inline void kunmap(struct vm_page *pg)
 {
 	/* Nothing to do on systems with a direct memory map */
 }
 
-static inline void *kmap_atomic(struct page *pg)
+/* The direct map is permanent and needs no per-thread mapping slot. */
+#define kmap_local_page(pg)			kmap(pg)
+#define kmap_local_page_try_from_panic(pg)	kmap(pg)
+#define kunmap_local(addr)			((void)(addr))
+
+static inline void *kmap_atomic(struct vm_page *pg)
 {
-	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS( (struct vm_page *)pg ));
+	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(pg));
 }
 
 static inline void *
-kmap_atomic_prot(struct page *pg, pgprot_t prot)
+kmap_atomic_prot(struct vm_page *pg, pgprot_t prot)
 {
 	return kmap_atomic(pg);
 }
@@ -70,6 +75,26 @@ kmap_atomic_prot(struct page *pg, pgprot_t prot)
 static inline void kunmap_atomic(void *vaddr)
 {
 	/* Nothing to do on systems with a direct memory map */
+}
+
+static inline void
+memcpy_from_page(char *dst, struct vm_page *page, size_t off, size_t len)
+{
+	void *src = kmap_atomic(page);
+	memcpy(dst, (const char *)src + off, len);
+	kunmap_atomic(src);
+}
+
+
+#define kunmap_va(addr)			((void)(addr))
+
+
+static inline void
+memcpy_to_page(struct vm_page *page, size_t off, const char *src, size_t len)
+{
+	void *dst = kmap_atomic(page);
+	memcpy((char *)dst + off, src, len);
+	kunmap_atomic(dst);
 }
 
 #endif	/* _LINUX_HIGHMEM_H_ */

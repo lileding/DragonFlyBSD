@@ -39,12 +39,9 @@
 #include <asm/page.h>
 
 #include <vm/vm_page.h>
+#include <uvm/uvm_object.h>
 
 struct address_space;
-
-struct page {
-	struct vm_page pa_vmpage;
-};
 
 struct mm_struct {
 	long	refs;

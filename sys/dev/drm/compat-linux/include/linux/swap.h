@@ -37,7 +37,7 @@
 
 #include <vm/vm_page2.h>
 
-static inline void mark_page_accessed(struct page *m)
+static inline void mark_page_accessed(struct vm_page *m)
 {
 	vm_page_flag_set((struct vm_page *)m, PG_REFERENCED);
 }
@@ -63,6 +63,13 @@ get_nr_swap_pages(void)
 	}
 
 	return (total_pages - used_pages);
+}
+
+
+static inline bool
+current_is_kswapd(void)
+{
+	return false;
 }
 
 #endif	/* _LINUX_SWAP_H_ */
