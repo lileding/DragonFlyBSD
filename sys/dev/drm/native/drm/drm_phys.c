@@ -8,11 +8,11 @@
  * the rights to use, copy, modify, merge, publish, distribute, sublicense,
  * and/or sell copies of the Software, and to permit persons to whom the
  * Software is furnished to do so, subject to the following conditions:
- * 
+ *
  * The above copyright notice and this permission notice (including the next
  * paragraph) shall be included in all copies or substantial portions of the
  * Software.
- * 
+ *
  * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
  * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
  * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
@@ -27,114 +27,10 @@
  * Support code for mmaping of DRM maps.
  */
 
-#include <drm/drmP.h>
-#include <linux/export.h>
-#include <linux/seq_file.h>
-#if defined(__ia64__)
-#include <linux/efi.h>
+#include <linux/mm.h>
 #include <linux/slab.h>
-#endif
-#include <linux/mem_encrypt.h>
-#include <asm/pgtable.h>
-#include "drm_internal.h"
-#include "drm_legacy.h"
-
 #include <sys/mutex2.h>
-
-int
-drm_mmap(struct dev_mmap_args *ap)
-{
-	struct file *filp = ap->a_fp;
-	struct drm_file *priv;
-	struct cdev *kdev = ap->a_head.a_dev;
-	vm_offset_t offset = ap->a_offset;
-	struct drm_device *dev = drm_get_device_from_kdev(kdev);
-	struct drm_local_map *map = NULL;
-	struct drm_hash_item *hash;
-	enum drm_map_type type;
-	vm_paddr_t phys;
-
-	if (filp == NULL)
-		return -EINVAL;
-	priv = filp->private_data;
-	if (!priv->authenticated)
-		return -EACCES;
-
-	DRM_DEBUG("called with offset %016jx\n", (uintmax_t)offset);
-	if (dev->dma && offset < ptoa(dev->dma->page_count)) {
-		struct drm_device_dma *dma = dev->dma;
-
-		if (dma->pagelist != NULL) {
-			unsigned long page = offset >> PAGE_SHIFT;
-			unsigned long phys = dma->pagelist[page];
-
-			// XXX *paddr = phys;
-			ap->a_result = phys;
-			return 0;
-		} else {
-			return -1;
-		}
-	}
-
-	/* A sequential search of a linked list is
-	   fine here because: 1) there will only be
-	   about 5-10 entries in the list and, 2) a
-	   DRI client only has to do this mapping
-	   once, so it doesn't have to be optimized
-	   for performance, even if the list was a
-	   bit longer.
-	*/
-	DRM_LOCK(dev);
-
-	if (drm_ht_find_item(&dev->map_hash, offset, &hash)) {
-		DRM_ERROR("Could not find map\n");
-		DRM_UNLOCK(dev);
-		return -EINVAL;
-	}
-
-	map = drm_hash_entry(hash, struct drm_map_list, hash)->map;
-	if (map == NULL) {
-		DRM_DEBUG("Can't find map, request offset = %016jx\n",
-		    (uintmax_t)offset);
-		DRM_UNLOCK(dev);
-		return -1;
-	}
-	if (((map->flags & _DRM_RESTRICTED) && !capable(CAP_SYS_ADMIN))) {
-		DRM_UNLOCK(dev);
-		DRM_DEBUG("restricted map\n");
-		return -1;
-	}
-
-	type = map->type;
-	DRM_UNLOCK(dev);
-
-	switch (type) {
-	case _DRM_FRAME_BUFFER:
-	case _DRM_AGP:
-#if 0	/* XXX */
-		*memattr = VM_MEMATTR_WRITE_COMBINING;
-#endif
-		/* FALLTHROUGH */
-	case _DRM_REGISTERS:
-		phys = map->offset + offset;
-		break;
-	case _DRM_SCATTER_GATHER:
-#if 0	/* XXX */
-		*memattr = VM_MEMATTR_WRITE_COMBINING;
-#endif
-		/* FALLTHROUGH */
-	case _DRM_CONSISTENT:
-	case _DRM_SHM:
-		phys = vtophys((char *)map->handle + offset);
-		break;
-	default:
-		DRM_ERROR("bad map type %d\n", type);
-		return -1;	/* This should never happen. */
-	}
-
-	ap->a_result = atop(phys);
-	return 0;
-}
+#include <drm/drm_phys.h>
 
 /* XXX The following is just temporary hack to replace the
  * vm_phys_fictitious functions available on FreeBSD
@@ -176,10 +72,16 @@ vm_phys_fictitious_reg_range(vm_paddr_t start, vm_paddr_t end,
         long i, page_count;
         int segind;
 
+        if (end <= start)
+                return (EINVAL);
         page_count = (end - start) / PAGE_SIZE;
+        if (page_count <= 0)
+                return (EINVAL);
 
         fp = kmalloc(page_count * sizeof(struct vm_page), M_DRM,
-                    M_WAITOK | M_ZERO);
+                    M_WAITOK | M_ZERO | M_NULLOK);
+        if (fp == NULL)
+                return (ENOMEM);
 
         for (i = 0; i < page_count; i++) {
 		vm_page_initfake(&fp[i], start + PAGE_SIZE * i, memattr);
