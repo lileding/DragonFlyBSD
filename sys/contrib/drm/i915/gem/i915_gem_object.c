@@ -411,6 +411,14 @@ void __i915_gem_free_object(struct drm_i915_gem_object *obj)
 	if (obj->ops->release)
 		obj->ops->release(obj);
 
+#ifdef __DragonFly__
+	/* drm_gem_object_release() is not used by i915's deferred free path. */
+	if (obj->base.uao) {
+		vm_object_deallocate(obj->base.uao);
+		obj->base.uao = NULL;
+	}
+#endif
+
 	if (obj->shares_resv_from)
 		i915_vm_resv_put(obj->shares_resv_from);
 

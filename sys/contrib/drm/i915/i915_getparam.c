@@ -149,18 +149,32 @@ int i915_getparam_ioctl(struct drm_device *dev, void *data,
 	case I915_PARAM_HAS_EXEC_SUBMIT_FENCE:
 	case I915_PARAM_HAS_EXEC_TIMELINE_FENCES:
 	case I915_PARAM_HAS_USERPTR_PROBE:
+#ifdef __DragonFly__
+		/*
+		 * Execbuffer accepts EXEC_OBJECT_CAPTURE even though the
+		 * native error snapshot omits BO contents.  Mesa checks
+		 * this flag before submitting any batches.
+		 */
+		value = param->param != I915_PARAM_HAS_USERPTR_PROBE &&
+			param->param != I915_PARAM_HAS_PRIME_VMAP_FLUSH;
+#else
 		/* For the time being all of these are always true;
 		 * if some supported hardware does not have one of these
 		 * features this value needs to be provided from
 		 * INTEL_INFO(), a feature macro, or similar.
 		 */
 		value = 1;
+#endif
 		break;
 	case I915_PARAM_HAS_CONTEXT_FREQ_HINT:
+#ifdef __DragonFly__ /* Return a boolean, not -EINVAL as a nonzero value. */
+		value = intel_uc_uses_guc_submission(&to_gt(i915)->uc);
+#else
 		if (intel_uc_uses_guc_submission(&to_gt(i915)->uc))
 			value = 1;
 		else
 			value = -EINVAL;
+#endif
 		break;
 	case I915_PARAM_HAS_CONTEXT_ISOLATION:
 		value = intel_engines_has_context_isolation(i915);
@@ -191,7 +205,11 @@ int i915_getparam_ioctl(struct drm_device *dev, void *data,
 		value = INTEL_INFO(i915)->has_coherent_ggtt;
 		break;
 	case I915_PARAM_PERF_REVISION:
+#ifdef __DragonFly__ /* PERF_OPEN and PERF_ADD_CONFIG return ENOSYS. */
+		value = 0;
+#else
 		value = i915_perf_ioctl_version(i915);
+#endif
 		break;
 	case I915_PARAM_OA_TIMESTAMP_FREQUENCY:
 		value = i915_perf_oa_timestamp_frequency(i915);

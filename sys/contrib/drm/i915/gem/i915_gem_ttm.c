@@ -6,6 +6,9 @@
 #include <linux/shmem_fs.h>
 
 #include <linux/gpu_buddy.h>
+#ifdef __DragonFly__
+#include <drm/drm_cache.h>
+#endif
 #include <drm/drm_print.h>
 #include <drm/ttm/ttm_placement.h>
 #include <drm/ttm/ttm_tt.h>
@@ -116,6 +119,11 @@ static int i915_ttm_err_to_gem(int err)
 static enum ttm_caching
 i915_ttm_select_tt_caching(const struct drm_i915_gem_object *obj)
 {
+#ifdef __DragonFly__
+	/* System pages share a large DMAP mapping even for migratable BOs. */
+	if (!drm_arch_can_wc_memory())
+		return ttm_cached;
+#endif
 	/*
 	 * Objects only allowed in system get cached cpu-mappings, or when
 	 * evicting lmem-only buffers to system for swapping. Other objects get
@@ -512,6 +520,9 @@ int i915_ttm_purge(struct drm_i915_gem_object *obj)
 			shmem_truncate_range(file_inode(i915_tt->filp),
 					     0, (loff_t)-1);
 			fput(fetch_and_zero(&i915_tt->filp));
+#elif defined(__DragonFly__) /* Purge anonymous pages before dropping the VM reference. */
+			uao_purge_pages(i915_tt->filp, obj->base.size);
+			uao_detach(fetch_and_zero(&i915_tt->filp));
 #else
 			rw_enter(i915_tt->filp->vmobjlock, RW_WRITE);
 			i915_tt->filp->pgops->pgo_flush(i915_tt->filp, 0,
@@ -1272,7 +1283,7 @@ static const struct vm_operations_struct vm_ops_ttm = {
 	.close = ttm_vm_close,
 };
 
-#else /* !__linux__ */
+#elif !defined(__DragonFly__) /* sys/dev/drm/ttm/ttm_bo_vm.c supplies the pager. */
 
 static int
 
@@ -1506,7 +1517,11 @@ static const struct drm_i915_gem_object_ops i915_gem_ttm_obj_ops = {
 
 	.mmap_offset = i915_ttm_mmap_offset,
 	.unmap_virtual = i915_ttm_unmap_virtual,
+#ifdef __DragonFly__ /* Use the pager in sys/dev/drm/ttm/ttm_bo_vm.c. */
+	.mmap_ops = &ttm_bo_vm_ops,
+#else
 	.mmap_ops = &vm_ops_ttm,
+#endif
 };
 
 void i915_ttm_bo_destroy(struct ttm_buffer_object *bo)
@@ -1579,7 +1594,9 @@ int __i915_gem_ttm_object_init(struct intel_memory_region *mem,
 	bo_type = (obj->flags & I915_BO_ALLOC_USER) ? ttm_bo_type_device :
 		ttm_bo_type_kernel;
 
+#ifndef __DragonFly__ /* The native offset node stores its own owner. */
 	obj->base.vma_node.driver_private = i915_gem_to_ttm(obj);
+#endif
 
 	/* Forcing the page size is kernel internal only */
 	GEM_BUG_ON(page_size && obj->mm.n_placements);
