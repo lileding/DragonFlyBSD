@@ -41,13 +41,12 @@ init_irq_work(struct irq_work *work, void (*func)(struct irq_work *))
 	INIT_WORK(&work->ws, (void (*)(struct work_struct *))func);
 }
 
-static inline bool
-irq_work_queue(struct irq_work *work)
-{
-	/* XXX: irq_works are supposed to be processed in hardirq context */
-	queue_work(system_highpri_wq, &work->ws);
+bool irq_work_queue(struct irq_work *);
 
-	return true;
+static inline void
+irq_work_sync(struct irq_work *work)
+{
+	flush_work(&work->ws);
 }
 
 #endif	/* _LINUX_IRQ_WORK_H_ */
