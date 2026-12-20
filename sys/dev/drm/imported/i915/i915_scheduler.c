@@ -531,8 +531,13 @@ err_priorities:
 	kmem_cache_destroy(slab_dependencies);
 	return -ENOMEM;
 #else
+#ifdef __DragonFly__ /* Keep dependency storage valid for RCU readers. */
+	pool_init(&slab_dependencies, sizeof(struct i915_dependency),
+	    CACHELINESIZE, IPL_TTY, SLAB_TYPESAFE_BY_RCU, "gsdep", NULL);
+#else
 	pool_init(&slab_dependencies, sizeof(struct i915_dependency),
 	    CACHELINESIZE, IPL_TTY, 0, "gsdep", NULL);
+#endif
 	pool_init(&slab_priorities, sizeof(struct i915_priolist),
 	    CACHELINESIZE, IPL_TTY, 0, "gspri", NULL);
 
