@@ -32,5 +32,46 @@
 
 #include <linux/types.h>
 #include <linux/compiler.h>
+#include <linux/err.h>
+
+/* DragonFly has no debugfs filesystem. */
+#define debugfs_create_file(name, mode, parent, data, fops) \
+	((void)sizeof(parent), ERR_PTR(-ENOSYS))
+#define debugfs_create_file_unsafe debugfs_create_file
+#define DEFINE_SIMPLE_ATTRIBUTE DEFINE_DEBUGFS_ATTRIBUTE
+#define DEFINE_DEBUGFS_ATTRIBUTE(name, getfn, setfn, fmt) \
+	static const struct { \
+		int (*get)(void *, u64 *); \
+		int (*set)(void *, u64); \
+	} name __unused = { getfn, setfn }
+
+#define debugfs_create_bool(name, mode, parent, value) \
+	((void)sizeof(parent), (void)(value))
+
+
+#include <linux/atomic.h>
+struct dentry;
+
+
+static inline struct dentry *
+debugfs_create_dir(const char *name, struct dentry *parent)
+{
+	(void)name;
+	(void)parent;
+	return NULL;
+}
+
+static inline void
+debugfs_remove(struct dentry *dentry)
+{
+	(void)dentry;
+}
+
+static inline void
+debugfs_create_atomic_t(const char *name, umode_t mode, struct dentry *parent,
+			atomic_t *value)
+{
+	(void)name; (void)mode; (void)parent; (void)value;
+}
 
 #endif	/* _LINUX_DEBUGFS_H_ */
