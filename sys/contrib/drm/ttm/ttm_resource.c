@@ -859,6 +859,10 @@ ttm_kmap_iter_linear_io_init(struct ttm_kmap_iter_linear_io *iter_io,
 	} else {
 		iter_io->needs_unmap = true;
 		memset(&iter_io->dmap, 0, sizeof(iter_io->dmap));
+#ifdef __DragonFly__ /* Share the BAR mapping policy with TTM kmap and vmap. */
+		iosys_map_set_vaddr_iomem(&iter_io->dmap,
+		    ttm_resource_ioremap(mem, 0, mem->size));
+#else
 		if (mem->bus.caching == ttm_write_combined) {
 #ifdef __linux__
 			iosys_map_set_vaddr_iomem(&iter_io->dmap,
@@ -913,6 +917,7 @@ ttm_kmap_iter_linear_io_init(struct ttm_kmap_iter_linear_io *iter_io,
 #endif
 		}
 
+#endif
 		if (iosys_map_is_null(&iter_io->dmap)) {
 			ret = -ENOMEM;
 			goto out_io_free;
@@ -943,7 +948,7 @@ ttm_kmap_iter_linear_io_fini(struct ttm_kmap_iter_linear_io *iter_io,
 			     struct ttm_resource *mem)
 {
 	if (iter_io->needs_unmap && iosys_map_is_set(&iter_io->dmap)) {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Pair the iterator mapping with iounmap. */
 		if (iter_io->dmap.is_iomem)
 			iounmap(iter_io->dmap.vaddr_iomem);
 		else
