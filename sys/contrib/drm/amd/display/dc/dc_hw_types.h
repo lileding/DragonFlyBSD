@@ -53,7 +53,11 @@ union large_integer {
 		int32_t high_part;
 	} u;
 
+#ifdef __DragonFly__ /* Match the signed 64-bit format used by display core. */
+	long long quad_part;
+#else
 	int64_t quad_part;
+#endif
 };
 
 #define PHYSICAL_ADDRESS_LOC union large_integer

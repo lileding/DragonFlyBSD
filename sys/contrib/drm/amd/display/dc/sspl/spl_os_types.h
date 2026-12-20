@@ -36,7 +36,11 @@ static inline uint64_t spl_div64_u64(uint64_t dividend, uint64_t divisor)
 	return div64_u64(dividend, divisor);
 }
 
+#ifdef __DragonFly__ /* Match the u64 output pointer of div64_u64_rem. */
+static inline uint64_t spl_div64_u64_rem(uint64_t dividend, uint64_t divisor, unsigned long long *remainder)
+#else
 static inline uint64_t spl_div64_u64_rem(uint64_t dividend, uint64_t divisor, uint64_t *remainder)
+#endif
 {
 	return div64_u64_rem(dividend, divisor, remainder);
 }
