@@ -32,8 +32,8 @@
  * SUCH DAMAGE.
  */
 /*
- * Brute-force implementation for linux RCU functions.  Just use a delay
- * line and per-cpu callouts.
+ * Batch reclamation on per-CPU callouts.  Elapsed time alone does not
+ * establish that pre-existing readers have left their critical sections.
  */
 #include <sys/types.h>
 #include <sys/errno.h>
@@ -43,12 +43,15 @@
 #include <linux/gfp.h>
 #include <linux/slab.h>
 #include <linux/rcupdate.h>
+#include <linux/srcu.h>
+#include <sys/refcount.h>
 
 #include <machine/atomic.h>
 
 typedef struct rcu_elm {
 	enum { RCU_NULL, RCU_CALL, RCU_FREE } type;
 	int	ticks;
+	unsigned long state;
 	void	(*func)(struct rcu_head *arg);
 	void	*ptr;
 } rcu_elm_t;
@@ -57,13 +60,92 @@ typedef struct rcu_pcpu {
 	rcu_elm_t *elms;
 	int	size;
 	int	mask;
-	int	s;
-	int	e;
+	unsigned int s;
+	unsigned int e;
+	unsigned int completed;
 	int	running;
 	struct callout timer_callout;
 } rcu_pcpu_t;
 
 static rcu_pcpu_t *rcupcpu;
+
+/*
+ * Count nested readers across CPUs, including readers that migrate or
+ * are preempted.  Count and generation share a word so the last unlock
+ * cannot publish a grace period after a new reader has entered.  A
+ * zero-reader observation suffices even if the next reader starts
+ * immediately.  Under continuous overlap this can delay reclamation.
+ */
+#define RCU_GENERATION (1UL << 32)
+static unsigned long reader_state;
+
+void
+rcu_read_lock(void)
+{
+	atomic_add_long(&reader_state, 1);
+	cpu_ccfence();
+}
+
+void
+rcu_read_unlock(void)
+{
+	unsigned long old, next;
+
+	cpu_ccfence();
+	do {
+		old = READ_ONCE(reader_state);
+		KKASSERT((unsigned int)old != 0);
+		next = old - 1;
+		if ((unsigned int)next == 0)
+			next += RCU_GENERATION;
+	} while (!atomic_cmpset_long(&reader_state, old, next));
+}
+
+unsigned long
+get_state_synchronize_rcu(void)
+{
+	cpu_mfence();
+	return READ_ONCE(reader_state);
+}
+
+static bool
+grace_complete(unsigned long state)
+{
+	return (unsigned int)state == 0 ||
+	    ((state ^ READ_ONCE(reader_state)) & ~(RCU_GENERATION - 1)) != 0;
+}
+
+void
+cond_synchronize_rcu(unsigned long state)
+{
+	while (!grace_complete(state))
+		tsleep(&reader_state, 0, "rcusync", 1);
+	cpu_mfence();
+}
+
+void
+synchronize_rcu(void)
+{
+	cond_synchronize_rcu(get_state_synchronize_rcu());
+}
+
+/* Wait for callback return, not just dequeue.  New submissions need
+ * not finish, including callbacks enqueued by the callbacks we await. */
+void
+rcu_barrier(void)
+{
+	if (!rcupcpu)
+		return;
+	cpu_mfence();
+	for (int i = 0; i < ncpus; ++i) {
+		rcu_pcpu_t *rcu = &rcupcpu[i];
+		unsigned int target = READ_ONCE(rcu->e);
+
+		while ((int)(target - READ_ONCE(rcu->completed)) > 0)
+			tsleep(rcu, 0, "rcubar", 1);
+	}
+	cpu_mfence();
+}
 
 /*
  * Timer callout (pcpu)
@@ -72,28 +154,30 @@ static void
 rcu_timer(void *arg)
 {
 	rcu_pcpu_t *rcu = arg;
-	rcu_elm_t *elm;
+	rcu_elm_t elm;
 	int delta;
 
 	crit_enter();
 	while (rcu->s != rcu->e) {
-		elm = &rcu->elms[rcu->s & rcu->mask];
-		delta = ticks - elm->ticks;	/* 2s compl underflow */
-		if (delta < hz)
+		elm = rcu->elms[rcu->s & rcu->mask];
+		delta = ticks - elm.ticks;	/* 2s compl underflow */
+		if (delta < hz || !grace_complete(elm.state))
 			break;
 
-		switch(elm->type) {
+		/* A callback can enqueue more work and relocate the array. */
+		++rcu->s;
+		switch (elm.type) {
 		case RCU_NULL:
 			break;
 		case RCU_CALL:
-			elm->func(elm->ptr);
+			elm.func(elm.ptr);
 			break;
 		case RCU_FREE:
-			kfree(elm->ptr);
+			kfree(elm.ptr);
 			break;
 		}
-		elm->type = RCU_NULL;
-		++rcu->s;
+		cpu_sfence();
+		WRITE_ONCE(rcu->completed, rcu->s);
 	}
 	if (rcu->s == rcu->e) {
 		rcu->running = 0;
@@ -131,7 +215,7 @@ rcu_expand(rcu_pcpu_t *rcu)
 	int count;
 	int nsize;
 	int nmask;
-	int n;
+	unsigned int n;
 
 	count = rcu->e - rcu->s;	/* note: 2s complement underflow */
 	while (unlikely(count == rcu->size)) {
@@ -168,17 +252,17 @@ __kfree_rcu(void *ptr)
 		kfree(ptr);
 		return;
 	}
-	rcu = &rcupcpu[mycpuid];
-
 	crit_enter();
+	rcu = &rcupcpu[mycpuid];
 	rcu_expand(rcu);
 	elm = &rcu->elms[rcu->e & rcu->mask];
-	++rcu->e;
-
+	elm->state = get_state_synchronize_rcu();
 	elm->type = RCU_FREE;
 	elm->ticks = ticks;
 	elm->ptr = ptr;
 
+	cpu_sfence();
+	WRITE_ONCE(rcu->e, rcu->e + 1);
 	rcu_ping(rcu);
 	crit_exit();
 }
@@ -193,18 +277,18 @@ call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *))
 		func(head);
 		return;
 	}
-	rcu = &rcupcpu[mycpuid];
-
 	crit_enter();
+	rcu = &rcupcpu[mycpuid];
 	rcu_expand(rcu);
 	elm = &rcu->elms[rcu->e & rcu->mask];
-	++rcu->e;
-
+	elm->state = get_state_synchronize_rcu();
 	elm->type = RCU_CALL;
 	elm->ticks = ticks;
 	elm->func = func;
 	elm->ptr = head;
 
+	cpu_sfence();
+	WRITE_ONCE(rcu->e, rcu->e + 1);
 	rcu_ping(rcu);
 	crit_exit();
 }
@@ -222,3 +306,56 @@ init_rcu(void *dummy __unused)
 }
 
 SYSINIT(linux_rcu_init, SI_SUB_DRIVERS, SI_ORDER_MIDDLE, init_rcu, NULL);
+
+int
+init_srcu_struct(struct srcu_struct *s)
+{
+	lockinit(&s->sync, "srcusync", 0, 0);
+	spin_init(&s->guard, "srcu");
+	refcount_init(&s->readers[0], 0);
+	refcount_init(&s->readers[1], 0);
+	s->current_idx = 0;
+	return 0;
+}
+
+void
+cleanup_srcu_struct(struct srcu_struct *s)
+{
+	KKASSERT(!s->readers[0] && !s->readers[1]);
+	spin_uninit(&s->guard);
+	lockuninit(&s->sync);
+}
+
+int
+srcu_read_lock(struct srcu_struct *s)
+{
+	int idx;
+
+	/* Publish the reference before a concurrent flip can drain this bank. */
+	spin_lock(&s->guard);
+	idx = s->current_idx;
+	refcount_acquire(&s->readers[idx]);
+	spin_unlock(&s->guard);
+	return idx;
+}
+
+void
+srcu_read_unlock(struct srcu_struct *s, int idx)
+{
+	refcount_release_wakeup(&s->readers[idx]);
+}
+
+void
+synchronize_srcu_expedited(struct srcu_struct *s)
+{
+	int old;
+
+	lockmgr(&s->sync, LK_EXCLUSIVE);
+	spin_lock(&s->guard);
+	old = s->current_idx;
+	s->current_idx ^= 1;
+	spin_unlock(&s->guard);
+	/* New readers, including nested ones, cannot prolong this wait. */
+	refcount_wait(&s->readers[old], "srcu");
+	lockmgr(&s->sync, LK_RELEASE);
+}

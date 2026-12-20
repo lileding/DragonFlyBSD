@@ -43,17 +43,10 @@
 
 #include <linux/rcutree.h>
 
-static inline void
-rcu_read_lock(void)
-{
-	preempt_disable();
-}
-
-static inline void
-rcu_read_unlock(void)
-{
-	preempt_enable();
-}
+void rcu_read_lock(void);
+void rcu_read_unlock(void);
+unsigned long get_state_synchronize_rcu(void);
+void cond_synchronize_rcu(unsigned long);
 
 #define rcu_dereference_protected(p, condition)	\
 	((typeof(*p) *)(p))
@@ -62,6 +55,13 @@ rcu_read_unlock(void)
 ({								\
 	typeof(*(p)) *__rcu_dereference_tmp = READ_ONCE(p);	\
 	__rcu_dereference_tmp;					\
+})
+
+#define rcu_dereference_check(p, cond) rcu_dereference(p)
+#define rcu_replace_pointer(p, v, cond) ({ \
+	typeof(p) __prev = rcu_dereference_protected(p, cond); \
+	rcu_assign_pointer(p, v); \
+	__prev; \
 })
 
 #define rcu_dereference_raw(p)			\
@@ -78,21 +78,21 @@ do {					\
 	p = v;				\
 } while (0)
 
-extern void __kfree_rcu(void *ptr);
-
 #define kfree_rcu(ptr, rcu_head)	\
 do {					\
 	__kfree_rcu(ptr);		\
 } while (0)
+
+/* call_rcu allocates its queue entry separately on DragonFly. */
+static inline void
+init_rcu_head(struct rcu_head *head __unused)
+{
+}
 
 extern void call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *));
 
 #define rcu_access_pointer(p)	((typeof(*p) *)READ_ONCE(p))
 
 #define rcu_pointer_handoff(p)	(p)
-
-#define synchronize_rcu()
-#define cond_synchronize_rcu(x)  cpu_mfence()
-#define get_state_synchronize_rcu()	0
 
 #endif  /* _LINUX_RCUPDATE_H_ */
