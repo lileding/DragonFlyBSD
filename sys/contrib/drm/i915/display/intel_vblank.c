@@ -740,7 +740,11 @@ int intel_vblank_evade(struct intel_vblank_evade_ctx *evade)
 
 		local_irq_enable();
 
+#ifdef __DragonFly__
+		timeout = linux_waiter_timeout(&wait.waiter, timeout);
+#else
 		timeout = schedule_timeout(timeout);
+#endif
 
 		local_irq_disable();
 	}
