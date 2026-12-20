@@ -295,7 +295,12 @@ void i915_address_space_init(struct i915_address_space *vm, int subclass)
 		might_alloc(GFP_KERNEL);
 		mutex_release(&vm->mutex.dep_map, _THIS_IP_);
 	}
+#ifdef __DragonFly__ /* GGTT and PPGTT already have live reservations. */
+	if (subclass != VM_CLASS_GGTT && subclass != VM_CLASS_PPGTT)
+		dma_resv_init(&vm->_resv);
+#else
 	dma_resv_init(&vm->_resv);
+#endif
 
 	GEM_BUG_ON(!vm->total);
 	drm_mm_init(&vm->mm, 0, vm->total);

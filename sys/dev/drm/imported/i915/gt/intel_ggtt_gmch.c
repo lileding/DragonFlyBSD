@@ -30,8 +30,13 @@ static void gmch_ggtt_insert_page(struct i915_address_space *vm,
 static dma_addr_t gmch_ggtt_read_entry(struct i915_address_space *vm,
 				       u64 offset, bool *is_present, bool *is_local)
 {
+#ifdef __DragonFly__ /* native/i915/agp_intel_gtt.c needs the owning device. */
+	return intel_gmch_gtt_read_entry(vm->i915, offset >> PAGE_SHIFT,
+					 is_present, is_local);
+#else
 	return intel_gmch_gtt_read_entry(offset >> PAGE_SHIFT,
 					 is_present, is_local);
+#endif
 }
 
 static void gmch_ggtt_insert_entries(struct i915_address_space *vm,
