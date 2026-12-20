@@ -33,19 +33,53 @@
 
 #define MODULE_PARM_DESC(name, desc)
 
-#define _TUNABLE_PREFIX			__stringify(KBUILD_MODNAME)
-#define _TUNABLE_VAR(name)		_TUNABLE_PREFIX#name
+#ifdef DRM_TUNABLE_PREFIX
+#define _TUNABLE_PREFIX			DRM_TUNABLE_PREFIX
+#elif defined(KBUILD_MODNAME)
+#define _TUNABLE_PREFIX			KBUILD_MODNAME
+#else
+#define _TUNABLE_PREFIX			"drm"
+#endif
+#define _TUNABLE_VAR(name)		_TUNABLE_PREFIX #name
 
-#define TUNABLE_int(name, var)		TUNABLE_INT( _TUNABLE_VAR(.name), &(var))
+#define TUNABLE_int(name, var)		TUNABLE_INT(_TUNABLE_VAR(.name), &(var))
 
-#define TUNABLE_bool(name, var)		TUNABLE_INT( _TUNABLE_VAR(.name), (int *)&(var))
+/* TUNABLE_INT stores an entire int, even when the target is a bool. */
+#define TUNABLE_bool(name, var)						\
+	static void __tunable_bool_##name(void *arg __unused)		\
+	{								\
+		int value;						\
+		if (TUNABLE_INT_FETCH(_TUNABLE_VAR(.name), &value))	\
+			(var) = value != 0;				\
+	}								\
+	SYSINIT(__tunable_bool_##name, SI_BOOT1_TUNABLES, SI_ORDER_MIDDLE, \
+	    __tunable_bool_##name, NULL)
 
-#define TUNABLE_uint(name, var)		TUNABLE_INT( _TUNABLE_VAR(.name), (int *)&(var))
+static inline void
+drm_tunable_uint_fetch(const char *path, unsigned int *var)
+{
+	unsigned long val;
+
+	if (kgetenv_ulong(path, &val))
+		*var = (unsigned int)val;
+}
+
+#define TUNABLE_uint(name, var)						\
+	static void __tunable_uint_##name(void *arg __unused)		\
+	{								\
+		drm_tunable_uint_fetch(_TUNABLE_VAR(.name),		\
+		    (unsigned int *)&(var));				\
+	}								\
+	SYSINIT(__tunable_uint_##name, SI_BOOT1_TUNABLES, SI_ORDER_MIDDLE, \
+	    __tunable_uint_##name, NULL)
 
 #define TUNABLE_charp(name, var)	/* kgetenv() could be useful here */
 
 #define module_param(var, type, mode) \
-	TUNABLE_##type(name, var)
+	TUNABLE_##type(var, var)
+
+#define module_param_string(name, var, size, mode) \
+	TUNABLE_STR(_TUNABLE_VAR(.name), var, size)
 
 #define module_param_unsafe(var, type, mode)	module_param(var, type, mode)
 
@@ -53,6 +87,6 @@
 	TUNABLE_##type(name, var)
 
 #define module_param_named_unsafe(name, var, type, mode) \
-	TUNABLE_##type((name), (var))
+	TUNABLE_##type(name, var)
 
 #endif	/* _LINUX_MODULEPARAM_H_ */

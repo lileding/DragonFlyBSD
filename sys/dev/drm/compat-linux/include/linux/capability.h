@@ -43,12 +43,19 @@
 
 struct task_struct;
 
+#define CAP_SYS_NICE		SYSCAP_NOSCHED
 #define CAP_SYS_ADMIN		SYSCAP_RESTRICTEDROOT
 
 static inline bool
 capable(const int tryme)
 {
 	return (caps_priv_check_self(tryme) == 0);
+}
+
+static inline bool
+perfmon_capable(void)
+{
+	return capable(CAP_SYS_ADMIN);
 }
 
 #endif /* _LINUX_CAPABILITY_H */
