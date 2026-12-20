@@ -34,4 +34,28 @@
 #define IORESOURCE_MEM	0x00000200
 #define IORESOURCE_UNSET        0x20000000      /* No address assigned yet */
 
+struct linux_resource {
+	resource_size_t start;
+	resource_size_t end;
+	const char *name;
+};
+
+#define DEFINE_RES_MEM(_start, _size)		\
+	(struct linux_resource) {					\
+		.start = (_start),		\
+		.end = (_start) + (_size) - 1,	\
+	}
+
+static inline resource_size_t
+resource_size(const struct linux_resource *res)
+{
+	return res->end - res->start + 1;
+}
+
+static inline bool
+resource_contains(struct linux_resource *a, struct linux_resource *b)
+{
+	return a->start <= b->start && a->end >= b->end;
+}
+
 #endif	/* _LINUX_IOPORT_H */
