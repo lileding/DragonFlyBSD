@@ -32,6 +32,9 @@
 #include <linux/console.h>
 #include <linux/export.h>
 #include <linux/sysrq.h>
+#ifdef __DragonFly__ /* Register the syscons framebuffer tunable. */
+#include <linux/moduleparam.h>
+#endif
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
@@ -51,7 +54,11 @@ MODULE_PARM_DESC(fbdev_emulation,
 		 "Enable legacy fbdev emulation [default=true]");
 
 static int drm_fbdev_overalloc = CONFIG_DRM_FBDEV_OVERALLOC;
+#ifdef __DragonFly__ /* Keep the public fbdev_overalloc tunable name. */
+module_param_named(fbdev_overalloc, drm_fbdev_overalloc, int, 0444);
+#else
 module_param(drm_fbdev_overalloc, int, 0444);
+#endif
 MODULE_PARM_DESC(drm_fbdev_overalloc,
 		 "Overallocation of the fbdev buffer (%) [default="
 		 __MODULE_STRING(CONFIG_DRM_FBDEV_OVERALLOC) "]");
@@ -196,7 +203,11 @@ int drm_fb_helper_debug_leave(struct fb_info *info)
 			continue;
 
 		if (!fb) {
+#ifdef __DragonFly__ /* The CRTC owns the device used for logging. */
+			drm_err(crtc->dev, "no fb to restore?\n");
+#else
 			drm_err(dev, "no fb to restore?\n");
+#endif
 			continue;
 		}
 
@@ -510,8 +521,10 @@ static struct fb_info *drm_fb_helper_alloc_info(struct drm_fb_helper *fb_helper)
 	if (!info)
 		return ERR_PTR(-ENOMEM);
 
+#ifndef __DragonFly__ /* syscons has no fbcon smem flags. */
 	if (!drm_leak_fbdev_smem)
 		info->flags |= FBINFO_HIDE_SMEM_START;
+#endif
 
 #ifdef __linux__
 	ret = fb_alloc_cmap(&info->cmap, 256, 0);
@@ -520,9 +533,11 @@ static struct fb_info *drm_fb_helper_alloc_info(struct drm_fb_helper *fb_helper)
 #endif
 
 	fb_helper->info = info;
+#ifndef __DragonFly__ /* VT and panic state belong to syscons. */
 	info->skip_vt_switch = true;
 
 	info->skip_panic = drm_panic_is_enabled(fb_helper->dev);
+#endif
 	return info;
 
 #ifdef __linux__
@@ -752,10 +767,18 @@ void drm_fb_helper_set_suspend(struct drm_fb_helper *fb_helper, bool suspend)
 	if (!fb_helper || !fb_helper->info)
 		return;
 
+#ifdef __DragonFly__ /* Blank the display if the driver has no suspend hook. */
+	if (fb_helper->funcs && fb_helper->funcs->fb_set_suspend)
+		fb_helper->funcs->fb_set_suspend(fb_helper, suspend);
+	else
+		drm_fb_helper_blank(suspend ? FB_BLANK_POWERDOWN : FB_BLANK_UNBLANK,
+		    fb_helper->info);
+#else
 	if (fb_helper->funcs->fb_set_suspend)
 		fb_helper->funcs->fb_set_suspend(fb_helper, suspend);
 	else
 		fb_set_suspend(fb_helper->info, suspend);
+#endif
 }
 EXPORT_SYMBOL(drm_fb_helper_set_suspend);
 
@@ -803,6 +826,9 @@ void drm_fb_helper_set_suspend_unlocked(struct drm_fb_helper *fb_helper,
 
 	drm_fb_helper_set_suspend(fb_helper, suspend);
 	console_unlock();
+#elif defined(__DragonFly__)
+	/* DragonFly's fb_info has no fbcon state or console lock. */
+	drm_fb_helper_set_suspend(fb_helper, suspend);
 #endif
 }
 EXPORT_SYMBOL(drm_fb_helper_set_suspend_unlocked);
@@ -1334,6 +1360,9 @@ int drm_fb_helper_set_par(struct fb_info *info)
 	struct fb_var_screeninfo *var = &info->var;
 #endif
 	bool force;
+#ifdef __DragonFly__ /* Track the result of the syscons mode restore. */
+	int ret;
+#endif
 
 	if (oops_in_progress)
 		return -EBUSY;
@@ -1360,7 +1389,13 @@ int drm_fb_helper_set_par(struct fb_info *info)
 	force = true;
 #endif
 
+#ifdef __DragonFly__ /* Report failed restores without changing set_par semantics. */
+	ret = __drm_fb_helper_restore_fbdev_mode_unlocked(fb_helper, force);
+	if (ret)
+		drm_err(fb_helper->dev, "fbdev modeset failed: %d\n", ret);
+#else
 	__drm_fb_helper_restore_fbdev_mode_unlocked(fb_helper, force);
+#endif
 
 	return 0;
 }
@@ -1609,6 +1644,9 @@ static int __drm_fb_helper_find_sizes(struct drm_fb_helper *fb_helper,
 #ifdef __linux__
 		drm_info(dev, "Cannot find any crtc or sizes\n");
 		return -EAGAIN;
+#elif defined(__DragonFly__) /* Retry syscons setup when a mode becomes available. */
+		drm_info(dev, "No usable display mode, deferring console setup\n");
+		return -EAGAIN;
 #else
 		drm_info(dev, "Cannot find any crtc or sizes - going 1024x768\n");
 		sizes->fb_width = sizes->surface_width = 1024;
@@ -1662,8 +1700,12 @@ static int drm_fb_helper_single_fb_probe(struct drm_fb_helper *fb_helper)
 
 	ret = drm_fb_helper_find_sizes(fb_helper, &sizes);
 	if (ret) {
+#ifdef __DragonFly__ /* Preserve firmware scanout during deferred setup. */
+		if (ret != -EAGAIN && !fb_helper->deferred_setup)
+#else
 		/* First time: disable all crtc's.. */
 		if (!fb_helper->deferred_setup)
+#endif
 			drm_client_modeset_commit(client);
 		return ret;
 	}
@@ -1708,6 +1750,15 @@ static void drm_fb_helper_fill_var(struct fb_info *info,
 				   uint32_t fb_width, uint32_t fb_height)
 {
 	struct drm_framebuffer *fb = fb_helper->fb;
+#ifdef __DragonFly__ /* syscons consumes pixel dimensions and byte stride. */
+	WARN_ON((drm_format_info_block_width(fb->format, 0) > 1) ||
+		(drm_format_info_block_height(fb->format, 0) > 1));
+
+	info->width = fb_width;
+	info->height = fb_height;
+	info->stride = fb_helper->fb->pitches[0];
+	info->depth = fb_helper->fb->format->cpp[0] * 8;
+#else
 	const struct drm_format_info *format = fb->format;
 
 	switch (format->format) {
@@ -1735,6 +1786,7 @@ static void drm_fb_helper_fill_var(struct fb_info *info,
 
 	info->var.xres = fb_width;
 	info->var.yres = fb_height;
+#endif
 }
 
 /**
@@ -1787,10 +1839,12 @@ EXPORT_SYMBOL(drm_fb_helper_fill_info);
 static void drm_setup_crtcs_fb(struct drm_fb_helper *fb_helper)
 {
 	struct drm_client_dev *client = &fb_helper->client;
+#ifndef __DragonFly__ /* No fbcon rotation state in syscons. */
 	struct drm_connector_list_iter conn_iter;
 	struct fb_info *info = fb_helper->info;
 	unsigned int rotation, sw_rotations = 0;
 	struct drm_connector *connector;
+#endif
 	struct drm_mode_set *modeset;
 
 	mutex_lock(&client->modeset_mutex);
@@ -1800,14 +1854,17 @@ static void drm_setup_crtcs_fb(struct drm_fb_helper *fb_helper)
 
 		modeset->fb = fb_helper->fb;
 
+#ifndef __DragonFly__ /* syscons has no software rotation fallback. */
 		if (drm_client_rotation(modeset, &rotation))
 			/* Rotating in hardware, fbcon should not rotate */
 			sw_rotations |= DRM_MODE_ROTATE_0;
 		else
 			sw_rotations |= rotation;
+#endif
 	}
 	mutex_unlock(&client->modeset_mutex);
 
+#ifndef __DragonFly__ /* Skip fbcon rotation and orientation hints. */
 	drm_connector_list_iter_begin(fb_helper->dev, &conn_iter);
 	drm_client_for_each_connector_iter(connector, &conn_iter) {
 
@@ -1841,6 +1898,7 @@ static void drm_setup_crtcs_fb(struct drm_fb_helper *fb_helper)
 		 */
 		info->fbcon_rotate_hint = FB_ROTATE_UR;
 	}
+#endif
 }
 
 /* Note: Drops fb_helper->lock before returning. */
@@ -1855,7 +1913,21 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 	width = dev->mode_config.max_width;
 	height = dev->mode_config.max_height;
 
+#ifdef __DragonFly__
+	/* A failed syscons attach leaves the probed framebuffer intact. */
+	if (fb_helper->deferred_setup && fb_helper->info) {
+		info = fb_helper->info;
+		fb_helper->deferred_setup = false;
+		goto register_fb;
+	}
+	ret = drm_client_modeset_probe(&fb_helper->client, width, height);
+	if (ret) {
+		mutex_unlock(&fb_helper->lock);
+		return ret;
+	}
+#else
 	drm_client_modeset_probe(&fb_helper->client, width, height);
+#endif
 
 	info = drm_fb_helper_alloc_info(fb_helper);
 	if (IS_ERR(info)) {
@@ -1877,7 +1949,17 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 
 	fb_helper->deferred_setup = false;
 
+#ifdef __DragonFly__ /* Check the limits of the syscons framebuffer fields. */
+	if (!info->vaddr || !info->width || !info->height || !info->stride ||
+	    fb_helper->fb->pitches[0] > UINT16_MAX || info->depth > 32) {
+		mutex_unlock(&fb_helper->lock);
+		ret = -EINVAL;
+		goto err_drm_fb_helper_release_info;
+	}
+register_fb:
+#else
 	info->var.pixclock = 0;
+#endif
 
 	/* Need to drop locks to avoid recursive deadlock in
 	 * register_framebuffer. This is ok because the only thing left to do is
@@ -1885,8 +1967,18 @@ __drm_fb_helper_initial_config_and_unlock(struct drm_fb_helper *fb_helper)
 	mutex_unlock(&fb_helper->lock);
 
 	ret = register_framebuffer(info);
+#ifdef __DragonFly__ /* Retry registration on hotplug with the existing buffer. */
+	if (ret != 0) {
+		drm_err(dev, "framebuffer registration failed: %d\n", ret);
+		mutex_lock(&fb_helper->lock);
+		fb_helper->deferred_setup = true;
+		mutex_unlock(&fb_helper->lock);
+		return 0;
+	}
+#else
 	if (ret < 0)
 		return ret;
+#endif
 
 #ifdef __linux__
 	drm_info(dev, "fb%d: %s frame buffer device\n",
@@ -2011,8 +2103,13 @@ int drm_fb_helper_hotplug_event(struct drm_fb_helper *fb_helper)
 	mutex_unlock(&fb_helper->lock);
 
 	fbi = fb_helper->info;
+#ifdef __DragonFly__ /* DragonFly embeds fbops in fb_info. */
+	if (fbi->fbops.fb_set_par)
+		fbi->fbops.fb_set_par(fbi);
+#else
 	if (fbi->fbops && fbi->fbops->fb_set_par)
 		fbi->fbops->fb_set_par(fbi);
+#endif
 	else
 		drm_fb_helper_set_par(fb_helper->info);
 
