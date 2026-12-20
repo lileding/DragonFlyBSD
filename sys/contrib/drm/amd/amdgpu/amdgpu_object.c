@@ -1119,7 +1119,7 @@ int amdgpu_bo_init(struct amdgpu_device *adev)
 		/* Add an MTRR for the VRAM */
 		adev->gmc.vram_mtrr = arch_phys_wc_add(adev->gmc.aper_base,
 				adev->gmc.aper_size);
-#else
+#elif !defined(__DragonFly__) /* WC is set by the aperture mapping. */
 		paddr_t start, end;
 
 		drm_mtrr_add(adev->gmc.aper_base, adev->gmc.aper_size, DRM_MTRR_WC);
@@ -1155,7 +1155,7 @@ void amdgpu_bo_fini(struct amdgpu_device *adev)
 #ifdef __linux__
 			arch_phys_wc_del(adev->gmc.vram_mtrr);
 			arch_io_free_memtype_wc(adev->gmc.aper_base, adev->gmc.aper_size);
-#else
+#elif !defined(__DragonFly__) /* No separate MTRR to release. */
 			drm_mtrr_del(0, adev->gmc.aper_base, adev->gmc.aper_size, DRM_MTRR_WC);
 #endif
 		}
