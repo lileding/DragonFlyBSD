@@ -64,6 +64,18 @@ extern int fb_get_options(const char *name, char **option);
 
 struct device_node;
 
+/* Syscons owns the fb_info ABI. Only framebuffer_alloc() adds fb_destroy. */
+struct linux_fb_info {
+	struct fb_info info;
+	void (*fb_destroy)(struct fb_info *);
+};
+
+static inline struct linux_fb_info *
+to_linux_fb_info(struct fb_info *info)
+{
+	return container_of(info, struct linux_fb_info, info);
+}
+
 struct fb_info * framebuffer_alloc(size_t size, struct device *dev);
 void framebuffer_release(struct fb_info *info);
 

@@ -41,6 +41,7 @@ RB_GENERATE(linux_root, rb_node, __entry, panic_cmp);
 
 #include <linux/string.h>
 #include <linux/slab.h>
+#include <linux/uaccess.h>
 
 void *
 kmemdup(const void *src, size_t len, gfp_t gfp)
@@ -53,18 +54,36 @@ kmemdup(const void *src, size_t len, gfp_t gfp)
 	return (dst);
 }
 
+#include <linux/device.h>
 #include <linux/fb.h>
 
 struct fb_info *
 framebuffer_alloc(size_t size, struct device *dev)
 {
-	return kzalloc(sizeof(struct fb_info), GFP_KERNEL);
+	struct linux_fb_info *fb;
+
+	if (size > SIZE_MAX - sizeof(*fb))
+		return NULL;
+	fb = kzalloc(sizeof(*fb) + size, GFP_KERNEL);
+	if (!fb)
+		return NULL;
+	fb->info.device = dev ? dev->bsddev : NULL;
+	if (size)
+		fb->info.par = fb + 1;
+	return &fb->info;
 }
 
 void
 framebuffer_release(struct fb_info *info)
 {
-	kfree(info);
+	struct linux_fb_info *fb;
+
+	if (!info)
+		return;
+	fb = to_linux_fb_info(info);
+	if (fb->fb_destroy)
+		fb->fb_destroy(info);
+	kfree(fb);
 }
 
 #include <asm/processor.h>
@@ -102,4 +121,36 @@ si_meminfo(struct sysinfo *si)
         si->totalram = physmem;
         si->totalhigh = 0;
         si->mem_unit = PAGE_SIZE;
+}
+
+static void *
+memdup_user_flags(const void __user *src, size_t len, gfp_t flags)
+{
+	void *p;
+
+	/* DragonFly's zero-length allocation sentinel is in the ERR_PTR range. */
+	p = kmalloc(len ? len : 1, M_DRM, flags);
+	if (!p)
+		return ERR_PTR(-ENOMEM);
+	if (len && copy_from_user(p, src, len)) {
+		kfree(p);
+		return ERR_PTR(-EFAULT);
+	}
+	return p;
+}
+
+void *
+memdup_user(const void __user *src, size_t len)
+{
+	return memdup_user_flags(src, len, GFP_KERNEL);
+}
+
+void *
+memdup_array_user(const void __user *src, size_t n, size_t size)
+{
+	size_t len;
+
+	if (check_mul_overflow(n, size, &len))
+		return ERR_PTR(-EOVERFLOW);
+	return memdup_user_flags(src, len, M_WAITOK | M_NULLOK);
 }

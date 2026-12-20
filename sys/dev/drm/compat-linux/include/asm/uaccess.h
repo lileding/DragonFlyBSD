@@ -29,7 +29,21 @@
 #ifndef _ASM_UACCESS_H_
 #define _ASM_UACCESS_H_
 
-#define	get_user(_x, _p)	-copyin((_p), &(_x), sizeof(*(_p)))
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/thread2.h>
+#include <linux/compiler.h>
+#include <vm/vm.h>
+#include <vm/pmap.h>
+#include <machine/pmap.h>
+#include <machine/vmparam.h>
+
+#define get_user(x, ptr) ({						\
+	__auto_type __val = (__typeof__(*(ptr)))0;			\
+	int __err = copyin((ptr), &__val, sizeof(__val));		\
+	(x) = __err ? 0 : __val;					\
+	__err ? -EFAULT : 0;						\
+})
 
 static inline long
 copy_to_user(void *to, const void *from, unsigned long n)
@@ -63,40 +77,41 @@ __copy_from_user(void *to, const void *from, unsigned len)
 	return 0;
 }
 
-static inline int
-__copy_from_user_inatomic(void *dst, const void __user *src, unsigned size)
+/* The native nofault helpers clear TDF_NOFAULT on return.  Preserve
+ * an enclosing pagefault_disable() by using its existing protection. */
+static inline unsigned long
+__copy_from_user_inatomic(void *dst, const void __user *src, unsigned long n)
 {
-	if (copyin(src, dst, size))
-		return size;
-	return 0;
-}
+	int error;
 
-static inline int
-__copy_to_user_inatomic(void __user *to, const void *from, unsigned n)
-{
-	return (copyout(from, to, n) != 0 ? n : 0);
+	if (curthread->td_flags & TDF_NOFAULT)
+		error = copyin(src, dst, n);
+	else
+		error = copyin_nofault(src, dst, n);
+	return error ? n : 0;
 }
 
 static inline unsigned long
-__copy_from_user_inatomic_nocache(void *to, const void __user *from,
-    unsigned long n)
+__copy_to_user_inatomic(void __user *dst, const void *src, unsigned long n)
 {
-	/*
-	 * XXXKIB.  Equivalent Linux function is implemented using
-	 * MOVNTI for aligned moves.  For unaligned head and tail,
-	 * normal move is performed.  As such, it is not incorrect, if
-	 * only somewhat slower, to use normal copyin.  All uses
-	 * except shmem_pwrite_fast() have the destination mapped WC.
-	 */
-	return ((copyin_nofault(__DECONST(void *, from), to, n) != 0 ? n : 0));
+	int error;
+
+	if (curthread->td_flags & TDF_NOFAULT)
+		error = copyout(src, dst, n);
+	else
+		error = copyout_nofault(src, dst, n);
+	return error ? n : 0;
 }
+
+/* WC mappings do not require a separate non-temporal copy routine. */
+#define __copy_from_user_inatomic_nocache __copy_from_user_inatomic
 
 #define __get_user(x, ptr)	get_user((x), (ptr))
 
 #define __put_user(value, uptr)						\
 ({									\
 	__typeof(*(uptr)) __tmpval = (value);				\
-	__copy_to_user_inatomic((uptr), &__tmpval, sizeof(__tmpval));	\
+	copyout(&__tmpval, (uptr), sizeof(__tmpval)) ? -EFAULT : 0;	\
 })
 
 #define put_user(_x, _p)	__put_user(_x, _p)
@@ -112,17 +127,23 @@ access_ok(const void *uaddr, size_t len)
 {
 	uintptr_t saddr;
 	uintptr_t eaddr;
-	
+
 	/* get start and end address */
 	saddr = (uintptr_t)uaddr;
 	eaddr = (uintptr_t)uaddr + len;
-	
+
 	/* verify addresses are valid for userspace */
 	return ((saddr == eaddr) ||
 	    (eaddr > saddr && eaddr <= VM_MAX_USER_ADDRESS));
 }
 
-#define user_access_begin()
-#define user_access_end()
+/* copyin/copyout perform each access. The begin operation checks the range. */
+#define user_access_begin(addr, size) access_ok((addr), (size))
+#define user_access_end() do { } while (0)
+#define user_write_access_begin(addr, size) user_access_begin((addr), (size))
+#define user_write_access_end() user_access_end()
+
+
+#define copy_from_user_inatomic_nontemporal	__copy_from_user_inatomic_nocache
 
 #endif	/* _ASM_UACCESS_H_ */
