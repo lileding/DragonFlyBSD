@@ -72,8 +72,10 @@ enum gmbus_gpio {
 	GPIOO,
 };
 
+#ifndef __DragonFly__ /* Use the DRM I2C adapter API. */
 #include <dev/i2c/i2cvar.h>
 #include <dev/i2c/i2c_bitbang.h>
+#endif
 
 struct gmbus_pin {
 	const char *name;
@@ -371,6 +373,7 @@ intel_gpio_post_xfer(struct i2c_adapter *adapter)
 		ptl_handle_mask_bits(bus, false);
 }
 
+#ifndef __DragonFly__ /* GPIO transfers go through compat-linux/linux_i2c.c. */
 void	intel_bb_set_bits(void *, uint32_t);
 void	intel_bb_set_dir(void *, uint32_t);
 uint32_t intel_bb_read_bits(void *);
@@ -465,6 +468,7 @@ intel_write_byte(void *cookie, u_int8_t byte, int flags)
 	return (i2c_bitbang_write_byte(cookie, byte, flags, &intel_bbops));
 }
 
+#endif
 static void
 intel_gpio_setup(struct intel_gmbus *bus, i915_reg_t gpio_reg)
 {
@@ -474,7 +478,7 @@ intel_gpio_setup(struct intel_gmbus *bus, i915_reg_t gpio_reg)
 
 	bus->gpio_reg = gpio_reg;
 	bus->adapter.algo_data = algo;
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Register the GPIO bit-banging callbacks. */
 	algo->setsda = set_data;
 	algo->setscl = set_clock;
 	algo->getsda = get_data;

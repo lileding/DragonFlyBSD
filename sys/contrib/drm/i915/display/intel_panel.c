@@ -520,7 +520,8 @@ int intel_panel_register(struct intel_connector *connector)
 		struct device *dev = connector->base.kdev;
 		struct drm_panel *base;
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__)
+		/* Without sysfs, the connector has no kdev for panel followers. */
 		return 0;
 #endif
 
