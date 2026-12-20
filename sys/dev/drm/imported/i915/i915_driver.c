@@ -225,7 +225,9 @@ static int i915_driver_early_probe(struct drm_i915_private *dev_priv)
 	if (i915_inject_probe_failure(dev_priv))
 		return -ENODEV;
 
+#ifndef __DragonFly__ /* native/i915/i915_dfly.c probes the registers earlier. */
 	intel_device_info_runtime_init_early(dev_priv);
+#endif
 
 	intel_step_init(dev_priv);
 
@@ -242,7 +244,11 @@ static int i915_driver_early_probe(struct drm_i915_private *dev_priv)
 
 	ret = i915_workqueues_init(dev_priv);
 	if (ret < 0)
+#ifdef __DragonFly__ /* Unwind runtime PM if workqueue creation fails. */
+		goto err_runtime_pm;
+#else
 		return ret;
+#endif
 
 	ret = vlv_suspend_init(dev_priv);
 	if (ret < 0)
@@ -278,6 +284,10 @@ err_ttm:
 	vlv_suspend_cleanup(dev_priv);
 err_workqueues:
 	i915_workqueues_cleanup(dev_priv);
+#ifdef __DragonFly__ /* Undo early PM setup on every probe failure. */
+err_runtime_pm:
+	intel_runtime_pm_fini(&dev_priv->runtime_pm);
+#endif
 	return ret;
 }
 
@@ -297,6 +307,9 @@ static void i915_driver_late_release(struct drm_i915_private *dev_priv)
 	intel_region_ttm_device_fini(dev_priv);
 	vlv_suspend_cleanup(dev_priv);
 	i915_workqueues_cleanup(dev_priv);
+#ifdef __DragonFly__ /* Release PM state after its workqueues stop. */
+	intel_runtime_pm_fini(&dev_priv->runtime_pm);
+#endif
 
 	mutex_destroy(&dev_priv->sb_lock);
 	vlv_iosf_sb_fini(dev_priv);
@@ -328,6 +341,9 @@ static int i915_driver_mmio_probe(struct drm_i915_private *dev_priv)
 	ret = intel_gmch_bridge_setup(dev_priv);
 	if (ret < 0)
 		return ret;
+#ifdef __DragonFly__ /* Discover stolen memory after the bridge is available. */
+	intel_init_stolen_res(dev_priv);
+#endif
 
 	for_each_gt(gt, dev_priv, i) {
 		ret = intel_uncore_init_mmio(gt->uncore);
@@ -743,9 +759,13 @@ static void i915_welcome_messages(struct drm_i915_private *dev_priv)
 			 "DRM_I915_DEBUG_RUNTIME_PM enabled\n");
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use the PCI-based i915 constructor. */
 
+#ifdef __DragonFly__ /* Called from native/i915/i915_dfly.c. */
+struct drm_i915_private *
+#else
 static struct drm_i915_private *
+#endif
 i915_driver_create(struct pci_dev *pdev, const struct pci_device_id *ent)
 {
 	const struct intel_device_info *match_info =
@@ -758,7 +778,15 @@ i915_driver_create(struct pci_dev *pdev, const struct pci_device_id *ent)
 	if (IS_ERR(i915))
 		return i915;
 
+#ifdef __DragonFly__ /* Link the newbus, PCI and DRM device views. */
+	i915->drm.pdev = pdev;
+	i915->tag = pdev->tag;
+	i915->runtime_pm.kdev = &pdev->dev;
 	pci_set_drvdata(pdev, &i915->drm);
+	dev_set_drvdata(&pdev->dev, &i915->drm);
+#else
+	pci_set_drvdata(pdev, &i915->drm);
+#endif
 
 	/* Device parameters start as a copy of module parameters. */
 	i915_params_copy(&i915->params, &i915_modparams);
@@ -766,9 +794,20 @@ i915_driver_create(struct pci_dev *pdev, const struct pci_device_id *ent)
 	/* Set up device info and initial runtime info. */
 	intel_device_info_driver_create(i915, pdev->device, match_info);
 
+#ifdef __DragonFly__ /* Probe via native/i915/i915_dfly.c and unwind failed attachment. */
+	display = i915_probe_early(i915);
+	if (IS_ERR(display)) {
+		i915_params_free(&i915->params);
+		dev_set_drvdata(&pdev->dev, NULL);
+		pci_set_drvdata(pdev, NULL);
+		drm_dev_put(&i915->drm);
+		return ERR_CAST(display);
+	}
+#else
 	display = intel_display_device_probe(pdev);
 	if (IS_ERR(display))
 		return ERR_CAST(display);
+#endif
 
 	i915->display = display;
 
@@ -816,9 +855,18 @@ int i915_driver_probe(struct drm_i915_private *i915, const struct pci_device_id 
 
 	display = i915->display;
 
+#ifdef __DragonFly__ /* Release the display and params before disabling PCI. */
+	ret = i915_driver_early_probe(i915);
+	if (ret < 0) {
+		intel_display_device_remove(display);
+		i915_params_free(&i915->params);
+		goto out_pci_disable;
+	}
+#else
 	ret = i915_driver_early_probe(i915);
 	if (ret < 0)
 		goto out_pci_disable;
+#endif
 
 	disable_rpm_wakeref_asserts(&i915->runtime_pm);
 
@@ -1049,14 +1097,22 @@ static bool suspend_to_idle(struct drm_i915_private *dev_priv)
 	return false;
 }
 
+#ifdef __DragonFly__ /* Called from native/i915/i915_dfly.c. */
+void i915_drm_complete(struct drm_device *dev)
+#else
 static void i915_drm_complete(struct drm_device *dev)
+#endif
 {
 	struct drm_i915_private *i915 = to_i915(dev);
 
 	intel_pxp_resume_complete(i915->pxp);
 }
 
+#ifdef __DragonFly__ /* Called from native/i915/i915_dfly.c. */
+int i915_drm_prepare(struct drm_device *dev)
+#else
 static int i915_drm_prepare(struct drm_device *dev)
+#endif
 {
 	struct drm_i915_private *i915 = to_i915(dev);
 
@@ -1071,7 +1127,11 @@ static int i915_drm_prepare(struct drm_device *dev)
 	return i915_gem_backup_suspend(i915);
 }
 
+#ifdef __DragonFly__ /* Called from native/i915/i915_dfly.c. */
+int i915_drm_suspend(struct drm_device *dev)
+#else
 static int i915_drm_suspend(struct drm_device *dev)
+#endif
 {
 	struct drm_i915_private *dev_priv = to_i915(dev);
 	struct intel_display *display = dev_priv->display;
@@ -1089,7 +1149,11 @@ static int i915_drm_suspend(struct drm_device *dev)
 		intel_display_driver_disable_user_access(display);
 	}
 
+#ifdef __DragonFly__ /* Save PCI state on the parent of the DRM child. */
+	pci_save_state(device_get_parent(pdev->dev.bsddev));
+#else
 	pci_save_state(pdev);
+#endif
 
 	intel_display_driver_suspend(display);
 
@@ -1121,7 +1185,11 @@ static int i915_drm_suspend(struct drm_device *dev)
 	return 0;
 }
 
+#ifdef __DragonFly__ /* Called from native/i915/i915_dfly.c. */
+int i915_drm_suspend_late(struct drm_device *dev, bool hibernation)
+#else
 static int i915_drm_suspend_late(struct drm_device *dev, bool hibernation)
+#endif
 {
 	struct drm_i915_private *dev_priv = to_i915(dev);
 	struct intel_display *display = dev_priv->display;
@@ -1195,7 +1263,11 @@ int i915_driver_suspend_switcheroo(struct drm_i915_private *i915,
 }
 #endif
 
+#ifdef __DragonFly__ /* Called from native/i915/i915_dfly.c. */
+int i915_drm_resume(struct drm_device *dev)
+#else
 static int i915_drm_resume(struct drm_device *dev)
+#endif
 {
 	struct drm_i915_private *dev_priv = to_i915(dev);
 	struct intel_display *display = dev_priv->display;
@@ -1364,6 +1436,7 @@ int i915_driver_resume_switcheroo(struct drm_i915_private *i915)
 	return i915_drm_resume(&i915->drm);
 }
 
+#ifndef __DragonFly__ /* native/i915/i915_dfly.c supplies newbus PM methods. */
 static int i915_pm_prepare(struct device *kdev)
 {
 	struct drm_i915_private *i915 = kdev_to_i915(kdev);
@@ -1740,6 +1813,7 @@ static const struct file_operations i915_driver_fops = {
 };
 
 #endif /* __linux__ */
+#endif
 
 static int
 i915_gem_reject_pin_ioctl(struct drm_device *dev, void *data,
@@ -1845,8 +1919,10 @@ static const struct drm_driver i915_drm_driver = {
 
 	INTEL_FBDEV_DRIVER_OPS,
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__) /* Use mmap from native/i915/i915_gem_dfly.c. */
 	.mmap = i915_gem_mmap,
+#endif
+#ifdef __OpenBSD__
 	.gem_fault = i915_gem_fault,
 #endif
 
