@@ -26,6 +26,9 @@
  *
  */
 
+#ifdef __DragonFly__ /* Clear the default prefix before defining the i915 prefix. */
+#undef pr_fmt
+#endif
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/slab.h>
@@ -1307,6 +1310,8 @@ void intel_synchronize_irq(struct drm_i915_private *i915)
 {
 #ifdef __linux__
 	synchronize_irq(to_pci_dev(i915->drm.dev)->irq);
+#elif defined(__DragonFly__) /* Synchronize the IRQ registered on the PCI device. */
+	synchronize_irq(i915->drm.pdev->irq);
 #else
 	intr_barrier(i915->irqh);
 #endif
@@ -1316,6 +1321,9 @@ void intel_synchronize_hardirq(struct drm_i915_private *i915)
 {
 #ifdef __linux__
 	synchronize_hardirq(to_pci_dev(i915->drm.dev)->irq);
+#elif defined(__DragonFly__)
+	/* DragonFly dispatches both paths through the same serializer. */
+	intel_synchronize_irq(i915);
 #else
 	intr_barrier(i915->irqh);
 #endif

@@ -54,7 +54,7 @@ struct intel_reset {
 	 */
 	wait_queue_head_t queue;
 
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Use the native SRCU reset barrier. */
 	struct srcu_struct backoff_srcu;
 #endif
 };

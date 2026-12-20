@@ -1936,8 +1936,10 @@ static void __i915_vma_iounmap(struct i915_vma *vma)
 
 void i915_vma_revoke_mmap(struct i915_vma *vma)
 {
+#ifndef __DragonFly__ /* No user GGTT offsets to revoke. */
 	struct drm_vma_offset_node *node;
 	u64 vma_offset;
+#endif
 
 	if (!i915_vma_has_userfault(vma))
 		return;
@@ -1945,6 +1947,10 @@ void i915_vma_revoke_mmap(struct i915_vma *vma)
 	GEM_BUG_ON(!i915_vma_is_map_and_fenceable(vma));
 	GEM_BUG_ON(!vma->obj->userfault_count);
 
+#ifdef __DragonFly__
+	/* DragonFly rejects GGTT user mappings at offset creation. */
+	WARN_ON_ONCE(i915_vma_has_userfault(vma));
+#else
 	node = &vma->mmo->vma_node;
 	vma_offset = vma->gtt_view.partial.offset << PAGE_SHIFT;
 #ifdef __linux__
@@ -1960,6 +1966,7 @@ void i915_vma_revoke_mmap(struct i915_vma *vma)
 	    pg != &dev_priv->pgs[atop(vma->node.start + vma->size)];
 	    pg++)
 		pmap_page_protect(pg, PROT_NONE);
+#endif
 #endif
 
 	i915_vma_unset_userfault(vma);
