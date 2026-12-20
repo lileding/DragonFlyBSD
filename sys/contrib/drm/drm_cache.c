@@ -52,7 +52,11 @@ drm_clflush_page(struct vm_page *page)
 {
 	uint8_t *page_virtual;
 	unsigned int i;
+#ifdef __DragonFly__ /* Use the pc64 CLFLUSH stride. */
+	const int size = cpu_clflush_line_size;
+#else
 	const int size = curcpu()->ci_cflushsz;
+#endif
 
 	if (unlikely(page == NULL))
 		return;
@@ -158,8 +162,16 @@ drm_clflush_virt_range(void *addr, unsigned long length)
 {
 #if defined(CONFIG_X86)
 	if (static_cpu_has(X86_FEATURE_CLFLUSH)) {
+#ifdef __DragonFly__ /* Skip empty ranges before rounding to cache lines. */
+		const int size = cpu_clflush_line_size;
+		void *end = addr + length;
+
+		if (!length)
+			return;
+#else
 		const int size = curcpu()->ci_cflushsz;
 		void *end = addr + length;
+#endif
 
 		addr = (void *)(((unsigned long)addr) & -size);
 		mb(); /*CLFLUSH is only ordered with a full memory barrier*/
@@ -239,13 +251,18 @@ static void memcpy_fallback(struct iosys_map *dst,
 			len -= MEMCPY_BOUNCE_SIZE;
 		}
 		if (len) {
+#ifdef __DragonFly__ /* Copy only the remaining I/O bytes. */
+			memcpy_fromio(bounce, _src, len);
+			memcpy_toio(_dst, bounce, len);
+#else
 			memcpy_fromio(bounce, _src, MEMCPY_BOUNCE_SIZE);
 			memcpy_toio(_dst, bounce, MEMCPY_BOUNCE_SIZE);
+#endif
 		}
 	}
 }
 
-#ifdef CONFIG_X86
+#if defined(CONFIG_X86) && !defined(__DragonFly__) /* Avoid kernel SIMD in the WC copy path. */
 
 #ifdef __linux__
 static DEFINE_STATIC_KEY_FALSE(has_movntdqa);
@@ -363,7 +380,9 @@ void drm_memcpy_from_wc(struct iosys_map *dst,
 			const struct iosys_map *src,
 			unsigned long len)
 {
+#ifndef __DragonFly__ /* The scalar copy needs no FPU context. */
 	WARN_ON(in_interrupt());
+#endif
 
 	memcpy_fallback(dst, src, len);
 }
