@@ -31,7 +31,23 @@
 #ifndef	_LINUX_COMPILER_H_
 #define	_LINUX_COMPILER_H_
 
+#define __PASTE(x, y) __CONCAT(x, y)
+
 #include <sys/cdefs.h>
+#ifndef __counted_by
+#define __counted_by(x)
+#endif
+#ifndef __cleanup
+#define __cleanup(fn) __attribute__((__cleanup__(fn)))
+#endif
+#ifndef fallthrough
+#define fallthrough __attribute__((__fallthrough__))
+#endif
+#define _RET_IP_ __builtin_return_address(0)
+#define _THIS_IP_ ({ __label__ here; here: (unsigned long)&&here; })
+#ifndef __nonstring
+#define __nonstring __attribute__((__nonstring__))
+#endif
 
 #define __user
 #define __kernel
@@ -57,8 +73,9 @@
 #define	__attribute_const__		__attribute__((__const__))
 
 #define noinline			__noinline
-#define	likely(x)			__predict_true(x)
-#define	unlikely(x)			__predict_false(x)
+#define noinline_for_stack		__noinline
+#define	likely(x)			__predict_true(!!(x))
+#define	unlikely(x)			__predict_false(!!(x))
 #define typeof(x)			__typeof(x)
 
 #define __maybe_unused			__unused
@@ -85,6 +102,9 @@
 	__tmp;								\
 })
 
+#define __linux_unique(prefix, n) prefix##n
+#define __linux_unique_id(prefix, n) __linux_unique(prefix, n)
+#define __UNIQUE_ID(prefix) __linux_unique_id(prefix, __COUNTER__)
 #define __rcu
 
 /* Workaround to protect from the 'DEBUG' kernel config option */
@@ -101,6 +121,17 @@ do {					\
 	__asm __volatile("");		\
 	__builtin_unreachable();	\
 } while (0)
+#endif
+
+#define __diag_push()	_Pragma("GCC diagnostic push")
+#define __diag_pop()	_Pragma("GCC diagnostic pop")
+#define __diag_pragma(x)	_Pragma(#x)
+#define __diag_ignore_all(warning, reason) \
+	__diag_pragma(GCC diagnostic ignored warning)
+
+
+#ifndef __deprecated
+#define __deprecated
 #endif
 
 #endif	/* _LINUX_COMPILER_H_ */

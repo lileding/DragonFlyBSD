@@ -43,7 +43,7 @@ roundup_pow_of_two(unsigned long x)
 static inline int
 is_power_of_2(unsigned long n)
 {
-	return (n == roundup_pow_of_two(n));
+	return (n != 0 && (n & (n - 1)) == 0);
 }
 
 static inline unsigned long

@@ -30,20 +30,25 @@
 #include <asm/bug.h>
 #include <linux/compiler.h>
 
-/*
- * Some conditions result in a "expression in static assertion is not constant"
- * compilation error; just disable the check for now.
- */
-#define BUILD_BUG_ON(condition)
+#include <linux/stddef.h>
 
-#define	BUILD_BUG_ON_NOT_POWER_OF_2(n)
+/* A constant zero cast to void * is a null pointer constant. */
+#define __is_constexpr(x) __builtin_types_compatible_p(			\
+	__typeof__(1 ? (void *)((long)(x) * 0L) : (int *)0), int *)
+#define __same_type(a, b) __builtin_types_compatible_p(__typeof__(a), __typeof__(b))
 
-#define	BUILD_BUG()	BUILD_BUG_ON(1)
-
-#define	BUILD_BUG_ON_MSG(cond, msg)	do { } while (0)
-
-#define BUILD_BUG_ON_INVALID(expr)	((void)(expr))
-
-#define BUILD_BUG_ON_ZERO(x)	0
+/* A statement check may depend on an inline function or a constant
+ * propagated by the optimizer. Only a surviving call is an error. */
+extern void __drm_build_bug(void) __attribute__((error("BUILD_BUG_ON failed")));
+#define BUILD_BUG_ON_MSG(cond, msg) do {				\
+	if (cond)							\
+		__drm_build_bug();					\
+} while (0)
+#define BUILD_BUG_ON(cond) BUILD_BUG_ON_MSG(cond, #cond)
+#define BUILD_BUG_ON_NOT_POWER_OF_2(n) BUILD_BUG_ON(!(n) || ((n) & ((n) - 1)))
+#define BUILD_BUG() BUILD_BUG_ON(1)
+#define BUILD_BUG_ON_INVALID(expr) ((void)sizeof((long)(expr)))
+#define BUILD_BUG_ON_ZERO(cond) \
+	((int)sizeof(struct { _Static_assert(!(cond), #cond); }))
 
 #endif /* LINUX_BUG_H */

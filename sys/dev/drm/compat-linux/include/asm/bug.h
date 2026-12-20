@@ -72,12 +72,15 @@
 	static bool __warned_once;					\
 	int __ret = !!(condition);					\
 									\
-	if ((condition) && !__warned_once) {				\
-		WARN(condition, format);				\
+	if (__ret && !__warned_once) {				\
+		WARN(1, format);				\
 		__warned_once = true;					\
 	}								\
 	unlikely(__ret);						\
 })
+
+/* Match the imported OpenBSD diagnostic policy. */
+#define WARN_RATELIMIT(condition, ...) WARN_ONCE(condition, __VA_ARGS__)
 
 #define WARN_ON_SMP(condition)	WARN_ON(condition)
 

@@ -45,29 +45,33 @@
 #include <sys/stat.h>
 #include <sys/endian.h>
 
-#define U8_MAX		((u8)~0U)
-#define U16_MAX		((u16)~0U)
-#define U32_MAX		((u32)~0U)
-#define U64_MAX		((u64)~0ULL)
-#define S64_MAX		((s64)(U64_MAX>>1))
+#include <linux/limits.h>
+#include <linux/overflow.h>
+#include <linux/string_choices.h>
 
 #include <machine/limits.h>	/* LONG_MAX etc... */
 
 #undef	ALIGN
 #define	ALIGN(x, y)		roundup2((x), (y))
+#define PTR_ALIGN(x, y)		((__typeof(x))roundup2((unsigned long)(x), (y)))
 #define	IS_ALIGNED(x, y)	(((x) & ((y) - 1)) == 0)
 #define	DIV_ROUND_UP		howmany
 #define DIV_ROUND_UP_ULL(X, N)	DIV_ROUND_UP((unsigned long long)(X), (N))
-#define	DIV_ROUND_DOWN_ULL(x, n) (((unsigned long long)(x) / (n)) * (n))
+#define	DIV_ROUND_DOWN_ULL(x, n) ((unsigned long long)(x) / (n))
 
 #define udelay(t)       	DELAY(t)
 
+#define container_of_const(ptr, type, member) container_of(ptr, type, member)
+/* i915 checks that page offsets fit in pgoff_t before conversion. */
+#define castable_to_type(n, type) (sizeof(n) <= sizeof(type))
+#define typeof_member(s, e)	__typeof__(((s *)0)->e)
+
 #define container_of(ptr, type, member)				\
 ({								\
-	__typeof(((type *)0)->member) *_p = (ptr);		\
-	(type *)((char *)_p - offsetof(type, member));		\
+	const __typeof(((type *)0)->member) *_p = (ptr);		\
+	(type *)((uintptr_t)_p - offsetof(type, member));		\
 })
-  
+
 #define	ARRAY_SIZE(x)	(sizeof(x) / sizeof((x)[0]))
 
 #define	simple_strtoul	strtoul
@@ -81,6 +85,13 @@
 
 #define min_t(type, _x, _y)		((type)(_x) < (type)(_y) ? (type)(_x) : (type)(_y))
 #define max_t(type, _x, _y)		((type)(_x) > (type)(_y) ? (type)(_x) : (type)(_y))
+
+/* OpenBSD's typed maximum evaluates each operand once. */
+#define MAX_T(type, a, b) ({			\
+	type __max_a = (a);			\
+	type __max_b = (b);			\
+	max_t(type, __max_a, __max_b);		\
+})
 
 #define clamp_t(type, _x, min, max)	min_t(type, max_t(type, _x, min), max)
 #define clamp(x, lo, hi)		min( max(x,lo), hi)
@@ -129,8 +140,8 @@ static inline int64_t abs64(int64_t x)
 #define DIV_ROUND_CLOSEST_ULL(ll, d)	\
  ({ unsigned long long _tmp = (ll)+(d)/2; do_div(_tmp, d); _tmp; })
 
-#define	upper_32_bits(n)	((u32)(((n) >> 16) >> 16))
-#define	lower_32_bits(n)	((u32)(n))
+#include <linux/wordpart.h>
+
 
 /* Byteorder compat layer */
 #if _BYTE_ORDER == _BIG_ENDIAN
@@ -139,6 +150,10 @@ static inline int64_t abs64(int64_t x)
 #define	__LITTLE_ENDIAN 1234
 #endif
 
+#define BITS_PER_TYPE(x) (8 * sizeof(x))
+#define cpu_to_le64(x) htole64(x)
+#define swab16(x) bswap16(x)
+#define swab32(x) bswap32(x)
 #define	cpu_to_le16(x)	htole16(x)
 #define	le16_to_cpu(x)	le16toh(x)
 #define	cpu_to_le32(x)	htole32(x)
@@ -154,7 +169,23 @@ static inline int64_t abs64(int64_t x)
 static inline int __must_check
 kstrtouint(const char *s, unsigned int base, unsigned int *res)
 {
-	*(res) = strtol(s,0,base);
+	char *end;
+	unsigned long val;
+
+	if (base == 1 || base > 16)
+		return -EINVAL;
+	if (*s == '+')
+		++s;
+	/* Do not let strtoul skip whitespace or another sign. */
+	if (!((*s >= '0' && *s <= '9') || (*s >= 'a' && *s <= 'f') ||
+	    (*s >= 'A' && *s <= 'F')))
+		return -EINVAL;
+	val = strtoul(s, &end, base);
+	if (end == s || (*end && (*end != '\n' || end[1])))
+		return -EINVAL;
+	if (val > UINT_MAX)
+		return -ERANGE;
+	*res = val;
 
 	return 0;
 }
@@ -173,6 +204,7 @@ might_sleep(void)
 {
 }
 
+#define might_fault()	might_sleep()
 #define might_sleep_if(cond)
 
 #define snprintf	ksnprintf
@@ -243,5 +275,59 @@ add_taint(unsigned flag, enum lockdep_ok lo)
 }
 
 #define STUB() do { kprintf("%s: stub\n", __func__); } while(0);
+
+
+#ifndef min_array
+#define min_array(_array, _nitems)		\
+({						\
+	typeof((_array)[0]) _r = (_array)[0];	\
+	for (int _i = 1; _i < (_nitems); _i++) {	\
+		if (_r > (_array)[_i])		\
+			_r = (_array)[_i];	\
+	}					\
+	_r;					\
+})
+#endif
+
+#ifndef max_array
+#define max_array(_array, _nitems)		\
+({						\
+	typeof((_array)[0]) _r = (_array)[0];	\
+	for (int _i = 1; _i < (_nitems); _i++) {	\
+		if (_r < (_array)[_i])		\
+			_r = (_array)[_i];	\
+	}					\
+	_r;					\
+})
+#endif
+
+
+#include <machine/md_var.h>
+#include <machine/clock.h>
+#include <machine/specialreg.h>
+
+/* OpenBSD CPU identification helpers used by imported DRM drivers. */
+struct cpu_info {
+	u_int ci_cflushsz;
+	u_int ci_family;
+	u_int ci_model;
+};
+
+#define curcpu() (&((struct cpu_info){			\
+	.ci_cflushsz = cpu_clflush_line_size,			\
+	.ci_family = CPUID_TO_FAMILY(cpu_id),			\
+	.ci_model = CPUID_TO_MODEL(cpu_id),			\
+}))
+
+#define cpuspeed ((unsigned int)(tsc_frequency / 1000000))
+
+
+#ifndef ALIGN_DOWN
+#define ALIGN_DOWN(x, a)	((x) & ~((__typeof__(x))(a) - 1))
+#endif
+
+#ifndef PTR_IF
+#define PTR_IF(cond, ptr)	((cond) ? (ptr) : NULL)
+#endif
 
 #endif	/* _LINUX_KERNEL_H_ */
