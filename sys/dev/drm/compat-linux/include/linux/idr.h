@@ -31,28 +31,26 @@
 
 #include <sys/idr.h>
 
-#ifdef MALLOC_DECLARE
-MALLOC_DECLARE(M_IDR);
-#endif
-
-#define	IDA_CHUNK_SIZE		128	/* 128 bytes per chunk */
-#define	IDA_BITMAP_LONGS	(IDA_CHUNK_SIZE / sizeof(long) - 1)
-#define	IDA_BITMAP_BITS 	(IDA_BITMAP_LONGS * sizeof(long) * 8)
-
-struct ida_bitmap {
-	long			nr_busy;
-	unsigned long		bitmap[IDA_BITMAP_LONGS];
-};
+/*
+ * Start the native free-index search above reserved handles. In particular,
+ * handle zero must remain absent for idr_replace() as well as idr_find().
+ * DRM tears these maps down with idr_destroy(); idr_remove_all() would
+ * reset the native search cursor to zero.
+ */
+static inline void
+idr_init_base(struct idr *idr, int base)
+{
+	idr_init(idr);
+	idr->idr_freeindex = base;
+}
 
 struct ida {
 	struct idr		idr;
-	struct ida_bitmap	*free_bitmap;
 };
 
 #define DEFINE_IDA(name)		\
 	struct ida name = {		\
 		.idr = { .idr_token = LWKT_TOKEN_INITIALIZER("idrtok") }, \
-		.free_bitmap = NULL	\
 	}				\
 
 static inline void
@@ -77,28 +75,39 @@ static inline void
 ida_destroy(struct ida *ida)
 {
 	idr_destroy(&ida->idr);
-	if (ida->free_bitmap != NULL) {
-		/* kfree() is a linux macro! Work around the cpp pass */
-		_kfree(ida->free_bitmap, M_IDR);
-	}
 }
 
 static inline int
-ida_simple_get(struct ida *ida, unsigned int start, unsigned int end, gfp_t gfp_mask)
+ida_alloc_range(struct ida *ida, unsigned int min, unsigned int max, gfp_t flags)
 {
-	int id;
-	unsigned int lim;
+	if (min > max || min > INT_MAX)
+		return -ENOSPC;
+	return idr_alloc(&ida->idr, NULL, min, max >= INT_MAX ? 0 : max + 1, flags);
+}
 
-	if ((end == 0) || (end > 0x80000000))
-		lim = 0x80000000;
-	else
-		lim = end - 1;
+static inline int
+ida_simple_get(struct ida *ida, unsigned int start, unsigned int end, gfp_t flags)
+{
+	/* The legacy end is exclusive, with zero meaning unbounded. */
+	return ida_alloc_range(ida, start, end ? end - 1 : INT_MAX, flags);
+}
 
-	idr_preload(gfp_mask);
-	id = idr_alloc(&ida->idr, NULL, start, lim, gfp_mask);
-	idr_preload_end();
+static inline int
+ida_alloc_max(struct ida *ida, unsigned int max, gfp_t flags)
+{
+	return ida_alloc_range(ida, 0, max, flags);
+}
 
-	return id;
+static inline int
+ida_alloc_min(struct ida *ida, unsigned int min, gfp_t flags)
+{
+	return ida_alloc_range(ida, min, INT_MAX, flags);
+}
+
+static inline void
+ida_free(struct ida *ida, unsigned int id)
+{
+	ida_remove(ida, id);
 }
 
 static inline void *
