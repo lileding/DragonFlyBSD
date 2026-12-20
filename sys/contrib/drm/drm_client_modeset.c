@@ -670,7 +670,11 @@ retry:
 		if (conn_configured & BIT(i))
 			continue;
 
+#ifdef __DragonFly__ /* Keep single-panel firmware modes when no tiles exist. */
+		if (num_tiled_conns && conn_seq == 0 && !connector->has_tile)
+#else
 		if (conn_seq == 0 && !connector->has_tile)
+#endif
 			continue;
 
 		if (connector->status == connector_status_connected)
@@ -752,6 +756,10 @@ retry:
 			mode_replace(dev, &modes[i],
 				     drm_connector_fallback_non_tiled_mode(connector));
 		}
+#ifdef __DragonFly__ /* A missing mode cannot be committed to syscons. */
+		if (!modes[i])
+			goto bail;
+#endif
 		crtcs[i] = crtc;
 
 		drm_dbg_kms(dev, "[CONNECTOR::%d:%s] on [CRTC:%d:%s] using %s mode: %s\n",
