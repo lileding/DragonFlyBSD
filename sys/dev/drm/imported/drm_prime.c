@@ -28,6 +28,9 @@
 
 #include <linux/export.h>
 #include <linux/dma-buf.h>
+#ifdef __DragonFly__ /* Provide the native DMA-BUF file operations. */
+#include <linux/file.h>
+#endif
 #include <linux/rbtree.h>
 #include <linux/module.h>
 
@@ -451,7 +454,7 @@ struct dma_buf *drm_gem_prime_handle_to_dmabuf(struct drm_device *dev,
 	}
 
 	mutex_lock(&dev->object_name_lock);
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Reuse imported DMA-BUF handles. */
 	/* re-export the original imported object */
 	if (obj->import_attach) {
 		dmabuf = obj->import_attach->dmabuf;
@@ -611,7 +614,7 @@ int drm_gem_map_attach(struct dma_buf *dma_buf,
 	 * drm_gem_map_dma_buf() requires obj->get_sg_table(), but drivers
 	 * that implement their own ->map_dma_buf() do not.
 	 */
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Use the native DMA-BUF attachment API. */
 	if (dma_buf->ops->map_dma_buf == drm_gem_map_dma_buf &&
 	    !obj->funcs->get_sg_table)
 #else
@@ -658,7 +661,7 @@ void drm_gem_map_detach(struct dma_buf *dma_buf,
 }
 EXPORT_SYMBOL(drm_gem_map_detach);
 
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Use compat-linux/include/linux/dma-mapping.h for SG tables. */
 
 /**
  * drm_gem_map_dma_buf - map_dma_buf implementation for GEM
@@ -817,7 +820,7 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL(drm_gem_prime_mmap);
-#else
+#elif !defined(__DragonFly__) /* See native/drm/drm_prime_dfly.c for mmap. */
 struct uvm_object *
 drm_gem_prime_mmap(struct file *filp, vm_prot_t accessprot, voff_t off,
     vsize_t size)
@@ -850,7 +853,7 @@ EXPORT_SYMBOL(drm_gem_dmabuf_mmap);
 #endif /* notyet */
 
 static const struct dma_buf_ops drm_gem_prime_dmabuf_ops =  {
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Use the matching DMA-BUF operations. */
 	.attach = drm_gem_map_attach,
 	.detach = drm_gem_map_detach,
 	.map_dma_buf = drm_gem_map_dma_buf,
@@ -876,6 +879,7 @@ static const struct dma_buf_ops drm_gem_prime_dmabuf_ops =  {
  *
  * This is useful for implementing &drm_gem_object_funcs.get_sg_table.
  */
+#ifndef __DragonFly__ /* native/drm/drm_prime_dfly.c owns SG construction. */
 struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev,
 				       struct vm_page **pages, unsigned int nr_pages)
 {
@@ -905,6 +909,7 @@ struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev,
 #endif
 }
 EXPORT_SYMBOL(drm_prime_pages_to_sg);
+#endif
 
 /**
  * drm_prime_get_contiguous_size - returns the contiguous size of the buffer
@@ -1005,7 +1010,7 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 					    struct device *attach_dev)
 {
 	struct dma_buf_attachment *attach;
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Pair attachment, mapping and cleanup. */
 	struct sg_table *sgt;
 #endif
 	struct drm_gem_object *obj;
@@ -1021,7 +1026,7 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 		return obj;
 	}
 
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Pair attachment, mapping and cleanup. */
 	if (!dev->driver->gem_prime_import_sg_table)
 		return ERR_PTR(-EINVAL);
 #endif
@@ -1030,7 +1035,7 @@ struct drm_gem_object *drm_gem_prime_import_dev(struct drm_device *dev,
 	if (IS_ERR(attach))
 		return ERR_CAST(attach);
 
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Pair attachment, mapping and cleanup. */
 	get_dma_buf(dma_buf);
 
 	sgt = dma_buf_map_attachment_unlocked(attach, DMA_BIDIRECTIONAL);
@@ -1100,9 +1105,11 @@ int __deprecated drm_prime_sg_to_page_array(struct sg_table *sgt,
 					    struct vm_page **pages,
 					    int max_entries)
 {
+#ifndef __DragonFly__ /* Use the page iterator below. */
 	STUB();
 	return -ENOSYS;
-#ifdef notyet
+#endif
+#if defined(notyet) || defined(__DragonFly__) /* Walk native SG pages. */
 	struct sg_page_iter page_iter;
 	struct vm_page **p = pages;
 
@@ -1130,9 +1137,11 @@ EXPORT_SYMBOL(drm_prime_sg_to_page_array);
 int drm_prime_sg_to_dma_addr_array(struct sg_table *sgt, dma_addr_t *addrs,
 				   int max_entries)
 {
+#ifndef __DragonFly__ /* Use the DMA iterator below. */
 	STUB();
 	return -ENOSYS;
-#ifdef notyet
+#endif
+#if defined(notyet) || defined(__DragonFly__) /* Walk native DMA addresses. */
 	struct sg_dma_page_iter dma_iter;
 	dma_addr_t *a = addrs;
 
@@ -1156,8 +1165,10 @@ EXPORT_SYMBOL(drm_prime_sg_to_dma_addr_array);
  */
 void drm_prime_gem_destroy(struct drm_gem_object *obj, struct sg_table *sg)
 {
+#ifndef __DragonFly__ /* Release the imported mapping below. */
 	STUB();
-#ifdef notyet
+#endif
+#if defined(notyet) || defined(__DragonFly__) /* Balance native DMA-BUF references. */
 	struct dma_buf_attachment *attach;
 	struct dma_buf *dma_buf;
 
