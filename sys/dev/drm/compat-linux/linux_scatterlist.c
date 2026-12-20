@@ -114,6 +114,36 @@ __sg_alloc_table(struct sg_table *table, unsigned int nents,
 	return 0;
 }
 
+/*
+ * Keep one entry per page.  Callers own the pages and decide when to
+ * map the table for DMA.  The first and last entries may be partial.
+ */
+int
+sg_alloc_table_from_pages_segment(struct sg_table *sgt, struct vm_page **pages,
+    unsigned int n_pages, unsigned long offset, unsigned long size,
+    unsigned int max_segment, gfp_t flags)
+{
+	struct scatterlist *sg;
+	unsigned int i, count, len;
+	int error;
+
+	if (!pages || !n_pages || !size || offset >= PAGE_SIZE ||
+	    max_segment < PAGE_SIZE ||
+	    size > ((unsigned long)n_pages << PAGE_SHIFT) - offset)
+		return -EINVAL;
+	count = howmany(offset + size, PAGE_SIZE);
+	error = sg_alloc_table(sgt, count, flags);
+	if (error)
+		return error;
+	for_each_sg(sgt->sgl, sg, count, i) {
+		len = min_t(unsigned long, size, PAGE_SIZE - offset);
+		sg_set_page(sg, pages[i], len, offset);
+		size -= len;
+		offset = 0;
+	}
+	return 0;
+}
+
 void
 __sg_free_table(struct sg_table *table, unsigned int max_ents)
 {
@@ -150,74 +180,57 @@ __sg_free_table(struct sg_table *table, unsigned int max_ents)
 	table->sgl = NULL;
 }
 
-size_t
-sg_pcopy_from_buffer(struct scatterlist *sgl, unsigned int nents,
-		     const void *buf, size_t buflen, off_t skip)
+static size_t
+sg_pcopy_buffer(struct scatterlist *sgl, unsigned int nents,
+    const void *src, void *dst, size_t buflen, off_t skip)
 {
-	off_t off;
-	int len, curlen, curoff;
 	struct sg_page_iter iter;
-	struct scatterlist *sg;
-	struct page *page;
-	char *vaddr;
+	size_t copied = 0;
 
-	off = 0;
+	if (skip < 0 || buflen == 0)
+		return 0;
 	for_each_sg_page(sgl, &iter, nents, 0) {
-		sg = iter.sg;
-		curlen = sg->length;
-		curoff = sg->offset;
-		if (skip && curlen >= skip) {
-			skip -= curlen;
+		struct scatterlist *sg = iter.sg;
+		size_t base = (size_t)iter.sg_pgoffset << PAGE_SHIFT;
+		size_t offset = sg->offset > base ? sg->offset - base : 0;
+		size_t end = (size_t)sg->offset + sg->length - base;
+		size_t len;
+		struct vm_page *page;
+		char *addr;
+
+		if (offset >= PAGE_SIZE)
+			continue;
+		len = min(end, (size_t)PAGE_SIZE) - offset;
+		if ((size_t)skip >= len) {
+			skip -= len;
 			continue;
 		}
-		if (skip) {
-			curlen -= skip;
-			curoff += skip;
-			skip = 0;
-		}
-		len = min(curlen, buflen - off);
+		len = min(len - skip, buflen - copied);
 		page = sg_page_iter_page(&iter);
-		vaddr = (char *)kmap(page) + sg->offset;
-		memcpy(vaddr, (const char *)buf + off, len);
-		off += len;
+		addr = (char *)kmap(page) + offset + skip;
+		if (src)
+			memcpy(addr, (const char *)src + copied, len);
+		else
+			memcpy((char *)dst + copied, addr, len);
 		kunmap(page);
+		skip = 0;
+		copied += len;
+		if (copied == buflen)
+			break;
 	}
+	return copied;
+}
 
-	return (off);
+size_t
+sg_pcopy_from_buffer(struct scatterlist *sgl, unsigned int nents,
+    const void *buf, size_t buflen, off_t skip)
+{
+	return sg_pcopy_buffer(sgl, nents, buf, NULL, buflen, skip);
 }
 
 size_t
 sg_pcopy_to_buffer(struct scatterlist *sgl, unsigned int nents,
-		   void *buf, size_t buflen, off_t skip)
+    void *buf, size_t buflen, off_t skip)
 {
-	off_t off;
-	int len, curlen, curoff;
-	struct sg_page_iter iter;
-	struct scatterlist *sg;
-	struct page *page;
-	char *vaddr;
-
-	off = 0;
-	for_each_sg_page(sgl, &iter, nents, 0) {
-		sg = iter.sg;
-		curlen = sg->length;
-		curoff = sg->offset;
-		if (skip && curlen >= skip) {
-			skip -= curlen;
-			continue;
-		}
-		if (skip) {
-			curlen -= skip;
-			curoff += skip;
-			skip = 0;
-		}
-		len = min(curlen, buflen - off);
-		page = sg_page_iter_page(&iter);
-		vaddr = (char *)kmap(page) + sg->offset;
-		memcpy((char *)buf + off, vaddr, len);
-		off += len;
-		kunmap(page);
-	}
-
-	return (off);
+	return sg_pcopy_buffer(sgl, nents, NULL, buf, buflen, skip);
 }
