@@ -44,4 +44,19 @@ vga_put(struct pci_dev *pdev, unsigned int rsrc)
 	/* XXX: not implemented */
 }
 
+
+static inline void
+vga_client_unregister(struct pci_dev *pdev)
+{
+}
+
+static inline int
+vga_client_register(struct pci_dev *pdev,
+    unsigned int (*set_vga_decode)(struct pci_dev *pdev, bool decode))
+{
+	(void)pdev;
+	(void)set_vga_decode;
+	return 0;
+}
+
 #endif	/* _LINUX_VGAARB_H_ */
