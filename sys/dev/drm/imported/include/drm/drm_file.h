@@ -38,7 +38,12 @@
 
 #include <drm/drm_prime.h>
 
+#ifdef __DragonFly__ /* native/drm/drm_file.c uses kqueue for event delivery. */
+#include <sys/event.h>
+#include <sys/tree.h>
+#else
 #include <sys/selinfo.h>
+#endif
 
 struct dma_fence;
 struct drm_file;
@@ -81,6 +86,9 @@ struct drm_minor {
 	/* private: */
 	int index;			/* Minor device number */
 	int type;                       /* Control or render or accel */
+#ifdef __DragonFly__ /* Keep the devfs node for this minor. */
+	cdev_t node;
+#endif
 	struct device *kdev;		/* Linux device */
 	struct drm_device *dev;
 
@@ -279,7 +287,13 @@ struct drm_file {
 	 * Updates are guarded with dev->filelist_mutex and reference must be
 	 * dropped after a RCU grace period to accommodate lockless readers.
 	 */
+#ifdef __DragonFly__ /* Track the owner PID and readable bytes for kqueue. */
+	pid_t pid;
+	struct kqinfo dkq;
+	int event_bytes;
+#else
 	struct pid __rcu *pid;
+#endif
 
 	/** @client_id: A unique id for fdinfo */
 	u64 client_id;
