@@ -26,7 +26,13 @@
 
 #include <sys/libkern.h>
 #include <sys/ctype.h>
-#include <drm/drmP.h>
+#include <sys/param.h>
+#include <sys/systm.h>
+#include <sys/kernel.h>
+#include <linux/fb.h>
+#include <linux/pci.h>
+#include <linux/slab.h>
+#include <linux/string.h>
 
 /*
  * An implementation of fb_get_options()
@@ -51,7 +57,7 @@ fb_get_options(const char *connector_name, char **option)
 	ksnprintf(buf, sizeof(buf), "drm.video.%s", connector_name);
 	if (kgetenv_string(buf, str, sizeof(str)-1)) {
 		kprintf("found kenv %s=%s\n", buf, str);
-		*option = kstrdup(str, M_DRM);
+		*option = kstrdup(str, M_WAITOK);
 		return (0);
 	} else {
 		kprintf("tunable %s is not set\n", buf);
@@ -105,6 +111,7 @@ char *kasprintf(int flags, const char *format, ...)
 static void drm_fill_pdev(device_t dev, struct pci_dev *pdev)
 {
 	pdev->dev.bsddev = dev;
+	pdev->tag = dev;
 	pdev->devfn = PCI_DEVFN(pci_get_slot(dev), pci_get_function(dev));
 	pdev->vendor = pci_get_vendor(dev);
 	pdev->device = pci_get_device(dev);
@@ -112,6 +119,8 @@ static void drm_fill_pdev(device_t dev, struct pci_dev *pdev)
 	pdev->subsystem_device = pci_get_subdevice(dev);
 
 	pdev->revision = pci_get_revid(dev) & 0xff;
+	pdev->class = (pci_get_class(dev) << 16) |
+	    (pci_get_subclass(dev) << 8) | pci_get_progif(dev);
 }
 
 static void
@@ -146,25 +155,62 @@ void drm_init_pdev(device_t dev, struct pci_dev **pdev)
 	drm_alloc_pdev_irq(dev, *pdev, 0);
 
 	(*pdev)->bus = kzalloc(sizeof(struct pci_bus), GFP_KERNEL);
-	(*pdev)->bus->self = kzalloc(sizeof(struct pci_dev), GFP_KERNEL);
-
-	/* The bridge does not use an interrupt itself. */
-	drm_fill_pdev(device_get_parent(dev), (*pdev)->bus->self);
+	(*pdev)->bus->domain = pci_get_domain(dev);
 	(*pdev)->bus->number = pci_get_bus(dev);
+
+	/*
+	 * drm attaches beneath vgapciN -> pciN -> pcibN. Populate bus->self
+	 * with the upstream PCI-PCI bridge chain when off bus 0 so PCIe link
+	 * capability queries inspect the real root port/switch instead of
+	 * vgapci0 itself. Config space accesses use the bus address and
+	 * requested devfn independently of this bridge chain.
+	 */
+	if ((*pdev)->bus->number == 0) {
+		(*pdev)->bus->self = kzalloc(sizeof(struct pci_dev), GFP_KERNEL);
+		drm_fill_pdev(device_get_parent(dev), (*pdev)->bus->self);
+	} else {
+		struct pci_dev *cur = *pdev;
+		device_t pcidev = device_get_parent(dev); /* vgapciN */
+
+		while (pcidev != NULL && cur->bus != NULL &&
+		    cur->bus->number != 0) {
+			device_t pcibus = device_get_parent(pcidev);
+			device_t bridge = pcibus ? device_get_parent(pcibus) : NULL;
+			device_t bparent = bridge ? device_get_parent(bridge) : NULL;
+			const char *bclass;
+			struct pci_dev *bpdev;
+
+			if (bridge == NULL || bparent == NULL)
+				break;
+			bclass = devclass_get_name(device_get_devclass(bparent));
+			if (bclass == NULL || strcmp(bclass, "pci") != 0)
+				break;
+			bpdev = kzalloc(sizeof(struct pci_dev), GFP_KERNEL);
+			drm_fill_pdev(bridge, bpdev);
+			cur->bus->self = bpdev;
+			bpdev->bus = kzalloc(sizeof(struct pci_bus), GFP_KERNEL);
+			bpdev->bus->domain = pci_get_domain(bridge);
+			bpdev->bus->number = pci_get_bus(bridge);
+			cur = bpdev;
+			pcidev = bridge;
+		}
+	}
 }
 
 static void
 drm_release_pdev_irq(struct pci_dev *pdev)
 {
 	if (pdev->_irqr != NULL) {
+		drm_teardown_irq(pdev);
 		bus_release_resource(pdev->dev.bsddev, SYS_RES_IRQ,
 		    pdev->_irqrid, pdev->_irqr);
 		pdev->_irqr = NULL;
 	}
-	if (pdev->_irq_type == PCI_INTR_TYPE_MSI) {
+	if (pdev->_irq_type == PCI_INTR_TYPE_MSI)
 		pci_release_msi(pdev->dev.bsddev);
-		pdev->_irq_type = 0;
-	}
+	pdev->_irq_type = 0;
+	pdev->irq = 0;
+	pdev->msi_enabled = 0;
 }
 
 /*
@@ -228,139 +274,26 @@ pci_disable_msi(struct pci_dev *pdev)
 
 	if (pdev->_irq_type == PCI_INTR_TYPE_MSI)
 		drm_release_pdev_irq(pdev);
-	pdev->msi_enabled = 0;
 }
 
 void drm_fini_pdev(struct pci_dev **pdev)
 {
+	struct pci_dev *cur;
+
 	if (*pdev == NULL)
 		return;
 
-	drm_release_pdev_irq((*pdev)->bus->self);
-	kfree((*pdev)->bus->self);
+	cur = (*pdev)->bus ? (*pdev)->bus->self : NULL;
 	kfree((*pdev)->bus);
+	while (cur != NULL) {
+		struct pci_dev *next = cur->bus ? cur->bus->self : NULL;
+		kfree(cur->bus);
+		drm_release_pdev_irq(cur);
+		kfree(cur);
+		cur = next;
+	}
 
 	drm_release_pdev_irq(*pdev);
 	kfree(*pdev);
 	*pdev = NULL;
-}
-
-void drm_print_pdev(struct pci_dev *pdev)
-{
-	if (pdev == NULL) {
-		DRM_ERROR("pdev is null!\n");
-		return;
-	}
-
-	DRM_INFO("pdev:  vendor=0x%04x  device=0x%04x rev=0x%02x\n",
-		 pdev->vendor, pdev->device, pdev->revision);
-	DRM_INFO("      svendor=0x%04x sdevice=0x%04x irq=%u\n",
-		 pdev->subsystem_vendor, pdev->subsystem_device, pdev->irq);
-}
-
-#if 0
-/* Allocation of PCI memory resources (framebuffer, registers, etc.) for
- * drm_get_resource_*.  Note that they are not RF_ACTIVE, so there's no virtual
- * address for accessing them.  Cleaned up at unload.
- */
-static int drm_alloc_resource(struct drm_device *dev, int resource)
-{
-	struct resource *res;
-	int rid;
-
-	KKASSERT(lockowned(&dev->struct_mutex));
-
-	if (resource >= DRM_MAX_PCI_RESOURCE) {
-		DRM_ERROR("Resource %d too large\n", resource);
-		return 1;
-	}
-
-	if (dev->pcir[resource] != NULL) {
-		return 0;
-	}
-
-	DRM_UNLOCK(dev);
-	rid = PCIR_BAR(resource);
-	res = bus_alloc_resource_any(dev->dev->bsddev, SYS_RES_MEMORY, &rid,
-	    RF_SHAREABLE);
-	DRM_LOCK(dev);
-	if (res == NULL) {
-		DRM_ERROR("Couldn't find resource 0x%x\n", resource);
-		DRM_UNLOCK(dev);
-		return 1;
-	}
-
-	if (dev->pcir[resource] == NULL) {
-		dev->pcirid[resource] = rid;
-		dev->pcir[resource] = res;
-	}
-
-	return 0;
-}
-
-unsigned long drm_get_resource_start(struct drm_device *dev,
-				     unsigned int resource)
-{
-	if (drm_alloc_resource(dev, resource) != 0)
-		return 0;
-
-	return rman_get_start(dev->pcir[resource]);
-}
-
-unsigned long drm_get_resource_len(struct drm_device *dev,
-				   unsigned int resource)
-{
-	if (drm_alloc_resource(dev, resource) != 0)
-		return 0;
-
-	return rman_get_size(dev->pcir[resource]);
-}
-#endif
-
-/* Former drm_release() in the legacy DragonFly BSD drm codebase */
-int drm_device_detach(device_t kdev)
-{
-	struct drm_softc *softc = device_get_softc(kdev);
-	struct drm_device *dev = softc->drm_driver_data;
-
-	drm_sysctl_cleanup(dev);
-
-#ifdef __DragonFly__
-#if 0
-	/* Clean up PCI resources allocated by drm_bufs.c.  We're not really
-	 * worried about resource consumption while the DRM is inactive (between
-	 * lastclose and firstopen or unload) because these aren't actually
-	 * taking up KVA, just keeping the PCI resource allocated.
-	 */
-	for (int i = 0; i < DRM_MAX_PCI_RESOURCE; i++) {
-		if (dev->pcir[i] == NULL)
-			continue;
-		bus_release_resource(dev->dev->bsddev, SYS_RES_MEMORY,
-		    dev->pcirid[i], dev->pcir[i]);
-		dev->pcir[i] = NULL;
-	}
-#endif
-
-	if (dev->agp) {
-		kfree(dev->agp);
-		dev->agp = NULL;
-	}
-
-	if (dev->driver->unload != NULL) {
-		DRM_LOCK(dev);
-		dev->driver->unload(dev);
-		DRM_UNLOCK(dev);
-	}
-
-	if (pci_disable_busmaster(dev->dev->bsddev))
-		DRM_ERROR("Request to disable bus-master failed.\n");
-
-	lockuninit(&dev->vbl_lock);
-	lockuninit(&dev->event_lock);
-	lockuninit(&dev->struct_mutex);
-#endif
-
-	drm_fini_pdev(&dev->pdev);
-
-	return 0;
 }
