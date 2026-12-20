@@ -28,7 +28,6 @@
 #define _LINUX_IOMAPPING_H_
 
 #include <linux/types.h>
-#include <linux/slab.h>
 #include <linux/bug.h>
 #include <linux/io.h>
 #include <asm/page.h>
@@ -42,57 +41,33 @@ struct io_mapping {
 	void *vaddr;
 };
 
-static inline struct io_mapping *
-io_mapping_create_wc(resource_size_t base, unsigned long size)
-{
-	struct io_mapping *map;
-
-	map = kmalloc(sizeof(struct io_mapping), M_DRM, M_WAITOK);
-	map->base = base;
-	map->size = size;
-	map->prot = VM_MEMATTR_WRITE_COMBINING;
-
-	map->vaddr = pmap_mapdev_attr(base, size,
-					VM_MEMATTR_WRITE_COMBINING);
-	if (map->vaddr == NULL)
-		return NULL;
-
-	return map;
-}
-
-static inline void io_mapping_free(struct io_mapping *mapping)
-{
-	/* Default memory attribute is write-back */
-	pmap_mapdev_attr(mapping->base, mapping->size, VM_MEMATTR_WRITE_BACK);
-	kfree(mapping);
-}
-
 static inline void *
 io_mapping_map_wc(struct io_mapping *mapping,
 		  unsigned long offset,
 		  unsigned long size)
 {
-	BUG_ON(offset >= mapping->size);
-
-	return ioremap_wc(mapping->base + offset, size);
+	if (!mapping->vaddr || offset >= mapping->size ||
+	    size > mapping->size - offset)
+		return NULL;
+	return (char *)mapping->vaddr + offset;
 }
 
 static inline void *
 io_mapping_map_atomic_wc(struct io_mapping *mapping, unsigned long offset)
 {
-	return ioremap_wc(mapping->base + offset, PAGE_SIZE);
+	return io_mapping_map_wc(mapping, offset, PAGE_SIZE);
 }
 
 static inline void
 io_mapping_unmap(void *vaddr)
 {
-	iounmap(vaddr);
+	/* The entire aperture belongs to io_mapping_fini(). */
 }
 
 static inline void
 io_mapping_unmap_atomic(void *vaddr)
 {
-	iounmap(vaddr);
+	/* The entire aperture belongs to io_mapping_fini(). */
 }
 
 static inline struct io_mapping *
@@ -103,6 +78,8 @@ io_mapping_init_wc(struct io_mapping *iomap,
 	iomap->base = base;
 	iomap->size = size;
 	iomap->vaddr = ioremap_wc(base, size);
+	if (!iomap->vaddr)
+		return NULL;
 	iomap->prot = pgprot_writecombine(PAGE_KERNEL_IO);
 
 	return iomap;
@@ -112,6 +89,13 @@ static inline void
 io_mapping_fini(struct io_mapping *mapping)
 {
 	iounmap(mapping->vaddr);
+	mapping->vaddr = NULL;
 }
+
+
+#ifndef io_mapping_map_local_wc
+#define io_mapping_map_local_wc(mapping, offset) io_mapping_map_atomic_wc((mapping), (offset))
+#define io_mapping_unmap_local(vaddr) io_mapping_unmap_atomic(vaddr)
+#endif
 
 #endif	/* _LINUX_IOMAPPING_H_ */
