@@ -60,8 +60,8 @@ div64_s64(int64_t dividend, int64_t divisor)
 	return (dividend / divisor);
 }
 
-static inline uint64_t
-div_u64(uint64_t dividend, uint32_t divisor)
+static inline u64
+div_u64(u64 dividend, u32 divisor)
 {
 	return (dividend / divisor);
 }
@@ -79,6 +79,21 @@ div64_u64_rem(u64 dividend, u64 divisor, u64 *remainder)
 	return (dividend / divisor);
 }
 
+/* Imported code (e.g. DC fixpt31_32) may pass unsigned long long *. */
+static inline u64
+dfly_div64_u64_rem_ull(u64 dividend, u64 divisor, unsigned long long *remainder)
+{
+	u64 rem;
+	u64 quotient = div64_u64_rem(dividend, divisor, &rem);
+
+	*remainder = rem;
+	return quotient;
+}
+
+#define div64_u64_rem(n, d, r) _Generic((r),		\
+	unsigned long long *: dfly_div64_u64_rem_ull,	\
+	default: div64_u64_rem)((n), (d), (r))
+
 static inline u64
 mul_u32_u32(u32 a, u32 b)
 {
@@ -89,6 +104,18 @@ static inline uint64_t
 mul_u64_u32_div(u64 x, u32 y, u32 div)
 {
         return (x * y) / div;
+}
+
+static inline u64
+DIV64_U64_ROUND_UP(u64 n, u64 d)
+{
+	return n / d + (n % d != 0);
+}
+
+static inline u64
+DIV64_U64_ROUND_CLOSEST(u64 n, u64 d)
+{
+	return n / d + (n % d >= d - d / 2);
 }
 
 #endif	/* _LINUX_MATH64_H */

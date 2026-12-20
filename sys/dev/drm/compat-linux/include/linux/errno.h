@@ -33,9 +33,16 @@
 #endif
 
 #define ECHRNG		EDOM
+#define ENOKEY		ENOENT
+#define ENOPKG		ENOENT
 #define ENOTSUPP	EOPNOTSUPP
 #define ETIME		ETIMEDOUT
 #define ENODATA		ECONNREFUSED
 #define EREMOTEIO	EIO
+
+
+#ifndef EBADSLT
+#define EBADSLT	EINVAL
+#endif
 
 #endif	/* _LINUX_ERRNO_H_ */
