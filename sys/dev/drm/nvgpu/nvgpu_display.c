@@ -1371,6 +1371,175 @@ out:
 	return (error);
 }
 
+int
+nvgpu_display_update_primary(struct nvgpu_device *gpu, uint32_t head,
+    uint32_t window, const struct nvgpu_display_scanout *scanout)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	struct nvgpu_display_window_state state;
+	uint32_t interlock[NVGPU_DISPLAY_INTERLOCK_COUNT] = {};
+	uint32_t notifier_offset;
+	uint32_t poll;
+	uint32_t status;
+	uint8_t format;
+	int error;
+
+	if (display == NULL || scanout == NULL || head >= display->head_count ||
+	    window >= display->window_count || scanout->paddr == 0 ||
+	    (scanout->paddr & 0xffu) != 0 || scanout->width == 0 ||
+	    scanout->height == 0 || scanout->pitch == 0 ||
+	    (scanout->pitch & 0x3fu) != 0 || scanout->source_width == 0 ||
+	    scanout->source_height == 0 || scanout->output_width == 0 ||
+	    scanout->output_height == 0)
+		return (EINVAL);
+	format = nvgpu_display_method_get_format(scanout->format);
+	if (format == 0)
+		return (EINVAL);
+	if ((scanout->layout == NVGPU_DISPLAY_LAYOUT_PITCH &&
+	    scanout->kind != NVGPU_DISPLAY_KIND_PITCH) ||
+	    (scanout->layout == NVGPU_DISPLAY_LAYOUT_BLOCK_LINEAR &&
+	    (scanout->kind != NVGPU_DISPLAY_KIND_BLOCK_LINEAR ||
+	    scanout->block_height > 5)))
+		return (EINVAL);
+
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	nvgpu_log(NVGPU_LOG_DEBUG,
+	    "display primary start head=%u win=%u active=%d core=%d "
+	    "paddr=0x%llx size=0x%llx pitch=%u layout=%u "
+	    "kind=0x%x block_height=%u\n",
+	    head, window, display->heads[head].active,
+	    display->core_initialized,
+	    (unsigned long long)scanout->paddr,
+	    (unsigned long long)scanout->size, scanout->pitch,
+	    scanout->layout, scanout->kind, scanout->block_height);
+	if (!display->heads[head].active || !display->core_initialized) {
+		nvgpu_log(NVGPU_LOG_DEBUG,
+		    "display primary rejected head=%u win=%u active=%d core=%d\n",
+		    head, window, display->heads[head].active,
+		    display->core_initialized);
+		error = ENODEV;
+		goto out;
+	}
+	bzero(&state, sizeof(state));
+	state.image.interval = 1;
+	state.image.mode = NVGPU_DISPLAY_METHOD_PRESENT_NON_TEARING;
+	state.image.width = scanout->width;
+	state.image.height = scanout->height;
+	state.image.block_height = scanout->block_height;
+	state.image.layout = scanout->layout ==
+	    NVGPU_DISPLAY_LAYOUT_BLOCK_LINEAR ?
+	    NVGPU_DISPLAY_METHOD_LAYOUT_BLOCK_LINEAR :
+	    NVGPU_DISPLAY_METHOD_LAYOUT_PITCH;
+	state.image.format = format;
+	state.image.block = scanout->layout == NVGPU_DISPLAY_LAYOUT_BLOCK_LINEAR ?
+	    scanout->pitch >> 6 : 0;
+	state.image.pitch = scanout->layout == NVGPU_DISPLAY_LAYOUT_PITCH ?
+	    scanout->pitch : 0;
+	state.image.handle = NVGPU_DISPLAY_HANDLE_WINDOW(scanout->kind);
+	state.image.offset = scanout->paddr;
+	state.image.source_x = scanout->source_x;
+	state.image.source_y = scanout->source_y;
+	state.image.source_width = scanout->source_width;
+	state.image.source_height = scanout->source_height;
+	state.image.output_width = scanout->output_width;
+	state.image.output_height = scanout->output_height;
+	state.input_lut.handle = NVGPU_DISPLAY_HANDLE_VRAM;
+	state.input_lut.offset = nvgsp_vram_alloc_get_paddr(display->input_lut) +
+	    NVGPU_DISPLAY_INPUT_LUT_OFFSET(window);
+	state.input_lut.size = NVGPU_DISPLAY_LUT_TOTAL_ENTRIES;
+	state.input_lut.mode = NVGPU_DISPLAY_METHOD_LUT_DIRECT10;
+	state.input_lut.output_mode =
+	    NVGPU_DISPLAY_METHOD_LUT_INTERPOLATE_DISABLE;
+	state.blend.depth = 255;
+	state.blend.k1 = 255;
+	state.blend.source_color = NVGPU_DISPLAY_METHOD_BLEND_K1;
+	state.blend.destination_color = NVGPU_DISPLAY_METHOD_BLEND_NEG_K1;
+	notifier_offset = display->window_state[window].next_notifier_offset;
+	display->window_state[window].next_notifier_offset ^= 0x10u;
+	state.notifier.handle = NVGPU_DISPLAY_HANDLE_SYNC;
+	state.notifier.mode = 0;
+	state.notifier.offset = notifier_offset;
+	for (poll = 0; poll < 4; poll++)
+		nvgsp_vram_alloc_write32(gpu, display->sync,
+		    notifier_offset + poll * 4u, 0);
+	error = nvgpu_display_method_set_window_notifier(
+	    &display->windows[window].push, &state);
+	if (error == 0)
+		error = nvgpu_display_method_set_window_image(
+		    &display->windows[window].push, &state);
+	if (error == 0 && !display->window_state[window].color_active)
+		error = nvgpu_display_method_set_window_input_lut(
+		    &display->windows[window].push, &state);
+	if (error == 0 && !display->window_state[window].color_active)
+		error = nvgpu_display_method_clear_window_csc(
+		    &display->windows[window].push);
+	if (error == 0 && !display->window_state[window].color_active)
+		error = nvgpu_display_method_set_window_blend(
+		    &display->windows[window].push, &state);
+	if (error != 0)
+		goto out;
+
+	if (display->atomic.active) {
+		display->atomic.window_mask |= 1u << window;
+		display->atomic.window_notifier_mask |= 1u << window;
+		display->atomic.window_notifier[window] = notifier_offset;
+		display->window_state[window].active = true;
+		display->window_state[window].color_active = true;
+#ifdef KTR
+		if (__predict_false(ktr_nvgpu_enable &
+		    ktr_nvgpu_display_window_stage_mask)) {
+			uint32_t get = nvgsp_disp_channel_read_user(
+			    display->windows[window].backend, 4) >> 2;
+
+			KTR_LOG(nvgpu_display_window_stage, window, notifier_offset,
+			    1u, display->windows[window].push.cur,
+			    display->windows[window].push.put, get);
+		}
+#endif
+		nvgpu_log(NVGPU_LOG_DEBUG,
+		    "display primary staged head=%u win=%u notifier=0x%x\n",
+		    head, window, notifier_offset);
+		goto out;
+	}
+	interlock[NVGPU_DISPLAY_INTERLOCK_WINDOW] = 1u << window;
+	error = nvgpu_display_method_update_window(
+	    &display->windows[window].push, window, interlock);
+	if (error != 0)
+		goto out;
+	nvgpu_log(NVGPU_LOG_DEBUG,
+	    "display primary window update submitted head=%u win=%u "
+	    "notifier=0x%x\n", head, window, notifier_offset);
+	display->window_state[window].active = true;
+	display->window_state[window].color_active = true;
+	for (poll = 0; poll < NVGPU_DISPLAY_WINDOW_NOTIFIER_POLLS; poll++) {
+		status = nvgsp_vram_alloc_read32(gpu, display->sync,
+		    notifier_offset);
+		if ((status & NVGPU_DISPLAY_NOTIFIER_STATUS_MASK) ==
+		    NVGPU_DISPLAY_NOTIFIER_BEGUN)
+			break;
+		DELAY(NVGPU_DISPLAY_WINDOW_NOTIFIER_DELAY_US);
+	}
+	if (poll == NVGPU_DISPLAY_WINDOW_NOTIFIER_POLLS) {
+		nvgpu_log(NVGPU_LOG_INFO,
+		    "display primary notifier timeout head=%u win=%u value=0x%08x\n",
+		    head, window, status);
+		error = ETIMEDOUT;
+	} else {
+		nvgpu_log(NVGPU_LOG_DEBUG,
+		    "display primary notifier begun head=%u win=%u "
+		    "value=0x%08x polls=%u\n",
+		    head, window, status, poll);
+	}
+
+out:
+	if (error != 0)
+		nvgpu_log(NVGPU_LOG_DEBUG,
+		    "display primary exit error head=%u win=%u error=%d\n",
+		    head, window, error);
+	lockmgr(&display->lock, LK_RELEASE);
+	return (error);
+}
+
 /* Publish a connector-only HEAD update without disturbing the active window. */
 int
 nvgpu_display_update_head(struct nvgpu_device *gpu, uint32_t head,
@@ -1426,6 +1595,329 @@ out:
 	return (error);
 }
 
+/* Program atomic CRTC color state after the active image is established. */
+int
+nvgpu_display_update_color(struct nvgpu_device *gpu, uint32_t head,
+    uint32_t window, const struct nvgpu_display_color_config *config)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	struct nvgpu_display_head_state head_state;
+	struct nvgpu_display_window_state window_state;
+	uint32_t interlock[NVGPU_DISPLAY_INTERLOCK_COUNT] = {};
+	uint32_t count;
+	uint32_t index;
+	uint64_t input_lut_base;
+	uint64_t output_lut_base;
+	uint64_t offset;
+	uint32_t notifier_offset = 0;
+	uint32_t poll;
+	uint32_t status;
+	bool window_color;
+	int error = 0;
+
+	if (display == NULL || config == NULL || head >= display->head_count ||
+	    window >= display->window_count ||
+	    (config->degamma_count != 0 && config->degamma_count != 256 &&
+	    config->degamma_count != NVGPU_DISPLAY_COLOR_LUT_SIZE) ||
+	    (config->gamma_count != 0 && config->gamma_count != 256 &&
+	    config->gamma_count != NVGPU_DISPLAY_COLOR_LUT_SIZE))
+		return (EINVAL);
+	window_color = config->degamma_count != 0 || config->ctm_enabled;
+	input_lut_base = NVGPU_DISPLAY_INPUT_LUT_OFFSET(window);
+	output_lut_base = NVGPU_DISPLAY_OUTPUT_LUT_OFFSET(head);
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (!display->heads[head].active || !display->core_initialized ||
+	    !display->window_state[window].active) {
+		error = ENODEV;
+		goto out;
+	}
+
+	bzero(&head_state, sizeof(head_state));
+	count = config->gamma_count;
+	if (count == 256) {
+		for (index = 0; index < 256; index++) {
+			uint32_t step;
+			int32_t red = config->gamma[index].red;
+			int32_t green = config->gamma[index].green;
+			int32_t blue = config->gamma[index].blue;
+			int32_t red_inc = 0;
+			int32_t green_inc = 0;
+			int32_t blue_inc = 0;
+
+			if (index + 1 < 256) {
+				red_inc = ((int32_t)config->gamma[index + 1].red - red) / 4;
+				green_inc = ((int32_t)config->gamma[index + 1].green - green) / 4;
+				blue_inc = ((int32_t)config->gamma[index + 1].blue - blue) / 4;
+			}
+			for (step = 0; step < 4; step++) {
+				offset = (NVGPU_DISPLAY_LUT_PREFIX_ENTRIES + index * 4u +
+				    step) * 8u;
+				nvgsp_vram_alloc_write32(gpu, display->output_lut,
+				    output_lut_base + offset,
+				    (uint16_t)(red + red_inc * step) |
+				    ((uint32_t)(uint16_t)(green + green_inc * step) << 16));
+				nvgsp_vram_alloc_write32(gpu, display->output_lut,
+				    output_lut_base + offset + 4,
+				    (uint16_t)(blue + blue_inc * step));
+			}
+		}
+	} else {
+		count = count != 0 ? count : NVGPU_DISPLAY_COLOR_LUT_SIZE;
+		for (index = 0; index < count; index++) {
+			uint16_t red;
+			uint16_t green;
+			uint16_t blue;
+
+			if (config->gamma_count != 0) {
+				red = config->gamma[index].red;
+				green = config->gamma[index].green;
+				blue = config->gamma[index].blue;
+			} else {
+				red = green = blue = (uint16_t)((index << 16) >> 10);
+			}
+			offset = (NVGPU_DISPLAY_LUT_PREFIX_ENTRIES + index) * 8u;
+			nvgsp_vram_alloc_write32(gpu, display->output_lut,
+			    output_lut_base + offset,
+			    red | ((uint32_t)green << 16));
+			nvgsp_vram_alloc_write32(gpu, display->output_lut,
+			    output_lut_base + offset + 4, blue);
+		}
+	}
+	offset = (NVGPU_DISPLAY_LUT_PREFIX_ENTRIES +
+	    NVGPU_DISPLAY_COLOR_LUT_SIZE) * 8u;
+	nvgsp_vram_alloc_write32(gpu, display->output_lut,
+	    output_lut_base + offset, nvgsp_vram_alloc_read32(gpu,
+	    display->output_lut, output_lut_base + offset - 8u));
+	nvgsp_vram_alloc_write32(gpu, display->output_lut,
+	    output_lut_base + offset + 4, nvgsp_vram_alloc_read32(gpu,
+	    display->output_lut, output_lut_base + offset - 4u));
+	head_state.output_lut.handle = NVGPU_DISPLAY_HANDLE_VRAM;
+	head_state.output_lut.offset =
+	    nvgsp_vram_alloc_get_paddr(display->output_lut) + output_lut_base;
+	head_state.output_lut.mode = NVGPU_DISPLAY_METHOD_LUT_DIRECT10;
+	head_state.output_lut.size = NVGPU_DISPLAY_LUT_TOTAL_ENTRIES;
+	head_state.output_lut.output_mode =
+	    NVGPU_DISPLAY_METHOD_LUT_INTERPOLATE_ENABLE;
+	error = nvgpu_display_method_set_head_output_lut(&display->core.push,
+	    head, &head_state);
+	if (error != 0)
+		goto out;
+	interlock[NVGPU_DISPLAY_INTERLOCK_CORE] = 1;
+
+	if (window_color) {
+		bzero(&window_state, sizeof(window_state));
+		if (display->atomic.active) {
+			notifier_offset = display->window_state[window].next_notifier_offset;
+			display->window_state[window].next_notifier_offset ^= 0x10u;
+			window_state.notifier.handle = NVGPU_DISPLAY_HANDLE_SYNC;
+			window_state.notifier.offset = notifier_offset;
+			for (index = 0; index < 4; index++)
+				nvgsp_vram_alloc_write32(gpu, display->sync,
+				    notifier_offset + index * 4u, 0);
+			error = nvgpu_display_method_set_window_notifier(
+			    &display->windows[window].push, &window_state);
+		}
+		count = config->degamma_count != 0 ? config->degamma_count :
+		    NVGPU_DISPLAY_COLOR_LUT_SIZE;
+		for (index = 0; index < count; index++) {
+			uint16_t red;
+			uint16_t green;
+			uint16_t blue;
+			uint16_t values[3];
+			int exponent;
+			int component;
+
+			if (config->degamma_count != 0) {
+				red = config->degamma[index].red;
+				green = config->degamma[index].green;
+				blue = config->degamma[index].blue;
+			} else {
+				red = green = blue = (uint16_t)((index << 16) >> 10);
+			}
+			values[0] = red;
+			values[1] = green;
+			values[2] = blue;
+			for (component = 0; component < 3; component++) {
+				uint16_t fixed = values[component];
+				uint16_t mantissa = 0;
+
+				exponent = 0;
+				if (fixed != 0) {
+					while (--exponent != 0 && (fixed & 0x8000u) == 0)
+						fixed <<= 1;
+					mantissa = ((fixed << 1) & 0xffc0u) >> 6;
+					exponent += 15;
+				}
+				values[component] = (uint16_t)((exponent << 10) | mantissa);
+			}
+			offset = (NVGPU_DISPLAY_LUT_PREFIX_ENTRIES + index) * 8u;
+			nvgsp_vram_alloc_write32(gpu, display->input_lut,
+			    input_lut_base + offset,
+			    values[0] | ((uint32_t)values[1] << 16));
+			nvgsp_vram_alloc_write32(gpu, display->input_lut,
+			    input_lut_base + offset + 4,
+			    values[2]);
+		}
+		offset = (NVGPU_DISPLAY_LUT_PREFIX_ENTRIES + count) * 8u;
+		nvgsp_vram_alloc_write32(gpu, display->input_lut,
+		    input_lut_base + offset, nvgsp_vram_alloc_read32(gpu,
+		    display->input_lut, input_lut_base + offset - 8u));
+		nvgsp_vram_alloc_write32(gpu, display->input_lut,
+		    input_lut_base + offset + 4, nvgsp_vram_alloc_read32(gpu,
+		    display->input_lut, input_lut_base + offset - 4u));
+		window_state.input_lut.handle = NVGPU_DISPLAY_HANDLE_VRAM;
+		window_state.input_lut.offset =
+		    nvgsp_vram_alloc_get_paddr(display->input_lut) + input_lut_base;
+		window_state.input_lut.size = NVGPU_DISPLAY_LUT_PREFIX_ENTRIES +
+		    count + 1u;
+		window_state.input_lut.mode = count == 256 ?
+		    NVGPU_DISPLAY_METHOD_LUT_DIRECT8 :
+		    NVGPU_DISPLAY_METHOD_LUT_DIRECT10;
+		window_state.input_lut.output_mode =
+		    NVGPU_DISPLAY_METHOD_LUT_INTERPOLATE_DISABLE;
+		error = nvgpu_display_method_set_window_input_lut(
+		    &display->windows[window].push, &window_state);
+		if (error == 0 && config->ctm_enabled) {
+			uint32_t column;
+			uint32_t row;
+
+			for (row = 0; row < 3; row++) {
+				for (column = 0; column < 4; column++) {
+					uint64_t value;
+					uint32_t integer;
+					uint32_t fraction;
+					uint32_t coefficient;
+					bool negative;
+
+					if (column == 3) {
+						window_state.csc.matrix[row * 4 + column] = 0;
+						continue;
+					}
+					value = config->ctm[row * 3 + column];
+					negative = (value & (1ULL << 63)) != 0;
+					integer = (value >> 32) & 0x7fffffffu;
+					fraction = value;
+					if (integer >= 4)
+						coefficient = (1u << 18) - (negative ? 0u : 1u);
+					else {
+						coefficient = (integer << 16) | (fraction >> 16);
+						if (negative)
+							coefficient = -((int32_t)coefficient);
+						coefficient &= 0x7ffffu;
+					}
+					window_state.csc.matrix[row * 4 + column] = coefficient;
+				}
+			}
+			error = nvgpu_display_method_set_window_csc(
+			    &display->windows[window].push, &window_state);
+		} else if (error == 0) {
+			error = nvgpu_display_method_clear_window_csc(
+			    &display->windows[window].push);
+		}
+			if (error == 0 && !display->atomic.active) {
+				interlock[NVGPU_DISPLAY_INTERLOCK_WINDOW] = 1u << window;
+				error = nvgpu_display_method_update_window(
+				    &display->windows[window].push, window, interlock);
+		}
+	}
+	if (error != 0)
+		goto out;
+	if (display->atomic.active) {
+		display->atomic.core_changed = true;
+		if (window_color) {
+			display->atomic.window_mask |= 1u << window;
+			display->atomic.window_notifier_mask |= 1u << window;
+			display->atomic.window_notifier[window] = notifier_offset;
+		}
+		goto out;
+	}
+	if (!window_color) {
+		error = nvgpu_display_method_update_core(&display->core.push,
+		    interlock, false, 0);
+		goto out;
+	}
+	for (index = 0; index < 4; index++)
+		nvgsp_vram_alloc_write32(gpu, display->sync,
+		    NVGPU_DISPLAY_CORE_NOTIFIER + index * 4u, 0);
+	error = nvgpu_display_method_update_core(&display->core.push, interlock,
+	    true, NVGPU_DISPLAY_CORE_NOTIFIER);
+	if (error == 0) {
+		for (poll = 0; poll < NVGPU_DISPLAY_NOTIFIER_POLLS; poll++) {
+			status = nvgsp_vram_alloc_read32(gpu, display->sync,
+			    NVGPU_DISPLAY_CORE_NOTIFIER);
+			if ((status & NVGPU_DISPLAY_NOTIFIER_STATUS_MASK) ==
+			    NVGPU_DISPLAY_NOTIFIER_FINISHED)
+				break;
+			DELAY(NVGPU_DISPLAY_NOTIFIER_DELAY_US);
+		}
+		if (poll == NVGPU_DISPLAY_NOTIFIER_POLLS)
+			error = ETIMEDOUT;
+	}
+out:
+	lockmgr(&display->lock, LK_RELEASE);
+	return (error);
+}
+
+int
+nvgpu_display_disable_primary(struct nvgpu_device *gpu, uint32_t window)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	struct nvgpu_display_window_state state;
+	uint32_t interlock[NVGPU_DISPLAY_INTERLOCK_COUNT] = {};
+	uint32_t notifier_offset;
+	uint32_t index;
+	int error = 0;
+
+	if (display == NULL || window >= display->window_count)
+		return (EINVAL);
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (!display->window_state[window].active &&
+	    !display->window_state[window].color_active)
+		goto out;
+	bzero(&state, sizeof(state));
+	notifier_offset = display->window_state[window].next_notifier_offset;
+	display->window_state[window].next_notifier_offset ^= 0x10u;
+	state.notifier.handle = NVGPU_DISPLAY_HANDLE_SYNC;
+	state.notifier.offset = notifier_offset;
+	for (index = 0; index < 4; index++)
+		nvgsp_vram_alloc_write32(gpu, display->sync,
+		    notifier_offset + index * 4u, 0);
+	error = nvgpu_display_method_set_window_notifier(
+	    &display->windows[window].push, &state);
+	if (error == 0)
+		error = nvgpu_display_method_clear_window_semaphore(
+		    &display->windows[window].push);
+	if (error == 0)
+		error = nvgpu_display_method_clear_window_input_lut(
+		    &display->windows[window].push);
+	if (error == 0)
+		error = nvgpu_display_method_clear_window_csc(
+		    &display->windows[window].push);
+	if (error == 0)
+		error = nvgpu_display_method_clear_window_image(
+		    &display->windows[window].push);
+	if (error == 0 && display->atomic.active) {
+		display->atomic.window_mask |= 1u << window;
+		display->atomic.window_notifier_mask |= 1u << window;
+		display->atomic.window_notifier[window] = notifier_offset;
+		display->window_state[window].active = false;
+		display->window_state[window].color_active = false;
+		goto out;
+	}
+	if (error == 0) {
+		interlock[NVGPU_DISPLAY_INTERLOCK_WINDOW] = 1u << window;
+		error = nvgpu_display_method_update_window(
+		    &display->windows[window].push, window, interlock);
+	}
+	if (error == 0) {
+		display->window_state[window].active = false;
+		display->window_state[window].color_active = false;
+	}
+out:
+	lockmgr(&display->lock, LK_RELEASE);
+	return (error);
+}
+
 int
 nvgpu_display_disable(struct nvgpu_device *gpu, uint32_t head,
     uint32_t window)
@@ -1447,6 +1939,11 @@ nvgpu_display_disable(struct nvgpu_device *gpu, uint32_t head,
 	current = &display->heads[head];
 	if (!current->active && !current->route.acquired)
 		goto out;
+	/* GSP needs the active display route to send the HDMI mute packet. */
+	if (current->route.acquired && current->route.audio) {
+		(void)nvgsp_disp_set_eld(gpu, &current->route, head, NULL, 0);
+		(void)nvgsp_disp_set_audio(gpu, &current->route, head, false);
+	}
 	if (current->cursor_active) {
 		error = nvgpu_display_method_clear_head_cursor(
 		    &display->core.push, head);
@@ -1489,10 +1986,6 @@ nvgpu_display_disable(struct nvgpu_device *gpu, uint32_t head,
 			first_error = ETIMEDOUT;
 	}
 	if (current->route.acquired) {
-		if (current->route.audio) {
-			(void)nvgsp_disp_set_eld(gpu, &current->route, head, NULL, 0);
-			(void)nvgsp_disp_set_audio(gpu, &current->route, head, false);
-		}
 		if (current->route.protocol == NVGSP_DISPLAY_PROTOCOL_TMDS)
 			nvgsp_disp_disable_hdmi(gpu, &current->route);
 		nvgsp_disp_release_output(gpu, &current->route);
@@ -1506,6 +1999,82 @@ nvgpu_display_disable(struct nvgpu_device *gpu, uint32_t head,
 out:
 	lockmgr(&display->lock, LK_RELEASE);
 	return (first_error);
+}
+
+int
+nvgpu_display_update_cursor(struct nvgpu_device *gpu, uint32_t head,
+    const struct nvgpu_display_cursor *cursor, bool legacy_update)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	struct nvgpu_display_head_state state;
+	uint32_t interlock[NVGPU_DISPLAY_INTERLOCK_COUNT] = {};
+	uint32_t index;
+	uint32_t poll;
+	uint32_t status;
+	int error;
+
+	if (display == NULL || cursor == NULL || head >= display->head_count ||
+	    head >= display->cursor_count || cursor->paddr == 0 ||
+	    (cursor->paddr & 0xffu) != 0 || cursor->width != cursor->height ||
+	    (cursor->width != 32 && cursor->width != 64 && cursor->width != 128 &&
+	    cursor->width != 256))
+		return (EINVAL);
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (!display->heads[head].active) {
+		error = ENODEV;
+		goto out;
+	}
+	bzero(&state, sizeof(state));
+	state.cursor.handle = NVGPU_DISPLAY_HANDLE_VRAM;
+	state.cursor.offset = cursor->paddr;
+	state.cursor.format = NVGPU_DISPLAY_METHOD_CURSOR_A8R8G8B8;
+	state.cursor.layout = cursor->width == 32 ? NVGPU_DISPLAY_METHOD_CURSOR_32 :
+	    cursor->width == 64 ? NVGPU_DISPLAY_METHOD_CURSOR_64 :
+	    cursor->width == 128 ? NVGPU_DISPLAY_METHOD_CURSOR_128 :
+	    NVGPU_DISPLAY_METHOD_CURSOR_256;
+	error = nvgpu_display_method_set_head_cursor(&display->core.push, head,
+	    &state);
+	if (error != 0)
+		goto out;
+	if (display->atomic.active) {
+		display->atomic.core_changed = true;
+		display->atomic.cursor_mask |= 1u << head;
+		display->atomic.cursor_x[head] = cursor->x;
+		display->atomic.cursor_y[head] = cursor->y;
+		display->heads[head].cursor_active = true;
+		goto out;
+	}
+	nvgpu_display_method_set_cursor_point(display->cursors[head].backend,
+	    cursor->x, cursor->y);
+	nvgpu_display_method_update_cursor(display->cursors[head].backend);
+	interlock[NVGPU_DISPLAY_INTERLOCK_CORE] = 1;
+	if (legacy_update) {
+		error = nvgpu_display_method_update_core(&display->core.push,
+		    interlock, false, 0);
+	} else {
+		for (index = 0; index < 4; index++)
+			nvgsp_vram_alloc_write32(gpu, display->sync,
+			    NVGPU_DISPLAY_CORE_NOTIFIER + index * 4u, 0);
+		error = nvgpu_display_method_update_core(&display->core.push,
+		    interlock, true, NVGPU_DISPLAY_CORE_NOTIFIER);
+		if (error == 0) {
+			for (poll = 0; poll < NVGPU_DISPLAY_NOTIFIER_POLLS; poll++) {
+				status = nvgsp_vram_alloc_read32(gpu, display->sync,
+				    NVGPU_DISPLAY_CORE_NOTIFIER);
+				if ((status & NVGPU_DISPLAY_NOTIFIER_STATUS_MASK) ==
+				    NVGPU_DISPLAY_NOTIFIER_FINISHED)
+					break;
+				DELAY(NVGPU_DISPLAY_NOTIFIER_DELAY_US);
+			}
+			if (poll == NVGPU_DISPLAY_NOTIFIER_POLLS)
+				error = ETIMEDOUT;
+		}
+	}
+	if (error == 0)
+		display->heads[head].cursor_active = true;
+out:
+	lockmgr(&display->lock, LK_RELEASE);
+	return (error);
 }
 
 int
@@ -1579,4 +2148,214 @@ nvgpu_display_recover_dp_link(struct nvgpu_device *gpu, uint32_t display_id)
 out:
 	lockmgr(&display->lock, LK_RELEASE);
 	return (error);
+}
+
+void
+nvgpu_display_move_cursor(struct nvgpu_device *gpu, uint32_t head,
+    int32_t x, int32_t y)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+
+	if (display == NULL || head >= display->cursor_count)
+		return;
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (display->heads[head].cursor_active) {
+		nvgpu_display_method_set_cursor_point(
+		    display->cursors[head].backend, x, y);
+		nvgpu_display_method_update_cursor(display->cursors[head].backend);
+	}
+	lockmgr(&display->lock, LK_RELEASE);
+}
+
+int
+nvgpu_display_disable_cursor(struct nvgpu_device *gpu, uint32_t head,
+    bool legacy_update)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	uint32_t interlock[NVGPU_DISPLAY_INTERLOCK_COUNT] = {};
+	uint32_t index;
+	uint32_t poll;
+	uint32_t status;
+	int error = 0;
+
+	if (display == NULL || head >= display->head_count)
+		return (EINVAL);
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (!display->heads[head].cursor_active)
+		goto out;
+	error = nvgpu_display_method_clear_head_cursor(&display->core.push, head);
+	if (error != 0)
+		goto out;
+	if (display->atomic.active) {
+		display->atomic.core_changed = true;
+		display->heads[head].cursor_active = false;
+		goto out;
+	}
+	interlock[NVGPU_DISPLAY_INTERLOCK_CORE] = 1;
+	if (legacy_update) {
+		error = nvgpu_display_method_update_core(&display->core.push,
+		    interlock, false, 0);
+	} else {
+		for (index = 0; index < 4; index++)
+			nvgsp_vram_alloc_write32(gpu, display->sync,
+			    NVGPU_DISPLAY_CORE_NOTIFIER + index * 4u, 0);
+		error = nvgpu_display_method_update_core(&display->core.push,
+		    interlock, true, NVGPU_DISPLAY_CORE_NOTIFIER);
+		if (error == 0) {
+			for (poll = 0; poll < NVGPU_DISPLAY_NOTIFIER_POLLS; poll++) {
+				status = nvgsp_vram_alloc_read32(gpu, display->sync,
+				    NVGPU_DISPLAY_CORE_NOTIFIER);
+				if ((status & NVGPU_DISPLAY_NOTIFIER_STATUS_MASK) ==
+				    NVGPU_DISPLAY_NOTIFIER_FINISHED)
+					break;
+				DELAY(NVGPU_DISPLAY_NOTIFIER_DELAY_US);
+			}
+			if (poll == NVGPU_DISPLAY_NOTIFIER_POLLS)
+				error = ETIMEDOUT;
+		}
+	}
+	if (error == 0)
+		display->heads[head].cursor_active = false;
+out:
+	lockmgr(&display->lock, LK_RELEASE);
+	return (error);
+}
+
+int
+nvgpu_display_prepare_console(struct nvgpu_device *gpu, uint32_t width,
+    uint32_t height, struct nvgpu_display_console *console)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	struct nvgsp_vram_alloc *alloc;
+	uint64_t size;
+	uint32_t pitch;
+	int error;
+
+	if (display == NULL || console == NULL || width == 0 || height == 0)
+		return (EINVAL);
+	pitch = roundup2(width * 4u, 256u);
+	size = round_page((uint64_t)pitch * height);
+	if (size == 0)
+		return (EOVERFLOW);
+
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (display->console != NULL && (display->console_width != width ||
+	    display->console_height != height || display->console_pitch != pitch)) {
+		nvgsp_vram_alloc_unmap_bar1_range(gpu, display->console);
+		nvgsp_vram_free_display(gpu, display->console);
+		display->console = NULL;
+	}
+	if (display->console == NULL) {
+		alloc = nvgsp_vram_alloc_display(gpu, size, PAGE_SIZE, display);
+		if (alloc == NULL) {
+			error = ENOMEM;
+			goto out;
+		}
+		error = nvgsp_vram_alloc_map_bar1_range(gpu, alloc, size);
+		if (error != 0) {
+			nvgsp_vram_free_display(gpu, alloc);
+			goto out;
+		}
+		display->console = alloc;
+		display->console_bar1_gva =
+		    nvgsp_vram_alloc_get_bar1_range(alloc);
+		display->console_size = size;
+		display->console_width = width;
+		display->console_height = height;
+		display->console_pitch = pitch;
+	}
+	bzero(console, sizeof(*console));
+	console->paddr = nvgsp_vram_alloc_get_paddr(display->console);
+	console->size = display->console_size;
+	console->bar1_gva = display->console_bar1_gva;
+	console->width = display->console_width;
+	console->height = display->console_height;
+	console->pitch = display->console_pitch;
+	error = 0;
+out:
+	lockmgr(&display->lock, LK_RELEASE);
+	return (error);
+}
+
+void
+nvgpu_display_release_console(struct nvgpu_device *gpu)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+
+	if (display == NULL)
+		return;
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	if (display->console != NULL) {
+		nvgsp_vram_alloc_unmap_bar1_range(gpu, display->console);
+		nvgsp_vram_free_display(gpu, display->console);
+		display->console = NULL;
+	}
+	display->console_bar1_gva = 0;
+	display->console_size = 0;
+	display->console_width = 0;
+	display->console_height = 0;
+	display->console_pitch = 0;
+	lockmgr(&display->lock, LK_RELEASE);
+}
+
+void
+nvgpu_display_set_event_ops(struct nvgpu_device *gpu,
+    const struct nvgpu_display_event_ops *ops, void *arg)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+
+	if (display == NULL)
+		return;
+	lockmgr(&display->lock, LK_EXCLUSIVE);
+	spin_lock(&display->event_lock);
+	if (ops != NULL)
+		display->event_ops = *ops;
+	else
+		bzero(&display->event_ops, sizeof(display->event_ops));
+	display->event_arg = ops != NULL ? arg : NULL;
+	spin_unlock(&display->event_lock);
+	lockmgr(&display->lock, LK_RELEASE);
+	/* Synchronous RPC can dispatch hotplug outside the IRQ serializer. */
+	if (ops == NULL)
+		refcount_wait(&display->event_refs, "nvhpd");
+}
+
+void
+nvgpu_display_enable_vblank(struct nvgpu_device *gpu, uint32_t head)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+
+	if (display != NULL && head < display->head_count)
+		nvgsp_disp_enable_vblank(gpu, head);
+}
+
+void
+nvgpu_display_disable_vblank(struct nvgpu_device *gpu, uint32_t head)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+
+	if (display != NULL && head < display->head_count)
+		nvgsp_disp_disable_vblank(gpu, head);
+}
+
+/* Deliver physical vblank without contending with display method submission. */
+void
+nvgpu_display_handle_vblank(struct nvgpu_device *gpu, uint32_t head)
+{
+	struct nvgpu_display *display = nvgpu_device_get_display(gpu);
+	struct nvgpu_display_event_ops ops;
+	void *arg;
+
+	if (display == NULL || head >= display->head_count)
+		return;
+	/*
+	 * KMS teardown stops and joins display dispatch before it clears these
+	 * callbacks.  The event lock only protects this borrowed snapshot.
+	 */
+	spin_lock(&display->event_lock);
+	ops = display->event_ops;
+	arg = display->event_arg;
+	spin_unlock(&display->event_lock);
+	if (ops.vblank != NULL)
+		ops.vblank(arg, head);
 }
