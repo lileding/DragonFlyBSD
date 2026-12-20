@@ -30,6 +30,9 @@
 #endif
 
 #include "amdgpu.h"
+#ifdef __DragonFly__ /* Account for the live EFI scanout in VRAM. */
+#include "amdgpu_efifb.h"
+#endif
 #include "amdgpu_gmc.h"
 #include "amdgpu_ras.h"
 #include "amdgpu_reset.h"
@@ -988,7 +991,11 @@ void amdgpu_gmc_set_vm_fault_masks(struct amdgpu_device *adev, int hub_type,
 
 void amdgpu_gmc_get_vbios_allocations(struct amdgpu_device *adev)
 {
+#ifdef __DragonFly__ /* EFI scanout offsets can exceed 32 bits. */
+	u64 size;
+#else
 	unsigned size;
+#endif
 
 	/*
 	 * Some ASICs need to reserve a region of video memory to avoid access
@@ -1040,7 +1047,9 @@ void amdgpu_gmc_get_vbios_allocations(struct amdgpu_device *adev)
 	} else {
 		size = amdgpu_gmc_get_vbios_fb_size(adev);
 
-#ifdef __amd64__
+#ifdef __DragonFly__ /* Reserve the aperture range found by native/amdgpu/amdgpu_efifb.h. */
+		size = MAX_T(u64, size, amdgpu_efifb_stolen(adev, &efi_fb_info));
+#elif defined(__amd64__)
 		/*
 		 * XXX Workaround for machines where the framebuffer
 		 * size reported by the hardware is incorrect.
@@ -1054,7 +1063,12 @@ void amdgpu_gmc_get_vbios_allocations(struct amdgpu_device *adev)
 	}
 
 	/* set to 0 if the pre-OS buffer uses up most of vram */
+#ifdef __DragonFly__ /* Reject oversized reservations before subtracting. */
+	if (size > adev->gmc.real_vram_size ||
+	    adev->gmc.real_vram_size - size < SZ_8M)
+#else
 	if ((adev->gmc.real_vram_size - size) < (8 * 1024 * 1024))
+#endif
 		size = 0;
 
 	if (size > AMDGPU_VBIOS_VGA_ALLOCATION) {
