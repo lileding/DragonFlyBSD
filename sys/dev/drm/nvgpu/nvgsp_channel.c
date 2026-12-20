@@ -239,6 +239,260 @@ nvgsp_channel_calc_order_base_2_u64(uint64_t value)
 }
 
 int
+nvgsp_channel_prepare_submit(struct nvgsp_channel *chan,
+    const struct nvgsp_channel_push *pushes, uint32_t push_count,
+    struct nvgsp_channel_submission **out)
+{
+	struct nvgsp_channel_submission *submission;
+	struct nvgsp_state *gsp;
+	uint32_t *gpf, *post;
+	uint32_t get, put, next, required, post_slot, post_offset;
+	uint64_t post_gva, sema_gva, slot_bar1;
+
+	if (chan == NULL || chan->vmm == NULL || out == NULL ||
+	    (push_count != 0 && pushes == NULL) ||
+	    push_count > NV_CHANNEL_GPFIFO_ENTRIES - 2)
+		return (EINVAL);
+	*out = NULL;
+	submission = kmalloc(sizeof(*submission), M_NVGSP_CHANNEL,
+	    M_NOWAIT | M_ZERO);
+	if (submission == NULL)
+		return (ENOMEM);
+	gsp = chan->vmm->gsp;
+	if (gsp == NULL || chan->submit_gpf.kva == NULL ||
+	    chan->submit_push.kva == NULL || chan->submit_sema.kva == NULL) {
+		_kfree(submission, M_NVGSP_CHANNEL);
+		return (ENXIO);
+	}
+
+	lwkt_gettoken(&gsp->gsp_tok);
+	if (chan->faulted) {
+		int error = chan->fault_error != 0 ? chan->fault_error : EIO;
+
+		lwkt_reltoken(&gsp->gsp_tok);
+		_kfree(submission, M_NVGSP_CHANNEL);
+		return (error);
+	}
+	for (uint32_t i = 0; i < NVGSP_CHANNEL_POST_RING_SLOTS; i++) {
+		uint64_t bit = 1ULL << i;
+		volatile uint32_t *sema;
+		uint32_t value;
+
+		if ((chan->submit_post_slots_busy & bit) == 0)
+			continue;
+		sema = (volatile uint32_t *)chan->submit_sema.kva + i;
+		cpu_lfence();
+		value = *sema;
+		if ((int32_t)(value - chan->submit_post_payload[i]) >= 0)
+			chan->submit_post_slots_busy &= ~bit;
+	}
+	post_slot = NVGSP_CHANNEL_POST_RING_SLOTS;
+	for (uint32_t i = 0; i < NVGSP_CHANNEL_POST_RING_SLOTS; i++) {
+		uint32_t candidate = (chan->submit_post_slot + i) %
+		    NVGSP_CHANNEL_POST_RING_SLOTS;
+		uint64_t bit = 1ULL << candidate;
+
+		if ((chan->submit_post_slots_busy & bit) != 0)
+			continue;
+		chan->submit_post_slots_busy |= bit;
+		chan->submit_post_slot = (candidate + 1) %
+		    NVGSP_CHANNEL_POST_RING_SLOTS;
+		post_slot = candidate;
+		break;
+	}
+	if (post_slot == NVGSP_CHANNEL_POST_RING_SLOTS) {
+		lwkt_reltoken(&gsp->gsp_tok);
+		_kfree(submission, M_NVGSP_CHANNEL);
+		return (EAGAIN);
+	}
+
+	put = chan->gpf_put & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+	next = put;
+	required = 0;
+	for (uint32_t i = 0; i < push_count; i++) {
+		if ((next & (NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1)) ==
+		    NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1) {
+			required++;
+			next = (next + 1) & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+		}
+		required++;
+		next = (next + 1) & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+	}
+	if ((next & (NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1)) ==
+	    NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1)
+		required++;
+	required++;
+	if (required >= NV_CHANNEL_GPFIFO_ENTRIES) {
+		chan->submit_post_slots_busy &= ~(1ULL << post_slot);
+		lwkt_reltoken(&gsp->gsp_tok);
+		_kfree(submission, M_NVGSP_CHANNEL);
+		return (EINVAL);
+	}
+	slot_bar1 = chan->userd_bar1_gva +
+	    (uint64_t)((uint32_t)chan->chid % 8u) * NV_USERD_SLOT_SIZE;
+	if (chan->gpf_free < required) {
+		get = nvgsp_bar_rd32_bar1(gsp, slot_bar1 + NV_USERD_GP_GET) &
+		    (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+		chan->gpf_free = (get - put - 1) &
+		    (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+	}
+	if (chan->gpf_free < required) {
+		chan->submit_post_slots_busy &= ~(1ULL << post_slot);
+		lwkt_reltoken(&gsp->gsp_tok);
+		_kfree(submission, M_NVGSP_CHANNEL);
+		return (EAGAIN);
+	}
+
+	chan->submit_payload++;
+	if (chan->submit_payload == 0)
+		chan->submit_payload++;
+	post_offset = post_slot * NVGSP_CHANNEL_POST_PUSH_DWORDS;
+	post = (uint32_t *)chan->submit_push.kva + post_offset;
+	submission->chan = chan;
+	submission->sema = (volatile uint32_t *)chan->submit_sema.kva + post_slot;
+	submission->payload = chan->submit_payload;
+	submission->post_slot = post_slot;
+	chan->submit_post_payload[post_slot] = submission->payload;
+	submission->gpf_required = required;
+	post_gva = chan->submit_gva_push + (uint64_t)post_offset * 4;
+	sema_gva = chan->submit_gva_sema + (uint64_t)post_slot * 4;
+	gpf = chan->submit_gpf.kva;
+
+	for (uint32_t i = 0; i < push_count; i++) {
+		uint32_t entry0 = (uint32_t)pushes[i].va;
+		uint32_t entry1 = (uint32_t)((pushes[i].va >> 32) & 0xffu) |
+		    NVC06F_GP_ENTRY1_LEVEL_SUBROUTINE |
+		    ((pushes[i].va_len / 4) << NVC06F_GP_ENTRY1_LENGTH_SHIFT);
+
+		if ((pushes[i].flags & NVGSP_CHANNEL_PUSH_NO_PREFETCH) != 0)
+			entry1 |= NVC06F_GP_ENTRY1_NO_PREFETCH;
+		if ((put & (NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1)) ==
+		    NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1) {
+			gpf[put * 2] = 0;
+			gpf[put * 2 + 1] = 0;
+			put = (put + 1) & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+		}
+		gpf[put * 2] = entry0;
+		gpf[put * 2 + 1] = entry1;
+		put = (put + 1) & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+	}
+
+	post[0] = NVC36F_PUSH_HDR_SEM_ADDR_TRIPLET;
+	post[1] = (uint32_t)sema_gva;
+	post[2] = (uint32_t)((sema_gva >> 32) & 0xffu);
+	post[3] = submission->payload;
+	post[4] = NVC36F_PUSH_HDR_SEM_EXECUTE;
+	post[5] = NVC36F_SEM_EXECUTE_RELEASE |
+	    NVC36F_SEM_EXECUTE_RELEASE_WFI;
+	post[6] = NVC36F_PUSH_HDR_MEM_OP_A_TO_D;
+	post[7] = 0;
+	post[8] = 0;
+	post[9] = NVC36F_MEM_OP_C_MEMBAR_SYS_MEMBAR;
+	post[10] = NVC36F_MEM_OP_D_OPERATION_MEMBAR;
+	post[11] = NVC36F_PUSH_HDR_NON_STALL_INTERRUPT;
+	post[12] = 0;
+	if ((put & (NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1)) ==
+	    NVGSP_CHANNEL_GPFIFO_FETCH_WINDOW - 1) {
+		gpf[put * 2] = 0;
+		gpf[put * 2 + 1] = 0;
+		put = (put + 1) & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+	}
+	gpf[put * 2] = (uint32_t)post_gva;
+	gpf[put * 2 + 1] = (uint32_t)((post_gva >> 32) & 0xffu) |
+	    (NVGSP_CHANNEL_POST_PUSH_DWORDS << NVC06F_GP_ENTRY1_LENGTH_SHIFT);
+	submission->put = (put + 1) & (NV_CHANNEL_GPFIFO_ENTRIES - 1);
+	*out = submission;
+	return (0);
+}
+
+void
+nvgsp_channel_commit_submit(struct nvgsp_channel_submission *submission)
+{
+	struct nvgsp_channel *chan = submission->chan;
+	struct nvgsp_state *gsp = chan->vmm->gsp;
+	uint64_t slot_bar1 = chan->userd_bar1_gva +
+	    (uint64_t)((uint32_t)chan->chid % 8u) * NV_USERD_SLOT_SIZE;
+
+	nvgsp_bar_wr32_bar1(gsp, slot_bar1 + NV_USERD_GP_PUT, submission->put);
+	cpu_sfence();
+	(void)nvgsp_bar_rd32_bar1(gsp, slot_bar1);
+	nvgsp_wr32(gsp, NV_USERMODE_DOORBELL, chan->gsp_token);
+	chan->gpf_put = submission->put;
+	chan->gpf_free -= submission->gpf_required;
+}
+
+void
+nvgsp_channel_finish_submit(struct nvgsp_channel_submission *submission)
+{
+	lwkt_reltoken(&submission->chan->vmm->gsp->gsp_tok);
+	_kfree(submission, M_NVGSP_CHANNEL);
+}
+
+void
+nvgsp_channel_abort_submit(struct nvgsp_channel_submission *submission)
+{
+	struct nvgsp_channel *chan;
+	struct nvgsp_state *gsp;
+
+	if (submission == NULL)
+		return;
+	chan = submission->chan;
+	gsp = chan->vmm->gsp;
+	chan->submit_post_slots_busy &= ~(1ULL << submission->post_slot);
+	lwkt_reltoken(&gsp->gsp_tok);
+	_kfree(submission, M_NVGSP_CHANNEL);
+}
+
+void
+nvgsp_channel_describe_submit(struct nvgsp_channel_submission *submission,
+    struct nvgsp_channel_completion *completion)
+{
+	if (submission == NULL || completion == NULL)
+		return;
+	completion->sema = submission->sema;
+	completion->payload = submission->payload;
+	completion->chid = (uint32_t)submission->chan->chid;
+}
+
+void
+nvgsp_channel_mark_fault(struct nvgpu_device *gpu, uint32_t chid, int error)
+{
+	struct nvgsp_state *gsp = nvgsp_state_get(gpu);
+	struct nvgsp_channel *chan;
+
+	if (gsp == NULL || chid >= NVGSP_CHANNEL_CHID_COUNT)
+		return;
+	lwkt_gettoken(&gsp->gsp_tok);
+	lwkt_gettoken(&gsp->chid_tok);
+	chan = gsp->chid_channel[chid];
+	if (chan != NULL) {
+		chan->faulted = 1;
+		chan->fault_error = error != 0 ? error : EIO;
+	}
+	lwkt_reltoken(&gsp->chid_tok);
+	lwkt_reltoken(&gsp->gsp_tok);
+}
+
+int
+nvgsp_channel_query_capacity(struct nvgpu_device *gpu, uint32_t *total,
+    uint32_t *reserved)
+{
+	struct nvgsp_state *gsp = nvgsp_state_get(gpu);
+	uint32_t used = 0;
+	uint32_t i;
+
+	if (gsp == NULL || total == NULL || reserved == NULL)
+		return (EINVAL);
+	lwkt_gettoken(&gsp->chid_tok);
+	for (i = 0; i < nitems(gsp->chid_used); i++)
+		used += nvgsp_channel_count_bits64(gsp->chid_used[i]);
+	lwkt_reltoken(&gsp->chid_tok);
+	*total = NVGSP_CHANNEL_CHID_COUNT;
+	*reserved = used;
+	return (0);
+}
+
+int
 nvgsp_channel_alloc_chid(struct nvgsp_state *gsp)
 {
 	int chid = -1;
