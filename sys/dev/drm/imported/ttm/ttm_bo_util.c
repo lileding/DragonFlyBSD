@@ -235,7 +235,11 @@ static int ttm_buffer_object_transfer(struct ttm_buffer_object *bo,
 	struct ttm_transfer_obj *fbo;
 	int ret;
 
+#ifdef __DragonFly__ /* Start the transfer object with empty mapping state. */
+	fbo = kzalloc(sizeof(*fbo), GFP_KERNEL);
+#else
 	fbo = kmalloc(sizeof(*fbo), GFP_KERNEL);
+#endif
 	if (!fbo)
 		return -ENOMEM;
 
@@ -318,7 +322,9 @@ static int ttm_bo_ioremap(struct ttm_buffer_object *bo,
 			  unsigned long size,
 			  struct ttm_bo_kmap_obj *map)
 {
+#ifndef __DragonFly__ /* Only bus_space needs mapping flags. */
 	int flags;
+#endif
 	struct ttm_resource *mem = bo->resource;
 
 	if (mem->bus.addr) {
@@ -326,6 +332,9 @@ static int ttm_bo_ioremap(struct ttm_buffer_object *bo,
 		map->virtual = ((u8 *)mem->bus.addr) + offset;
 	} else {
 		map->bo_kmap_type = ttm_bo_map_iomap;
+#ifdef __DragonFly__ /* Share the TTM BAR cache policy with vmap. */
+		map->virtual = ttm_resource_ioremap(mem, offset, size);
+#else
 		if (mem->bus.caching == ttm_write_combined)
 			flags = BUS_SPACE_MAP_PREFETCHABLE;
 #ifdef CONFIG_X86
@@ -344,6 +353,7 @@ static int ttm_bo_ioremap(struct ttm_buffer_object *bo,
 			map->virtual = bus_space_vaddr(bo->bdev->memt,
 			    bo->resource->bus.bsh);
 		}
+#endif
 	}
 	return (!map->virtual) ? -ENOMEM : 0;
 }
@@ -449,9 +459,14 @@ int ttm_bo_kmap(struct ttm_buffer_object *bo,
 
 	map->virtual = NULL;
 	map->bo = bo;
+#ifdef __DragonFly__ /* Reject empty or wrapping page ranges before mapping. */
+	if (!num_pages || range_overflows_t(unsigned long, start_page,
+	    num_pages, PFN_UP(res->size)))
+#else
 	if (num_pages > PFN_UP(res->size))
 		return -EINVAL;
 	if ((start_page + num_pages) > PFN_UP(res->size))
+#endif
 		return -EINVAL;
 
 	ret = ttm_mem_io_reserve(bo->bdev, res);
@@ -480,8 +495,12 @@ void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map)
 		return;
 	switch (map->bo_kmap_type) {
 	case ttm_bo_map_iomap:
+#ifdef __DragonFly__ /* Release the virtual address returned by ioremap. */
+		iounmap(map->virtual);
+#else
 		bus_space_unmap(map->bo->bdev->memt, map->bo->resource->bus.bsh,
 		    map->bo->resource->size);
+#endif
 		break;
 	case ttm_bo_map_vmap:
 		vunmap(map->virtual, 
@@ -498,6 +517,9 @@ void ttm_bo_kunmap(struct ttm_bo_kmap_obj *map)
 	ttm_mem_io_free(map->bo->bdev, map->bo->resource);
 	map->virtual = NULL;
 	map->page = NULL;
+#ifdef __DragonFly__ /* Clear the BO reference when the mapping ends. */
+	map->bo = NULL;
+#endif
 }
 EXPORT_SYMBOL(ttm_bo_kunmap);
 
@@ -517,7 +539,9 @@ EXPORT_SYMBOL(ttm_bo_kunmap);
  */
 int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 {
+#ifndef __DragonFly__ /* Only bus_space needs mapping flags. */
 	int flags;
+#endif
 	struct ttm_resource *mem = bo->resource;
 	int ret;
 
@@ -532,6 +556,10 @@ int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 
 		if (mem->bus.addr)
 			vaddr_iomem = (void __iomem *)mem->bus.addr;
+#ifdef __DragonFly__ /* Use the same BAR attributes as kmap. */
+		else
+			vaddr_iomem = ttm_resource_ioremap(mem, 0, bo->base.size);
+#else
 		else {
 			if (mem->bus.caching == ttm_write_combined)
 				flags = BUS_SPACE_MAP_PREFETCHABLE;
@@ -551,6 +579,7 @@ int ttm_bo_vmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 			    mem->bus.bsh);
 		}
 
+#endif
 		if (!vaddr_iomem)
 			return -ENOMEM;
 
@@ -609,8 +638,12 @@ void ttm_bo_vunmap(struct ttm_buffer_object *bo, struct iosys_map *map)
 		vunmap(map->vaddr,
 		    bo->base.size);
 	else if (!mem->bus.addr)
+#ifdef __DragonFly__ /* Pair the native vmap with iounmap. */
+		iounmap(map->vaddr_iomem);
+#else
 		bus_space_unmap(bo->bdev->memt, mem->bus.bsh,
 		    bo->base.size);
+#endif
 	iosys_map_clear(map);
 
 	ttm_mem_io_free(bo->bdev, mem);
