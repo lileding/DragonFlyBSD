@@ -507,7 +507,6 @@ struct nvgsp_vmm {
 	int pt_alloc_fail_after;
 	uint64_t pt_alloc_fail_count;
 	uint64_t pt_alloc_fail_last_va;
-	uint32_t submit_gva_slot;
 };
 
 #define NVGSP_GR_MAX_CTXBUFS 16
