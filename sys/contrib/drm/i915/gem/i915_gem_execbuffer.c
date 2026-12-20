@@ -5,6 +5,9 @@
 
 #include <linux/dma-resv.h>
 #include <linux/highmem.h>
+#ifdef __DragonFly__ /* Use native file references for sync files. */
+#include <linux/file.h>
+#endif
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -2813,7 +2816,7 @@ add_timeline_fence_array(struct i915_execbuffer *eb,
 	if (!access_ok(user_values, nfences * sizeof(*user_values)))
 		return -EFAULT;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Grow the timeline array with native krealloc. */
 	f = krealloc(eb->fences,
 		     (eb->num_fences + nfences) * sizeof(*f),
 		     __GFP_NOWARN | GFP_KERNEL);
@@ -2954,7 +2957,7 @@ static int add_fence_array(struct i915_execbuffer *eb)
 	if (!access_ok(user, num_fences * sizeof(*user)))
 		return -EFAULT;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Grow the fence array with native krealloc. */
 	f = krealloc(eb->fences,
 		     (eb->num_fences + num_fences) * sizeof(*f),
 		     __GFP_NOWARN | GFP_KERNEL);
@@ -3432,8 +3435,15 @@ i915_gem_do_execbuffer(struct drm_device *dev,
 
 #define IN_FENCES (I915_EXEC_FENCE_IN | I915_EXEC_FENCE_SUBMIT)
 	if (args->flags & IN_FENCES) {
+#ifdef __DragonFly__ /* Release parsed extensions on conflicting input fences. */
+		if ((args->flags & IN_FENCES) == IN_FENCES) {
+			err = -EINVAL;
+			goto err_ext;
+		}
+#else
 		if ((args->flags & IN_FENCES) == IN_FENCES)
 			return -EINVAL;
+#endif
 
 		in_fence = sync_file_get_fence(lower_32_bits(args->rsvd2));
 		if (!in_fence) {

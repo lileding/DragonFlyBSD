@@ -116,6 +116,9 @@ static int i915_gem_dmabuf_mmap(struct dma_buf *dma_buf, struct vm_area_struct *
 	return 0;
 }
 
+#endif /* notyet */
+
+#if defined(notyet) || defined(__DragonFly__)
 static int i915_gem_begin_cpu_access(struct dma_buf *dma_buf, enum dma_data_direction direction)
 {
 	struct drm_i915_gem_object *obj = dma_buf_to_obj(dma_buf);
@@ -165,6 +168,9 @@ retry:
 	return err;
 }
 
+#endif
+
+#ifdef notyet
 static int i915_gem_dmabuf_attach(struct dma_buf *dmabuf,
 				  struct dma_buf_attachment *attach)
 {
@@ -216,6 +222,8 @@ static const struct dma_buf_ops i915_dmabuf_ops =  {
 	.mmap = i915_gem_dmabuf_mmap,
 	.vmap = i915_gem_dmabuf_vmap,
 	.vunmap = i915_gem_dmabuf_vunmap,
+#endif
+#if defined(notyet) || defined(__DragonFly__)
 	.begin_cpu_access = i915_gem_begin_cpu_access,
 	.end_cpu_access = i915_gem_end_cpu_access,
 #endif
@@ -293,10 +301,14 @@ static const struct drm_i915_gem_object_ops i915_gem_object_dmabuf_ops = {
 struct drm_gem_object *i915_gem_prime_import(struct drm_device *dev,
 					     struct dma_buf *dma_buf)
 {
+#ifndef __DragonFly__ /* Only self-import is supported. */
 	static struct lock_class_key lock_class;
 	struct dma_buf_attachment *attach;
+#endif
 	struct drm_i915_gem_object *obj;
+#ifndef __DragonFly__ /* No foreign attachment is created. */
 	int ret;
+#endif
 
 	/* is this one of own objects? */
 	if (dma_buf->ops == &i915_dmabuf_ops) {
@@ -315,6 +327,9 @@ struct drm_gem_object *i915_gem_prime_import(struct drm_device *dev,
 	if (i915_gem_object_size_2big(dma_buf->size))
 		return ERR_PTR(-E2BIG);
 
+#ifdef __DragonFly__ /* Reject foreign DMA-BUFs before attaching them. */
+	return ERR_PTR(-EOPNOTSUPP);
+#else
 	/* need to attach */
 	attach = dma_buf_attach(dma_buf, dev->dev);
 	if (IS_ERR(attach))
@@ -355,6 +370,7 @@ fail_detach:
 #else
 	ret = 0;
 	panic(__func__);
+#endif
 #endif
 }
 
