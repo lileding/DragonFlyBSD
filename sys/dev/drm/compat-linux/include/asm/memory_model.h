@@ -30,17 +30,15 @@
 #include <vm/vm_object.h>
 
 static inline unsigned long
-page_to_pfn(struct page *page)
+page_to_pfn(struct vm_page *page)
 {
-	struct vm_page *p = (struct vm_page *)page;
-
-	return OFF_TO_IDX(VM_PAGE_TO_PHYS(p));
+	return OFF_TO_IDX(VM_PAGE_TO_PHYS(page));
 }
 
-static inline struct page *
+static inline struct vm_page *
 pfn_to_page(unsigned long pfn)
 {
-	return (struct page *)PHYS_TO_VM_PAGE(pfn << PAGE_SHIFT);
+	return PHYS_TO_VM_PAGE(pfn << PAGE_SHIFT);
 }
 
 #endif	/* _ASM_MEMORY_MODEL_H_ */

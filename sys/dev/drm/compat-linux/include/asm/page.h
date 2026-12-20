@@ -27,27 +27,23 @@
 #ifndef _ASM_PAGE_H_
 #define _ASM_PAGE_H_
 
-struct page;
-
 #include <vm/vm_page.h>
 
 static inline vm_paddr_t
-page_to_phys(struct page *page)
+page_to_phys(struct vm_page *page)
 {
-	struct vm_page *p = (struct vm_page *)page;
-
-	return VM_PAGE_TO_PHYS(p);
+	return VM_PAGE_TO_PHYS(page);
 }
 
 #define LINUX_PAGE_MASK	(~PAGE_MASK)
 
-static inline struct page *
+static inline struct vm_page *
 virt_to_page(void *kaddr)
 {
 	if (kaddr == NULL)
 		return NULL;
 
-	return (struct page *)PHYS_TO_VM_PAGE(vtophys(kaddr));
+	return PHYS_TO_VM_PAGE(vtophys(kaddr));
 }
 
 #include <asm/memory_model.h>

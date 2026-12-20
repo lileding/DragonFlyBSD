@@ -27,4 +27,6 @@
 #ifndef _ASM_FPU_API_H
 #define _ASM_FPU_API_H
 
-#endif /* _ASM_FPU_API_H */
+#include <machine/md_var.h>
+
+#endif

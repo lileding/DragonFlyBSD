@@ -41,6 +41,8 @@ static_cpu_has(uint16_t feature)
 		return ((cpu_feature & CPUID_CLFSH) != 0);
 	case X86_FEATURE_PAT:
 		return ((cpu_feature & CPUID_PAT) != 0);
+	case X86_FEATURE_XMM4_1:
+		return ((cpu_feature2 & CPUID2_SSE41) != 0);
 	case X86_FEATURE_HYPERVISOR:
 		return ((cpu_feature2 & CPUID2_VMM) != 0);
 	default:
@@ -49,5 +51,12 @@ static_cpu_has(uint16_t feature)
 }
 
 #define boot_cpu_has(bit)	static_cpu_has(bit)
+
+
+static inline bool
+pat_enabled(void)
+{
+	return static_cpu_has(X86_FEATURE_PAT);
+}
 
 #endif	/* _ASM_CPUFEATURE_H_ */
