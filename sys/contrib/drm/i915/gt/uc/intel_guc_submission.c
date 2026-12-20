@@ -673,7 +673,11 @@ int intel_guc_wait_for_pending_msg(struct intel_guc *guc,
 			break;
 		}
 
+#ifdef __DragonFly__
+		timeout = linux_waiter_timeout(&wait.waiter, timeout);
+#else
 		timeout = io_schedule_timeout(timeout);
+#endif
 	}
 	finish_wait(&guc->ct.wq, &wait);
 
@@ -4939,15 +4943,28 @@ static long must_wait_woken(struct wait_queue_entry *wq_entry, long timeout)
 	 * complete the wait from the HW.
 	 */
 	do {
+#ifdef __DragonFly__
+		linux_waiter_set(&wq_entry->waiter, TASK_UNINTERRUPTIBLE);
+		if (READ_ONCE(wq_entry->flags) & WQ_FLAG_WOKEN)
+#else
 		set_current_state(TASK_UNINTERRUPTIBLE);
 		if (wq_entry->flags & WQ_FLAG_WOKEN)
+#endif
 			break;
 
+#ifdef __DragonFly__
+		timeout = linux_waiter_timeout(&wq_entry->waiter, timeout);
+#else
 		timeout = schedule_timeout(timeout);
+#endif
 	} while (timeout);
 
 	/* See wait_woken() and woken_wake_function() */
+#ifdef __DragonFly__
+	linux_waiter_set(&wq_entry->waiter, TASK_RUNNING);
+#else
 	__set_current_state(TASK_RUNNING);
+#endif
 	smp_store_mb(wq_entry->flags, wq_entry->flags & ~WQ_FLAG_WOKEN);
 
 	return timeout;
@@ -4994,9 +5011,14 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 		/* Under severe memory pressure? Serialise TLB allocations */
 		xa_lock_irq(&guc->tlb_lookup);
 		wq = xa_load(&guc->tlb_lookup, guc->serial_slot);
+#ifdef __DragonFly__ /* Sleep atomically with the xarray lock released. */
+		while (wq->busy)
+			lksleep(&wq->busy, &guc->tlb_lookup.xa_lock, 0, "guctlb", 0);
+#else
 		wait_event_lock_irq(wq->wq,
 				    !READ_ONCE(wq->busy),
 				    guc->tlb_lookup.xa_lock);
+#endif
 		/*
 		 * Update wq->busy under lock to ensure only one waiter can
 		 * issue the TLB invalidation command using the serial slot at a
@@ -5032,8 +5054,19 @@ static int guc_send_invalidate_tlb(struct intel_guc *guc,
 	}
 out:
 	remove_wait_queue(&wq->wq, &wait);
+#ifdef __DragonFly__ /* Return the serial slot and wake one blocked sender. */
+	if (seqno != guc->serial_slot) {
+		xa_erase_irq(&guc->tlb_lookup, seqno);
+	} else {
+		xa_lock_irq(&guc->tlb_lookup);
+		wq->busy = false;
+		wakeup_one(&wq->busy);
+		xa_unlock_irq(&guc->tlb_lookup);
+	}
+#else
 	if (seqno != guc->serial_slot)
 		xa_erase_irq(&guc->tlb_lookup, seqno);
+#endif
 
 	return err;
 }
