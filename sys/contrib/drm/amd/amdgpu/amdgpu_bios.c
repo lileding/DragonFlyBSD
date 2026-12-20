@@ -105,7 +105,7 @@ void amdgpu_bios_release(struct amdgpu_device *adev)
  * present.
  * For SR-IOV, the vbios image is also put in VRAM in the VF.
  */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Map the VRAM BIOS via PCI resources. */
 static bool amdgpu_read_bios_from_vram(struct amdgpu_device *adev)
 {
 	uint8_t __iomem *bios;
@@ -117,7 +117,11 @@ static bool amdgpu_read_bios_from_vram(struct amdgpu_device *adev)
 			return false;
 
 	/* FB BAR not enabled */
+#ifdef __DragonFly__ /* The entire BIOS image must fit in BAR 0. */
+	if (!drm_pci_bar_range_valid(adev->pdev, 0, 0, size))
+#else
 	if (pci_resource_len(adev->pdev, 0) == 0)
+#endif
 		return false;
 
 	adev->bios = NULL;
@@ -183,7 +187,7 @@ static bool amdgpu_read_bios_from_vram(struct amdgpu_device *adev)
 }
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use the PCI ROM mapping helpers. */
 bool amdgpu_read_bios(struct amdgpu_device *adev)
 {
 	uint8_t __iomem *bios;
@@ -328,7 +332,7 @@ free_bios:
 #else
 static bool amdgpu_read_platform_bios(struct amdgpu_device *adev)
 {
-#if defined(__amd64__) || defined(__i386__)
+#if !defined(__DragonFly__) && (defined(__amd64__) || defined(__i386__)) /* No ISA_HOLE_VADDR mapping. */
 	uint8_t __iomem *bios;
 	bus_size_t size = 256 * 1024; /* ??? */
 
