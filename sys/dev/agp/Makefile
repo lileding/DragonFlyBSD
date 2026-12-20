@@ -6,5 +6,8 @@ SRCS	+= opt_agp.h
 SRCS	+= intel-gtt.c
 
 KCFLAGS+= -I${SYSDIR}/dev/drm/include
+KCFLAGS+= -I${SYSDIR}/dev/drm/compat-openbsd/include
+KCFLAGS+= -I${SYSDIR}/dev/drm/compat-linux/include
+KCFLAGS+= -I${SYSDIR}/contrib/drm/include
 
 .include <bsd.kmod.mk>
