@@ -51,49 +51,45 @@ static inline int set_memory_wb(unsigned long vaddr, int numpages)
 	return 0;
 }
 
-static inline int set_pages_uc(struct page *page, int num_pages)
+static inline int set_pages_uc(struct vm_page *page, int num_pages)
 {
-	struct vm_page *p = (struct vm_page *)page;
-
-	pmap_change_attr(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(p)),
+	pmap_change_attr(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(page)),
 			 num_pages, PAT_UNCACHED);
 
 	return 0;
 }
 
-static inline int set_pages_wb(struct page *page, int num_pages)
+static inline int set_pages_wb(struct vm_page *page, int num_pages)
 {
-	struct vm_page *p = (struct vm_page *)page;
-
-	pmap_change_attr(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(p)),
+	pmap_change_attr(PHYS_TO_DMAP(VM_PAGE_TO_PHYS(page)),
 			 num_pages, PAT_WRITE_BACK);
 
 	return 0;
 }
 
 static inline int
-set_pages_array_uc(struct page **pages, int addrinarray)
+set_pages_array_uc(struct vm_page **pages, int addrinarray)
 {
 	for (int i = 0; i < addrinarray; i++)
-		pmap_page_set_memattr((struct vm_page *)pages[i], VM_MEMATTR_UNCACHEABLE);
+		pmap_page_set_memattr(pages[i], VM_MEMATTR_UNCACHEABLE);
 
 	return 0;
 }
 
 static inline int
-set_pages_array_wb(struct page **pages, int addrinarray)
+set_pages_array_wb(struct vm_page **pages, int addrinarray)
 {
 	for (int i = 0; i < addrinarray; i++)
-		pmap_page_set_memattr((struct vm_page *)pages[i], VM_MEMATTR_WRITE_BACK);
+		pmap_page_set_memattr(pages[i], VM_MEMATTR_WRITE_BACK);
 
 	return 0;
 }
 
 static inline int
-set_pages_array_wc(struct page **pages, int addrinarray)
+set_pages_array_wc(struct vm_page **pages, int addrinarray)
 {
 	for (int i = 0; i < addrinarray; i++)
-		pmap_page_set_memattr((struct vm_page *)pages[i], VM_MEMATTR_WRITE_COMBINING);
+		pmap_page_set_memattr(pages[i], VM_MEMATTR_WRITE_COMBINING);
 
 	return 0;
 }
