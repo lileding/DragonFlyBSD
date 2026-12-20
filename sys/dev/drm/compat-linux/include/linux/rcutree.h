@@ -27,12 +27,16 @@
 #ifndef	_LINUX_RCUTREE_H_
 #define	_LINUX_RCUTREE_H_
 
-static inline void rcu_barrier(void) {}
+struct rcu_head;
+void __kfree_rcu(void *ptr, struct rcu_head *head);
+
+void rcu_barrier(void);
+void synchronize_rcu(void);
 
 static inline void
 synchronize_rcu_expedited(void)
 {
-	cpu_mfence();
+	synchronize_rcu();
 }
 
 #endif	/* _LINUX_RCUTREE_H_ */

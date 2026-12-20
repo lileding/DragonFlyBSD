@@ -1,14 +1,22 @@
 /* Public domain. */
-
 #ifndef _LINUX_SRCU_H
 #define _LINUX_SRCU_H
 
-#define init_srcu_struct(x)
-#define cleanup_srcu_struct(x)
+#include <sys/lock.h>
+#include <sys/spinlock.h>
 
-#define srcu_read_lock(x)			0
-#define srcu_read_unlock(x, y)
+/* Readers may sleep and nest. Only grace periods serialize with each other. */
+struct srcu_struct {
+	struct lock sync;
+	struct spinlock guard;
+	volatile unsigned int readers[2];
+	int current_idx;
+};
 
-#define synchronize_srcu_expedited(x)
+int init_srcu_struct(struct srcu_struct *);
+void cleanup_srcu_struct(struct srcu_struct *);
+int srcu_read_lock(struct srcu_struct *);
+void srcu_read_unlock(struct srcu_struct *, int);
+void synchronize_srcu_expedited(struct srcu_struct *);
 
 #endif
