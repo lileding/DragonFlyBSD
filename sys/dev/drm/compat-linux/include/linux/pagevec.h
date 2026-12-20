@@ -27,14 +27,16 @@
 #ifndef _LINUX_PAGEVEC_H_
 #define _LINUX_PAGEVEC_H_
 
+#include <linux/mm.h>
+
 #define PAGEVEC_SIZE	15
 
-struct page;
+struct vm_page;
 
 struct pagevec {
 	unsigned char nr;
 	bool pv_unused0;
-	struct page *pages[PAGEVEC_SIZE];
+	struct vm_page *pages[PAGEVEC_SIZE];
 };
 
 static inline void
@@ -56,7 +58,7 @@ pagevec_count(struct pagevec *pvec)
 }
 
 static inline unsigned int
-pagevec_add(struct pagevec *pvec, struct page *page)
+pagevec_add(struct pagevec *pvec, struct vm_page *page)
 {
 	pvec->pages[pvec->nr] = page;
 	pvec->nr++;

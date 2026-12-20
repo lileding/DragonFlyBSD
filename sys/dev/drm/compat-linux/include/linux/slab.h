@@ -28,10 +28,48 @@
 #define _LINUX_SLAB_H_
 
 #include <linux/gfp.h>
+#include <linux/rcutree.h>
 #include <linux/types.h>
+#include <linux/overflow.h>
 
 MALLOC_DECLARE(M_DRM);
 
+/* Imported callers omit the malloc type. Keep the native allocation flags. */
+#define linux_kmalloc(size, flags)	__kmalloc((size), M_DRM, (flags))
+#define __drm_kmalloc_select(_1, _2, _3, fn, ...)	fn
+#undef kmalloc
+#define kmalloc(...)	\
+	__drm_kmalloc_select(__VA_ARGS__, __kmalloc, linux_kmalloc)(__VA_ARGS__)
+
+static inline void *
+__drm_krealloc_native(void *p, unsigned long sz, struct malloc_type *t, int f)
+{
+	return krealloc(p, sz, t, f);
+}
+#define linux_krealloc(p, sz, f)	__drm_krealloc_native((p), (sz), M_DRM, (f))
+#define __drm_krealloc_select(_1, _2, _3, _4, fn, ...)	fn
+#undef krealloc
+#define krealloc(...)	\
+	__drm_krealloc_select(__VA_ARGS__, __drm_krealloc_native, linux_krealloc)(__VA_ARGS__)
+
+static inline void *
+krealloc_array(void *p, size_t new_n, size_t new_size, gfp_t flags)
+{
+	size_t bytes;
+
+	if (check_mul_overflow(new_n, new_size, &bytes))
+		return NULL;
+	return linux_krealloc(p, bytes, flags);
+}
+
+static inline unsigned long
+__get_free_page(gfp_t flags)
+{
+	return (unsigned long)kmalloc(PAGE_SIZE, M_DRM, flags | M_NULLOK);
+}
+
+#define ARCH_KMALLOC_MINALIGN __alignof__(long long)
+#define ZERO_SIZE_PTR ((void *)16)
 #define kzalloc(size, flags)	kmalloc(size, M_DRM, flags | M_ZERO)
 #define kvzalloc(size, flags)	kmalloc(size, M_DRM, (flags) | M_ZERO)
 
@@ -41,18 +79,41 @@ MALLOC_DECLARE(M_DRM);
 		_kfree((void *)ptr, M_DRM);	\
 } while (0)
 
-#define kcalloc(n, size, flags)	kzalloc((n) * (size), flags)
+static inline void
+free_page(unsigned long addr)
+{
+	kfree((void *)addr);
+}
 
 static inline void *
 kmalloc_array(size_t n, size_t size, gfp_t flags)
 {
-	return kmalloc(n * size, M_DRM, flags);
+	size_t bytes;
+
+	if (check_mul_overflow(n, size, &bytes))
+		return NULL;
+	return kmalloc(bytes, M_DRM, flags);
+}
+
+static inline void *
+kcalloc(size_t n, size_t size, gfp_t flags)
+{
+	return kmalloc_array(n, size, flags | __GFP_ZERO);
+}
+
+/* Both allocation families use the same M_DRM heap on DragonFly. */
+static inline void *
+kvcalloc(size_t n, size_t size, gfp_t flags)
+{
+	return kcalloc(n, size, flags);
 }
 
 #include <linux/kasan.h>
 
 struct kmem_cache {
-	unsigned int size;
+	size_t size;
+	bool typesafe_by_rcu;
+	void (*ctor)(void *);
 };
 
 #define SLAB_HWCACHE_ALIGN	0x01UL
@@ -69,8 +130,13 @@ kmem_cache_create(const char *name, size_t size, size_t align,
 {
 	struct kmem_cache *kc;
 
-	kc = kzalloc(sizeof(struct kmem_cache), flags);
+	/* SLAB_* cache attributes are not allocation flags. */
+	kc = kzalloc(sizeof(*kc), GFP_KERNEL);
+	if (kc == NULL)
+		return NULL;
 	kc->size = size;
+	kc->ctor = ctor;
+	kc->typesafe_by_rcu = (flags & SLAB_TYPESAFE_BY_RCU) != 0;
 
 	return kc;
 }
@@ -84,19 +150,27 @@ kmem_cache_destroy(struct kmem_cache *kc)
 static inline void *
 kmem_cache_alloc(struct kmem_cache *kc, gfp_t flags)
 {
-	return kmalloc(kc->size, M_DRM, flags);
+	void *ptr = kmalloc(kc->size, M_DRM, flags);
+
+	if (ptr != NULL && kc->ctor != NULL)
+		kc->ctor(ptr);
+	return ptr;
 }
 
 static inline void *
 kmem_cache_zalloc(struct kmem_cache *kc, gfp_t flags)
 {
-	return kzalloc(kc->size, flags);
+	return kmem_cache_alloc(kc, flags | __GFP_ZERO);
 }
 
 static inline void
 kmem_cache_free(struct kmem_cache *kc, void *ptr)
 {
-	kfree(ptr);
+	/* kmalloc has no per-type slabs. Defer reuse by unrelated types. */
+	if (kc->typesafe_by_rcu)
+		__kfree_rcu(ptr);
+	else
+		kfree(ptr);
 }
 
 static inline int

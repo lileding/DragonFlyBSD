@@ -30,6 +30,6 @@
 #include <linux/bug.h>
 #include <linux/stringify.h>
 
-struct page;
+struct vm_page;
 
 #endif	/* _LINUX_MMDEBUG_H_ */

@@ -31,6 +31,7 @@
 #include <linux/spinlock.h>
 #include <linux/mm_types.h>
 
+struct mmu_interval_notifier;
 struct mmu_notifier_ops;
 
 struct mmu_notifier {

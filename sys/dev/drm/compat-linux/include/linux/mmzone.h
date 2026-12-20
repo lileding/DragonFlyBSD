@@ -38,8 +38,13 @@
 #include <linux/atomic.h>
 #include <asm/page.h>
 
-struct page;
+struct vm_page;
 
 #define MAX_ORDER	11
+
+
+#ifndef MAX_PAGE_ORDER
+#define MAX_PAGE_ORDER	(MAX_ORDER - 1)
+#endif
 
 #endif	/* _LINUX_MMZONE_H_ */
