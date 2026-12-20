@@ -66,6 +66,11 @@
  * This implies waiting for previously executed jobs.
  */
 
+#ifdef __DragonFly__ /* Provide allocation, device and overflow definitions. */
+#include <linux/slab.h>
+#include <drm/drm_device.h>
+#include <linux/overflow.h>
+#endif
 #include <linux/export.h>
 #include <linux/wait.h>
 #include <linux/sched.h>
@@ -92,8 +97,10 @@ int drm_sched_policy = DRM_SCHED_POLICY_FIFO;
  * DOC: sched_policy (int)
  * Used to override default entities scheduling policy in a run queue.
  */
+#ifndef __DragonFly__ /* Keep the default policy without a module tunable. */
 MODULE_PARM_DESC(sched_policy, "Specify the scheduling policy for entities on a run-queue, " __stringify(DRM_SCHED_POLICY_RR) " = Round Robin, " __stringify(DRM_SCHED_POLICY_FIFO) " = FIFO (default).");
 module_param_named(sched_policy, drm_sched_policy, int, 0444);
+#endif
 
 static u32 drm_sched_available_credits(struct drm_gpu_scheduler *sched)
 {
@@ -467,7 +474,11 @@ unsigned long drm_sched_suspend_timeout(struct drm_gpu_scheduler *sched)
 #ifdef __linux__
 	sched_timeout = sched->work_tdr.timer.expires;
 #else
+#ifdef __DragonFly__ /* Read the deadline recorded by compat-linux/linux_workqueue.c. */
+	sched_timeout = READ_ONCE(sched->work_tdr.expires);
+#else
 	sched_timeout = sched->work_tdr.to.to_time;
+#endif
 #endif
 
 	/*
@@ -635,8 +646,12 @@ void drm_sched_stop(struct drm_gpu_scheduler *sched, struct drm_sched_job *bad)
 		if (s_job->s_fence->parent &&
 		    dma_fence_remove_callback(s_job->s_fence->parent,
 					      &s_job->cb)) {
+#ifdef __DragonFly__ /* native/scheduler/sched_fence.c owns the parent reference. */
+			drm_sched_fence_set_parent(s_job->s_fence, NULL);
+#else
 			dma_fence_put(s_job->s_fence->parent);
 			s_job->s_fence->parent = NULL;
+#endif
 			atomic_sub(s_job->credits, &sched->credit_count);
 		} else {
 			/*
@@ -762,10 +777,18 @@ void drm_sched_resubmit_jobs(struct drm_gpu_scheduler *sched)
 			if (IS_ERR(fence))
 				dma_fence_set_error(&s_fence->finished, PTR_ERR(fence));
 
+#ifdef __DragonFly__ /* Drop the old parent even on resubmit failure. */
+			drm_sched_fence_set_parent(s_job->s_fence, NULL);
+#else
 			s_job->s_fence->parent = NULL;
+#endif
 		} else {
 
+#ifdef __DragonFly__ /* Replace the parent via native/scheduler/sched_fence.c. */
+			drm_sched_fence_set_parent(s_job->s_fence, fence);
+#else
 			s_job->s_fence->parent = dma_fence_get(fence);
+#endif
 
 			/* Drop for orignal kref_init */
 			dma_fence_put(fence);
@@ -936,7 +959,11 @@ EXPORT_SYMBOL(drm_sched_job_add_dependency);
 int drm_sched_job_add_syncobj_dependency(struct drm_sched_job *job,
 					 struct drm_file *file,
 					 u32 handle,
+#ifdef __DragonFly__ /* Keep the full 64-bit syncobj timeline point. */
+					 u64 point)
+#else
 					 u32 point)
+#endif
 {
 	struct dma_fence *fence;
 	int ret;
@@ -1326,6 +1353,10 @@ int drm_sched_init(struct drm_gpu_scheduler *sched, const struct drm_sched_init_
 	sched->score = args->score ? args->score : &sched->_score;
 	sched->dev = args->dev;
 
+#ifdef __DragonFly__ /* A scheduler needs a run queue and available credits. */
+	if (!args->num_rqs || !args->credit_limit)
+		return -EINVAL;
+#endif
 	if (args->num_rqs > DRM_SCHED_PRIORITY_COUNT) {
 		/* This is a gross violation--tell drivers what the  problem is.
 		 */
@@ -1422,6 +1453,10 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 	int i;
 
 	drm_sched_wqueue_stop(sched);
+#ifdef __DragonFly__ /* Drain and destroy the native callout before freeing queues. */
+	cancel_delayed_work_sync(&sched->work_tdr);
+	destroy_delayed_work_on_stack(&sched->work_tdr);
+#endif
 
 	for (i = DRM_SCHED_PRIORITY_KERNEL; i < sched->num_rqs; i++) {
 		struct drm_sched_rq *rq = sched->sched_rq[i];
@@ -1458,7 +1493,9 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 	wake_up_all(&sched->job_scheduled);
 
 	/* Confirm no work left behind accessing device structures */
+#ifndef __DragonFly__ /* The timeout was drained before queue teardown. */
 	cancel_delayed_work_sync(&sched->work_tdr);
+#endif
 
 	/* Avoid memory leaks if supported by the driver. */
 	if (sched->ops->cancel_job)

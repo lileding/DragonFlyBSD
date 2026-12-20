@@ -203,7 +203,11 @@ struct drm_sched_entity {
 #ifdef __linux__
 	struct task_struct		*last_user;
 #else
+#ifdef __DragonFly__ /* native/scheduler/sched_entity.c tracks curproc. */
+	struct proc			*last_user;
+#else
 	struct process			*last_user;
+#endif
 #endif
 
 	/**
@@ -667,7 +671,11 @@ int drm_sched_job_add_dependency(struct drm_sched_job *job,
 int drm_sched_job_add_syncobj_dependency(struct drm_sched_job *job,
 					 struct drm_file *file,
 					 u32 handle,
+#ifdef __DragonFly__ /* Match the 64-bit timeline point in sched_main.c. */
+					 u64 point);
+#else
 					 u32 point);
+#endif
 int drm_sched_job_add_resv_dependencies(struct drm_sched_job *job,
 					struct dma_resv *resv,
 					enum dma_resv_usage usage);
