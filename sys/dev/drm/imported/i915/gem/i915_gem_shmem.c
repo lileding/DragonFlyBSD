@@ -22,6 +22,7 @@
  * Move folios to appropriate lru and release the batch, decrementing the
  * ref count of those folios.
  */
+#ifndef __DragonFly__ /* See native/i915/i915_gem_dfly.c for shmem_sg_alloc_table. */
 static void check_release_folio_batch(struct folio_batch *fbatch)
 {
 	STUB();
@@ -246,6 +247,7 @@ err_sg:
 	return ret;
 }
 
+#endif
 static int shmem_get_pages(struct drm_i915_gem_object *obj)
 {
 	struct drm_i915_private *i915 = to_i915(obj->base.dev);
@@ -351,6 +353,8 @@ shmem_truncate(struct drm_i915_gem_object *obj)
 	 */
 #ifdef __linux__
 	shmem_truncate_range(file_inode(obj->base.filp), 0, (loff_t)-1);
+#elif defined(__DragonFly__) /* Purge pages from the retained VM object. */
+	uao_purge_pages(obj->base.uao, obj->base.size);
 #else
 	rw_enter(obj->base.uao->vmobjlock, RW_WRITE);
 	obj->base.uao->pgops->pgo_flush(obj->base.uao, 0, obj->base.size,
@@ -479,6 +483,7 @@ static int
 shmem_pwrite(struct drm_i915_gem_object *obj,
 	     const struct drm_i915_gem_pwrite *arg)
 {
+#ifndef __DragonFly__ /* Use the VM write path in native/i915/i915_gem_dfly.c. */
 	char __user *user_data = u64_to_user_ptr(arg->data_ptr);
 #ifdef __linux__
 	struct file *file = obj->base.filp;
@@ -584,6 +589,9 @@ shmem_pwrite(struct drm_i915_gem_object *obj,
 #endif
 
 	return 0;
+#else
+	return i915_dfly_shmem_pwrite(obj, arg);
+#endif
 }
 
 static int
@@ -779,7 +787,7 @@ fail:
 	i915_gem_object_put(obj);
 	return ERR_PTR(err);
 }
-#else /* !__linux__ */
+#elif !defined(__DragonFly__) /* Creation lives in native/i915/i915_gem_dfly.c. */
 struct drm_i915_gem_object *
 i915_gem_object_create_shmem_from_data(struct drm_i915_private *dev_priv,
 				       const void *data, resource_size_t size)
