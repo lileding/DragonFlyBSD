@@ -328,7 +328,9 @@ struct drm_driver {
 				struct dma_buf_attachment *attach,
 				struct sg_table *sgt);
 
-#ifdef __OpenBSD__
+#ifdef __DragonFly__ /* Match the pager callback in native/drm/drm_gem.c. */
+	struct vm_object *(*mmap)(struct file *, vm_prot_t, vm_ooffset_t, vm_size_t);
+#elif defined(__OpenBSD__)
 	struct uvm_object *(*mmap)(struct file *, vm_prot_t, voff_t, vsize_t);
 	size_t gem_size;
 #endif
@@ -613,6 +615,9 @@ int drm_pciprobe(struct pci_attach_args *, const struct pci_device_id * );
 const struct pci_device_id *drm_find_description(int, int,
     const struct pci_device_id *);
 
+#endif
+
+#if defined(__OpenBSD__) || defined(__DragonFly__) /* native/drm/drm_pci.c implements this ioctl. */
 int drm_getpciinfo(struct drm_device *, void *, struct drm_file *);
 
 #endif

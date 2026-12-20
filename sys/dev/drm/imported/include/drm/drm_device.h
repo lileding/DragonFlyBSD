@@ -13,7 +13,11 @@
 
 #include <drm/drm_mode_config.h>
 
+#ifdef __DragonFly__ /* Use native tree definitions without the UVM object pool. */
+#include <sys/tree.h>
+#else
 #include <sys/pool.h>
+#endif
 
 struct drm_driver;
 struct drm_minor;
@@ -158,7 +162,11 @@ struct drm_device {
 	struct pci_dev  _pdev;
 	struct pci_dev *pdev;
 
+#ifdef __DragonFly__ /* Use lockmgr for device quiescence. */
+	struct lock	quiesce_mtx;
+#else
 	struct mutex	quiesce_mtx;
+#endif
 	int		quiesce;
 	int		quiesce_count;
 
@@ -257,7 +265,7 @@ struct drm_device {
 	 *
 	 * List of userspace clients, linked through &drm_file.lhead.
 	 */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* native/drm/drm_file.c uses a list of open files. */
 	struct list_head filelist;
 #else
 	SPLAY_HEAD(drm_file_tree, drm_file)	files;
@@ -363,7 +371,9 @@ struct drm_device {
 	/** @mode_config: Current mode config */
 	struct drm_mode_config mode_config;
 
+#ifndef __DragonFly__ /* native/drm/drm_gem.c uses driver-owned allocations. */
 	struct pool objpl;
+#endif
 
 	/** @object_name_lock: GEM information */
 	struct rwlock object_name_lock;
