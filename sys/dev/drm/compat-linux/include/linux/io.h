@@ -29,8 +29,20 @@
 
 #include <linux/kernel.h>
 #include <linux/bug.h>
+#include <linux/err.h>
+#include <sys/param.h>
+#include <machine/bus_dma.h>
 #include <asm/io.h>
 #include <asm/page.h>
+
+static inline void __iomem *
+IOMEM_ERR_PTR(long error)
+{
+	return (__force void __iomem *)ERR_PTR(error);
+}
+
+int drm_mtrr_add(unsigned long, size_t, int);
+int drm_mtrr_del(int, unsigned long, size_t, int);
 
 static inline int
 arch_phys_wc_add(unsigned long base, unsigned long size)
@@ -44,5 +56,32 @@ arch_phys_wc_del(int handle)
 {
 	BUG_ON(handle != 0);
 }
+
+
+#ifndef MEMREMAP_WB
+#define MEMREMAP_WB		(1UL << 0)
+#endif
+
+static inline void *
+memremap(resource_size_t offset, size_t size, unsigned long flags)
+{
+	(void)flags;
+	return __ioremap_common(offset, size, PAT_WRITE_BACK);
+}
+
+static inline void
+memunmap(void *addr)
+{
+	if (addr)
+		iounmap(addr);
+}
+
+
+#ifndef MEMREMAP_WT
+#define MEMREMAP_WT		(1UL << 1)
+#endif
+#ifndef MEMREMAP_WC
+#define MEMREMAP_WC		(1UL << 2)
+#endif
 
 #endif	/* _LINUX_IO_H_ */

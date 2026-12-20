@@ -42,14 +42,14 @@ void __iomem *
 __ioremap_common(unsigned long phys_addr, unsigned long size, int cache_mode)
 {
 	struct iomap *imp;
+	unsigned long offset = phys_addr & PAGE_MASK;
 
-	/* Ensure mappings are page-aligned */
-	BUG_ON(phys_addr & PAGE_MASK);
-	BUG_ON(size & PAGE_MASK);
+	if (size == 0 || size - 1 > ULONG_MAX - phys_addr ||
+	    size > ULONG_MAX - offset - PAGE_MASK)
+		return NULL;
 
 	imp = kmalloc(sizeof(struct iomap), M_DRM, M_WAITOK);
-	imp->paddr = phys_addr;
-	imp->npages = size / PAGE_SIZE;
+	imp->npages = atop(round_page(offset + size));
 	imp->pmap_addr = pmap_mapdev_attr(phys_addr, size, cache_mode);
 	lockmgr(&iomap_lock, LK_EXCLUSIVE);
 	SLIST_INSERT_HEAD(&iomap_list, imp, im_iomaps);
@@ -60,45 +60,25 @@ __ioremap_common(unsigned long phys_addr, unsigned long size, int cache_mode)
 
 void iounmap(void __iomem *ptr)
 {
-	struct iomap *imp, *tmp_imp;
-	int found = 0;
-	int indx;
-	vm_paddr_t paddr_end;
+	struct iomap *imp;
 
-	SLIST_FOREACH_MUTABLE(imp, &iomap_list, im_iomaps, tmp_imp) {
+	lockmgr(&iomap_lock, LK_EXCLUSIVE);
+	SLIST_FOREACH(imp, &iomap_list, im_iomaps) {
 		if (imp->pmap_addr == ptr) {
-			found = 1;
+			SLIST_REMOVE(&iomap_list, imp, iomap, im_iomaps);
 			break;
 		}
 	}
+	lockmgr(&iomap_lock, LK_RELEASE);
 
-	if (!found) {
+	if (imp == NULL) {
 		kprintf("iounmap: invalid address %p\n", ptr);
 		return;
 	}
 
-	paddr_end = imp->paddr + (imp->npages * PAGE_SIZE) - 1;
-	/* Is this address space range backed by regular memory ? */
-	for (indx = 0; phys_avail[indx].phys_end != 0; ++indx) {
-		vm_paddr_t range_start = phys_avail[indx].phys_beg;
-		vm_paddr_t size = phys_avail[indx].phys_end -
-				  phys_avail[indx].phys_beg;
-		vm_paddr_t range_end = range_start + size - 1;
-
-		if ((imp->paddr >= range_start) && (paddr_end <= range_end)) {
-			/* Yes, change page caching attributes */
-			pmap_change_attr(imp->paddr, imp->npages, PAT_WRITE_BACK);
-			break;
-		}
-
-	}
-
-	pmap_unmapdev((vm_offset_t)imp->pmap_addr, imp->npages * PAGE_SIZE);
-
-	lockmgr(&iomap_lock, LK_EXCLUSIVE);
-	SLIST_REMOVE(&iomap_list, imp, iomap, im_iomaps);
-	lockmgr(&iomap_lock, LK_RELEASE);
-
+	/* pmap_mapdev_attr() changed only this KVA mapping. */
+	pmap_unmapdev(trunc_page((vm_offset_t)imp->pmap_addr),
+	    imp->npages * PAGE_SIZE);
 	kfree(imp);
 }
 
@@ -115,5 +95,5 @@ arch_io_reserve_memtype_wc(resource_size_t start, resource_size_t size)
 	mrdesc.mr_flags = MDF_WRITECOMBINE;
 	act = MEMRANGE_SET_UPDATE;
 	strlcpy(mrdesc.mr_owner, "drm", sizeof(mrdesc.mr_owner));
-	return mem_range_attr_set(&mrdesc, &act);
+	return -mem_range_attr_set(&mrdesc, &act);
 }
