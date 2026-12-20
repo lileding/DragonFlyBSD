@@ -33,10 +33,24 @@
 /* time values in nanoseconds */
 typedef s64	ktime_t;
 
+#define KTIME_MAX INT64_MAX
+
+static inline ktime_t
+ms_to_ktime(u64 ms)
+{
+	return ms * NSEC_PER_MSEC;
+}
+
 static inline ktime_t
 ktime_set(const s64 secs, const unsigned long nsecs)
 {
 	return (secs * NSEC_PER_SEC) + (s64)nsecs;
+}
+
+static inline s64
+ktime_to_ms(const ktime_t kt)
+{
+	return kt / NSEC_PER_MSEC;
 }
 
 static inline s64
@@ -48,7 +62,7 @@ ktime_to_us(const ktime_t kt)
 static inline s64
 ktime_us_delta(const ktime_t later, const ktime_t earlier)
 {
-	return later - earlier;
+	return ktime_to_us(later - earlier);
 }
 
 static inline int64_t ktime_to_ns(ktime_t kt)
@@ -84,19 +98,11 @@ static inline ktime_t ktime_sub_ns(ktime_t kt, int64_t ns)
 	return kt - ns;
 }
 
+#include <linux/timekeeping.h>
+
 static inline ktime_t ktime_get(void)
 {
-	struct timespec ts;
-
-	nanouptime(&ts);
-	return (ts.tv_sec * NSEC_PER_SEC) + ts.tv_nsec;
-}
-
-static inline ktime_t ktime_get_real_seconds(void)
-{
-	struct timespec ts;
-	nanouptime(&ts);
-	return (ts.tv_sec);
+	return ktime_get_raw_ns();
 }
 
 static inline ktime_t
@@ -130,7 +136,5 @@ ktime_after(const ktime_t cmp1, const ktime_t cmp2)
 }
 
 #define ktime_to_timespec64(kt)		ns_to_timespec((kt))
-
-#include <linux/timekeeping.h>
 
 #endif	/* _LINUX_KTIME_H_ */

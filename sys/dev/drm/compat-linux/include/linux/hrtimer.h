@@ -56,7 +56,6 @@ struct hrtimer {
 	bool			running;
 	bool			cancel;
 	bool			is_rel;
-	struct globaldata	*gd;
 	enum hrtimer_restart	(*function)(struct hrtimer *);
 	struct lwkt_token	timer_token;
 };
@@ -64,10 +63,20 @@ struct hrtimer {
 extern void hrtimer_init(struct hrtimer *timer, clockid_t which_clock,
 			 enum hrtimer_mode mode);
 
+static inline void
+hrtimer_setup(struct hrtimer *timer,
+    enum hrtimer_restart (*fn)(struct hrtimer *), clockid_t clock,
+    enum hrtimer_mode mode)
+{
+	hrtimer_init(timer, clock, mode);
+	timer->function = fn;
+}
+
 extern void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 				   u64 range_ns, const enum hrtimer_mode mode);
 
 extern int hrtimer_cancel(struct hrtimer *timer);
+extern int hrtimer_try_to_cancel(struct hrtimer *timer);
 
 extern bool hrtimer_active(const struct hrtimer *timer);
 
@@ -82,5 +91,34 @@ hrtimer_set_expires(struct hrtimer *timer, ktime_t time)
 {
 	/* XXX: hrtimer_set_expires() not implemented */
 }
+
+
+#ifndef _LINUX_HRTIMER_IMPL_
+static inline int
+drm_hrtimer_cancel_hr(struct hrtimer *timer)
+{
+	return (hrtimer_cancel)(timer);
+}
+
+static inline bool
+drm_hrtimer_active_hr(const struct hrtimer *timer)
+{
+	return (hrtimer_active)(timer);
+}
+
+#define hrtimer_cancel(t) _Generic((t),		\
+	struct timeout *: timeout_del_barrier,		\
+	struct hrtimer *: drm_hrtimer_cancel_hr)(t)
+
+#define hrtimer_try_to_cancel(t) _Generic((t),		\
+	struct timeout *: timeout_del,			\
+	struct hrtimer *: hrtimer_try_to_cancel)(t)
+
+#define hrtimer_active(t) _Generic((t),			\
+	struct timeout *: timeout_pending,		\
+	const struct timeout *: timeout_pending,	\
+	struct hrtimer *: drm_hrtimer_active_hr,	\
+	const struct hrtimer *: drm_hrtimer_active_hr)(t)
+#endif
 
 #endif /* _LINUX_HRTIMER_H_ */
