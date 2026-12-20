@@ -208,13 +208,20 @@
 #include <drm/drm_gem.h>
 #include <drm/drm_print.h>
 #include <drm/drm_syncobj.h>
+#ifdef __DragonFly__ /* Collect multiple waits in a fence array. */
+#include <linux/dma-fence-array.h>
+#endif
 #include <drm/drm_utils.h>
 
 #include "drm_internal.h"
+#ifdef __DragonFly__ /* FD lookup lives in native/drm/drm_syncobj_dfly.c. */
+int drm_syncobj_dfly_fd_to_handle(struct drm_file *file_private,
+    int fd, u32 *handle);
+#endif
 
 struct syncobj_wait_entry {
 	struct list_head node;
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Waiters use compat-linux/linux_sched.c. */
 	struct task_struct *task;
 #else
 	struct proc *task;
@@ -489,7 +496,7 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 		goto out;
 
 	memset(&wait, 0, sizeof(wait));
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Record the sleeping task. */
 	wait.task = current;
 #else
 	wait.task = curproc;
@@ -684,6 +691,7 @@ static const struct file_operations drm_syncobj_file_fops = {
  *
  * Returns 0 on success or a negative error value on failure.
  */
+#ifndef __DragonFly__ /* native/drm/drm_syncobj_dfly.c creates the file. */
 int drm_syncobj_get_fd(struct drm_syncobj *syncobj, int *p_fd)
 {
 	STUB();
@@ -712,6 +720,7 @@ int drm_syncobj_get_fd(struct drm_syncobj *syncobj, int *p_fd)
 #endif
 }
 EXPORT_SYMBOL(drm_syncobj_get_fd);
+#endif
 
 static int drm_syncobj_handle_to_fd(struct drm_file *file_private,
 				    u32 handle, int *p_fd)
@@ -730,6 +739,7 @@ static int drm_syncobj_handle_to_fd(struct drm_file *file_private,
 static int drm_syncobj_fd_to_handle(struct drm_file *file_private,
 				    int fd, u32 *handle)
 {
+#ifndef __DragonFly__ /* Delegate to native/drm/drm_syncobj_dfly.c. */
 	STUB();
 	return -ENOSYS;
 #ifdef notyet
@@ -760,6 +770,9 @@ static int drm_syncobj_fd_to_handle(struct drm_file *file_private,
 		drm_syncobj_put(syncobj);
 
 	return ret;
+#endif
+#else
+	return drm_syncobj_dfly_fd_to_handle(file_private, fd, handle);
 #endif
 }
 
@@ -1165,7 +1178,7 @@ static signed long drm_syncobj_array_wait_timeout(struct drm_syncobj **syncobjs,
 	for (i = 0; i < count; ++i) {
 		struct dma_fence *fence;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Wake the task owning each wait. */
 		entries[i].task = current;
 #else
 		entries[i].task = curproc;
