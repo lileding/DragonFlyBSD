@@ -33,24 +33,60 @@ static inline u64 ktime_get_raw_ns(void)
 
 	nanouptime(&ts);
 
-	return (ts.tv_sec * NSEC_PER_SEC) + ts.tv_nsec;
+	return timespec_to_ns(&ts);
 }
 
-static inline ktime_t ktime_mono_to_real(ktime_t mono)
-{
-	return mono;
-}
-
-static inline ktime_t ktime_get_real(void)
+static inline u64
+ktime_get_ns(void)
 {
 	return ktime_get_raw_ns();
 }
 
-/* Include time spent in suspend state */
+static inline u64
+ktime_get_boottime_ns(void)
+{
+	return ktime_get_raw_ns();
+}
+
+static inline u64 ktime_get_raw_fast_ns(void)
+{
+	return ktime_get_raw_ns();
+}
+
+static inline ktime_t
+ktime_get_real(void)
+{
+	struct timespec ts;
+
+	nanotime(&ts);
+	return timespec_to_ns(&ts);
+}
+
+static inline u64
+ktime_get_real_ns(void)
+{
+	return ktime_get_real();
+}
+
+static inline ktime_t
+ktime_get_real_seconds(void)
+{
+	return ktime_get_real() / NSEC_PER_SEC;
+}
+
+static inline ktime_t
+ktime_mono_to_real(ktime_t mono)
+{
+	ktime_t now = ktime_get_raw_ns();
+
+	return ktime_get_real() + (mono - now);
+}
+
+/* DragonFly provides a single uptime clock for monotonic and boot time. */
 static inline ktime_t
 ktime_get_boottime(void)
 {
-	return ktime_get_real();
+	return ktime_get_boottime_ns();
 }
 
 static inline s64
