@@ -36,10 +36,13 @@
 
 #include <sys/lock.h>
 
+#define rwsem_is_contended(sem)	lockmgr_exclpending(sem)
+
 #define down_read(semaphore)	lockmgr((semaphore), LK_SHARED)
 #define up_read(semaphore)	lockmgr((semaphore), LK_RELEASE)
 
 #define down_write(semaphore)	lockmgr((semaphore), LK_EXCLUSIVE)
+#define downgrade_write(semaphore)	lockmgr((semaphore), LK_DOWNGRADE)
 #define up_write(semaphore)	lockmgr((semaphore), LK_RELEASE)
 
 /*
@@ -47,7 +50,7 @@
  */
 static inline int
 down_read_trylock(struct lock *sem) {
-	return !lockmgr(sem, LK_EXCLUSIVE|LK_NOWAIT);
+	return lockmgr_try(sem, LK_SHARED);
 }
 
 static inline int

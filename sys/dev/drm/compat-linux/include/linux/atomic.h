@@ -56,8 +56,11 @@ typedef struct {
 
 #define atomic_cmpset(p, o, n)		atomic_cmpset_32(&((p)->counter), o, n)
 
-#define atomic64_cmpxchg(p, o, n)						\
-	(atomic_cmpset_long((volatile uint64_t *)(p),(o),(n)) ? (o) : (0))
+static inline int64_t
+atomic64_cmpxchg(atomic64_t *v, int64_t old, int64_t new)
+{
+	return __sync_val_compare_and_swap(&v->counter, old, new);
+}
 
 static inline int
 atomic_add_return(int i, atomic_t *v)
@@ -159,6 +162,12 @@ atomic_andnot(int i, atomic_t *v)
 	atomic_clear_int(&v->counter, i);
 }
 
+static inline void
+atomic_and(int mask, atomic_t *v)
+{
+	atomic_andnot(~mask, v);
+}
+
 #define cmpxchg(ptr, old, new) ({					\
 	__typeof(*(ptr)) __ret;						\
 									\
@@ -191,9 +200,25 @@ atomic_andnot(int i, atomic_t *v)
 	__ret;								\
 })
 
+#define try_cmpxchg(ptr, oldp, newval) \
+	__atomic_compare_exchange_n((ptr), (oldp), (newval), false, \
+	    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)
+#define try_cmpxchg64(ptr, oldp, newval) ({				\
+	_Static_assert(sizeof(*(ptr)) == 8, "expected 64-bit cmpxchg");	\
+	try_cmpxchg((ptr), (oldp), (newval));				\
+})
+#define atomic_try_cmpxchg(v, oldp, newval) \
+	try_cmpxchg(&(v)->counter, (oldp), (newval))
+
 #define cmpxchg_relaxed(...)	cmpxchg(__VA_ARGS__)
 
 #define atomic64_inc_return(p)	__sync_add_and_fetch_8(p, 1)
+
+static inline int
+atomic_read_acquire(const atomic_t *v)
+{
+	return __atomic_load_n(&v->counter, __ATOMIC_ACQUIRE);
+}
 
 static inline void
 atomic_set_release(atomic_t *v, int i)
@@ -205,12 +230,7 @@ atomic_set_release(atomic_t *v, int i)
 static inline int
 atomic_fetch_xor(int i, atomic_t *v)
 {
-	int val = READ_ONCE(v->counter);
-
-	while (atomic_cmpxchg_int(&v->counter, val, val ^ i) == 0) {
-	}
-
-	return val;
+	return __atomic_fetch_xor(&v->counter, i, __ATOMIC_SEQ_CST);
 }
 
 static inline int
