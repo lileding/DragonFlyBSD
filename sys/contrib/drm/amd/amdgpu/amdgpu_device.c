@@ -4716,7 +4716,7 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 
 	ratelimit_set_flags(&adev->throttling_logging_rs, RATELIMIT_MSG_ON_RELEASE);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use the PCI BAR helpers in compat-linux/include/linux/pci.h. */
 	/* Registers mapping */
 	/* TODO: block userspace mapping of io register */
 	if (adev->asic_type >= CHIP_BONAIRE) {
@@ -4731,7 +4731,7 @@ int amdgpu_device_init(struct amdgpu_device *adev,
 	for (i = 0; i < AMD_IP_BLOCK_TYPE_NUM; i++)
 		atomic_set(&adev->pm.pwr_state[i], POWER_STATE_UNKNOWN);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Map the register BAR via compat-linux/linux_iomapping.c. */
 	adev->rmmio = ioremap(adev->rmmio_base, adev->rmmio_size);
 	if (!adev->rmmio)
 		return -ENOMEM;
@@ -5081,8 +5081,10 @@ fence_driver_init:
 		vga_switcheroo_register_client(adev->pdev,
 					       &amdgpu_switcheroo_ops, px);
 
+#ifndef __DragonFly__ /* No switcheroo power domain on newbus. */
 	if (px)
 		vga_switcheroo_init_domain_pm_ops(adev->dev, &adev->vga_pm_domain);
+#endif
 
 	if (adev->init_lvl->level == AMDGPU_INIT_LEVEL_MINIMAL_XGMI)
 		amdgpu_xgmi_reset_on_init(adev);
@@ -5131,8 +5133,13 @@ static void amdgpu_device_unmap_mmio(struct amdgpu_device *adev)
 	/* Unmap all mapped bars - Doorbell, registers and VRAM */
 	amdgpu_doorbell_fini(adev);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Pair BAR mapping with iounmap. */
+#ifdef __DragonFly__ /* Partial probe can leave the BAR unmapped. */
+	if (adev->rmmio)
+		iounmap(adev->rmmio);
+#else
 	iounmap(adev->rmmio);
+#endif
 	adev->rmmio = NULL;
 	if (adev->mman.aper_base_kaddr)
 		iounmap(adev->mman.aper_base_kaddr);
@@ -5154,7 +5161,7 @@ static void amdgpu_device_unmap_mmio(struct amdgpu_device *adev)
 #ifdef __linux__
 		arch_phys_wc_del(adev->gmc.vram_mtrr);
 		arch_io_free_memtype_wc(adev->gmc.aper_base, adev->gmc.aper_size);
-#else
+#elif !defined(__DragonFly__) /* WC lifetime follows the mapping. */
 		drm_mtrr_del(0, adev->gmc.aper_base, adev->gmc.aper_size, DRM_MTRR_WC);
 #endif
 	}
@@ -5281,7 +5288,7 @@ void amdgpu_device_fini_sw(struct amdgpu_device *adev)
 	if ((adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
 		vga_client_unregister(adev->pdev);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Release the native register mapping. */
 	if (adev->rmmio) {
 		iounmap(adev->rmmio);
 		adev->rmmio = NULL;
@@ -6394,7 +6401,9 @@ static void amdgpu_device_set_mp1_state(struct amdgpu_device *adev)
 		break;
 	}
 
+#ifndef __DragonFly__ /* The PCI lookup returns a borrowed device. */
 	pci_dev_put(p);
+#endif
 }
 
 static void amdgpu_device_unset_mp1_state(struct amdgpu_device *adev)
