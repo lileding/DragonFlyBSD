@@ -320,7 +320,11 @@ struct intel_display {
 
 	struct {
 		bool any_task_allowed;
+#ifdef __DragonFly__ /* Display ownership is per thread. */
+		struct thread *allowed_task;
+#else
 		struct proc *allowed_task;
+#endif
 	} access;
 
 	struct {

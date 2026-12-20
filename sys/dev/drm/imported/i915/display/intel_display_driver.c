@@ -65,7 +65,9 @@
 
 bool intel_display_driver_probe_defer(struct pci_dev *pdev)
 {
+#if !defined(__DragonFly__) || defined(notyet) /* Only the optional privacy probe needs this local. */
 	struct drm_privacy_screen *privacy_screen;
+#endif
 
 	/*
 	 * apple-gmux is needed on dual GPU MacBook Pro
@@ -324,7 +326,11 @@ cleanup_bios:
 
 static void set_display_access(struct intel_display *display,
 			       bool any_task_allowed,
+#ifdef __DragonFly__ /* Match the thread stored in intel_display. */
+			       struct thread *allowed_task)
+#else
 			       struct proc *allowed_task)
+#endif
 {
 	struct drm_modeset_acquire_ctx ctx;
 	int err;
@@ -382,7 +388,11 @@ void intel_display_driver_disable_user_access(struct intel_display *display)
 #ifdef __linux__
 	set_display_access(display, false, current);
 #else
+#ifdef __DragonFly__ /* Restrict display access to this thread. */
+	set_display_access(display, false, curthread);
+#else
 	set_display_access(display, false, curproc);
+#endif
 #endif
 }
 
@@ -422,7 +432,11 @@ void intel_display_driver_resume_access(struct intel_display *display)
 #ifdef __linux__
 	set_display_access(display, false, current);
 #else
+#ifdef __DragonFly__ /* Keep access with the resume thread. */
+	set_display_access(display, false, curthread);
+#else
 	set_display_access(display, false, curproc);
+#endif
 #endif
 }
 
@@ -442,13 +456,20 @@ bool intel_display_driver_check_access(struct intel_display *display)
 	char current_task[TASK_COMM_LEN + 16];
 	char allowed_task[TASK_COMM_LEN + 16] = "none";
 
+#ifdef __DragonFly__ /* Check the actual thread owning the display. */
+	if (display->access.any_task_allowed ||
+	    display->access.allowed_task == curthread)
+#else
 	if (display->access.any_task_allowed ||
 	    display->access.allowed_task == curproc)
+#endif
 		return true;
 
 #ifdef __linux__
 	snprintf(current_task, sizeof(current_task), "%s[%d]",
 		 current->comm, task_pid_vnr(current));
+#elif defined(__DragonFly__) /* Name the calling thread. */
+	snprintf(current_task, sizeof(current_task), "%s", curthread->td_comm);
 #else
 	snprintf(current_task, sizeof(current_task), "%s[%d]",
 		 curproc->p_p->ps_comm,
@@ -460,6 +481,9 @@ bool intel_display_driver_check_access(struct intel_display *display)
 		snprintf(allowed_task, sizeof(allowed_task), "%s[%d]",
 			 display->access.allowed_task->comm,
 			 task_pid_vnr(display->access.allowed_task));
+#elif defined(__DragonFly__) /* Name the permitted thread. */
+		snprintf(allowed_task, sizeof(allowed_task), "%s",
+			 display->access.allowed_task->td_comm);
 #else
 		snprintf(allowed_task, sizeof(allowed_task), "%s[%d]",
 			 display->access.allowed_task->p_p->ps_comm,
