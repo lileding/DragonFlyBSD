@@ -3279,6 +3279,7 @@ MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_LICENSE("GPL and additional rights");
 #endif /* __linux__ */
 
+#ifndef __DragonFly__ /* native/amdgpu/amdgpu_vgapci.inc replaces the wscons attachment. */
 #include <ddb/db_var.h>
 
 #include <drm/drm_utils.h>
@@ -4122,3 +4123,6 @@ amdgpu_burner_cb(void *arg1)
 
 	drm_fb_helper_blank(adev->burner_fblank, helper->info);
 }
+#else /* __DragonFly__ */
+#include "amdgpu_vgapci.inc"
+#endif
