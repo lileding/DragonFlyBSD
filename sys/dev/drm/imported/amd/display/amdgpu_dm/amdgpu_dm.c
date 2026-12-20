@@ -1264,6 +1264,10 @@ static int amdgpu_dm_audio_init(struct amdgpu_device *adev)
 	}
 
 	ret = component_add(adev->dev, &amdgpu_dm_audio_component_bind_ops);
+#ifdef __DragonFly__ /* Allow display setup without an audio component. */
+	if (ret == -ENODEV)
+		return 0;
+#endif
 	if (ret < 0)
 		return ret;
 
@@ -4895,6 +4899,19 @@ static int amdgpu_dm_mode_config_init(struct amdgpu_device *adev)
 				    &state->base,
 				    &dm_atomic_state_funcs);
 
+#ifdef __DragonFly__
+	/* The registered private object now owns state and its context. */
+	r = amdgpu_display_modeset_create_props(adev);
+	if (r)
+		return r;
+
+#ifdef AMD_PRIVATE_COLOR
+	if (amdgpu_dm_create_color_properties(adev))
+		return -ENOMEM;
+#endif
+
+	return amdgpu_dm_audio_init(adev);
+#else
 	r = amdgpu_display_modeset_create_props(adev);
 	if (r) {
 		dc_state_release(state->context);
@@ -4918,6 +4935,7 @@ static int amdgpu_dm_mode_config_init(struct amdgpu_device *adev)
 	}
 
 	return 0;
+#endif
 }
 
 #define AMDGPU_DM_DEFAULT_MIN_BACKLIGHT 12
@@ -5717,8 +5735,15 @@ fail:
 
 static void amdgpu_dm_destroy_drm_device(struct amdgpu_display_manager *dm)
 {
+#ifdef __DragonFly__ /* Prevent repeated teardown of the private state. */
+	if (dm->atomic_obj.state) {
+		drm_atomic_private_obj_fini(&dm->atomic_obj);
+		dm->atomic_obj.state = NULL;
+	}
+#else
 	if (dm->atomic_obj.state)
 		drm_atomic_private_obj_fini(&dm->atomic_obj);
+#endif
 }
 
 /******************************************************************************
