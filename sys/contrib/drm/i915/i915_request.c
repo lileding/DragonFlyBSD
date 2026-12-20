@@ -50,6 +50,9 @@
 #include "i915_trace.h"
 
 struct execute_cb {
+#ifdef __DragonFly__ /* Keep the execute list independent of irq_work storage. */
+	struct llist_node link;
+#endif
 	struct irq_work work;
 	struct i915_sw_fence *fence;
 };
@@ -210,9 +213,15 @@ __notify_execute_cb(struct i915_request *rq, bool (*fn)(struct irq_work *wrk))
 	if (llist_empty(&rq->execute_cb))
 		return;
 
+#ifdef __DragonFly__ /* Drain the dedicated execute list. */
+	llist_for_each_entry_safe(cb, cn,
+				  llist_del_all(&rq->execute_cb),
+				  link)
+#else
 	llist_for_each_entry_safe(cb, cn,
 				  llist_del_all(&rq->execute_cb),
 				  work.node.llist)
+#endif
 		fn(&cb->work);
 }
 
@@ -225,6 +234,8 @@ static bool irq_work_imm(struct irq_work *wrk)
 {
 #ifdef __linux__
 	wrk->func(wrk);
+#elif defined(__DragonFly__) /* Invoke the callback without an OpenBSD task. */
+	irq_execute_cb(wrk);
 #else
 	wrk->task.t_func(wrk);
 #endif
@@ -355,6 +366,8 @@ static void __rq_arm_watchdog(struct i915_request *rq)
 					   NSEC_PER_USEC),
 			       NSEC_PER_MSEC,
 			       HRTIMER_MODE_REL);
+#elif defined(__DragonFly__) /* Honor the context watchdog interval. */
+	timeout_add_nsec(&wdg->timer, (u64)ce->watchdog.timeout_us * NSEC_PER_USEC);
 #else
 	timeout_add_msec(&wdg->timer, 1);
 #endif
@@ -556,6 +569,8 @@ __await_execution(struct i915_request *rq,
 
 #ifdef __linux__
 	cb = kmem_cache_alloc(slab_execute_cbs, gfp);
+#elif defined(__DragonFly__) /* The native pool accepts GFP flags directly. */
+	cb = pool_get(&slab_execute_cbs, gfp);
 #else
 	cb = pool_get(&slab_execute_cbs,
 	    (gfp & GFP_NOWAIT) ? PR_NOWAIT : PR_WAITOK);
@@ -580,7 +595,11 @@ __await_execution(struct i915_request *rq,
 	 * callback first, then checking the ACTIVE bit, we serialise with
 	 * the completed/retired request.
 	 */
+#ifdef __DragonFly__ /* Queue the dedicated execute link. */
+	if (llist_add(&cb->link, &signal->execute_cb)) {
+#else
 	if (llist_add(&cb->work.node.llist, &signal->execute_cb)) {
+#endif
 		if (i915_request_is_active(signal) ||
 		    __request_in_flight(signal))
 			i915_request_notify_execute_cb_imm(signal);
@@ -911,8 +930,12 @@ request_alloc_slow(struct intel_timeline *tl,
 	rq = kmem_cache_alloc(slab_requests,
 			      gfp | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 #else
+#ifdef __DragonFly__ /* Allow allocation failure before the slow retry. */
+	rq = pool_get(&slab_requests, gfp | __GFP_RETRY_MAYFAIL);
+#else
 	rq = pool_get(&slab_requests,
 	    (gfp & GFP_NOWAIT) ? PR_NOWAIT : PR_WAITOK);
+#endif
 	if (rq)
 		__i915_request_ctor(rq);
 #endif
@@ -930,8 +953,12 @@ out:
 #ifdef __linux__
 	return kmem_cache_alloc(slab_requests, gfp);
 #else
+#ifdef __DragonFly__ /* The native pool accepts GFP flags directly. */
+	rq = pool_get(&slab_requests, gfp);
+#else
 	rq = pool_get(&slab_requests,
 	    (gfp & GFP_NOWAIT) ? PR_NOWAIT : PR_WAITOK);
+#endif
 	if (rq)
 		__i915_request_ctor(rq);
 	return rq;
@@ -1009,8 +1036,12 @@ __i915_request_create(struct intel_context *ce, gfp_t gfp)
 	rq = kmem_cache_alloc(slab_requests,
 			      gfp | __GFP_RETRY_MAYFAIL | __GFP_NOWARN);
 #else
+#ifdef __DragonFly__ /* Allow allocation failure before the slow retry. */
+	rq = pool_get(&slab_requests, gfp | __GFP_RETRY_MAYFAIL);
+#else
 	rq = pool_get(&slab_requests,
 	    (gfp & GFP_NOWAIT) ? PR_NOWAIT : PR_WAITOK);
+#endif
 	if (rq)
 		__i915_request_ctor(rq);
 #endif
@@ -2032,7 +2063,9 @@ static bool __i915_spin_request(struct i915_request * const rq, int state)
 
 struct request_wait {
 	struct dma_fence_cb cb;
-#ifdef __linux__
+#ifdef __DragonFly__
+	struct linux_waiter waiter;
+#elif defined(__linux__)
 	struct task_struct *tsk;
 #else
 	struct proc *tsk;
@@ -2043,7 +2076,11 @@ static void request_wait_wake(struct dma_fence *fence, struct dma_fence_cb *cb)
 {
 	struct request_wait *wait = container_of(cb, typeof(*wait), cb);
 
+#ifdef __DragonFly__
+	wake_up_process(&wait->waiter);
+#else
 	wake_up_process(fetch_and_zero(&wait->tsk));
+#endif
 }
 
 /**
@@ -2134,7 +2171,9 @@ long i915_request_wait_timeout(struct i915_request *rq,
 	if (flags & I915_WAIT_PRIORITY && !i915_request_started(rq))
 		intel_rps_boost(rq);
 
-#ifdef __linux__
+#ifdef __DragonFly__
+	wait.waiter = (struct linux_waiter){ 0 };
+#elif defined(__linux__)
 	wait.tsk = current;
 #else
 	wait.tsk = curproc;
@@ -2161,7 +2200,11 @@ long i915_request_wait_timeout(struct i915_request *rq,
 		__intel_engine_flush_submission(rq->engine, false);
 
 	for (;;) {
+#ifdef __DragonFly__
+		linux_waiter_set(&wait.waiter, state);
+#else
 		set_current_state(state);
+#endif
 
 		if (dma_fence_is_signaled(&rq->fence))
 			break;
@@ -2176,12 +2219,21 @@ long i915_request_wait_timeout(struct i915_request *rq,
 			break;
 		}
 
+#ifdef __DragonFly__
+		timeout = linux_waiter_timeout(&wait.waiter, timeout);
+#else
 		timeout = io_schedule_timeout(timeout);
+#endif
 	}
+#ifdef __DragonFly__
+	/* Synchronize with the callback before its stack waiter goes away. */
+	dma_fence_remove_callback(&rq->fence, &wait.cb);
+#else
 	__set_current_state(TASK_RUNNING);
 
 	if (READ_ONCE(wait.tsk))
 		dma_fence_remove_callback(&rq->fence, &wait.cb);
+#endif
 	GEM_BUG_ON(!list_empty(&wait.cb.node));
 
 out:
@@ -2403,6 +2455,11 @@ int __init i915_request_module_init(void)
 					     SLAB_TYPESAFE_BY_RCU);
 	if (!slab_execute_cbs)
 		goto err_requests;
+#elif defined(__DragonFly__) /* Protect request and execute storage during RCU reads. */
+	pool_init(&slab_requests, sizeof(struct i915_request),
+	    CACHELINESIZE, IPL_TTY, SLAB_TYPESAFE_BY_RCU, "i915_request", NULL);
+	pool_init(&slab_execute_cbs, sizeof(struct execute_cb),
+	    CACHELINESIZE, IPL_TTY, SLAB_TYPESAFE_BY_RCU, "i915_exec", NULL);
 #else
 	pool_init(&slab_requests, sizeof(struct i915_request),
 	    CACHELINESIZE, IPL_TTY, 0, "i915_request", NULL);
