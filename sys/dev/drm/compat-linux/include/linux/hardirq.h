@@ -30,9 +30,6 @@
 #include <linux/preempt.h>
 #include <linux/lockdep.h>
 
-static inline void
-synchronize_irq(unsigned int irq)
-{
-}
+void synchronize_irq(unsigned int irq);
 
 #endif	/* _LINUX_HARDIRQ_H_ */
