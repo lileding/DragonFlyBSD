@@ -12,3 +12,6 @@ DRM_INCLUDES += -I${DRM_ROOT}/compat-linux/include
 DRM_INCLUDES += -I${DRM_SRC_ROOT}/include
 DRM_INCLUDES += -I${DRM_SRC_ROOT}/include/drm
 DRM_INCLUDES += -I${DRM_SRC_ROOT}/include/uapi
+
+# Keep uninitialized-value diagnostics enabled for native and compat code.
+KCFLAGS += ${.IMPSRC:M*/contrib/drm/*:C/.+/-Wno-maybe-uninitialized/}
