@@ -2284,7 +2284,12 @@ static bool dcn30_resource_construct(
 		pipe_fuses = 0x3e;
 	}
 
+#ifdef __DragonFly__
+	/* Both the normal and create_fail exits must release this section. */
+	bool fp_owner = dc_fpu_enter();
+#else
 	DC_FP_START();
+#endif
 
 	ctx->dc_bios->regs = &bios_regs;
 
@@ -2601,13 +2606,21 @@ static bool dcn30_resource_construct(
 		pool->base.oem_device = NULL;
 	}
 
+#ifdef __DragonFly__
+	dc_fpu_leave(fp_owner);
+#else
 	DC_FP_END();
+#endif
 
 	return true;
 
 create_fail:
 
+#ifdef __DragonFly__
+	dc_fpu_leave(fp_owner);
+#else
 	DC_FP_END();
+#endif
 	dcn30_resource_destruct(pool);
 
 	return false;

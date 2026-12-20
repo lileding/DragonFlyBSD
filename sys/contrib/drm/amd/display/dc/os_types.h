@@ -55,8 +55,16 @@
 
 #if defined(CONFIG_DRM_AMD_DC_FP)
 #include "amdgpu_dm/dc_fpu.h"
+#ifdef __DragonFly__
+/* Only the outermost DC section owns the thread's kernel FPU state. */
+bool dc_fpu_enter(void);
+void dc_fpu_leave(bool);
+#define DC_FP_START() { bool __fp_owner = dc_fpu_enter()
+#define DC_FP_END() dc_fpu_leave(__fp_owner); }
+#else
 #define DC_FP_START() dc_fpu_begin(__func__, __LINE__)
 #define DC_FP_END() dc_fpu_end(__func__, __LINE__)
+#endif
 #endif /* CONFIG_DRM_AMD_DC_FP */
 
 /*
