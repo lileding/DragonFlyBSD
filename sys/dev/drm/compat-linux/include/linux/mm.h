@@ -52,8 +52,8 @@
 
 #define PFN_PHYS(x)		((x) << PAGE_SHIFT)
 
-static inline struct page *
-nth_page(struct page *page, int n)
+static inline struct vm_page *
+nth_page(struct vm_page *page, int n)
 {
 	return page + n;
 }
@@ -64,6 +64,8 @@ nth_page(struct page *page, int n)
 
 #define FAULT_FLAG_ALLOW_RETRY		0x04
 #define FAULT_FLAG_RETRY_NOWAIT		0x08
+
+typedef unsigned int vm_fault_t;
 
 struct vm_fault {
 	struct vm_area_struct *vma;
@@ -133,15 +135,9 @@ vma_pages(struct vm_area_struct *vma)
 #define offset_in_page(off)	((unsigned long)(off) & PAGE_MASK)
 
 static inline void
-set_page_dirty(struct page *page)
+set_page_dirty(struct vm_page *page)
 {
-	vm_page_dirty((struct vm_page *)page);
-}
-
-static inline void
-get_page(struct vm_page *page)
-{
-	vm_page_hold(page);
+	vm_page_dirty(page);
 }
 
 extern vm_paddr_t Realmem;
@@ -163,29 +159,30 @@ unmap_mapping_range(struct address_space *mapping,
 
 #define VM_PFNMAP	0x00000400
 
-static inline struct page *
+static inline struct vm_page *
 vmalloc_to_page(const void *addr)
 {
 	vm_paddr_t paddr;
 
 	paddr = pmap_kextract((vm_offset_t)addr);
-	return (struct page *)(PHYS_TO_VM_PAGE(paddr));
+	return PHYS_TO_VM_PAGE(paddr);
 }
 
 static inline void
-put_page(struct page *page)
+put_page(struct vm_page *page)
 {
-	vm_page_busy_wait((struct vm_page *)page, FALSE, "i915gem");
-	vm_page_unwire((struct vm_page *)page, 1);
-	vm_page_wakeup((struct vm_page *)page);
+	vm_page_busy_wait(page, FALSE, "i915gem");
+	vm_page_unwire(page, 1);
+	vm_page_wakeup(page);
 }
 
 static inline void *
-page_address(const struct page *page)
+page_address(const struct vm_page *page)
 {
-	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS((const struct vm_page *)page));
+	return (void *)PHYS_TO_DMAP(VM_PAGE_TO_PHYS(page));
 }
 
+#define kvmalloc(size, flags)	kmalloc((size), M_DRM, (flags) | M_NULLOK)
 void * kvmalloc_array(size_t n, size_t size, gfp_t flags);
 
 #define kvfree(addr)	kfree(addr)
@@ -200,16 +197,21 @@ struct sysinfo {
 
 void si_meminfo(struct sysinfo *si);
 
-long get_user_pages(unsigned long start, unsigned long nr_pages,
-		    unsigned int gup_flags, struct page **pages,
-		    struct vm_area_struct **vmas);
-
-void release_pages(struct page **pages, unsigned long nr_pages);
-
 static inline unsigned long
 totalram_pages(void)
 {
 	return ((unsigned long)physmem);
 }
+
+
+static inline bool
+want_init_on_free(void)
+{
+	return false;
+}
+
+#ifndef pgprot_decrypted
+#define pgprot_decrypted(prot)	(prot)
+#endif
 
 #endif	/* _LINUX_MM_H_ */

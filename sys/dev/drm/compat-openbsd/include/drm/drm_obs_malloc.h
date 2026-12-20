@@ -7,9 +7,6 @@
 #include <linux/err.h>
 
 #define malloc(size, type, flags)	kmalloc((size), (type), (flags))
-#define free(ptr, type, size) do { 				\
-	if ((ptr) != NULL) 				\
-		_kfree((ptr), (type)); 			\
-} while (0)
+#define free(ptr, type, size)	drm_kfree((ptr), (type))
 
 #endif

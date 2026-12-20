@@ -30,6 +30,7 @@
 #include <linux/vmalloc.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <asm/pgtable.h>
 
 struct vmap {
 	void *addr;
@@ -41,26 +42,42 @@ struct lock vmap_lock = LOCK_INITIALIZER("dlvml", 0, LK_CANRECURSE);
 
 SLIST_HEAD(vmap_list_head, vmap) vmap_list = SLIST_HEAD_INITIALIZER(vmap_list);
 
-/* vmap: map an array of pages into virtually contiguous space */
-void *
-vmap(struct page **pages, unsigned int count,
-	unsigned long flags, pgprot_t prot)
+/* Device PFNs may be discontiguous and need not have vm_page entries. */
+static void *
+vmap_pages(struct vm_page **pages, const unsigned long *pfns, size_t count,
+    pgprot_t prot)
 {
 	struct vmap *vmp;
 	vm_offset_t off;
 	size_t size;
 
-	vmp = kmalloc(sizeof(struct vmap), M_DRM, M_WAITOK | M_ZERO);
-
+	if ((!pages && !pfns) || !count || count > INT_MAX ||
+	    count > SIZE_MAX / PAGE_SIZE)
+		return NULL;
 	size = count * PAGE_SIZE;
 	off = kmem_alloc_nofault(kernel_map, size,
 				 VM_SUBSYS_DRM_VMAP, PAGE_SIZE);
 	if (off == 0)
 		return (NULL);
 
+	vmp = kmalloc(sizeof(*vmp), M_DRM, M_WAITOK | M_ZERO);
 	vmp->addr = (void *)off;
 	vmp->npages = count;
-	pmap_qenter(off, (struct vm_page **)pages, count);
+	if (pfns) {
+		for (size_t i = 0; i < count; i++)
+			pmap_kenter(off + ptoa(i), ptoa(pfns[i]));
+	} else {
+		pmap_qenter(off, pages, count);
+	}
+	/* Apply explicit cache overrides to the new KVA, never to the DMAP. */
+	switch (pgprot_val(prot) & _PAGE_CACHE_MASK) {
+	case _PAGE_CACHE_WC:
+		pmap_change_attr(off, count, VM_MEMATTR_WRITE_COMBINING);
+		break;
+	case _PAGE_CACHE_UC_MINUS:
+		pmap_change_attr(off, count, VM_MEMATTR_UNCACHEABLE);
+		break;
+	}
 	lockmgr(&vmap_lock, LK_EXCLUSIVE);
 	SLIST_INSERT_HEAD(&vmap_list, vmp, vm_vmaps);
 	lockmgr(&vmap_lock, LK_RELEASE);
@@ -68,40 +85,57 @@ vmap(struct page **pages, unsigned int count,
 	return (void *)off;
 }
 
-void
-vunmap(const void *addr)
+void *
+vmap(struct vm_page **pages, unsigned int count, unsigned long flags,
+    pgprot_t prot)
 {
-	struct vmap *vmp, *tmp_vmp;
-	size_t size;
+	return vmap_pages(pages, NULL, count, prot);
+}
 
-	SLIST_FOREACH_MUTABLE(vmp, &vmap_list, vm_vmaps, tmp_vmp) {
+void *
+vmap_pfn(const unsigned long *pfns, size_t count, pgprot_t prot)
+{
+	return vmap_pages(NULL, pfns, count, prot);
+}
+
+void
+vunmap(const void *addr, size_t size)
+{
+	struct vmap *vmp, **prev;
+
+	lockmgr(&vmap_lock, LK_EXCLUSIVE);
+	SLIST_FOREACH_PREVPTR(vmp, prev, &vmap_list, vm_vmaps) {
 		if (vmp->addr == addr) {
-			size = vmp->npages * PAGE_SIZE;
-
-			pmap_qremove((vm_offset_t)addr, vmp->npages);
-			kmem_free(kernel_map, (vm_offset_t)addr, size);
-			goto found;
+			*prev = SLIST_NEXT(vmp, vm_vmaps);
+			break;
 		}
 	}
-
-found:
-	lockmgr(&vmap_lock, LK_EXCLUSIVE);
-	SLIST_REMOVE(&vmap_list, vmp, vmap, vm_vmaps);
 	lockmgr(&vmap_lock, LK_RELEASE);
+	if (vmp == NULL)
+		return;
+
+	/* TTM passes the whole BO size even for a partial kmap. */
+	size = (size_t)vmp->npages * PAGE_SIZE;
+	pmap_qremove((vm_offset_t)addr, vmp->npages);
+	kmem_free(kernel_map, (vm_offset_t)addr, size);
 	kfree(vmp);
 }
 
 int
 is_vmalloc_addr(const void *x)
 {
-	struct vmap *vmp, *tmp_vmp;
+	struct vmap *vmp;
+	int found = 0;
 
-	SLIST_FOREACH_MUTABLE(vmp, &vmap_list, vm_vmaps, tmp_vmp) {
-		if (vmp->addr == x)
-			return 1;
+	lockmgr(&vmap_lock, LK_SHARED);
+	SLIST_FOREACH(vmp, &vmap_list, vm_vmaps) {
+		if (vmp->addr == x) {
+			found = 1;
+			break;
+		}
 	}
-
-	return false;
+	lockmgr(&vmap_lock, LK_RELEASE);
+	return found;
 }
 
 void *
@@ -120,7 +154,7 @@ vzalloc(unsigned long size)
 void *
 vmalloc_user(unsigned long size)
 {
-	return kmalloc(size, M_DRM, M_WAITOK | M_ZERO);
+	return vzalloc(size);
 }
 
 void
@@ -135,11 +169,5 @@ vfree(const void *addr)
 void *
 kvmalloc_array(size_t n, size_t size, gfp_t flags)
 {
-	if (n == 0)
-		return NULL;
-
-	if (n > SIZE_MAX / size)
-		return NULL;
-
-	return kmalloc(n * size, M_DRM, flags);
+	return kmalloc_array(n, size, flags);
 }

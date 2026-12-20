@@ -31,18 +31,32 @@
 #include <linux/init.h>
 #include <linux/list.h>
 #include <linux/llist.h>
+#include <linux/highmem.h>
 #include <asm/page.h>		/* pgprot_t */
 #include <linux/rbtree.h>
 
-void *vmap(struct page **pages, unsigned int count,
+void *vmap(struct vm_page **pages, unsigned int count,
 	   unsigned long flags, pgprot_t prot);
 
-void vunmap(const void *addr);
+void *vmap_pfn(const unsigned long *pfns, size_t count, pgprot_t prot);
+void vunmap(const void *addr, size_t size);
 
 void *vmalloc(unsigned long size);
 void *vzalloc(unsigned long size);
 void *vmalloc_user(unsigned long size);
 
 void vfree(const void *addr);
+
+static inline void *
+vmalloc_array(size_t n, size_t size)
+{
+	return size && n > SIZE_MAX / size ? NULL : vmalloc(n * size);
+}
+
+static inline void *
+vcalloc(size_t n, size_t size)
+{
+	return size && n > SIZE_MAX / size ? NULL : vzalloc(n * size);
+}
 
 #endif	/* _LINUX_VMALLOC_H_ */
