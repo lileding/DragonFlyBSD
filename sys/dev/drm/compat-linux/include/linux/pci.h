@@ -38,7 +38,9 @@
 #include <linux/kobject.h>
 #include <linux/atomic.h>
 #include <linux/device.h>
+#include <linux/dma-mapping.h>
 #include <linux/io.h>
+#include <linux/overflow.h>
 #include <uapi/linux/pci.h>
 
 #include <linux/pci_ids.h>
@@ -49,6 +51,10 @@
 #include <sys/rman.h>
 #include <bus/pci/pcivar.h>
 #include <bus/pci/pcireg.h>
+
+#define PCI_DEVICE(v, p) \
+	.vendor = (v), .device = (p), \
+	.subvendor = PCI_ANY_ID, .subdevice = PCI_ANY_ID
 
 #define PCI_ANY_ID	(~0u)
 
@@ -65,7 +71,29 @@ struct pci_device_id {
 	unsigned long driver_data;
 };
 
+static inline const struct pci_device_id *
+linux_pci_match_device(const struct pci_device_id *id, device_t dev)
+{
+	uint32_t class = pci_get_class(dev) << 16 | pci_get_subclass(dev) << 8 |
+	    pci_get_progif(dev);
+
+	for (; id->vendor; id++) {
+		if ((id->vendor == PCI_ANY_ID || id->vendor == pci_get_vendor(dev)) &&
+		    (id->device == PCI_ANY_ID || id->device == pci_get_device(dev)) &&
+		    (id->subvendor == PCI_ANY_ID || id->subvendor == pci_get_subvendor(dev)) &&
+		    (id->subdevice == PCI_ANY_ID || id->subdevice == pci_get_subdevice(dev)) &&
+		    !((class ^ id->class) & id->class_mask))
+			return id;
+	}
+	return NULL;
+}
+
 typedef unsigned short pci_dev_flags_t;
+typedef unsigned int pci_ers_result_t;
+typedef unsigned int pci_channel_state_t;
+
+#define PCI_COMMAND PCIR_COMMAND
+#define PCI_POSSIBLE_ERROR(r) ((r) == 0xffffffffU)
 
 #define PCI_DEV_FLAGS_NEEDS_RESUME	(1 << 11)
 
@@ -80,6 +108,7 @@ struct pci_dev {
 	uint16_t subsystem_device;
 
 	uint8_t revision;		/* revision ID */
+	uint32_t class;			/* 3 bytes: (base,sub,prog-if) */
 
 	unsigned int irq;		/* handle with care */
 	void *pci_dev_data;
@@ -92,8 +121,16 @@ struct pci_dev {
 	int		_irq_type;
 	struct resource	*_irqr;
 	int		_irqrid;
+	struct irq_data	*_irq_entry;
 	int		_irq_handler;	/* request_irq() installed a handler */
+	device_t	tag;		/* OpenBSD PCI configuration tag */
 };
+
+static inline const struct pci_device_id *
+pci_match_id(const struct pci_device_id *ids, struct pci_dev *pdev)
+{
+	return linux_pci_match_device(ids, pdev->dev.bsddev);
+}
 
 struct pci_bus {
 	struct pci_dev *self;		/* handle to pdev self */
@@ -102,7 +139,14 @@ struct pci_bus {
 	unsigned char number;		/* bus addr number */
 
 	unsigned char max_bus_speed;
+	uint32_t domain;
 };
+
+static inline int
+pci_domain_nr(struct pci_bus *bus)
+{
+	return bus ? bus->domain : 0;
+}
 
 struct pci_driver {
 	const char *name;
@@ -220,19 +264,13 @@ pci_dev_put(struct pci_dev *dev)
 static inline int
 pci_set_dma_mask(struct pci_dev *dev, u64 mask)
 {
-	if (mask < 0xFFFFFFFFULL || ptoa(Maxmem) > mask)
-		return -EIO;
-
-	return 0;
+	return dma_set_mask(&dev->dev, mask);
 }
 
 static inline int
 pci_set_consistent_dma_mask(struct pci_dev *dev, u64 mask)
 {
-	if (mask < 0xFFFFFFFFULL)
-		return -EIO;
-
-	return 0;
+	return dma_set_coherent_mask(&dev->dev, mask);
 }
 
 typedef int pci_power_t;
@@ -243,15 +281,33 @@ typedef int pci_power_t;
 #define PCI_D3hot	3
 #define PCI_D3cold	4
 
+static inline int
+pci_set_power_state(struct pci_dev *pdev, pci_power_t state)
+{
+	device_t dev = pdev->dev.bsddev;
+
+	if (state < PCI_D0 || state > PCI_D3cold)
+		return -EINVAL;
+	/* Newbus exposes a single D3 transition through the PCI PMCSR. */
+	if (state == PCI_D3hot || state == PCI_D3cold)
+		state = PCI_POWERSTATE_D3;
+	if (pci_get_powerstate(dev) == state)
+		return 0;
+	return -pci_set_powerstate(dev, state);
+}
+
 #include <asm/pci.h>
 
-static inline struct resource_list_entry*
-_pci_get_rle(struct pci_dev *pdev, int bar)
+#define DEVICE_COUNT_RESOURCE	6
+
+static inline struct resource_list_entry *
+drm_pci_rle(device_t dev, int bar)
 {
 	struct pci_devinfo *dinfo;
-	device_t dev = pdev->dev.bsddev;
 	struct resource_list_entry *rle;
 
+	if ((unsigned int)bar >= DEVICE_COUNT_RESOURCE)
+		return NULL;
 	dinfo = device_get_ivars(dev);
 
 	/* Some child devices don't have registered resources, they
@@ -271,26 +327,35 @@ _pci_get_rle(struct pci_dev *pdev, int bar)
 	return rle;
 }
 
+static inline struct resource *
+drm_pci_bar(device_t dev, int bar)
+{
+	struct resource_list_entry *rle;
+	int rid;
+
+	if ((unsigned int)bar >= DEVICE_COUNT_RESOURCE)
+		return NULL;
+	rle = drm_pci_rle(dev, bar);
+	if (rle && rle->res)
+		return rle->res;
+
+	/* Let the PCI bus assign a memory BAR not reserved at enumeration. */
+	rid = PCIR_BAR(bar);
+	return bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid, RF_SHAREABLE);
+}
+
 /*
  * Returns the first address (memory address or I/O port number)
- * associated with one of the PCI I/O regions.The region is selected by
+ * associated with one of the PCI I/O regions. The region is selected by
  * the integer bar (the base address register), ranging from 0–5 (inclusive).
- * The return value can be used by ioremap()
+ * Only memory regions can be used with ioremap().
  */
 static inline phys_addr_t
 pci_resource_start(struct pci_dev *pdev, int bar)
 {
-	struct resource *res;
-	int rid;
+	struct resource *res = drm_pci_bar(pdev->dev.bsddev, bar);
 
-	rid = PCIR_BAR(bar);
-	res = bus_alloc_resource_any(pdev->dev.bsddev, SYS_RES_MEMORY, &rid, RF_SHAREABLE);
-	if (res == NULL) {
-		kprintf("pci_resource_start(0x%p, 0x%x) failed\n", pdev, PCIR_BAR(bar));
-		return -1;
-	}
-
-	return rman_get_start(res);
+	return res ? rman_get_start(res) : 0;
 }
 
 static inline phys_addr_t
@@ -298,45 +363,84 @@ pci_resource_len(struct pci_dev *pdev, int bar)
 {
 	struct resource_list_entry *rle;
 
-	rle = _pci_get_rle(pdev, bar);
-	if (rle == NULL)
-		return -1;
+	rle = drm_pci_rle(pdev->dev.bsddev, bar);
+	if (rle == NULL || rle->res == NULL)
+		return 0;
 
-	return  rman_get_size(rle->res);
+	return rman_get_size(rle->res);
 }
 
-static inline void __iomem *pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
+static inline void __iomem *
+pci_iomap_range(struct pci_dev *dev, int bar, unsigned long offset,
+    unsigned long maxlen)
 {
+	struct resource_list_entry *rle;
 	resource_size_t base, size;
 
 	base = pci_resource_start(dev, bar);
-	size = pci_resource_len(dev, bar);
-
-	if (base == 0)
+	rle = drm_pci_rle(dev->dev.bsddev, bar);
+	if (!base || !rle || !rle->res || rle->type != SYS_RES_MEMORY)
 		return NULL;
 
+	size = rman_get_size(rle->res);
+	if (offset >= size)
+		return NULL;
+	size -= offset;
 	if (maxlen && size > maxlen)
 		size = maxlen;
 
-	return ioremap(base, size);
+	return ioremap(base + offset, size);
+}
+
+static inline void __iomem *
+pci_iomap(struct pci_dev *dev, int bar, unsigned long maxlen)
+{
+	return pci_iomap_range(dev, bar, 0, maxlen);
+}
+
+static inline void
+pci_iounmap(struct pci_dev *dev, void __iomem *addr)
+{
+	iounmap(addr);
+}
+
+/* i915 also accesses host bridge functions on the GPU's bus. */
+static inline device_t
+drm_pci_bus_device(struct pci_bus *bus, unsigned int devfn)
+{
+	if (bus == NULL || devfn > 0xff)
+		return NULL;
+	return pci_find_dbsf(bus->domain, bus->number, PCI_SLOT(devfn),
+	    PCI_FUNC(devfn));
 }
 
 static inline int
 pci_bus_read_config_byte(struct pci_bus *bus, unsigned int devfn, int where, u8 *val)
 {
-	const struct pci_dev *pdev = bus->self;
+	device_t dev = drm_pci_bus_device(bus, devfn);
 
-	*val = (u8)pci_read_config(pdev->dev.bsddev, where, 1);
+	*val = dev ? (u8)pci_read_config(dev, where, 1) : 0xff;
+	return dev ? 0 : -ENODEV;
+}
+
+static inline int
+pci_bus_write_config_byte(struct pci_bus *bus, unsigned int devfn, int where, u8 val)
+{
+	device_t dev = drm_pci_bus_device(bus, devfn);
+
+	if (dev == NULL)
+		return -ENODEV;
+	pci_write_config(dev, where, val, 1);
 	return 0;
 }
 
 static inline int
 pci_bus_read_config_word(struct pci_bus *bus, unsigned int devfn, int where, u16 *val)
 {
-	const struct pci_dev *pdev = bus->self;
+	device_t dev = drm_pci_bus_device(bus, devfn);
 
-	*val = (u16)pci_read_config(pdev->dev.bsddev, where, 2);
-	return 0;
+	*val = dev ? (u16)pci_read_config(dev, where, 2) : 0xffff;
+	return dev ? 0 : -ENODEV;
 }
 
 static inline const char *
@@ -388,9 +492,6 @@ pci_pcie_cap(struct pci_dev *pdev)
 	return pci_get_pciecap_ptr(pdev->dev.bsddev);
 }
 
-/* DRM_MAX_PCI_RESOURCE */
-#define DEVICE_COUNT_RESOURCE	6
-
 #include <uapi/linux/pci_regs.h>
 
 /* From FreeBSD */
@@ -411,6 +512,9 @@ pci_disable_device(struct pci_dev *pdev)
 	pci_disable_busmaster(pdev->dev.bsddev);
 }
 
+void drm_init_pdev(device_t, struct pci_dev **);
+void drm_fini_pdev(struct pci_dev **);
+void drm_teardown_irq(struct pci_dev *);
 int pci_enable_msi(struct pci_dev *pdev);
 void pci_disable_msi(struct pci_dev *pdev);
 
@@ -488,7 +592,7 @@ pcie_capability_reg_implemented(struct pci_dev *dev, int pos)
 		return false;
 
 	switch (pos) {
-	case PCI_EXP_FLAGS_TYPE:
+	case PCI_EXP_FLAGS:
 		return true;
 	case PCI_EXP_DEVCAP:
 	case PCI_EXP_DEVCTL:
@@ -532,14 +636,25 @@ pci_unmap_rom(struct pci_dev *pdev, void __iomem *rom)
 static inline int
 pci_resource_flags(struct pci_dev *pdev, int bar)
 {
-	/* Hardcoded to return only the type */
-	if ((bar & PCIM_BAR_SPACE) == PCIM_BAR_IO_SPACE) {
-		kprintf("pci_resource_flags: pdev=%p bar=%d type=IO\n", pdev, bar);
-		return IORESOURCE_IO;
-	} else {
-		kprintf("pci_resource_flags: pdev=%p bar=%d type=MEM\n", pdev, bar);
-		return IORESOURCE_MEM;
-	}
+	struct resource_list_entry *rle = drm_pci_rle(pdev->dev.bsddev, bar);
+
+	if (rle == NULL)
+		return 0;
+	return rle->type == SYS_RES_IOPORT ? IORESOURCE_IO : IORESOURCE_MEM;
+}
+
+/*
+ * Unlike pci_iomap_range(), these callers need the entire memory window.
+ * Resolve an unassigned BAR before reading its length.
+ */
+static inline bool
+drm_pci_bar_range_valid(struct pci_dev *pdev, int bar, resource_size_t offset,
+    resource_size_t size)
+{
+	return size != 0 && (pci_resource_flags(pdev, bar) & IORESOURCE_MEM) &&
+	    pci_resource_start(pdev, bar) != 0 &&
+	    !range_overflows_t(resource_size_t, offset, size,
+		pci_resource_len(pdev, bar));
 }
 
 enum pci_bus_speed {
@@ -547,6 +662,7 @@ enum pci_bus_speed {
 	PCIE_SPEED_5_0GT		= 0x15,
 	PCIE_SPEED_8_0GT		= 0x16,
 	PCIE_SPEED_16_0GT		= 0x17,
+	PCIE_SPEED_32_0GT		= 0x18,
 	PCI_SPEED_UNKNOWN		= 0xff,
 };
 
@@ -563,6 +679,7 @@ enum pcie_link_width {
 	PCIE_LNK_WIDTH_UNKNOWN	= 0xff,
 };
 
+int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val);
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
 
 #define	PCIER_LINK_CAP		0xc
@@ -570,48 +687,39 @@ int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
 static inline enum pci_bus_speed
 pcie_get_speed_cap(struct pci_dev *dev)
 {
-	device_t root;
-	uint32_t lnkcap, lnkcap2;
-	int error, pos;
+	u32 lnkcap2 = 0, lnkcap = 0;
 
-	root = device_get_parent(dev->dev.bsddev);
-	if (root == NULL)
-		return (PCI_SPEED_UNKNOWN);
-	root = device_get_parent(root);
-	if (root == NULL)
-		return (PCI_SPEED_UNKNOWN);
-	root = device_get_parent(root);
-	if (root == NULL)
+	if (dev == NULL || dev->dev.bsddev == NULL)
 		return (PCI_SPEED_UNKNOWN);
 
-	if (pci_get_vendor(root) == PCI_VENDOR_ID_VIA ||
-	    pci_get_vendor(root) == PCI_VENDOR_ID_SERVERWORKS)
-		return (PCI_SPEED_UNKNOWN);
-
-	if ((error = pci_find_extcap(root, PCIY_EXPRESS, &pos)) != 0)
-		return (PCI_SPEED_UNKNOWN);
-
-	lnkcap2 = pci_read_config(root, pos + PCIER_LINK_CAP2, 4);
-
-	if (lnkcap2) {	/* PCIe r3.0-compliant */
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_2_5GB)
-			return (PCIE_SPEED_2_5GT);
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_5_0GB)
-			return (PCIE_SPEED_5_0GT);
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_8_0GB)
-			return (PCIE_SPEED_8_0GT);
+	if (pcie_capability_read_dword(dev, PCI_EXP_LNKCAP2, &lnkcap2) == 0 &&
+	    lnkcap2 != 0) {	/* PCIe r3.0-compliant */
+		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_32_0GB)
+			return (PCIE_SPEED_32_0GT);
 		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_16_0GB)
 			return (PCIE_SPEED_16_0GT);
-	} else {	/* pre-r3.0 */
-		lnkcap = pci_read_config(root, pos + PCIER_LINK_CAP, 4);
-		if (lnkcap & PCI_EXP_LNKCAP_SLS_2_5GB)
-			return (PCIE_SPEED_2_5GT);
-		if (lnkcap & PCI_EXP_LNKCAP_SLS_5_0GB)
-			return (PCIE_SPEED_5_0GT);
-		if (lnkcap & PCI_EXP_LNKCAP_SLS_8_0GB)
+		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_8_0GB)
 			return (PCIE_SPEED_8_0GT);
-		if (lnkcap & PCI_EXP_LNKCAP_SLS_16_0GB)
+		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_5_0GB)
+			return (PCIE_SPEED_5_0GT);
+		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_2_5GB)
+			return (PCIE_SPEED_2_5GT);
+	}
+
+	if (pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &lnkcap) == 0 &&
+	    lnkcap != 0) {
+		switch (lnkcap & PCI_EXP_LNKCAP_SLS) {
+		case PCI_EXP_LNKCAP_SLS_32_0GB:
+			return (PCIE_SPEED_32_0GT);
+		case PCI_EXP_LNKCAP_SLS_16_0GB:
 			return (PCIE_SPEED_16_0GT);
+		case PCI_EXP_LNKCAP_SLS_8_0GB:
+			return (PCIE_SPEED_8_0GT);
+		case PCI_EXP_LNKCAP_SLS_5_0GB:
+			return (PCIE_SPEED_5_0GT);
+		case PCI_EXP_LNKCAP_SLS_2_5GB:
+			return (PCIE_SPEED_2_5GT);
+		}
 	}
 	return (PCI_SPEED_UNKNOWN);
 }
@@ -619,10 +727,11 @@ pcie_get_speed_cap(struct pci_dev *dev)
 static inline enum pcie_link_width
 pcie_get_width_cap(struct pci_dev *dev)
 {
-	uint32_t lnkcap;
+	u32 lnkcap = 0;
 
-	pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &lnkcap);
-	if (lnkcap)
+	if (dev != NULL &&
+	    pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &lnkcap) == 0 &&
+	    lnkcap != 0)
 		return ((lnkcap & PCI_EXP_LNKCAP_MLW) >> 4);
 
 	return (PCIE_LNK_WIDTH_UNKNOWN);
@@ -630,27 +739,30 @@ pcie_get_width_cap(struct pci_dev *dev)
 
 #include <linux/pci-dma-compat.h>
 
-struct linux_resource {
-	resource_size_t start;
-	resource_size_t end;
-};
-
-#define DEFINE_RES_MEM(_start, _size)		\
-	{					\
-		.start = (_start),		\
-		.end = (_start) + (_size) - 1,	\
-	}
-
-static inline resource_size_t
-resource_size(const struct linux_resource *res)
+static inline void
+linux_pci_restore_state(struct pci_dev *pdev)
 {
-	return res->end - res->start + 1;
+	(pci_restore_state)(pdev->dev.bsddev);
 }
 
-static inline bool
-resource_contains(struct linux_resource *a, struct linux_resource *b)
+#define pci_restore_state(x) _Generic((x),		\
+	struct pci_dev *: linux_pci_restore_state,	\
+	default: pci_restore_state)(x)
+
+
+static inline int
+pci_irq_vector(struct pci_dev *pdev, unsigned int nr)
 {
-	return a->start <= b->start && a->end >= b->end;
+	if (nr != 0)
+		return -EINVAL;
+	return (int)pdev->irq;
+}
+
+static inline void
+pci_free_irq_vectors(struct pci_dev *pdev)
+{
+	if (pdev->msi_enabled)
+		pci_disable_msi(pdev);
 }
 
 #endif /* LINUX_PCI_H */

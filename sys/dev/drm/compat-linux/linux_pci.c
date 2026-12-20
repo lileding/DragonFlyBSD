@@ -26,14 +26,35 @@
 
 #include <linux/pci.h>
 
+static int
+pcie_capability_offset(struct pci_dev *dev, int pos, int width)
+{
+	int base;
+
+	if ((pos & (width - 1)) || !pcie_capability_reg_implemented(dev, pos))
+		return -EINVAL;
+	base = pci_pcie_cap(dev);
+	return base ? base + pos : -EINVAL;
+}
+
+int
+pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *dst)
+{
+	int where = pcie_capability_offset(dev, pos, sizeof(*dst));
+
+	*dst = 0;
+	if (where < 0)
+		return where;
+	return pci_read_config_word(dev, where, dst);
+}
+
 int
 pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *dst)
 {
-	if (pos & 3)
-		return -EINVAL;
+	int where = pcie_capability_offset(dev, pos, sizeof(*dst));
 
-	if (!pcie_capability_reg_implemented(dev, pos))
-		return -EINVAL;
-
-	return pci_read_config_dword(dev, pci_pcie_cap(dev) + pos, dst);
+	*dst = 0;
+	if (where < 0)
+		return where;
+	return pci_read_config_dword(dev, where, dst);
 }
