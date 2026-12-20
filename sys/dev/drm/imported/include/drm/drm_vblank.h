@@ -111,8 +111,11 @@ struct drm_vblank_crtc_timer {
 	/**
 	 * @timer: The vblank's high-resolution timer
 	 */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use compat-linux/linux_hrtimer.c. */
 	struct hrtimer timer;
+#ifdef __DragonFly__ /* native/drm/drm_vblank_timer.c records the absolute deadline. */
+	ktime_t expires;
+#endif
 #else
 	struct timeout timer;
 #endif

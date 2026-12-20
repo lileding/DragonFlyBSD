@@ -2194,6 +2194,7 @@ err_free:
  * VBLANK timer
  */
 
+#ifndef __DragonFly__ /* native/drm/drm_vblank_timer.c owns hrtimer expiry and cancellation. */
 static void drm_vblank_timer_function(void *arg)
 {
 	struct drm_vblank_crtc_timer *vtimer = arg;
@@ -2350,3 +2351,4 @@ void drm_crtc_vblank_get_vblank_timeout(struct drm_crtc *crtc, ktime_t *vblank_t
 	*vblank_time = ktime_sub(*vblank_time, vtimer->interval);
 }
 EXPORT_SYMBOL(drm_crtc_vblank_get_vblank_timeout);
+#endif
