@@ -35,8 +35,10 @@
 #include "atombios_dp.h"
 #include "atombios_i2c.h"
 
+#ifndef __DragonFly__ /* Use compat-linux/linux_i2c.c instead of bitbang headers. */
 #include <dev/i2c/i2cvar.h>
 #include <dev/i2c/i2c_bitbang.h>
+#endif
 
 /* bit banging i2c */
 static int amdgpu_i2c_pre_xfer(struct i2c_adapter *i2c_adap)
@@ -155,6 +157,7 @@ static void amdgpu_i2c_set_data(void *i2c_priv, int data)
 	WREG32(rec->en_data_reg, val);
 }
 
+#ifndef __DragonFly__ /* compat-linux/linux_i2c.c handles adapter transfers. */
 void	amdgpu_bb_set_bits(void *, uint32_t);
 void	amdgpu_bb_set_dir(void *, uint32_t);
 uint32_t amdgpu_bb_read_bits(void *);
@@ -247,6 +250,7 @@ amdgpu_write_byte(void *cookie, u_int8_t byte, int flags)
 	return (i2c_bitbang_write_byte(cookie, byte, flags, &amdgpu_bbops));
 }
 
+#endif
 static const struct i2c_algorithm amdgpu_atombios_i2c_algo = {
 	.master_xfer = amdgpu_atombios_i2c_xfer,
 	.functionality = amdgpu_atombios_i2c_func,
@@ -289,7 +293,7 @@ struct amdgpu_i2c_chan *amdgpu_i2c_create(struct drm_device *dev,
 		snprintf(i2c->adapter.name, sizeof(i2c->adapter.name),
 			 "AMDGPU i2c bit bus %s", name);
 		i2c->adapter.algo_data = &i2c->bit;
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Register the DRM I2C adapter. */
 		i2c->bit.pre_xfer = amdgpu_i2c_pre_xfer;
 		i2c->bit.post_xfer = amdgpu_i2c_post_xfer;
 		i2c->bit.setsda = amdgpu_i2c_set_data;
@@ -347,9 +351,19 @@ void amdgpu_i2c_fini(struct amdgpu_device *adev)
 {
 	int i;
 
+#ifdef __DragonFly__ /* Unregister the adapter before freeing its storage. */
+	for (i = 0; i < AMDGPU_MAX_I2C_BUS; i++) {
+		if (adev->i2c_bus[i]) {
+			i2c_del_adapter(&adev->i2c_bus[i]->adapter);
+			kfree(adev->i2c_bus[i]);
+			adev->i2c_bus[i] = NULL;
+		}
+	}
+#else
 	for (i = 0; i < AMDGPU_MAX_I2C_BUS; i++)
 		if (adev->i2c_bus[i])
 			adev->i2c_bus[i] = NULL;
+#endif
 }
 
 /* looks up bus based on id */
