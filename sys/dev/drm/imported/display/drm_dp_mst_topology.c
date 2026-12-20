@@ -5982,7 +5982,7 @@ static const struct i2c_algorithm drm_dp_mst_i2c_algo = {
 static int drm_dp_mst_register_i2c_bus(struct drm_dp_mst_port *port)
 {
 	struct drm_dp_aux *aux = &port->aux;
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Name the DDC bus via its parent device. */
 	struct device *parent_dev = port->mgr->dev->dev;
 #endif
 

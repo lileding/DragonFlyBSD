@@ -418,12 +418,14 @@ int mipi_dsi_detach(struct mipi_dsi_device *dsi)
 }
 EXPORT_SYMBOL(mipi_dsi_detach);
 
+#ifndef __DragonFly__ /* No managed DSI detach action is registered. */
 static void devm_mipi_dsi_detach(void *arg)
 {
 	struct mipi_dsi_device *dsi = arg;
 
 	mipi_dsi_detach(dsi);
 }
+#endif
 
 /**
  * devm_mipi_dsi_attach - Attach a MIPI-DSI device to its DSI Host
@@ -439,6 +441,7 @@ static void devm_mipi_dsi_detach(void *arg)
 int devm_mipi_dsi_attach(struct device *dev,
 			 struct mipi_dsi_device *dsi)
 {
+#ifndef __DragonFly__ /* Reject attach before acquiring an unmanaged device. */
 	int ret;
 
 	ret = mipi_dsi_attach(dsi);
@@ -453,6 +456,9 @@ int devm_mipi_dsi_attach(struct device *dev,
 		return ret;
 
 	return 0;
+#endif
+#else
+	return -EOPNOTSUPP;
 #endif
 }
 EXPORT_SYMBOL_GPL(devm_mipi_dsi_attach);

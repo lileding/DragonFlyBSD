@@ -28,13 +28,19 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#ifdef __DragonFly__ /* Declare seq_file and kernel helpers before bitfield.h. */
+#include <linux/seq_file.h>
+#include <linux/kernel.h>
+#endif
 #include <linux/bitfield.h>
 #include <linux/byteorder/generic.h>
 #include <linux/cec.h>
 #include <linux/export.h>
 #include <linux/hdmi.h>
 #include <linux/i2c.h>
+#ifndef __DragonFly__ /* Already included before bitfield.h. */
 #include <linux/kernel.h>
+#endif
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/seq_buf.h>
@@ -50,6 +56,9 @@
 #include "drm_crtc_internal.h"
 #include "drm_displayid_internal.h"
 #include "drm_internal.h"
+#ifdef __DragonFly__ /* Supply the EDID diagnostic string helpers. */
+#include <linux/string_choices.h>
+#endif
 
 static int oui(u8 first, u8 second, u8 third)
 {
@@ -2117,7 +2126,7 @@ static struct edid *edid_filter_invalid_blocks(struct edid *edid,
 
 	*alloc_size = edid_size_by_blocks(valid_blocks);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Our krealloc preserves the old bytes. */
 	new = krealloc(edid, *alloc_size, GFP_KERNEL);
 	if (!new)
 		kfree(edid);
@@ -2419,7 +2428,7 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 		goto ok;
 
 	alloc_size = edid_size(edid);
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Our krealloc preserves the old bytes. */
 	new = krealloc(edid, alloc_size, GFP_KERNEL);
 	if (!new)
 		goto fail;
@@ -2459,7 +2468,7 @@ static struct edid *_drm_do_get_edid(struct drm_connector *connector,
 			if (eeodb > num_blocks) {
 				num_blocks = eeodb;
 				alloc_size = edid_size_by_blocks(num_blocks);
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Our krealloc preserves the old bytes. */
 				new = krealloc(edid, alloc_size, GFP_KERNEL);
 				if (!new)
 					goto fail;
@@ -6055,7 +6064,7 @@ static void parse_cta_vdb(struct drm_connector *connector, const struct cea_db *
 		return;
 
 	/* Gracefully handle multiple VDBs, however unlikely that is */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Our krealloc preserves the old bytes. */
 	vics = krealloc(info->vics, info->vics_len + len, GFP_KERNEL);
 	if (!vics)
 		return;
