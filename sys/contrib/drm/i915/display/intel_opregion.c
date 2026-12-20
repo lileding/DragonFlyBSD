@@ -913,7 +913,7 @@ int intel_opregion_setup(struct intel_display *display)
 
 	INIT_WORK(&opregion->asle_work, asle_work);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use memremap and memunmap for ACPI memory. */
 	base = memremap(asls, OPREGION_SIZE, MEMREMAP_WB);
 	if (!base) {
 		err = -ENOMEM;
@@ -1005,7 +1005,7 @@ int intel_opregion_setup(struct intel_display *display)
 			rvda += asls;
 		}
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use memremap and memunmap for ACPI memory. */
 		opregion->rvda = memremap(rvda, opregion->asle->rvds,
 					  MEMREMAP_WB);
 #else
@@ -1019,7 +1019,11 @@ int intel_opregion_setup(struct intel_display *display)
 
 		vbt = opregion->rvda;
 		vbt_size = opregion->asle->rvds;
+#ifdef __DragonFly__ /* An unavailable VBT mapping cannot be validated. */
+		if (vbt && intel_bios_is_valid_vbt(display, vbt, vbt_size)) {
+#else
 		if (intel_bios_is_valid_vbt(display, vbt, vbt_size)) {
+#endif
 			drm_dbg_kms(display->drm,
 				    "Found valid VBT in ACPI OpRegion (RVDA)\n");
 			opregion->vbt = vbt;
@@ -1028,7 +1032,7 @@ int intel_opregion_setup(struct intel_display *display)
 		} else {
 			drm_dbg_kms(display->drm,
 				    "Invalid VBT in ACPI OpRegion (RVDA)\n");
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use memremap and memunmap for ACPI memory. */
 			memunmap(opregion->rvda);
 #else
 			bus_space_unmap(dev_priv->bst, dev_priv->opregion_rvda_ioh,
@@ -1049,7 +1053,11 @@ int intel_opregion_setup(struct intel_display *display)
 	vbt_size = (mboxes & MBOX_ASLE_EXT) ?
 		OPREGION_ASLE_EXT_OFFSET : OPREGION_SIZE;
 	vbt_size -= OPREGION_VBT_OFFSET;
+#ifdef __DragonFly__ /* An unavailable VBT mapping cannot be validated. */
+	if (vbt && intel_bios_is_valid_vbt(display, vbt, vbt_size)) {
+#else
 	if (intel_bios_is_valid_vbt(display, vbt, vbt_size)) {
+#endif
 		drm_dbg_kms(display->drm,
 			    "Found valid VBT in ACPI OpRegion (Mailbox #4)\n");
 		opregion->vbt = vbt;
@@ -1063,7 +1071,7 @@ out:
 	return 0;
 
 err_out:
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Use memremap and memunmap for ACPI memory. */
 	memunmap(base);
 #else
 	bus_space_unmap(dev_priv->bst, dev_priv->opregion_ioh, OPREGION_SIZE);
@@ -1303,10 +1311,12 @@ void intel_opregion_unregister(struct intel_display *display)
 	if (!opregion)
 		return;
 
+#ifndef __DragonFly__ /* No ACPI notifier was installed. */
 	if (opregion->acpi_notifier.notifier_call) {
 		unregister_acpi_notifier(&opregion->acpi_notifier);
 		opregion->acpi_notifier.notifier_call = NULL;
 	}
+#endif
 }
 
 void intel_opregion_cleanup(struct intel_display *display)
@@ -1317,7 +1327,7 @@ void intel_opregion_cleanup(struct intel_display *display)
 	if (!opregion)
 		return;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Release the mappings acquired by setup. */
 	memunmap(opregion->header);
 	if (opregion->rvda)
 		memunmap(opregion->rvda);

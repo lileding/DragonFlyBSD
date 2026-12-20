@@ -88,7 +88,7 @@ static void pci_read_block(struct intel_rom *rom, void *data,
 
 static void pci_free(struct intel_rom *rom)
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Release the PCI ROM mapping. */
 	pci_unmap_rom(rom->pdev, rom->oprom);
 #endif
 }
@@ -103,7 +103,7 @@ struct intel_rom *intel_rom_pci(struct drm_i915_private *i915)
 
 	rom->pdev = i915->drm.pdev;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Map the vgapci BIOS via compat-linux/include/linux/pci.h. */
 	rom->oprom = pci_map_rom(rom->pdev, &rom->size);
 #else
 	rom->oprom = (u8 *)ISA_HOLE_VADDR(VGA_BIOS_ADDR);
