@@ -816,6 +816,407 @@ nvgsp_vmm_mark_spt_range_from_pte(struct nvgsp_vmm_user_pt *pt,
 	    pte != 0 && pte != sparse_pte, pte == sparse_pte);
 }
 
+enum nvgsp_vmm_clear_purpose {
+	NVGSP_VMM_CLEAR_FINAL_INVALID = 0,
+	NVGSP_VMM_CLEAR_CONFLICT,
+};
+
+static void nvgsp_vmm_note_bulk_write(struct nvgsp_vmm *vmm,
+    uint8_t page_shift, uint64_t count);
+static void nvgsp_vmm_note_bulk_clear(struct nvgsp_vmm *vmm,
+    uint8_t page_shift, uint64_t count);
+static void nvgsp_vmm_note_skip_clear(struct nvgsp_vmm *vmm,
+    uint8_t page_shift, uint64_t count);
+static void nvgsp_vmm_note_conflict_clear(struct nvgsp_vmm *vmm,
+    uint8_t page_shift, uint64_t count);
+static void nvgsp_vmm_note_final_clear(struct nvgsp_vmm *vmm,
+    uint8_t page_shift, uint64_t count);
+static void nvgsp_vmm_note_clear_by_purpose(struct nvgsp_vmm *vmm,
+    enum nvgsp_vmm_clear_purpose purpose, uint8_t page_shift,
+    uint64_t count);
+
+/*
+ * nvgsp_vmm_clear_lpt_range_purpose()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT.  It does not allocate or free
+ *   page-table pages and does not change the VM_BIND tracker.
+ *
+ * Lifetime:
+ *   The PT must remain linked in vmm while the LPT entries are cleared.
+ *   Callers must keep any higher-level binding state consistent with the
+ *   cleared big-page coverage before publishing the final VMM flush.
+ *
+ * Threading:
+ *   Callers hold vmm->tok.  The clear is a synchronous BAR1 write; the caller
+ *   owns the final flush/TLB invalidate boundary.
+ */
+static void
+nvgsp_vmm_clear_lpt_range_purpose(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t lpt_idx, uint32_t count,
+    enum nvgsp_vmm_clear_purpose purpose)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	uint32_t cleared, end, cur;
+
+	if (count == 0)
+		return;
+	end = lpt_idx + count;
+	cleared = 0;
+	cur = lpt_idx;
+	while (cur < end) {
+		uint32_t start, run;
+
+		while (cur < end &&
+		    (((pt->valid_lpt_mask | pt->sparse_lpt_mask) &
+		    (1U << cur)) == 0))
+			cur++;
+		start = cur;
+		while (cur < end &&
+		    (((pt->valid_lpt_mask | pt->sparse_lpt_mask) &
+		    (1U << cur)) != 0))
+			cur++;
+		run = cur - start;
+		if (run == 0)
+			continue;
+
+		/* Software leaf-state is the fact source; skip empty LPT slots. */
+		nvgsp_vmm_lpt_mark_range_state(pt, start, run, 0, 0);
+		nvgsp_bar_set_bar1_region64(sc,
+		    pt->lpt.bar1_gva + (uint64_t)start * 8, 0, run);
+		vmm->stats.pte_fast_clear_count += run;
+		vmm->stats.pte_fast_invalid_clear_count += run;
+		nvgsp_vmm_note_bulk_clear(vmm, NVGSP_GMMU_LPT_SHIFT, run);
+		vmm->stats.pte_leaf_clear_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_LPT_SHIFT)] +=
+		    run;
+		nvgsp_vmm_note_clear_by_purpose(vmm, purpose,
+		    NVGSP_GMMU_LPT_SHIFT, run);
+		cleared += run;
+	}
+	if (count > cleared)
+		nvgsp_vmm_note_skip_clear(vmm, NVGSP_GMMU_LPT_SHIFT,
+		    count - cleared);
+}
+
+static void
+nvgsp_vmm_clear_lpt_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t lpt_idx, uint32_t count)
+{
+	nvgsp_vmm_clear_lpt_range_purpose(vmm, pt, lpt_idx, count,
+	    NVGSP_VMM_CLEAR_CONFLICT);
+}
+
+static void
+nvgsp_vmm_clear_lpt_for_spt_range_purpose(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint32_t count,
+    enum nvgsp_vmm_clear_purpose purpose)
+{
+	uint32_t lpt_start, lpt_end;
+
+	if (count == 0)
+		return;
+	lpt_start = spt_idx / NVGSP_GMMU_LPT_SPTE_COUNT;
+	lpt_end = (spt_idx + count + NVGSP_GMMU_LPT_SPTE_COUNT - 1) /
+	    NVGSP_GMMU_LPT_SPTE_COUNT;
+	nvgsp_vmm_clear_lpt_range_purpose(vmm, pt, lpt_start,
+	    lpt_end - lpt_start, purpose);
+}
+
+static void
+nvgsp_vmm_clear_lpt_for_spt_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint32_t count)
+{
+	nvgsp_vmm_clear_lpt_for_spt_range_purpose(vmm, pt, spt_idx,
+	    count, NVGSP_VMM_CLEAR_CONFLICT);
+}
+
+static int
+nvgsp_vmm_write_pt_pte(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint64_t va, uint64_t pte)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	uint32_t spt_idx;
+
+	spt_idx = nvgsp_vmm_spt_idx(va);
+	nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx, 1);
+	nvgsp_vmm_mark_spt_from_pte(pt, spt_idx, pte);
+	nvgsp_bar_wr64_bar1(sc, pt->spt.bar1_gva + spt_idx * 8, pte);
+	vmm->stats.pte_read_modify_write_count++;
+	if (pte != 0 && pte != nvgsp_pte_to_sparse()) {
+		vmm->stats.pte_leaf_write_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)]++;
+	} else {
+		vmm->stats.pte_leaf_clear_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)]++;
+	}
+	return (0);
+}
+
+static int
+nvgsp_vmm_write_pte(struct nvgsp_vmm *vmm, uint64_t va, uint64_t pte)
+{
+	struct nvgsp_vmm_user_pt *pt;
+	int err;
+
+	err = nvgsp_vmm_user_pt_get(vmm, va, &pt);
+	if (err != 0)
+		return (err);
+	return (nvgsp_vmm_write_pt_pte(vmm, pt, va, pte));
+}
+
+/*
+ * nvgsp_vmm_write_new_valid_pt_pte()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT. It does not allocate page-table
+ *   pages or retain caller-owned mapping state.
+ *
+ * Lifetime:
+ *   The PT must remain linked in vmm while this helper writes the PTE. Callers
+ *   hold vmm->tok and pass an spt_idx within that PT.
+ *
+ * Threading:
+ *   Writes one valid leaf PTE synchronously through BAR1. The caller owns the
+ *   final flush/TLB invalidate boundary.
+ */
+static void
+nvgsp_vmm_write_new_valid_pt_pte_raw(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint64_t pte)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+
+	nvgsp_vmm_spt_mark_state(pt, spt_idx, 1, 0);
+	nvgsp_bar_wr64_bar1(sc, pt->spt.bar1_gva + spt_idx * 8, pte);
+	vmm->stats.pte_fast_write_count++;
+	vmm->stats.pte_leaf_write_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)]++;
+}
+
+static void
+nvgsp_vmm_write_new_valid_pt_pte(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint64_t pte)
+{
+	nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx, 1);
+	nvgsp_vmm_write_new_valid_pt_pte_raw(vmm, pt, spt_idx, pte);
+}
+
+/*
+ * nvgsp_vmm_write_new_valid_pt_pte_linear()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT. It does not allocate page-table
+ *   pages or retain caller-owned mapping state.
+ *
+ * Lifetime:
+ *   The PT must remain linked in vmm while this helper writes the PTE range.
+ *   The written PTEs become visible to the GPU only after the caller performs
+ *   the enclosing VMM flush/TLB invalidate.
+ *
+ * Threading:
+ *   Writes valid leaf PTEs synchronously through BAR1. Callers hold vmm->tok
+ *   and own the final flush/TLB invalidate boundary.
+ */
+static void
+nvgsp_vmm_write_new_valid_pt_pte_linear(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint64_t first_pte,
+    uint64_t pte_step, uint32_t count)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+
+	if (count == 0)
+		return;
+
+	nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx, count);
+	nvgsp_vmm_spt_mark_range_state(pt, spt_idx, count, 1, 0);
+	nvgsp_bar_write_bar1_linear_region64(sc,
+	    pt->spt.bar1_gva + (uint64_t)spt_idx * 8, first_pte, pte_step,
+	    count);
+	vmm->stats.pte_fast_write_count += count;
+	vmm->stats.pte_leaf_write_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)] += count;
+}
+
+/*
+ * nvgsp_vmm_write_new_valid_pt_pte_paddrs()
+ *
+ * Ownership:
+ *   Borrows vmm, an already-owned user PT, and a caller-owned DMA paddr
+ *   snapshot.  It does not allocate page-table storage or retain the paddr
+ *   array after returning.
+ *
+ * Lifetime:
+ *   paddrs must cover count 4 KiB leaves starting at spt_idx.  The PT remains
+ *   owned by vmm and the written PTEs become visible only after the enclosing
+ *   VM_BIND flush/TLB invalidate.
+ *
+ * Threading:
+ *   Callers hold vmm->tok and own the surrounding VM_BIND serialization.  This
+ *   helper performs synchronous BAR1 writes and batches software leaf-state
+ *   updates for one prepared SPT chunk.
+ */
+static void
+nvgsp_vmm_write_new_valid_pt_pte_paddrs(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx,
+    const vm_paddr_t *paddrs, uint32_t count, uint64_t kind_bits)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	const uint64_t pte_step = NVGSP_GMMU_PT_PAGE_SIZE >> NVGSP_PT_ADDR_SHIFT;
+	uint32_t run_start;
+
+	if (count == 0)
+		return;
+
+	nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx, count);
+	nvgsp_vmm_spt_mark_range_state(pt, spt_idx, count, 1, 0);
+	for (run_start = 0; run_start < count;) {
+		uint32_t run = 1;
+		uint64_t first_paddr = (uint64_t)paddrs[run_start];
+		uint64_t first_pte = nvgsp_pte_to_sysmem(first_paddr) |
+		    kind_bits;
+
+		while (run_start + run < count &&
+		    (uint64_t)paddrs[run_start + run] ==
+		    first_paddr + (uint64_t)run * NVGSP_GMMU_PT_PAGE_SIZE) {
+			run++;
+		}
+		nvgsp_bar_write_bar1_linear_region64(sc,
+		    pt->spt.bar1_gva +
+		    (uint64_t)(spt_idx + run_start) * 8,
+		    first_pte, pte_step, run);
+		run_start += run;
+	}
+	vmm->stats.pte_fast_write_count += count;
+	vmm->stats.pte_leaf_write_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)] += count;
+}
+
+static int
+nvgsp_vmm_write_new_valid_pte(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t pte)
+{
+	struct nvgsp_vmm_user_pt *pt;
+	uint32_t spt_idx;
+	int err;
+
+	err = nvgsp_vmm_user_pt_get(vmm, va, &pt);
+	if (err != 0)
+		return (err);
+
+	spt_idx = nvgsp_vmm_spt_idx(va);
+	nvgsp_vmm_write_new_valid_pt_pte(vmm, pt, spt_idx, pte);
+	return (0);
+}
+
+static uint32_t
+nvgsp_vmm_spt_chunk_count(uint64_t va, uint64_t size)
+{
+	uint64_t remaining_pages = size / NVGSP_GMMU_PT_PAGE_SIZE;
+	uint32_t spt_idx = nvgsp_vmm_spt_idx(va);
+
+	return ((uint32_t)MIN(remaining_pages,
+	    NVGSP_GMMU_SPT_ENTRIES - spt_idx));
+}
+
+static uint32_t
+nvgsp_vmm_lpt_chunk_count(uint64_t va, uint64_t size)
+{
+	uint64_t remaining_pages = size / NVGSP_GMMU_LPT_PAGE_SIZE;
+	uint32_t lpt_idx = nvgsp_vmm_lpt_idx(va);
+
+	return ((uint32_t)MIN(remaining_pages,
+	    NVGSP_GMMU_LPT_ENTRIES - lpt_idx));
+}
+
+static uint64_t
+nvgsp_vmm_user_pt_chunk_size(uint64_t va, uint64_t size)
+{
+	uint64_t pt_offset;
+	uint64_t pt_remaining;
+
+	pt_offset = va & ((1ULL << NVGSP_GMMU_PD0_SHIFT) - 1);
+	pt_remaining = (1ULL << NVGSP_GMMU_PD0_SHIFT) - pt_offset;
+	return (MIN(size, pt_remaining));
+}
+
+static void
+nvgsp_vmm_note_bulk_write(struct nvgsp_vmm *vmm, uint8_t page_shift,
+    uint64_t count)
+{
+	uint32_t bucket;
+
+	if (count == 0)
+		return;
+	bucket = nvgsp_vmm_page_shift_bucket(page_shift);
+	vmm->stats.pte_bulk_write_count++;
+	vmm->stats.pte_bulk_write_pages += count;
+	vmm->stats.pte_write_batch_count[bucket]++;
+}
+
+static void
+nvgsp_vmm_note_bulk_clear(struct nvgsp_vmm *vmm, uint8_t page_shift,
+    uint64_t count)
+{
+	uint32_t bucket;
+
+	if (count == 0)
+		return;
+	bucket = nvgsp_vmm_page_shift_bucket(page_shift);
+	vmm->stats.pte_bulk_clear_count++;
+	vmm->stats.pte_bulk_clear_pages += count;
+	vmm->stats.pte_clear_batch_count[bucket]++;
+}
+
+static void
+nvgsp_vmm_note_skip_clear(struct nvgsp_vmm *vmm, uint8_t page_shift,
+    uint64_t count)
+{
+	uint32_t bucket;
+
+	if (count == 0)
+		return;
+	bucket = nvgsp_vmm_page_shift_bucket(page_shift);
+	vmm->stats.pte_skip_clear_count[bucket]++;
+	vmm->stats.pte_skip_clear_pages[bucket] += count;
+}
+
+static void
+nvgsp_vmm_note_conflict_clear(struct nvgsp_vmm *vmm, uint8_t page_shift,
+    uint64_t count)
+{
+	uint32_t bucket;
+
+	if (count == 0)
+		return;
+	bucket = nvgsp_vmm_page_shift_bucket(page_shift);
+	vmm->stats.pte_conflict_clear_count[bucket]++;
+	vmm->stats.pte_conflict_clear_pages[bucket] += count;
+}
+
+static void
+nvgsp_vmm_note_final_clear(struct nvgsp_vmm *vmm, uint8_t page_shift,
+    uint64_t count)
+{
+	uint32_t bucket;
+
+	if (count == 0)
+		return;
+	bucket = nvgsp_vmm_page_shift_bucket(page_shift);
+	vmm->stats.pte_final_clear_count[bucket]++;
+	vmm->stats.pte_final_clear_pages[bucket] += count;
+}
+
+static void
+nvgsp_vmm_note_clear_by_purpose(struct nvgsp_vmm *vmm,
+    enum nvgsp_vmm_clear_purpose purpose, uint8_t page_shift,
+    uint64_t count)
+{
+	if (purpose == NVGSP_VMM_CLEAR_CONFLICT)
+		nvgsp_vmm_note_conflict_clear(vmm, page_shift, count);
+	else
+		nvgsp_vmm_note_final_clear(vmm, page_shift, count);
+}
+
 /*
  * nvgsp_vmm_ensure_pt_range()
  *
@@ -1012,6 +1413,256 @@ nvgsp_vmm_user_pt_find_va(struct nvgsp_vmm *vmm, uint64_t va)
 
 	return (nvgsp_vmm_user_pt_find(vmm, pd2_idx, pd1_idx,
 	    pd0_idx));
+}
+
+/*
+ * nvgsp_vmm_clear_live_spt_range()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT.  It rewrites only SPT leaves
+ *   whose software state is currently valid or sparse; empty leaves are left
+ *   untouched and reported to the caller by the returned count.
+ *
+ * Lifetime:
+ *   The PT must remain linked in vmm while the helper updates software
+ *   leaf-state and matching BAR1 PTE storage.  The caller owns the final
+ *   flush/TLB invalidate boundary.
+ *
+ * Threading:
+ *   Callers hold vmm->tok.  The helper performs no allocation, BO lookup,
+ *   mapping-tree edit, or GPU fence wait.
+ */
+static uint32_t
+nvgsp_vmm_clear_live_spt_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint32_t count)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	uint32_t cleared, cur, end;
+
+	if (count == 0)
+		return (0);
+	cleared = 0;
+	cur = spt_idx;
+	end = spt_idx + count;
+	while (cur < end) {
+		uint32_t start, run;
+
+		while (cur < end &&
+		    !nvgsp_vmm_spt_mask_test(pt->valid_spt_mask, cur) &&
+		    !nvgsp_vmm_spt_mask_test(pt->sparse_spt_mask, cur))
+			cur++;
+		start = cur;
+		while (cur < end &&
+		    (nvgsp_vmm_spt_mask_test(pt->valid_spt_mask, cur) ||
+		    nvgsp_vmm_spt_mask_test(pt->sparse_spt_mask, cur)))
+			cur++;
+		run = cur - start;
+		if (run == 0)
+			continue;
+
+		nvgsp_vmm_spt_mark_range_state(pt, start, run, 0, 0);
+		nvgsp_bar_set_bar1_region64(sc,
+		    pt->spt.bar1_gva + (uint64_t)start * 8, 0, run);
+		vmm->stats.pte_fast_clear_count += run;
+		vmm->stats.pte_fast_invalid_clear_count += run;
+		nvgsp_vmm_note_bulk_clear(vmm, NVGSP_GMMU_SPT_SHIFT, run);
+		vmm->stats.pte_leaf_clear_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)] +=
+		    run;
+		cleared += run;
+	}
+	return (cleared);
+}
+
+/*
+ * nvgsp_vmm_write_old_valid_pte_range()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT.  It does not allocate or free
+ *   page-table pages and does not change sparse-region ownership.
+ *
+ * Lifetime:
+ *   The PT must remain linked in vmm for the duration of the call.  Callers
+ *   hold vmm->tok while walking the range.
+ *
+ * Threading:
+ *   Writes a contiguous run of leaf PTEs synchronously through BAR1.  The
+ *   caller is responsible for the final VMM flush/TLB invalidate boundary.
+ */
+static void
+nvgsp_vmm_write_old_valid_pte_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t spt_idx, uint32_t count,
+    uint64_t pte, enum nvgsp_vmm_clear_purpose purpose)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	uint32_t cleared;
+
+	if (count == 0)
+		return;
+	if (pte == 0) {
+		nvgsp_vmm_clear_lpt_for_spt_range_purpose(vmm, pt, spt_idx,
+		    count, purpose);
+		cleared = nvgsp_vmm_clear_live_spt_range(vmm, pt, spt_idx,
+		    count);
+		nvgsp_vmm_note_clear_by_purpose(vmm, purpose,
+		    NVGSP_GMMU_SPT_SHIFT, cleared);
+		if (count > cleared)
+			nvgsp_vmm_note_skip_clear(vmm, NVGSP_GMMU_SPT_SHIFT,
+			    count - cleared);
+		return;
+	}
+
+	nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx, count);
+	nvgsp_vmm_mark_spt_range_from_pte(pt, spt_idx, count, pte);
+	nvgsp_bar_set_bar1_region64(sc, pt->spt.bar1_gva + spt_idx * 8,
+	    pte, count);
+	vmm->stats.pte_fast_clear_count += count;
+	if (pte == nvgsp_pte_to_sparse())
+		vmm->stats.pte_fast_sparse_clear_count += count;
+	nvgsp_vmm_note_bulk_clear(vmm, NVGSP_GMMU_SPT_SHIFT, count);
+	vmm->stats.pte_leaf_clear_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_SPT_SHIFT)] += count;
+}
+
+/*
+ * nvgsp_vmm_clear_spt_for_lpt_range()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT.  The helper only updates the
+ *   small-page PTE storage covered by the requested big-page range.
+ *
+ * Lifetime:
+ *   The caller must ensure any live VM_BIND records covering the same range
+ *   either match the new big-page mapping or have already been materialized
+ *   into 4 KiB mappings before this clear is published.
+ *
+ * Threading:
+ *   Callers hold vmm->tok and own the final flush/TLB invalidate boundary.
+ */
+static void
+nvgsp_vmm_clear_spt_for_lpt_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t lpt_idx, uint32_t count)
+{
+	uint32_t cleared, spt_count, spt_idx;
+
+	if (count == 0)
+		return;
+	spt_idx = lpt_idx * NVGSP_GMMU_LPT_SPTE_COUNT;
+	spt_count = count * NVGSP_GMMU_LPT_SPTE_COUNT;
+	cleared = nvgsp_vmm_clear_live_spt_range(vmm, pt, spt_idx,
+	    spt_count);
+	nvgsp_vmm_note_conflict_clear(vmm, NVGSP_GMMU_SPT_SHIFT, cleared);
+	if (spt_count > cleared)
+		nvgsp_vmm_note_skip_clear(vmm, NVGSP_GMMU_SPT_SHIFT,
+		    spt_count - cleared);
+}
+
+/*
+ * nvgsp_vmm_clear_spt_for_lpt_invalid_range()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT.  It clears only live SPT leaves
+ *   covered by a final invalid LPT target; it does not consume mapping or
+ *   sparse-region ownership.
+ *
+ * Lifetime:
+ *   The PT remains linked for the caller's paired LPT invalid write.  The
+ *   target range becomes semantically empty only after both SPT and LPT writes
+ *   are visible and the caller performs the final invalidate.
+ *
+ * Threading:
+ *   Callers hold vmm->tok.  The explicit purpose marks whether this clear is
+ *   final invalid state or conflict resolution for a following target leaf.
+ */
+static void
+nvgsp_vmm_clear_spt_for_lpt_invalid_range(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t lpt_idx, uint32_t count,
+    enum nvgsp_vmm_clear_purpose purpose)
+{
+	uint32_t cleared, spt_count, spt_idx;
+
+	if (count == 0)
+		return;
+	spt_idx = lpt_idx * NVGSP_GMMU_LPT_SPTE_COUNT;
+	spt_count = count * NVGSP_GMMU_LPT_SPTE_COUNT;
+	cleared = nvgsp_vmm_clear_live_spt_range(vmm, pt, spt_idx,
+	    spt_count);
+	nvgsp_vmm_note_clear_by_purpose(vmm, purpose,
+	    NVGSP_GMMU_SPT_SHIFT, cleared);
+	if (spt_count > cleared)
+		nvgsp_vmm_note_skip_clear(vmm, NVGSP_GMMU_SPT_SHIFT,
+		    spt_count - cleared);
+}
+
+/*
+ * nvgsp_vmm_write_new_valid_lpt_pte_linear()
+ *
+ * Ownership:
+ *   Borrows vmm and an already-owned user PT.  It writes the big-page leaf PT
+ *   only; caller-owned BO/binding state is not retained.
+ *
+ * Lifetime:
+ *   The PT must remain linked until the write completes.  The mapping becomes
+ *   visible to the GPU only after the caller's final VMM flush/TLB invalidate.
+ *
+ * Threading:
+ *   Callers hold vmm->tok.  This is synchronous BAR1 MMIO and does not wait on
+ *   GPU execution fences.
+ */
+static void
+nvgsp_vmm_write_new_valid_lpt_pte_linear(struct nvgsp_vmm *vmm,
+    struct nvgsp_vmm_user_pt *pt, uint32_t lpt_idx, uint64_t first_pte,
+    uint64_t pte_step, uint32_t count)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+
+	if (count == 0)
+		return;
+
+	nvgsp_vmm_clear_spt_for_lpt_range(vmm, pt, lpt_idx, count);
+	nvgsp_vmm_lpt_mark_range_state(pt, lpt_idx, count, 1, 0);
+	nvgsp_bar_write_bar1_linear_region64(sc,
+	    pt->lpt.bar1_gva + (uint64_t)lpt_idx * 8, first_pte, pte_step,
+	    count);
+	vmm->stats.pte_fast_write_count += count;
+	vmm->stats.pte_leaf_write_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_LPT_SHIFT)] += count;
+}
+
+static struct nvgsp_vmm_pd0 *
+nvgsp_vmm_pd0_find_va(struct nvgsp_vmm *vmm, uint64_t va,
+    uint32_t *pd0_idxp)
+{
+	uint32_t pd2_idx = (uint32_t)((va >> NVGSP_GMMU_PD2_SHIFT) &
+	    (NVGSP_GMMU_PD2_ENTRIES - 1));
+	uint32_t pd1_idx = (uint32_t)((va >> NVGSP_GMMU_PD1_SHIFT) &
+	    (NVGSP_GMMU_PD1_ENTRIES - 1));
+	uint32_t pd0_idx = (uint32_t)((va >> NVGSP_GMMU_PD0_SHIFT) &
+	    (NVGSP_GMMU_PD0_ENTRIES - 1));
+
+	if (pd0_idxp != NULL)
+		*pd0_idxp = pd0_idx;
+	return (nvgsp_vmm_pd0_find(vmm, pd2_idx, pd1_idx));
+}
+
+static int
+nvgsp_vmm_pt_has_sparse_region(struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_user_pt *pt)
+{
+	struct nvgsp_vmm_sparse_region *region;
+	uint64_t pt_start, pt_end;
+
+	pt_start = ((uint64_t)pt->pd2_idx << NVGSP_GMMU_PD2_SHIFT) |
+	    ((uint64_t)pt->pd1_idx << NVGSP_GMMU_PD1_SHIFT) |
+	    ((uint64_t)pt->pd0_idx << NVGSP_GMMU_PD0_SHIFT);
+	pt_end = pt_start + (1ULL << NVGSP_GMMU_PD0_SHIFT);
+
+	LIST_FOREACH(region, &vmm->sparse_regions, link) {
+		if (nvgsp_vmm_sparse_region_overlaps_range(region,
+		    pt_start, pt_end - pt_start))
+			return (1);
+	}
+	return (0);
 }
 
 /*
@@ -1220,6 +1871,923 @@ nvgsp_vmm_skip_clear_full_pt(struct nvgsp_vmm *vmm,
 	nvgsp_vmm_note_pt_skip_clear(vmm, pt, purpose);
 	nvgsp_vmm_free_pt(vmm, pt, 0);
 	return (true);
+}
+
+static void
+nvgsp_vmm_read_pte(struct nvgsp_vmm *vmm, uint64_t va,
+    struct nvgsp_vmm_pte_info *info)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	struct nvgsp_vmm_user_pt *pt;
+	uint32_t pd2_idx, pd1_idx, pd0_idx, lpt_idx, spt_idx;
+
+	pd2_idx = (uint32_t)((va >> NVGSP_GMMU_PD2_SHIFT) &
+	    (NVGSP_GMMU_PD2_ENTRIES - 1));
+	pd1_idx = (uint32_t)((va >> NVGSP_GMMU_PD1_SHIFT) &
+	    (NVGSP_GMMU_PD1_ENTRIES - 1));
+	pd0_idx = (uint32_t)((va >> NVGSP_GMMU_PD0_SHIFT) &
+	    (NVGSP_GMMU_PD0_ENTRIES - 1));
+	lpt_idx = nvgsp_vmm_lpt_idx(va);
+	spt_idx = nvgsp_vmm_spt_idx(va);
+
+	bzero(info, sizeof(*info));
+	info->va = va;
+	info->pd2_idx = pd2_idx;
+	info->pd1_idx = pd1_idx;
+	info->pd0_idx = pd0_idx;
+	info->lpt_idx = lpt_idx;
+	info->spt_idx = spt_idx;
+
+	lwkt_gettoken(&vmm->tok);
+	pt = nvgsp_vmm_user_pt_find(vmm, pd2_idx, pd1_idx, pd0_idx);
+	if (pt == NULL) {
+		lwkt_reltoken(&vmm->tok);
+		return;
+	}
+
+	info->has_pt = 1;
+	info->lpte = (uint64_t)nvgsp_bar_rd32_bar1(sc,
+	    pt->lpt.bar1_gva + lpt_idx * 8);
+	info->lpte |= (uint64_t)nvgsp_bar_rd32_bar1(sc,
+	    pt->lpt.bar1_gva + lpt_idx * 8 + 4) << 32;
+	info->pte = (uint64_t)nvgsp_bar_rd32_bar1(sc,
+	    pt->spt.bar1_gva + spt_idx * 8);
+	info->pte |= (uint64_t)nvgsp_bar_rd32_bar1(sc,
+	    pt->spt.bar1_gva + spt_idx * 8 + 4) << 32;
+	lwkt_reltoken(&vmm->tok);
+}
+
+static void
+nvgsp_vmm_debug_dump_pte(struct nvgsp_vmm *vmm, uint64_t va)
+{
+	struct nvgsp_vmm_pte_info info;
+
+	nvgsp_vmm_read_pte(vmm, va, &info);
+	if (!info.has_pt) {
+		nvgpu_log(NVGPU_LOG_DEBUG,
+		    "gsp_vmm: pte va=0x%016jx pd2=%u pd1=%u pd0=%u lpt=%u spt=%u missing-pt sparse=0x%016jx\n",
+		    (uintmax_t)info.va, info.pd2_idx, info.pd1_idx,
+		    info.pd0_idx, info.lpt_idx, info.spt_idx,
+		    (uintmax_t)vmm->sparse_page.paddr);
+		return;
+	}
+	nvgpu_log(NVGPU_LOG_DEBUG,
+	    "gsp_vmm: pte va=0x%016jx pd2=%u pd1=%u pd0=%u lpt=%u lpte=0x%016jx spt=%u pte=0x%016jx sparse=0x%016jx sparse_pte=0x%016jx\n",
+	    (uintmax_t)info.va, info.pd2_idx, info.pd1_idx, info.pd0_idx,
+	    info.lpt_idx, (uintmax_t)info.lpte, info.spt_idx,
+	    (uintmax_t)info.pte,
+	    (uintmax_t)vmm->sparse_page.paddr,
+	    (uintmax_t)nvgsp_pte_to_sparse());
+}
+
+static uint64_t
+nvgsp_vmm_dirty_set_page_count(const struct nvgsp_vmm_dirty_set *dirty)
+{
+	uint64_t pages = 0;
+
+	if (dirty == NULL)
+		return (0);
+	if (dirty->page_count != 0)
+		return (dirty->page_count);
+	for (uint32_t i = 0; i < dirty->range_count; i++) {
+		const struct nvgsp_vmm_dirty_range *range =
+		    &dirty->ranges[i];
+
+		if (range->end <= range->start)
+			continue;
+		pages += (range->end - range->start) / NVGSP_GMMU_PT_PAGE_SIZE;
+	}
+	return (pages);
+}
+
+/*
+ * nvgsp_vmm_flush_common()
+ *
+ * Ownership:
+ *   Borrows vmm and an optional dirty set.  The backend consumes only scalar
+ *   range facts and never retains dirty-set storage or remap ownership.
+ *
+ * Lifetime:
+ *   PTE/PDE writes issued before this call become visible to GMMU after the
+ *   BAR1 flush and hardware invalidate complete.  Dirty range storage only has
+ *   to live through this call.
+ *
+ * Threading:
+ *   Takes vmm->tok while flushing backend writes and issuing the TU102
+ *   invalidate.  The caller owns higher-level VM_BIND/job ordering and must not
+ *   publish fences or release retired BO refs before this call returns.
+ */
+static void
+nvgsp_vmm_flush_common(struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_dirty_set *dirty)
+{
+	struct nvgsp_state *sc = vmm->gsp;
+	uint64_t profile_start = nvgsp_vmm_profile_now_us(sc);
+	uint32_t dirty_ranges = dirty != NULL ? dirty->range_count : 0;
+
+	lwkt_gettoken(&vmm->tok);
+	nvgsp_bar_flush_bar1(sc);
+	vmm->stats.pte_backend_flush_count++;
+	if (dirty_ranges != 0) {
+		vmm->stats.dirty_flush_count++;
+		vmm->stats.dirty_flush_range_count += dirty_ranges;
+		vmm->stats.dirty_flush_pages +=
+		    nvgsp_vmm_dirty_set_page_count(dirty);
+		if (dirty->overflow)
+			vmm->stats.dirty_flush_overflow_count++;
+		/*
+		 * TU102/GSP exposes the same PAGE_ALL invalidate shape as
+		 * Linux nouveau tu102_vmm_flush().  The dirty set is still the
+		 * backend boundary; this counter marks the current whole-PDB
+		 * fallback until a narrower hardware/RM command is proven.
+		 */
+		vmm->stats.dirty_flush_all_fallback_count++;
+	}
+	nvgsp_vmm_invalidate(vmm);
+	vmm->stats.flush_count++;
+	nvgsp_vmm_profile_add_us(sc, &vmm->stats.flush_us, profile_start);
+	lwkt_reltoken(&vmm->tok);
+}
+
+void
+nvgsp_vmm_flush(struct nvgsp_vmm *vmm)
+{
+	nvgsp_vmm_flush_common(vmm, NULL);
+}
+
+/*
+ * nvgsp_vmm_flush_dirty()
+ *
+ * Ownership:
+ *   Borrows a VMM and a caller-owned dirty set.  It does not retain dirty
+ *   ranges after the call and does not own any VM_BIND plan objects.
+ *
+ * Lifetime:
+ *   Completes the visibility boundary for all PTE/PDE writes described by the
+ *   dirty set before returning.  Callers may signal fences or release retired
+ *   BO refs only after this function returns.
+ *
+ * Threading:
+ *   May be called while the caller holds the outer remap serialization.  The
+ *   helper takes vmm->tok internally for backend write visibility and hardware
+ *   invalidate, matching nvgsp_vmm_flush().
+ */
+void
+nvgsp_vmm_flush_dirty(struct nvgsp_vmm *vmm,
+    const struct nvgsp_vmm_dirty_set *dirty)
+{
+	nvgsp_vmm_flush_common(vmm, dirty);
+}
+
+int
+nvgsp_vmm_map_sysmem_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    vm_paddr_t paddr, uint64_t size)
+{
+	uint64_t off;
+	int err;
+
+	if ((va | paddr | size) & (NVGSP_GMMU_PT_PAGE_SIZE - 1))
+		return (EINVAL);
+
+	lwkt_gettoken(&vmm->tok);
+	for (off = 0; off < size; off += NVGSP_GMMU_PT_PAGE_SIZE) {
+		err = nvgsp_vmm_write_pte(vmm, va + off,
+		    nvgsp_pte_to_sysmem((uint64_t)paddr + off));
+		if (err != 0) {
+			lwkt_reltoken(&vmm->tok);
+			return (err);
+		}
+	}
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+int
+nvgsp_vmm_map_sysmem(struct nvgsp_vmm *vmm, uint64_t va,
+    vm_paddr_t paddr, uint64_t size)
+{
+	int err = nvgsp_vmm_map_sysmem_noflush(vmm, va, paddr, size);
+
+	if (err == 0)
+		nvgsp_vmm_flush(vmm);
+	return (err);
+}
+
+int
+nvgsp_vmm_map_sysmem_kva_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    void *kva, uint64_t size, uint8_t kind)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t off;
+	int err;
+
+	if (((uintptr_t)kva | va | size) & (NVGSP_GMMU_PT_PAGE_SIZE - 1))
+		return (EINVAL);
+
+	lwkt_gettoken(&vmm->tok);
+	for (off = 0; off < size; off += NVGSP_GMMU_PT_PAGE_SIZE) {
+		vm_paddr_t paddr = vtophys((uint8_t *)kva + off);
+
+		err = nvgsp_vmm_write_pte(vmm, va + off,
+		    nvgsp_pte_to_sysmem((uint64_t)paddr) | kind_bits);
+		if (err != 0) {
+			lwkt_reltoken(&vmm->tok);
+			return (err);
+		}
+	}
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_map_sysmem_bo_worker()
+ *
+ * Ownership:
+ *   Borrows vmm and bo.  It does not take GEM/BO references and does not own
+ *   the VM binding; callers must keep the BO populated and pinned.
+ *
+ * Lifetime:
+ *   In prepared_only mode the target PTs must already be linked in vmm by
+ *   nvgsp_vmm_ensure_pt_range().  The written PTEs become visible only
+ *   after the caller performs the enclosing VMM flush/TLB invalidate.
+ *
+ * Threading:
+ *   Acquires vmm->tok while writing PTEs.  prepared_only never allocates page
+ *   tables; the legacy mode may allocate through user_pt_get() for internal
+ *   non-VM_BIND callers.
+ */
+static int
+nvgsp_vmm_map_sysmem_bo_worker(struct nvgsp_vmm *vmm, uint64_t va,
+    const struct nvgpu_bo *bo, uint64_t bo_offset, uint64_t size, uint8_t kind,
+    int prepared_only)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t off;
+	int err;
+
+	if ((va | bo_offset | size) & (NVGSP_GMMU_PT_PAGE_SIZE - 1))
+		return (EINVAL);
+
+	lwkt_gettoken(&vmm->tok);
+	for (off = 0; off < size;) {
+		struct nvgsp_vmm_user_pt *pt;
+		uint64_t cur = va + off;
+		uint32_t spt_idx, count, i;
+
+		if (prepared_only) {
+			pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+			if (pt == NULL) {
+				lwkt_reltoken(&vmm->tok);
+				return (ENOENT);
+			}
+		} else {
+			err = nvgsp_vmm_user_pt_get(vmm, cur, &pt);
+			if (err != 0) {
+				lwkt_reltoken(&vmm->tok);
+				return (err);
+			}
+		}
+		spt_idx = (uint32_t)((cur >> NVGSP_GMMU_SPT_SHIFT) &
+		    (NVGSP_GMMU_SPT_ENTRIES - 1));
+		count = nvgsp_vmm_spt_chunk_count(cur, size - off);
+		nvgsp_vmm_clear_lpt_for_spt_range(vmm, pt, spt_idx,
+		    count);
+		for (i = 0; i < count; i++) {
+			uint64_t page_off = off + (uint64_t)i * NVGSP_GMMU_PT_PAGE_SIZE;
+			vm_paddr_t paddr;
+
+			err = nvgpu_bo_get_paddr_at(bo, bo_offset + page_off, &paddr);
+			if (err != 0) {
+				lwkt_reltoken(&vmm->tok);
+				return (err);
+			}
+				nvgsp_vmm_write_new_valid_pt_pte_raw(vmm, pt,
+				    spt_idx + i, nvgsp_pte_to_sysmem((uint64_t)paddr) |
+				    kind_bits);
+			}
+			nvgsp_vmm_note_bulk_write(vmm,
+			    NVGSP_GMMU_SPT_SHIFT, count);
+			off += (uint64_t)count * NVGSP_GMMU_PT_PAGE_SIZE;
+		}
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+static int
+nvgsp_vmm_map_sysmem_bo_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    const struct nvgpu_bo *bo, uint64_t bo_offset, uint64_t size, uint8_t kind)
+{
+	return (nvgsp_vmm_map_sysmem_bo_worker(vmm, va, bo, bo_offset,
+	    size, kind, 0));
+}
+
+int
+nvgsp_vmm_map_sysmem_bo_prepared_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, const struct nvgpu_bo *bo, uint64_t bo_offset, uint64_t size,
+    uint8_t kind)
+{
+	return (nvgsp_vmm_map_sysmem_bo_worker(vmm, va, bo, bo_offset,
+	    size, kind, 1));
+}
+
+static int
+nvgsp_vmm_check_sysmem_paddr_snapshot(const vm_paddr_t *paddrs,
+    uint32_t page_count, uint8_t page_shift)
+{
+	uint64_t page_size;
+	uint64_t first;
+
+	if (paddrs == NULL || page_count == 0)
+		return (EINVAL);
+	if (page_shift != NVGSP_GMMU_SPT_SHIFT &&
+	    page_shift != NVGSP_GMMU_LPT_SHIFT &&
+	    page_shift != NVGSP_GMMU_PD0_SHIFT)
+		return (EINVAL);
+
+	page_size = 1ULL << page_shift;
+	first = (uint64_t)paddrs[0];
+	if ((first & (page_size - 1)) != 0)
+		return (EINVAL);
+	if (page_count > 1 &&
+	    first > UINT64_MAX -
+	    (uint64_t)(page_count - 1) * NVGSP_GMMU_PT_PAGE_SIZE)
+		return (EINVAL);
+	for (uint32_t i = 0; i < page_count; i++) {
+		uint64_t expected = first +
+		    (uint64_t)i * NVGSP_GMMU_PT_PAGE_SIZE;
+
+		if ((uint64_t)paddrs[i] != expected)
+			return (EINVAL);
+	}
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_map_sysmem_paddrs_page_prepared_noflush()
+ *
+ * Ownership:
+ *   Borrows vmm and a caller-owned physical-page snapshot.  It does not retain
+ *   the array and does not own the backing BO; VM_BIND prepare keeps that
+ *   backing pinned for the enclosing operation.
+ *
+ * Lifetime:
+ *   paddrs must contain one 4 KiB page address for every page in the target VA
+ *   range and remain valid until this function returns.  The written PTEs are
+ *   published only after the caller performs the enclosing VMM flush/invalidate.
+ *
+ * Threading:
+ *   Acquires vmm->tok while updating leaf-state and BAR1 PTEs.  This is a
+ *   prepared-only writer: it direct-lookups existing PTs and never allocates
+ *   page tables or queries BO backing.
+ */
+int
+nvgsp_vmm_map_sysmem_paddrs_page_prepared_noflush(
+    struct nvgsp_vmm *vmm, uint64_t va, const vm_paddr_t *paddrs,
+    uint32_t page_count, uint8_t kind, uint8_t page_shift)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t off;
+	uint32_t page_index;
+	int err;
+
+	if (paddrs == NULL || page_count == 0 ||
+	    (va & (NVGSP_GMMU_PT_PAGE_SIZE - 1)) != 0)
+		return (EINVAL);
+	if (page_shift == NVGSP_GMMU_LPT_SHIFT ||
+	    page_shift == NVGSP_GMMU_PD0_SHIFT) {
+		uint64_t page_size = 1ULL << page_shift;
+		uint32_t pages_per_leaf =
+		    (uint32_t)(page_size / NVGSP_GMMU_PT_PAGE_SIZE);
+
+		if ((va & (page_size - 1)) != 0 ||
+		    (page_count % pages_per_leaf) != 0)
+			return (EINVAL);
+		err = nvgsp_vmm_check_sysmem_paddr_snapshot(paddrs,
+		    page_count, page_shift);
+		if (err != 0)
+			return (err);
+	} else if (page_shift != NVGSP_GMMU_SPT_SHIFT) {
+		return (EINVAL);
+	}
+
+	lwkt_gettoken(&vmm->tok);
+	if (page_count > UINT64_MAX / NVGSP_GMMU_PT_PAGE_SIZE) {
+		lwkt_reltoken(&vmm->tok);
+		return (EINVAL);
+	}
+	err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va,
+	    (uint64_t)page_count * NVGSP_GMMU_PT_PAGE_SIZE,
+	    page_shift);
+	if (err != 0) {
+		lwkt_reltoken(&vmm->tok);
+		return (err);
+	}
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT) {
+		uint32_t pages_per_leaf =
+		    (uint32_t)(NVGSP_GMMU_PD0_PAGE_SIZE /
+		    NVGSP_GMMU_PT_PAGE_SIZE);
+		uint32_t pd0_count = 0;
+
+		for (page_index = 0, off = 0; page_index < page_count;
+		    page_index += pages_per_leaf,
+		    off += NVGSP_GMMU_PD0_PAGE_SIZE) {
+			struct nvgsp_vmm_pd0 *pd0;
+			uint64_t cur = va + off;
+			uint64_t pte = nvgsp_pte_to_sysmem(
+			    (uint64_t)paddrs[page_index]) | kind_bits;
+			uint32_t pd0_idx;
+
+			pd0 = nvgsp_vmm_pd0_find_va(vmm, cur, &pd0_idx);
+			if (pd0 == NULL) {
+				lwkt_reltoken(&vmm->tok);
+				return (EIO);
+			}
+			if (pd0->slot_state[pd0_idx] ==
+			    NVGSP_VMM_PD0_SLOT_CHILD) {
+				lwkt_reltoken(&vmm->tok);
+				return (EBUSY);
+			}
+			nvgsp_vmm_pd0_write_valid_2m_slot(vmm->gsp, pd0,
+			    pd0_idx, pte);
+			pd0_count++;
+		}
+		vmm->stats.pte_fast_write_count += pd0_count;
+		vmm->stats.pte_leaf_write_count[
+		    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_PD0_SHIFT)] +=
+		    pd0_count;
+		nvgsp_vmm_note_bulk_write(vmm, NVGSP_GMMU_PD0_SHIFT,
+		    pd0_count);
+		lwkt_reltoken(&vmm->tok);
+		return (0);
+	}
+	if (page_shift == NVGSP_GMMU_LPT_SHIFT) {
+		uint64_t pte_step = NVGSP_GMMU_LPT_PAGE_SIZE >>
+		    NVGSP_PT_ADDR_SHIFT;
+
+		for (page_index = 0, off = 0; page_index < page_count;) {
+			struct nvgsp_vmm_user_pt *pt;
+			uint64_t cur = va + off;
+			uint64_t first_pte;
+			uint32_t lpt_idx, count;
+
+			pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+			if (pt == NULL) {
+				lwkt_reltoken(&vmm->tok);
+				return (ENOENT);
+			}
+
+			lpt_idx = nvgsp_vmm_lpt_idx(cur);
+			count = nvgsp_vmm_lpt_chunk_count(cur,
+			    (uint64_t)(page_count - page_index) *
+			    NVGSP_GMMU_PT_PAGE_SIZE);
+			first_pte = nvgsp_pte_to_sysmem(
+			    (uint64_t)paddrs[page_index]) | kind_bits;
+			nvgsp_vmm_write_new_valid_lpt_pte_linear(vmm, pt,
+			    lpt_idx, first_pte, pte_step, count);
+			nvgsp_vmm_note_bulk_write(vmm,
+			    NVGSP_GMMU_LPT_SHIFT, count);
+			page_index += count * NVGSP_GMMU_LPT_SPTE_COUNT;
+			off += (uint64_t)count * NVGSP_GMMU_LPT_PAGE_SIZE;
+		}
+		lwkt_reltoken(&vmm->tok);
+		return (0);
+	}
+
+	for (page_index = 0, off = 0; page_index < page_count;) {
+		struct nvgsp_vmm_user_pt *pt;
+		uint64_t cur = va + off;
+		uint32_t spt_idx, count;
+
+		pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+		if (pt == NULL) {
+			lwkt_reltoken(&vmm->tok);
+			return (ENOENT);
+		}
+
+		spt_idx = (uint32_t)((cur >> NVGSP_GMMU_SPT_SHIFT) &
+		    (NVGSP_GMMU_SPT_ENTRIES - 1));
+		count = nvgsp_vmm_spt_chunk_count(cur,
+		    (uint64_t)(page_count - page_index) *
+		    NVGSP_GMMU_PT_PAGE_SIZE);
+		nvgsp_vmm_write_new_valid_pt_pte_paddrs(vmm, pt,
+		    spt_idx, paddrs + page_index, count, kind_bits);
+		nvgsp_vmm_note_bulk_write(vmm, NVGSP_GMMU_SPT_SHIFT,
+		    count);
+		page_index += count;
+		off += (uint64_t)count * NVGSP_GMMU_PT_PAGE_SIZE;
+	}
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+static int
+nvgsp_vmm_map_sysmem_paddrs_prepared_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, const vm_paddr_t *paddrs, uint32_t page_count, uint8_t kind)
+{
+	return (nvgsp_vmm_map_sysmem_paddrs_page_prepared_noflush(vmm, va,
+	    paddrs, page_count, kind, NVGSP_GMMU_SPT_SHIFT));
+}
+
+static int
+nvgsp_vmm_map_sysmem_kva(struct nvgsp_vmm *vmm, uint64_t va,
+    void *kva, uint64_t size, uint8_t kind)
+{
+	int err = nvgsp_vmm_map_sysmem_kva_noflush(vmm, va, kva, size, kind);
+
+	if (err == 0)
+		nvgsp_vmm_flush(vmm);
+	return (err);
+}
+
+static int
+nvgsp_vmm_map_vram_flags_spt_worker(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind, int prepared_only)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t flags = NVGSP_PTE_APERTURE_VRAM | NVGSP_PTE_VALID | kind_bits;
+	uint64_t pte_step = NVGSP_GMMU_PT_PAGE_SIZE >> NVGSP_PT_ADDR_SHIFT;
+	uint64_t off;
+	int err;
+
+	if ((va | paddr | size) & (NVGSP_GMMU_PT_PAGE_SIZE - 1))
+		return (EINVAL);
+	if (priv)
+		flags |= NVGSP_PTE_PRIV;
+	if (ro)
+		flags |= NVGSP_PTE_RO;
+
+	lwkt_gettoken(&vmm->tok);
+	if (prepared_only) {
+		err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va,
+		    size, NVGSP_GMMU_SPT_SHIFT);
+		if (err != 0) {
+			lwkt_reltoken(&vmm->tok);
+			return (err);
+		}
+	}
+	for (off = 0; off < size;) {
+		struct nvgsp_vmm_user_pt *pt;
+		uint64_t cur = va + off;
+		uint64_t first_pte;
+		uint32_t spt_idx, count;
+
+		if (prepared_only) {
+			pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+			if (pt == NULL) {
+				lwkt_reltoken(&vmm->tok);
+				return (ENOENT);
+			}
+		} else {
+			err = nvgsp_vmm_user_pt_get(vmm, cur, &pt);
+			if (err != 0) {
+				lwkt_reltoken(&vmm->tok);
+				return (err);
+			}
+		}
+			spt_idx = (uint32_t)((cur >> NVGSP_GMMU_SPT_SHIFT) &
+			    (NVGSP_GMMU_SPT_ENTRIES - 1));
+			count = nvgsp_vmm_spt_chunk_count(cur, size - off);
+			first_pte = ((paddr + off) >> NVGSP_PT_ADDR_SHIFT) | flags;
+			nvgsp_vmm_write_new_valid_pt_pte_linear(vmm, pt, spt_idx,
+			    first_pte, pte_step, count);
+			nvgsp_vmm_note_bulk_write(vmm,
+			    NVGSP_GMMU_SPT_SHIFT, count);
+		off += (uint64_t)count * NVGSP_GMMU_PT_PAGE_SIZE;
+	}
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+static int
+nvgsp_vmm_map_vram_flags_lpt_worker(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind, int prepared_only)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t flags = NVGSP_PTE_APERTURE_VRAM | NVGSP_PTE_VALID | kind_bits;
+	uint64_t pte_step = NVGSP_GMMU_LPT_PAGE_SIZE >> NVGSP_PT_ADDR_SHIFT;
+	uint64_t off;
+	int err;
+
+	if ((va | paddr | size) & (NVGSP_GMMU_LPT_PAGE_SIZE - 1))
+		return (EINVAL);
+	if (priv)
+		flags |= NVGSP_PTE_PRIV;
+	if (ro)
+		flags |= NVGSP_PTE_RO;
+
+	lwkt_gettoken(&vmm->tok);
+	if (prepared_only) {
+		err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va,
+		    size, NVGSP_GMMU_LPT_SHIFT);
+		if (err != 0) {
+			lwkt_reltoken(&vmm->tok);
+			return (err);
+		}
+	}
+	for (off = 0; off < size;) {
+		struct nvgsp_vmm_user_pt *pt;
+		uint64_t cur = va + off;
+		uint64_t first_pte;
+		uint32_t lpt_idx, count;
+
+		if (prepared_only) {
+			pt = nvgsp_vmm_user_pt_find_va(vmm, cur);
+			if (pt == NULL) {
+				lwkt_reltoken(&vmm->tok);
+				return (ENOENT);
+			}
+		} else {
+			err = nvgsp_vmm_user_pt_get(vmm, cur, &pt);
+			if (err != 0) {
+				lwkt_reltoken(&vmm->tok);
+				return (err);
+			}
+		}
+			lpt_idx = nvgsp_vmm_lpt_idx(cur);
+			count = nvgsp_vmm_lpt_chunk_count(cur, size - off);
+			first_pte = ((paddr + off) >> NVGSP_PT_ADDR_SHIFT) | flags;
+			nvgsp_vmm_write_new_valid_lpt_pte_linear(vmm, pt, lpt_idx,
+			    first_pte, pte_step, count);
+			nvgsp_vmm_note_bulk_write(vmm,
+			    NVGSP_GMMU_LPT_SHIFT, count);
+		off += (uint64_t)count * NVGSP_GMMU_LPT_PAGE_SIZE;
+	}
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_map_vram_flags_*_worker()
+ *
+ * Ownership:
+ *   Borrows vmm and caller-provided physical VRAM metadata.  It does not take
+ *   BO/GEM references; VM_BIND callers keep the live binding pinned.
+ *
+ * Lifetime:
+ *   prepared_only requires the LPT/SPT storage to exist before entry.  The
+ *   caller owns the final VMM flush/TLB invalidate that publishes the PTEs.
+ *
+ * Threading:
+ *   Writers hold vmm->tok while updating leaf-state and BAR1 PTEs.  The
+ *   prepared path never allocates PTs; the legacy path may allocate for
+ *   internal RM/GSP users that still rely on the older helper contract.
+ */
+static int
+nvgsp_vmm_map_vram_flags_spt_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind)
+{
+	return (nvgsp_vmm_map_vram_flags_spt_worker(vmm, va, paddr,
+	    size, priv, ro, kind, 0));
+}
+
+static int
+nvgsp_vmm_map_vram_flags_lpt_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind)
+{
+	return (nvgsp_vmm_map_vram_flags_lpt_worker(vmm, va, paddr,
+	    size, priv, ro, kind, 0));
+}
+
+static int
+nvgsp_vmm_map_vram_flags_spt_prepared_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind)
+{
+	return (nvgsp_vmm_map_vram_flags_spt_worker(vmm, va, paddr,
+	    size, priv, ro, kind, 1));
+}
+
+static int
+nvgsp_vmm_map_vram_flags_lpt_prepared_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind)
+{
+	return (nvgsp_vmm_map_vram_flags_lpt_worker(vmm, va, paddr,
+	    size, priv, ro, kind, 1));
+}
+
+/*
+ * nvgsp_vmm_map_vram_flags_pd0_noflush()
+ *
+ * Ownership:
+ *   Borrows vmm and caller-owned VRAM physical range metadata.  It does not
+ *   acquire BO, GEM, or VM binding ownership.
+ *
+ * Lifetime:
+ *   The target PD0 slots must not contain lower LPT/SPT child tables.  Existing
+ *   same-size valid or sparse PD0 leaves are overwritten directly.  The caller
+ *   owns any required remap materialization before calling and must publish the
+ *   final VMM flush after this helper returns.
+ *
+ * Threading:
+ *   Acquires vmm->tok internally.  The first pass allocates all needed PD0
+ *   pages and verifies empty target slots; the second pass is deterministic
+ *   BAR1 MMIO and cannot allocate.
+ */
+static int
+nvgsp_vmm_map_vram_flags_pd0_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t flags = NVGSP_PTE_APERTURE_VRAM | NVGSP_PTE_VALID | kind_bits;
+	uint64_t page_size = 1ULL << NVGSP_GMMU_PD0_SHIFT;
+	uint64_t off;
+	uint32_t count = 0;
+	int err;
+
+	if (size == 0)
+		return (0);
+	if ((va | paddr | size) & (page_size - 1))
+		return (EINVAL);
+	if (priv)
+		flags |= NVGSP_PTE_PRIV;
+	if (ro)
+		flags |= NVGSP_PTE_RO;
+
+	lwkt_gettoken(&vmm->tok);
+	for (off = 0; off < size; off += page_size) {
+		struct nvgsp_vmm_pd0 *pd0;
+		uint64_t cur = va + off;
+		uint32_t pd2_idx, pd1_idx, pd0_idx;
+
+		pd2_idx = (uint32_t)((cur >> NVGSP_GMMU_PD2_SHIFT) &
+		    (NVGSP_GMMU_PD2_ENTRIES - 1));
+		pd1_idx = (uint32_t)((cur >> NVGSP_GMMU_PD1_SHIFT) &
+		    (NVGSP_GMMU_PD1_ENTRIES - 1));
+		pd0_idx = (uint32_t)((cur >> NVGSP_GMMU_PD0_SHIFT) &
+		    (NVGSP_GMMU_PD0_ENTRIES - 1));
+		err = nvgsp_vmm_pd0_get(vmm, pd2_idx, pd1_idx, &pd0);
+		if (err != 0) {
+			lwkt_reltoken(&vmm->tok);
+			return (err);
+		}
+		if (pd0->slot_state[pd0_idx] == NVGSP_VMM_PD0_SLOT_CHILD) {
+			lwkt_reltoken(&vmm->tok);
+			return (EBUSY);
+		}
+	}
+
+	for (off = 0; off < size; off += page_size) {
+		struct nvgsp_vmm_pd0 *pd0;
+		uint64_t cur = va + off;
+		uint64_t pte = ((paddr + off) >> NVGSP_PT_ADDR_SHIFT) | flags;
+		uint32_t pd0_idx;
+
+		pd0 = nvgsp_vmm_pd0_find_va(vmm, cur, &pd0_idx);
+		if (pd0 == NULL) {
+			lwkt_reltoken(&vmm->tok);
+			return (EIO);
+		}
+		nvgsp_vmm_pd0_write_valid_2m_slot(vmm->gsp, pd0,
+		    pd0_idx, pte);
+		count++;
+	}
+	vmm->stats.pte_fast_write_count += count;
+	vmm->stats.pte_leaf_write_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_PD0_SHIFT)] += count;
+	nvgsp_vmm_note_bulk_write(vmm, NVGSP_GMMU_PD0_SHIFT, count);
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+/*
+ * nvgsp_vmm_map_vram_flags_pd0_prepared_noflush()
+ *
+ * Ownership:
+ *   Borrows vmm and caller-owned VRAM physical range metadata.  It does not
+ *   acquire BO, GEM, VM binding, or page-table ownership.
+ *
+ * Lifetime:
+ *   The parent PD0 pages and non-child target slots must already have been
+ *   prepared and kept stable by VM_BIND serialization.  Existing same-size PD0
+ *   leaves are overwritten directly, and the new 2 MiB leaves become visible
+ *   only after the caller performs the enclosing VMM flush/TLB invalidate.
+ *
+ * Threading:
+ *   Acquires vmm->tok while validating prepared PD0 slots and writing BAR1
+ *   PD0 leaf entries.  It never allocates PD0 pages, creates child LPT/SPT
+ *   tables, queries user objects, or changes state outside the requested
+ *   range.
+ */
+static int
+nvgsp_vmm_map_vram_flags_pd0_prepared_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind)
+{
+	uint64_t kind_bits = (uint64_t)kind << NVGSP_PTE_KIND_SHIFT;
+	uint64_t flags = NVGSP_PTE_APERTURE_VRAM | NVGSP_PTE_VALID | kind_bits;
+	uint64_t off;
+	uint32_t count = 0;
+	int err;
+
+	if (size == 0)
+		return (0);
+	if ((va | paddr | size) & (NVGSP_GMMU_PD0_PAGE_SIZE - 1))
+		return (EINVAL);
+	if (priv)
+		flags |= NVGSP_PTE_PRIV;
+	if (ro)
+		flags |= NVGSP_PTE_RO;
+
+	lwkt_gettoken(&vmm->tok);
+	err = nvgsp_vmm_check_prepared_pt_range_locked(vmm, va, size,
+	    NVGSP_GMMU_PD0_SHIFT);
+	if (err != 0) {
+		lwkt_reltoken(&vmm->tok);
+		return (err);
+	}
+
+	for (off = 0; off < size; off += NVGSP_GMMU_PD0_PAGE_SIZE) {
+		struct nvgsp_vmm_pd0 *pd0;
+		uint64_t cur = va + off;
+		uint64_t pte = ((paddr + off) >> NVGSP_PT_ADDR_SHIFT) | flags;
+		uint32_t pd0_idx;
+
+		pd0 = nvgsp_vmm_pd0_find_va(vmm, cur, &pd0_idx);
+		if (pd0 == NULL) {
+			lwkt_reltoken(&vmm->tok);
+			return (EIO);
+		}
+		if (pd0->slot_state[pd0_idx] == NVGSP_VMM_PD0_SLOT_CHILD) {
+			lwkt_reltoken(&vmm->tok);
+			return (EBUSY);
+		}
+		nvgsp_vmm_pd0_write_valid_2m_slot(vmm->gsp, pd0,
+		    pd0_idx, pte);
+		count++;
+	}
+	vmm->stats.pte_fast_write_count += count;
+	vmm->stats.pte_leaf_write_count[
+	    nvgsp_vmm_page_shift_bucket(NVGSP_GMMU_PD0_SHIFT)] += count;
+	nvgsp_vmm_note_bulk_write(vmm, NVGSP_GMMU_PD0_SHIFT, count);
+	lwkt_reltoken(&vmm->tok);
+	return (0);
+}
+
+static int
+nvgsp_vmm_map_vram_flags_page_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind, uint8_t page_shift)
+{
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT)
+		return (nvgsp_vmm_map_vram_flags_pd0_noflush(vmm, va,
+		    paddr, size, priv, ro, kind));
+	if (page_shift == NVGSP_GMMU_LPT_SHIFT)
+		return (nvgsp_vmm_map_vram_flags_lpt_noflush(vmm, va,
+		    paddr, size, priv, ro, kind));
+	if (page_shift != NVGSP_GMMU_SPT_SHIFT)
+		return (EINVAL);
+	return (nvgsp_vmm_map_vram_flags_spt_noflush(vmm, va, paddr,
+	    size, priv, ro, kind));
+}
+
+int
+nvgsp_vmm_map_vram_flags_page_prepared_noflush(struct nvgsp_vmm *vmm,
+    uint64_t va, uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro,
+    uint8_t kind, uint8_t page_shift)
+{
+	if (page_shift == NVGSP_GMMU_PD0_SHIFT)
+		return (nvgsp_vmm_map_vram_flags_pd0_prepared_noflush(vmm,
+		    va, paddr, size, priv, ro, kind));
+	if (page_shift == NVGSP_GMMU_LPT_SHIFT)
+		return (nvgsp_vmm_map_vram_flags_lpt_prepared_noflush(vmm,
+		    va, paddr, size, priv, ro, kind));
+	if (page_shift != NVGSP_GMMU_SPT_SHIFT)
+		return (EINVAL);
+	return (nvgsp_vmm_map_vram_flags_spt_prepared_noflush(vmm, va,
+	    paddr, size, priv, ro, kind));
+}
+
+int
+nvgsp_vmm_map_vram_flags_noflush(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro, uint8_t kind)
+{
+	return (nvgsp_vmm_map_vram_flags_page_noflush(vmm, va, paddr,
+	    size, priv, ro, kind, NVGSP_GMMU_SPT_SHIFT));
+}
+
+static int
+nvgsp_vmm_map_vram_flags(struct nvgsp_vmm *vmm, uint64_t va,
+    uint64_t paddr, uint64_t size, uint8_t priv, uint8_t ro, uint8_t kind)
+{
+	int err = nvgsp_vmm_map_vram_flags_noflush(vmm, va, paddr, size,
+	    priv, ro, kind);
+
+	if (err == 0)
+		nvgsp_vmm_flush(vmm);
+	return (err);
+}
+
+int
+nvgsp_vmm_map_vram(struct nvgsp_vmm *vmm, uint64_t va,
+	uint64_t paddr, uint64_t size, uint8_t kind)
+{
+	return (nvgsp_vmm_map_vram_flags(vmm, va, paddr, size, 0, 0, kind));
 }
 
 static void
@@ -1698,4 +3266,11 @@ nvgsp_vmm_destroy_user(struct nvgsp_vmm *vmm)
 	if (gsp != NULL)
 		lwkt_reltoken(&gsp->gsp_tok);
 	_kfree(vmm, M_NVGSP_VMM);
+}
+
+int
+nvgsp_vmm_map_submit_pages(struct nvgpu_device *gpu)
+{
+	(void)gpu;
+	return (0);
 }
