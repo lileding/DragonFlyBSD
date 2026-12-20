@@ -33,8 +33,9 @@
 
 #define BIT(nr)			(1UL << (nr))
 #define BIT_ULL(nb)		(1ULL << (nb))
-#define	BIT_MASK(n)		(~0UL >> (BITS_PER_LONG - (n)))
+#define	linux_low_bits_mask(n)		(~0UL >> (BITS_PER_LONG - (n)))
 #define	BITS_TO_LONGS(n)	howmany((n), BITS_PER_LONG)
+#define BIT_MASK(nr)		BIT((nr) % BITS_PER_LONG)
 #define BIT_WORD(nr)		((nr) / BITS_PER_LONG)
 #define BITS_PER_BYTE		8
 
@@ -44,15 +45,15 @@
 #include <sys/systm.h>
 
 static inline int
-__ffs(int mask)
+__ffs(unsigned long mask)
 {
-	return (ffs(mask) - 1);
+	return (ffsl(mask) - 1);
 }
 
 static inline int
-__fls(int mask)
+__fls(unsigned long mask)
 {
-	return (fls(mask) - 1);
+	return (flsl(mask) - 1);
 }
 
 static inline int
@@ -92,148 +93,64 @@ static inline int get_count_order(unsigned int count)
 }
 
 static inline unsigned long
-find_first_bit(unsigned long *addr, unsigned long size)
+linux_find_next_bit(const unsigned long *addr, unsigned long size,
+    unsigned long offset, unsigned long invert)
 {
-	long mask;
-	int bit;
-
-	for (bit = 0; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (*addr == 0)
-			continue;
-		return (bit + __ffsl(*addr));
-	}
-	if (size) {
-		mask = (*addr) & BIT_MASK(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
-}
-
-static inline unsigned long
-find_first_zero_bit(unsigned long *addr, unsigned long size)
-{
-	long mask;
-	int bit;
-
-	for (bit = 0; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (~(*addr) == 0)
-			continue;
-		return (bit + __ffsl(~(*addr)));
-	}
-	if (size) {
-		mask = ~(*addr) & BIT_MASK(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
-}
-
-static inline unsigned long
-find_last_bit(unsigned long *addr, unsigned long size)
-{
-	long mask;
-	int offs;
-	int bit;
-	int pos;
-
-	pos = size / BITS_PER_LONG;
-	offs = size % BITS_PER_LONG;
-	bit = BITS_PER_LONG * pos;
-	addr += pos;
-	if (offs) {
-		mask = (*addr) & BIT_MASK(offs);
-		if (mask)
-			return (bit + __flsl(mask));
-	}
-	while (--pos) {
-		addr--;
-		bit -= BITS_PER_LONG;
-		if (*addr)
-			return (bit + __flsl(mask));
-	}
-	return (size);
-}
-
-static inline unsigned long
-find_next_bit(unsigned long *addr, unsigned long size, unsigned long offset)
-{
-	long mask;
-	int offs;
-	int bit;
-	int pos;
+	unsigned long bit, word;
 
 	if (offset >= size)
-		return (size);
-	pos = offset / BITS_PER_LONG;
-	offs = offset % BITS_PER_LONG;
-	bit = BITS_PER_LONG * pos;
-	addr += pos;
-	if (offs) {
-		mask = (*addr) & ~BIT_MASK(offs);
-		if (mask)
-			return (bit + __ffsl(mask));
+		return size;
+	bit = offset - offset % BITS_PER_LONG;
+	word = (addr[BIT_WORD(bit)] ^ invert) & (~0UL << (offset % BITS_PER_LONG));
+	for (;;) {
+		if (word) {
+			bit += __ffs(word);
+			return bit < size ? bit : size;
+		}
+		if (size - bit <= BITS_PER_LONG)
+			return size;
 		bit += BITS_PER_LONG;
-		addr++;
+		word = addr[BIT_WORD(bit)] ^ invert;
 	}
-	for (size -= bit; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (*addr == 0)
-			continue;
-		return (bit + __ffsl(*addr));
-	}
-	if (size) {
-		mask = (*addr) & BIT_MASK(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
 }
 
 static inline unsigned long
-find_next_zero_bit(unsigned long *addr, unsigned long size,
+find_next_bit(const unsigned long *addr, unsigned long size, unsigned long offset)
+{
+	return linux_find_next_bit(addr, size, offset, 0);
+}
+
+static inline unsigned long
+find_next_zero_bit(const unsigned long *addr, unsigned long size,
     unsigned long offset)
 {
-	long mask;
-	int offs;
-	int bit;
-	int pos;
+	return linux_find_next_bit(addr, size, offset, ~0UL);
+}
 
-	if (offset >= size)
-		return (size);
-	pos = offset / BITS_PER_LONG;
-	offs = offset % BITS_PER_LONG;
-	bit = BITS_PER_LONG * pos;
-	addr += pos;
-	if (offs) {
-		mask = ~(*addr) & ~BIT_MASK(offs);
-		if (mask)
-			return (bit + __ffsl(mask));
-		bit += BITS_PER_LONG;
-		addr++;
-	}
-	for (size -= bit; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (~(*addr) == 0)
-			continue;
-		return (bit + __ffsl(~(*addr)));
-	}
-	if (size) {
-		mask = ~(*addr) & BIT_MASK(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
+static inline unsigned long
+find_first_bit(const unsigned long *addr, unsigned long size)
+{
+	return find_next_bit(addr, size, 0);
+}
+
+static inline unsigned long
+find_first_zero_bit(const unsigned long *addr, unsigned long size)
+{
+	return find_next_zero_bit(addr, size, 0);
+}
+
+static inline unsigned long
+find_last_bit(const unsigned long *addr, unsigned long size)
+{
+	unsigned long pos, word;
+
+	if (!size)
+		return 0;
+	pos = BIT_WORD(size - 1);
+	word = addr[pos] & (~0UL >> ((-size) % BITS_PER_LONG));
+	while (!word && pos)
+		word = addr[--pos];
+	return word ? pos * BITS_PER_LONG + __fls(word) : size;
 }
 
 static inline void
@@ -254,8 +171,8 @@ bitmap_fill(unsigned long *addr, int size)
 	len = (size / BITS_PER_LONG) * sizeof(long);
 	memset(addr, 0xff, len);
 	tail = size & (BITS_PER_LONG - 1);
-	if (tail) 
-		addr[size / BITS_PER_LONG] = BIT_MASK(tail);
+	if (tail)
+		addr[size / BITS_PER_LONG] = linux_low_bits_mask(tail);
 }
 
 static inline int
@@ -272,7 +189,7 @@ bitmap_full(unsigned long *addr, int size)
 			return (0);
 	tail = size & (BITS_PER_LONG - 1);
 	if (tail) {
-		mask = BIT_MASK(tail);
+		mask = linux_low_bits_mask(tail);
 		if ((addr[i] & mask) != mask)
 			return (0);
 	}
@@ -293,7 +210,7 @@ bitmap_empty(unsigned long *addr, int size)
 			return (0);
 	tail = size & (BITS_PER_LONG - 1);
 	if (tail) {
-		mask = BIT_MASK(tail);
+		mask = linux_low_bits_mask(tail);
 		if ((addr[i] & mask) != 0)
 			return (0);
 	}
@@ -307,6 +224,20 @@ bitmap_empty(unsigned long *addr, int size)
 
 #define	clear_bit(i, a)							\
     atomic_clear_long(&((volatile long *)(a))[(i)/NBLONG], 1LU << ((i) % NBLONG))
+
+static inline void
+__assign_bit(unsigned int bit, volatile unsigned long *addr, bool value)
+{
+	if (value)
+		set_bit(bit, addr);
+	else
+		clear_bit(bit, addr);
+}
+
+#define clear_bit_unlock(i, a) do { \
+	cpu_sfence(); \
+	clear_bit(i, a); \
+} while (0)
 
 #define	test_bit(i, a)							\
     !!(atomic_load_acq_long(&((volatile long *)(a))[(i)/NBLONG]) &	\
@@ -479,7 +410,7 @@ done:
  * Return the bit offset in bitmap of the allocated region,
  * or -errno on failure.
  */
-static inline int 
+static inline int
 bitmap_find_free_region(unsigned long *bitmap, int bits, int order)
 {
         int pos, end;           /* scans bitmap by regions of size order */
@@ -504,7 +435,7 @@ bitmap_find_free_region(unsigned long *bitmap, int bits, int order)
  *
  * No return value.
  */
-static inline void 
+static inline void
 bitmap_release_region(unsigned long *bitmap, int pos, int order)
 {
         __reg_op(bitmap, pos, order, REG_OP_RELEASE);
