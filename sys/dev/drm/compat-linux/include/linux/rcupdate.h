@@ -78,12 +78,14 @@ do {					\
 	p = v;				\
 } while (0)
 
-#define kfree_rcu(ptr, rcu_head)	\
-do {					\
-	__kfree_rcu(ptr);		\
+#define kfree_rcu(ptr, member)				\
+do {							\
+	typeof(ptr) __rcu_ptr = (ptr);			\
+	if (__rcu_ptr != NULL)				\
+		__kfree_rcu(__rcu_ptr, &__rcu_ptr->member); \
 } while (0)
 
-/* call_rcu allocates its queue entry separately on DragonFly. */
+/* Enqueue initializes the link and callback, even for union members. */
 static inline void
 init_rcu_head(struct rcu_head *head __unused)
 {

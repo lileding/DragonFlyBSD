@@ -192,12 +192,24 @@ struct rcu_work {
 	struct work_struct work;
 	struct rcu_head rcu;
 	struct workqueue_struct *wq;
+	void (*func)(struct work_struct *);
 };
+
+/* Keep the embedded head reserved until its work starts running. */
+static inline void
+linux_rcu_work_run(struct work_struct *work)
+{
+	struct rcu_work *rwork = container_of(work, struct rcu_work, work);
+
+	WRITE_ONCE(rwork->wq, NULL);
+	rwork->func(work);
+}
 
 static inline void
 INIT_RCU_WORK(struct rcu_work *work, void (*func)(struct work_struct *))
 {
-	INIT_WORK(&work->work, func);
+	INIT_WORK(&work->work, linux_rcu_work_run);
+	work->func = func;
 	work->wq = NULL;
 }
 

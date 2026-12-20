@@ -658,13 +658,15 @@ rcu_work_rcufn(struct rcu_head *rcu)
 {
 	struct rcu_work *rwork = container_of(rcu, struct rcu_work, rcu);
 
-	queue_work(rwork->wq, &rwork->work);
+	if (!queue_work(rwork->wq, &rwork->work))
+		WRITE_ONCE(rwork->wq, NULL);
 }
 
 bool
 queue_rcu_work(struct workqueue_struct *wq, struct rcu_work *rwork)
 {
-	rwork->wq = wq;
+	if (!atomic_cmpset_ptr(&rwork->wq, NULL, wq))
+		return false;
 	call_rcu(&rwork->rcu, rcu_work_rcufn);
 	return true;
 }

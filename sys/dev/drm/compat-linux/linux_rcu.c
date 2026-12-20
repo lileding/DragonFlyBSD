@@ -48,21 +48,16 @@
 
 #include <machine/atomic.h>
 
-typedef struct rcu_elm {
-	enum { RCU_NULL, RCU_CALL, RCU_FREE } type;
-	int	ticks;
-	unsigned long state;
-	void	(*func)(struct rcu_head *arg);
-	void	*ptr;
-} rcu_elm_t;
+STAILQ_HEAD(rcu_queue, rcu_head);
 
 typedef struct rcu_pcpu {
-	rcu_elm_t *elms;
-	int	size;
-	int	mask;
-	unsigned int s;
-	unsigned int e;
-	unsigned int completed;
+	struct rcu_queue pending;
+	struct rcu_queue waiting;
+	unsigned long state;
+	unsigned int last_enqueue;
+	unsigned int batch_ticks;
+	uint64_t submitted;
+	uint64_t completed;
 	int	running;
 	struct callout timer_callout;
 } rcu_pcpu_t;
@@ -139,131 +134,46 @@ rcu_barrier(void)
 	cpu_mfence();
 	for (int i = 0; i < ncpus; ++i) {
 		rcu_pcpu_t *rcu = &rcupcpu[i];
-		unsigned int target = READ_ONCE(rcu->e);
+		uint64_t target = READ_ONCE(rcu->submitted);
 
-		while ((int)(target - READ_ONCE(rcu->completed)) > 0)
+		while ((int64_t)(target - READ_ONCE(rcu->completed)) > 0)
 			tsleep(rcu, 0, "rcubar", 1);
 	}
 	cpu_mfence();
 }
 
 /*
- * Timer callout (pcpu)
+ * Only the owning CPU touches the queues, in a critical section. Freeze a
+ * batch before sampling the readers. Its youngest entry must also have
+ * aged for a second. Later arrivals cannot extend this batch's wait.
  */
 static void
 rcu_timer(void *arg)
 {
 	rcu_pcpu_t *rcu = arg;
-	rcu_elm_t elm;
-	int delta;
+	struct rcu_head *head;
 
 	crit_enter();
-	while (rcu->s != rcu->e) {
-		elm = rcu->elms[rcu->s & rcu->mask];
-		delta = ticks - elm.ticks;	/* 2s compl underflow */
-		if (delta < hz || !grace_complete(elm.state))
-			break;
-
-		/* A callback can enqueue more work and relocate the array. */
-		++rcu->s;
-		switch (elm.type) {
-		case RCU_NULL:
-			break;
-		case RCU_CALL:
-			elm.func(elm.ptr);
-			break;
-		case RCU_FREE:
-			kfree(elm.ptr);
-			break;
-		}
-		cpu_sfence();
-		WRITE_ONCE(rcu->completed, rcu->s);
+	if (STAILQ_EMPTY(&rcu->waiting) && !STAILQ_EMPTY(&rcu->pending)) {
+		STAILQ_CONCAT(&rcu->waiting, &rcu->pending);
+		rcu->batch_ticks = rcu->last_enqueue;
+		rcu->state = get_state_synchronize_rcu();
 	}
-	if (rcu->s == rcu->e) {
+	if ((unsigned int)ticks - rcu->batch_ticks >= hz &&
+	    grace_complete(rcu->state)) {
+		while ((head = STAILQ_FIRST(&rcu->waiting)) != NULL) {
+			/* The callback can free or requeue this very head. */
+			STAILQ_REMOVE_HEAD(&rcu->waiting, entry);
+			head->func(head);
+			cpu_sfence();
+			WRITE_ONCE(rcu->completed, rcu->completed + 1);
+		}
+	}
+	if (STAILQ_EMPTY(&rcu->waiting) && STAILQ_EMPTY(&rcu->pending))
 		rcu->running = 0;
-	} else {
+	else
 		callout_reset_bycpu(&rcu->timer_callout, hz / 10, rcu_timer,
-				    rcu, mycpuid);
-	}
-	crit_exit();
-}
-
-
-/*
- * Ping timer callout (pcpu).
- *
- * Must be in critical section.
- */
-static void
-rcu_ping(rcu_pcpu_t *rcu)
-{
-	if (rcu->running == 0) {
-		rcu->running = 1;
-		callout_reset_bycpu(&rcu->timer_callout, hz / 10, rcu_timer,
-				    rcu, mycpuid);
-	}
-}
-
-/*
- * Expand the rcu array for the current cpu
- */
-static void
-rcu_expand(rcu_pcpu_t *rcu)
-{
-	rcu_elm_t *oelms;
-	rcu_elm_t *nelms;
-	int count;
-	int nsize;
-	int nmask;
-	unsigned int n;
-
-	count = rcu->e - rcu->s;	/* note: 2s complement underflow */
-	while (unlikely(count == rcu->size)) {
-		nsize = count ? count * 2 : 16;
-		nelms = kzalloc(nsize * sizeof(*nelms), GFP_KERNEL);
-		kprintf("drm: expand RCU cpu %d to %d\n", mycpuid, nsize);
-		if (likely(count == rcu->size)) {
-			nmask = nsize - 1;
-			oelms = rcu->elms;
-			n = rcu->s;
-			while (n != rcu->e) {
-				nelms[n & nmask] = oelms[n & rcu->mask];
-				++n;
-			}
-			rcu->elms = nelms;
-			rcu->size = nsize;
-			rcu->mask = nmask;
-			nelms = oelms;
-		}
-		if (likely(nelms != NULL))
-			kfree(nelms);
-		count = rcu->e - rcu->s;
-	}
-	KKASSERT(count >= 0 && count < rcu->size);
-}
-
-void
-__kfree_rcu(void *ptr)
-{
-	rcu_pcpu_t *rcu;
-	rcu_elm_t *elm;
-
-	if (unlikely(rcupcpu == NULL)) {
-		kfree(ptr);
-		return;
-	}
-	crit_enter();
-	rcu = &rcupcpu[mycpuid];
-	rcu_expand(rcu);
-	elm = &rcu->elms[rcu->e & rcu->mask];
-	elm->state = get_state_synchronize_rcu();
-	elm->type = RCU_FREE;
-	elm->ticks = ticks;
-	elm->ptr = ptr;
-
-	cpu_sfence();
-	WRITE_ONCE(rcu->e, rcu->e + 1);
-	rcu_ping(rcu);
+		    rcu, mycpuid);
 	crit_exit();
 }
 
@@ -271,7 +181,6 @@ void
 call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *))
 {
 	rcu_pcpu_t *rcu;
-	rcu_elm_t *elm;
 
 	if (unlikely(rcupcpu == NULL)) {
 		func(head);
@@ -279,18 +188,30 @@ call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *))
 	}
 	crit_enter();
 	rcu = &rcupcpu[mycpuid];
-	rcu_expand(rcu);
-	elm = &rcu->elms[rcu->e & rcu->mask];
-	elm->state = get_state_synchronize_rcu();
-	elm->type = RCU_CALL;
-	elm->ticks = ticks;
-	elm->func = func;
-	elm->ptr = head;
-
+	head->func = func;
+	STAILQ_INSERT_TAIL(&rcu->pending, head, entry);
+	rcu->last_enqueue = ticks;
 	cpu_sfence();
-	WRITE_ONCE(rcu->e, rcu->e + 1);
-	rcu_ping(rcu);
+	WRITE_ONCE(rcu->submitted, rcu->submitted + 1);
+	if (!rcu->running) {
+		rcu->running = 1;
+		callout_reset_bycpu(&rcu->timer_callout, hz / 10, rcu_timer,
+		    rcu, mycpuid);
+	}
 	crit_exit();
+}
+
+static void
+rcu_free(struct rcu_head *head)
+{
+	kfree(head->free_ptr);
+}
+
+void
+__kfree_rcu(void *ptr, struct rcu_head *head)
+{
+	head->free_ptr = ptr;
+	call_rcu(head, rcu_free);
 }
 
 static int
@@ -300,6 +221,8 @@ init_rcu(void *dummy __unused)
 
 	rcupcpu = kzalloc(ncpus * sizeof(*rcupcpu), GFP_KERNEL);
 	for (i = 0; i < ncpus; ++i) {
+		STAILQ_INIT(&rcupcpu[i].pending);
+		STAILQ_INIT(&rcupcpu[i].waiting);
 		callout_init_mp(&rcupcpu[i].timer_callout);
 	}
 	return 0;

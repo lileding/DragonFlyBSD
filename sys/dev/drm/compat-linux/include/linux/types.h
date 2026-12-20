@@ -28,6 +28,7 @@
 
 #include <uapi/linux/types.h>
 #include <linux/compiler.h>
+#include <sys/queue.h>
 #ifdef _KERNEL
 #include <sys/rwlock.h>
 struct device;
@@ -48,6 +49,9 @@ typedef unsigned short umode_t;
 typedef unsigned long pgoff_t;
 
 struct rcu_head {
+	STAILQ_ENTRY(rcu_head) entry;
+	void (*func)(struct rcu_head *);
+	void *free_ptr;		/* allocation base for kfree_rcu */
 };
 
 typedef struct {

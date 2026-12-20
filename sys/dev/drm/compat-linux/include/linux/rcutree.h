@@ -27,7 +27,8 @@
 #ifndef	_LINUX_RCUTREE_H_
 #define	_LINUX_RCUTREE_H_
 
-extern void __kfree_rcu(void *ptr);
+struct rcu_head;
+void __kfree_rcu(void *ptr, struct rcu_head *head);
 
 void rcu_barrier(void);
 void synchronize_rcu(void);

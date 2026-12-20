@@ -147,10 +147,28 @@ kmem_cache_destroy(struct kmem_cache *kc)
 	kfree(kc);
 }
 
+/* A typesafe cache has no designated rcu member. Keep its entire payload
+ * intact for readers, including any links they may still be following. */
+static inline size_t
+kmem_cache_rcu_offset(const struct kmem_cache *kc)
+{
+	return roundup2(kc->size, __alignof__(struct rcu_head));
+}
+
 static inline void *
 kmem_cache_alloc(struct kmem_cache *kc, gfp_t flags)
 {
-	void *ptr = kmalloc(kc->size, M_DRM, flags);
+	size_t size = kc->size;
+	void *ptr;
+
+	if (kc->typesafe_by_rcu) {
+		size_t off = kmem_cache_rcu_offset(kc);
+
+		if (off < size ||
+		    check_add_overflow(off, sizeof(struct rcu_head), &size))
+			return NULL;
+	}
+	ptr = kmalloc(size, M_DRM, flags);
 
 	if (ptr != NULL && kc->ctor != NULL)
 		kc->ctor(ptr);
@@ -167,8 +185,9 @@ static inline void
 kmem_cache_free(struct kmem_cache *kc, void *ptr)
 {
 	/* kmalloc has no per-type slabs. Defer reuse by unrelated types. */
-	if (kc->typesafe_by_rcu)
-		__kfree_rcu(ptr);
+	if (kc->typesafe_by_rcu && ptr != NULL)
+		__kfree_rcu(ptr, (struct rcu_head *)((char *)ptr +
+		    kmem_cache_rcu_offset(kc)));
 	else
 		kfree(ptr);
 }
