@@ -38,11 +38,22 @@
 
 #define I2C_M_RD	IIC_M_RD
 #define I2C_M_NOSTART	IIC_M_NOSTART
-#define I2C_M_STOP I2CSTOP
+#define I2C_M_STOP	0x8000	/* message flag, not the I2CSTOP ioctl */
 
 struct i2c_lock_operations;
 
+struct i2c_adapter_quirks {
+	u64 flags;
+	u16 max_read_len, max_write_len;
+	u16 max_comb_1st_msg_len, max_comb_2nd_msg_len;
+};
+
+#define I2C_AQ_NO_ZERO_LEN	1
+#define I2C_AQ_COMB		2
+#define I2C_AQ_COMB_SAME_ADDR	4
+
 struct i2c_adapter {
+	const struct i2c_adapter_quirks *quirks;
 	const struct i2c_algorithm *algo;
 	void *algo_data;
 

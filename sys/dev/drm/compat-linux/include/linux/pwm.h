@@ -30,6 +30,7 @@
 #include <linux/device.h>
 
 struct pwm_device;
+struct pwm_state { };
 
 static inline int
 pwm_config(struct pwm_device *pwm, int duty_ns, int period_ns)
