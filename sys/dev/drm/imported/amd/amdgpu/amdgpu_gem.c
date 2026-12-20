@@ -153,7 +153,7 @@ static const struct vm_operations_struct amdgpu_gem_vm_ops = {
 	.close = ttm_bo_vm_close,
 	.access = ttm_bo_vm_access
 };
-#else /* !__linux__ */
+#elif !defined(__DragonFly__) /* native/amdgpu/amdgpu_vm_dfly.c handles faults. */
 int
 amdgpu_gem_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr, vm_page_t *pps,
     int npages, int centeridx, vm_fault_t fault_type,
@@ -276,8 +276,10 @@ int amdgpu_gem_object_create(struct amdgpu_device *adev, unsigned long size,
 	return 0;
 }
 
+#ifndef __DragonFly__ /* native/drm/drm_file.c uses the DRM file list. */
 int	drm_file_cmp(struct drm_file *, struct drm_file *);
 SPLAY_PROTOTYPE(drm_file_tree, drm_file, link, drm_file_cmp);
+#endif
 
 void amdgpu_gem_force_release(struct amdgpu_device *adev)
 {
@@ -286,7 +288,7 @@ void amdgpu_gem_force_release(struct amdgpu_device *adev)
 
 	mutex_lock(&ddev->filelist_mutex);
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Walk the DRM file list. */
 	list_for_each_entry(file, &ddev->filelist, lhead) {
 #else
 	SPLAY_FOREACH(file, drm_file_tree, &ddev->files) {
@@ -467,6 +469,19 @@ static int amdgpu_gem_object_mmap(struct drm_gem_object *obj, struct vm_area_str
 		vm_flags_clear(vma, VM_MAYWRITE);
 
 	return drm_gem_ttm_mmap(obj, vma);
+}
+#elif defined(__DragonFly__) /* Check CPU access before the native pager maps the BO. */
+static int amdgpu_gem_object_mmap(struct drm_gem_object *obj,
+    vm_prot_t accessprot, vm_ooffset_t off, vm_size_t size)
+{
+	struct amdgpu_bo *bo = gem_to_amdgpu_bo(obj);
+
+	if (amdgpu_ttm_tt_get_usermm(bo->tbo.ttm))
+		return -EPERM;
+	if (bo->flags & AMDGPU_GEM_CREATE_NO_CPU_ACCESS)
+		return -EPERM;
+
+	return 0;
 }
 #else
 static int amdgpu_gem_object_mmap(struct drm_gem_object *obj,

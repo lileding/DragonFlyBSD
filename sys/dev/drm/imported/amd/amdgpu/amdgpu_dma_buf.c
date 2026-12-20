@@ -69,6 +69,7 @@ static struct amdgpu_device *dma_buf_attach_adev(struct dma_buf_attachment *atta
 }
 #endif /* notyet */
 
+#ifndef __DragonFly__ /* Foreign DMA-BUF attachments are unsupported. */
 /**
  * amdgpu_dma_buf_attach - &dma_buf_ops.attach implementation
  *
@@ -196,6 +197,7 @@ static int amdgpu_dma_buf_pin(struct dma_buf_attachment *attach)
 
 	return amdgpu_bo_pin(bo, domains);
 }
+#endif
 
 #ifdef notyet
 
@@ -442,6 +444,7 @@ struct dma_buf *amdgpu_gem_prime_export(struct drm_gem_object *gobj,
 	return buf;
 }
 
+#ifndef __DragonFly__ /* Only same-device PRIME import is supported. */
 /**
  * amdgpu_dma_buf_create_obj - create BO for DMA-buf import
  *
@@ -579,6 +582,7 @@ static const struct dma_buf_attach_ops amdgpu_dma_buf_attach_ops = {
 	.allow_peer2peer = true,
 	.move_notify = amdgpu_dma_buf_move_notify
 };
+#endif
 
 /**
  * amdgpu_gem_prime_import - &drm_driver.gem_prime_import implementation
@@ -593,7 +597,9 @@ static const struct dma_buf_attach_ops amdgpu_dma_buf_attach_ops = {
 struct drm_gem_object *amdgpu_gem_prime_import(struct drm_device *dev,
 					       struct dma_buf *dma_buf)
 {
+#ifndef __DragonFly__ /* Same-device imports need no attachment. */
 	struct dma_buf_attachment *attach;
+#endif
 	struct drm_gem_object *obj;
 
 	if (dma_buf->ops == &amdgpu_dmabuf_ops) {
@@ -608,6 +614,9 @@ struct drm_gem_object *amdgpu_gem_prime_import(struct drm_device *dev,
 		}
 	}
 
+#ifdef __DragonFly__ /* Foreign buffers lack a native migration path. */
+	return ERR_PTR(-EOPNOTSUPP);
+#else
 	obj = amdgpu_dma_buf_create_obj(dev, dma_buf);
 	if (IS_ERR(obj))
 		return obj;
@@ -627,6 +636,7 @@ struct drm_gem_object *amdgpu_gem_prime_import(struct drm_device *dev,
 	get_dma_buf(dma_buf);
 	obj->import_attach = attach;
 	return obj;
+#endif
 }
 
 /**
