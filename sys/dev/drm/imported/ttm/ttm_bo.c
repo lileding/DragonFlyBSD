@@ -52,7 +52,11 @@
 static void ttm_bo_mem_space_debug(struct ttm_buffer_object *bo,
 					struct ttm_placement *placement)
 {
+#ifdef __DragonFly__ /* Route TTM allocation diagnostics to the driver category. */
+	struct drm_printer p = drm_dbg_printer(NULL, DRM_UT_DRIVER, TTM_PFX);
+#else
 	struct drm_printer p = drm_dbg_printer(NULL, DRM_UT_CORE, TTM_PFX);
+#endif
 	struct ttm_resource_manager *man;
 	int i, mem_type;
 
@@ -182,6 +186,9 @@ static void ttm_bo_cleanup_memtype_use(struct ttm_buffer_object *bo)
 	if (bo->bdev->funcs->delete_mem_notify)
 		bo->bdev->funcs->delete_mem_notify(bo);
 
+#ifdef __DragonFly__ /* Drop pager mappings before releasing backing pages. */
+	ttm_bo_unmap_virtual(bo);
+#endif
 	ttm_bo_tt_destroy(bo);
 	ttm_resource_free(bo, &bo->resource);
 }
@@ -1053,6 +1060,9 @@ void ttm_bo_unmap_virtual(struct ttm_buffer_object *bo)
 
 #ifdef __linux__
 	drm_vma_node_unmap(&bo->base.vma_node, bdev->dev_mapping);
+#elif defined(__DragonFly__) /* native/ttm/ttm_bo_vm.c releases the pager mapping. */
+	if (bo->resource)
+		ttm_bo_release_mmap(bo);
 #else
 	if (drm_mm_node_allocated(&bo->base.vma_node.vm_node)) {
 		struct vm_page *pg;
