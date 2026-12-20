@@ -43,7 +43,7 @@
  * data from a userspace shared memory mapping.  However, handle the
  * case where it might be called with OBJT_MGTDEVICE anyway.
  */
-struct page *
+struct vm_page *
 shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 {
 	vm_page_t m;
@@ -53,12 +53,8 @@ shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 	if (object->type == OBJT_MGTDEVICE) {
 		m = NULL;
 		rv = vm_pager_get_page(object, pindex, &m, 1);
-		if (m == NULL)
-			return ERR_PTR(-ENOMEM);
-		if (rv != VM_PAGER_OK) {
-			vm_page_free(m);
-			return ERR_PTR(-ENOMEM);
-		}
+		if (rv != VM_PAGER_OK || m == NULL)
+			goto fail;
 	} else {
 		m = vm_page_grab(object, pindex,
 				 VM_ALLOC_NORMAL | VM_ALLOC_RETRY);
@@ -67,10 +63,10 @@ shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 				rv = vm_pager_get_page(object, pindex, &m, 1);
 				m = vm_page_lookup(object, pindex);
 				if (m == NULL)
-					return ERR_PTR(-ENOMEM);
+					goto fail;
 				if (rv != VM_PAGER_OK) {
 					vm_page_free(m);
-					return ERR_PTR(-ENOMEM);
+					goto fail;
 				}
 			} else {
 				pmap_zero_page(VM_PAGE_TO_PHYS(m));
@@ -83,10 +79,13 @@ shmem_read_mapping_page(vm_object_t object, vm_pindex_t pindex)
 	vm_page_wakeup(m);
 	VM_OBJECT_UNLOCK(object);
 
-	return (struct page *)m;
+	return m;
+fail:
+	VM_OBJECT_UNLOCK(object);
+	return ERR_PTR(-ENOMEM);
 }
 
-struct page *
+struct vm_page *
 shmem_read_mapping_page_gfp(struct vm_object *mapping,
     pgoff_t index, gfp_t gfp_mask)
 {
@@ -97,7 +96,7 @@ shmem_read_mapping_page_gfp(struct vm_object *mapping,
 
 int
 pagecache_write_begin(struct vm_object *obj, struct address_space *mapping,
-    loff_t pos, unsigned len, unsigned flags, struct page **pagep, void **fsdata)
+    loff_t pos, unsigned len, unsigned flags, struct vm_page **pagep, void **fsdata)
 {
 	*pagep = shmem_read_mapping_page(obj, OFF_TO_IDX(pos));
 
@@ -107,72 +106,10 @@ pagecache_write_begin(struct vm_object *obj, struct address_space *mapping,
 /* This is really shmem_write_end() for the i915 gem code */
 int
 pagecache_write_end(struct vm_object *obj, struct address_space *mapping,
-    loff_t pos, unsigned len, unsigned copied, struct page *page, void *fsdata)
+    loff_t pos, unsigned len, unsigned copied, struct vm_page *page, void *fsdata)
 {
 	set_page_dirty(page);
 	put_page(page);
 
 	return copied;
-}
-
-/*
- * userptr support
- */
-long
-get_user_pages(unsigned long start, unsigned long nr_pages,
-	       unsigned int gup_flags, struct page **pages,
-	       struct vm_area_struct **vmas)
-{
-	thread_t td;
-	vm_page_t m;
-	vm_map_t map;
-	long i;
-	int error;
-	int busied;
-	int fault_type = VM_PROT_READ;
-
-	/* returning related vmas not yet supported */
-	td = curthread;
-	KKASSERT(vmas == NULL);
-	KKASSERT(td->td_proc == NULL);
-	map = &td->td_proc->p_vmspace->vm_map;
-
-	if (gup_flags)
-		fault_type |= VM_PROT_WRITE;
-
-	error = 0;
-	for (i = 0; i < nr_pages; ++i) {
-		m = vm_fault_page(map, start + i * PAGE_SIZE,
-				  fault_type, VM_FAULT_NORMAL,
-				  &error, &busied);
-		if (error)
-			break;
-		if (busied) {
-			vm_page_wire(m);
-		} else {
-			vm_page_busy_wait(m, TRUE, "drmgup");
-			vm_page_wire(m);
-			vm_page_unhold(m);
-		}
-		vm_page_wakeup(m);
-		pages[i] = (void *)m;
-	}
-	if (error) {
-		while (--i >= 0) {
-			put_page(pages[i]);
-			pages[i] = NULL;
-		}
-		i = -error;
-	}
-	return i;
-}
-
-void
-release_pages(struct page **pages, unsigned long nr_pages)
-{
-	while (nr_pages > 0) {
-		--nr_pages;
-		put_page(pages[nr_pages]);
-		pages[nr_pages] = NULL;
-	}
 }
