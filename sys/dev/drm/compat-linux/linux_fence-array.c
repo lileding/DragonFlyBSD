@@ -192,3 +192,38 @@ struct dma_fence_array *dma_fence_array_create(int num_fences,
 	return array;
 }
 EXPORT_SYMBOL(dma_fence_array_create);
+
+/* From OpenBSD drm_linux.c. */
+struct dma_fence *
+dma_fence_array_first(struct dma_fence *f)
+{
+	struct dma_fence_array *dfa;
+
+	if (f == NULL)
+		return NULL;
+
+	if ((dfa = to_dma_fence_array(f)) == NULL)
+		return f;
+
+	if (dfa->num_fences > 0)
+		return dfa->fences[0];
+
+	return NULL;
+}
+
+struct dma_fence *
+dma_fence_array_next(struct dma_fence *f, unsigned int i)
+{
+	struct dma_fence_array *dfa;
+
+	if (f == NULL)
+		return NULL;
+
+	if ((dfa = to_dma_fence_array(f)) == NULL)
+		return NULL;
+
+	if (i < dfa->num_fences)
+		return dfa->fences[i];
+
+	return NULL;
+}
