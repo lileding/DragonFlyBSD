@@ -324,15 +324,25 @@ static int __drm_object_property_get_value(struct drm_mode_object *obj,
 					   uint64_t *val)
 {
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__) /* Expose connector brightness to KMS. */
 	if (obj->type == DRM_MODE_OBJECT_CONNECTOR) {
 		struct drm_connector *connector = obj_to_connector(obj);
 
+#ifdef __DragonFly__ /* Registration can leave the connector without a device. */
+		if (property == connector->backlight_property &&
+		    connector->backlight_device != NULL) {
+#else
 		if (property == connector->backlight_property) {
+#endif
 			struct backlight_device *bd =
 				connector->backlight_device;
 
+#ifdef __DragonFly__ /* Firmware backlights may lack a read callback. */
+			if (bd->props.type == BACKLIGHT_FIRMWARE &&
+			    bd->ops != NULL && bd->ops->get_brightness != NULL)
+#else
 			if (bd->props.type == BACKLIGHT_FIRMWARE)
+#endif
 				*val = bd->ops->get_brightness(bd);
 			else
 				*val = bd->props.brightness;
@@ -516,6 +526,22 @@ static int set_property_legacy(struct drm_mode_object *obj,
 	DRM_MODESET_LOCK_ALL_BEGIN(dev, ctx, 0, ret);
 	switch (obj->type) {
 	case DRM_MODE_OBJECT_CONNECTOR:
+#ifdef __DragonFly__ /* Route updates through compat-linux/linux_backlight.c. */
+		if (prop == obj_to_connector(obj)->backlight_property) {
+			struct backlight_device *bd =
+				obj_to_connector(obj)->backlight_device;
+
+			if (!bd) {
+				ret = -EINVAL;
+				break;
+			}
+			bd->props.brightness = prop_value;
+			backlight_schedule_update_status(bd);
+			ret = drm_drv_uses_atomic_modeset(dev) ? 0 :
+				drm_object_property_set_value(obj, prop, prop_value);
+			break;
+		}
+#endif
 		ret = drm_connector_set_obj_prop(obj, prop, prop_value);
 		break;
 	case DRM_MODE_OBJECT_CRTC:
@@ -611,7 +637,15 @@ int drm_mode_obj_set_property_ioctl(struct drm_device *dev, void *data,
 	if (!property)
 		goto out_unref;
 
+#ifdef __DragonFly__
+	/* Backlight is a range property outside the atomic display state.
+	 * Use the same validation and modeset locks for both driver types. */
+	if (drm_drv_uses_atomic_modeset(property->dev) &&
+	    !(arg_obj->type == DRM_MODE_OBJECT_CONNECTOR &&
+	      property == obj_to_connector(arg_obj)->backlight_property))
+#else
 	if (drm_drv_uses_atomic_modeset(property->dev))
+#endif
 		ret = set_property_atomic(arg_obj, file_priv, property, arg->value);
 	else
 		ret = set_property_legacy(arg_obj, property, arg->value);
