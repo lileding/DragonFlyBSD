@@ -570,7 +570,11 @@ static int intel_engine_setup(struct intel_gt *gt, enum intel_engine_id id,
 
 u64 intel_clamp_heartbeat_interval_ms(struct intel_engine_cs *engine, u64 value)
 {
+#ifdef __DragonFly__ /* Keep finite delays within the signed tick limit. */
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
+#else
 	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+#endif
 
 	return value;
 }
@@ -591,14 +595,22 @@ u64 intel_clamp_preempt_timeout_ms(struct intel_engine_cs *engine, u64 value)
 	if (intel_guc_submission_is_wanted(gt_to_guc(engine->gt)))
 		value = min_t(u64, value, guc_policy_max_preempt_timeout_ms());
 
+#ifdef __DragonFly__ /* Keep finite delays within the signed tick limit. */
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
+#else
 	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+#endif
 
 	return value;
 }
 
 u64 intel_clamp_stop_timeout_ms(struct intel_engine_cs *engine, u64 value)
 {
+#ifdef __DragonFly__ /* Keep finite delays within the signed tick limit. */
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
+#else
 	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+#endif
 
 	return value;
 }
@@ -612,7 +624,11 @@ u64 intel_clamp_timeslice_duration_ms(struct intel_engine_cs *engine, u64 value)
 	if (intel_guc_submission_is_wanted(gt_to_guc(engine->gt)))
 		value = min_t(u64, value, guc_policy_max_exec_quantum_ms());
 
+#ifdef __DragonFly__ /* Keep finite delays within the signed tick limit. */
+	value = min_t(u64, value, jiffies_to_msecs(INT_MAX - 1));
+#else
 	value = min_t(u64, value, jiffies_to_msecs(MAX_SCHEDULE_TIMEOUT));
+#endif
 
 	return value;
 }
@@ -706,6 +722,9 @@ void intel_engine_free_request_pool(struct intel_engine_cs *engine)
 	kmem_cache_free(i915_request_slab_cache(), engine->request_pool);
 #else
 	pool_put(i915_request_slab_cache(), engine->request_pool);
+#ifdef __DragonFly__ /* Prevent reuse of the freed request reserve. */
+	engine->request_pool = NULL;
+#endif
 #endif
 }
 
@@ -2038,7 +2057,11 @@ static int print_ring(char *buf, int sz, struct i915_request *rq)
 	return len;
 }
 
+#ifdef __DragonFly__ /* Avoid the kernel hexdump name. */
+static void engine_hexdump(struct drm_printer *m, const void *buf, size_t len)
+#else
 static void hexdump(struct drm_printer *m, const void *buf, size_t len)
+#endif
 {
 	STUB();
 #ifdef notyet
@@ -2251,7 +2274,11 @@ static void print_request_ring(struct drm_printer *m, struct i915_request *rq)
 		}
 		memcpy(ring + len, vaddr + head, size - len);
 
+#ifdef __DragonFly__ /* Avoid the kernel hexdump name. */
+		engine_hexdump(m, ring, size);
+#else
 		hexdump(m, ring, size);
+#endif
 		kfree(ring);
 	}
 }
@@ -2318,7 +2345,11 @@ static void engine_dump_request(struct i915_request *rq, struct drm_printer *m, 
 
 	if (rq->context->lrc_reg_state) {
 		drm_printf(m, "Logical Ring Context:\n");
+#ifdef __DragonFly__ /* Avoid the kernel hexdump name. */
+		engine_hexdump(m, rq->context->lrc_reg_state, PAGE_SIZE);
+#else
 		hexdump(m, rq->context->lrc_reg_state, PAGE_SIZE);
+#endif
 	}
 }
 
@@ -2435,7 +2466,11 @@ void intel_engine_dump(struct intel_engine_cs *engine,
 	intel_execlists_show_requests(engine, m, i915_request_show, 8);
 
 	drm_printf(m, "HWSP:\n");
+#ifdef __DragonFly__ /* Avoid the kernel hexdump name. */
+	engine_hexdump(m, engine->status_page.addr, PAGE_SIZE);
+#else
 	hexdump(m, engine->status_page.addr, PAGE_SIZE);
+#endif
 
 	drm_printf(m, "Idle? %s\n", str_yes_no(intel_engine_is_idle(engine)));
 
