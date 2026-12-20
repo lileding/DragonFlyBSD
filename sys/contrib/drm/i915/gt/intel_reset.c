@@ -845,9 +845,13 @@ static void revoke_mmaps(struct intel_gt *gt)
 	int i;
 
 	for (i = 0; i < gt->ggtt->num_fences; i++) {
+#ifndef __DragonFly__ /* No GGTT user offset is allocated. */
 		struct drm_vma_offset_node *node;
+#endif
 		struct i915_vma *vma;
+#ifndef __DragonFly__ /* No GGTT user offset is allocated. */
 		u64 vma_offset;
+#endif
 
 		vma = READ_ONCE(gt->ggtt->fence_regs[i].vma);
 		if (!vma)
@@ -861,6 +865,9 @@ static void revoke_mmaps(struct intel_gt *gt)
 		if (!vma->mmo)
 			continue;
 
+#ifdef __DragonFly__ /* No user GGTT mappings to revoke after reset. */
+		WARN_ON_ONCE(i915_vma_has_userfault(vma));
+#else
 		node = &vma->mmo->vma_node;
 		vma_offset = vma->gtt_view.partial.offset << PAGE_SHIFT;
 
@@ -879,6 +886,7 @@ static void revoke_mmaps(struct intel_gt *gt)
 		     pg++)
 			pmap_page_protect(pg, PROT_NONE);
 }
+#endif
 #endif
 	}
 }
