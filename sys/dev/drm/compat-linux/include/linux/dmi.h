@@ -41,6 +41,7 @@ enum dmi_field {
         DMI_PRODUCT_VERSION,
         DMI_PRODUCT_SERIAL,
         DMI_PRODUCT_UUID,
+        DMI_PRODUCT_SKU,
         DMI_BOARD_VENDOR,
         DMI_BOARD_NAME,
         DMI_BOARD_VERSION,
@@ -54,6 +55,8 @@ enum dmi_field {
         DMI_STRING_MAX,
 };
 
+const char *dmi_get_system_info(enum dmi_field);
+const struct dmi_system_id *dmi_first_match(const struct dmi_system_id *);
 extern bool dmi_match(enum dmi_field f, const char *str);
 
 #endif	/* _LINUX_DMI_H_ */

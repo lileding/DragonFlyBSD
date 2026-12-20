@@ -32,37 +32,87 @@
 #include <linux/dmi.h>
 #include <asm/unaligned.h>
 
+#include <sys/kernel.h>
+
+static const char * const dmi_keys[DMI_STRING_MAX] = {
+	[DMI_BIOS_VENDOR] = "smbios.bios.vendor",
+	[DMI_BIOS_VERSION] = "smbios.bios.version",
+	[DMI_BIOS_DATE] = "smbios.bios.reldate",
+	[DMI_SYS_VENDOR] = "smbios.system.maker",
+	[DMI_PRODUCT_NAME] = "smbios.system.product",
+	[DMI_PRODUCT_VERSION] = "smbios.system.version",
+	[DMI_PRODUCT_SERIAL] = "smbios.system.serial",
+	[DMI_BOARD_VENDOR] = "smbios.planar.maker",
+	[DMI_BOARD_NAME] = "smbios.planar.product",
+	[DMI_BOARD_VERSION] = "smbios.planar.version",
+	[DMI_BOARD_SERIAL] = "smbios.planar.serial",
+	[DMI_CHASSIS_VENDOR] = "smbios.chassis.maker",
+	[DMI_CHASSIS_VERSION] = "smbios.chassis.version",
+	[DMI_CHASSIS_SERIAL] = "smbios.chassis.serial",
+	[DMI_CHASSIS_ASSET_TAG] = "smbios.chassis.tag",
+};
+
+static char dmi_values[DMI_STRING_MAX][256];
+
+static void
+dmi_init(void *arg)
+{
+	for (int i = 0; i < DMI_STRING_MAX; ++i) {
+		if (dmi_keys[i])
+			kgetenv_string(dmi_keys[i], dmi_values[i], sizeof(dmi_values[i]));
+	}
+}
+SYSINIT(drm_dmi, SI_SUB_DRIVERS, SI_ORDER_FIRST, dmi_init, NULL);
+
+const char *
+dmi_get_system_info(enum dmi_field f)
+{
+	if ((unsigned)f >= DMI_STRING_MAX || !dmi_values[f][0])
+		return NULL;
+	return dmi_values[f];
+}
+
 bool
 dmi_match(enum dmi_field f, const char *str)
 {
-	const char *s = NULL;
+	const char *s = dmi_get_system_info(f);
 
-	switch (f) {
-	case DMI_NONE:
-		break;
-	case DMI_SYS_VENDOR:
-		s = kgetenv("smbios.system.maker");
-		if (s != NULL && !strcmp(s, str))
-			return true;
-		break;
-	case DMI_BOARD_VENDOR:
-		s = kgetenv("smbios.planar.maker");
-		if (s != NULL && !strcmp(s, str))
-			return true;
-		break;
-	case DMI_PRODUCT_NAME:
-		s = kgetenv("smbios.system.product");
-		if (s != NULL && !strcmp(s, str))
-			return true;
-		break;
-	case DMI_BOARD_NAME:
-		s = kgetenv("smbios.planar.product");
-		if (s != NULL && !strcmp(s, str))
-			return true;
-		break;
-	default:
-		return false;
+	return s && str && strcmp(s, str) == 0;
+}
+
+const struct dmi_system_id *
+dmi_first_match(const struct dmi_system_id *id)
+{
+	for (; id->matches[0].slot != DMI_NONE; ++id) {
+		unsigned i;
+
+		for (i = 0; i < ARRAY_SIZE(id->matches); ++i) {
+			const struct dmi_strmatch *m = &id->matches[i];
+			const char *s;
+
+			if (m->slot == DMI_NONE)
+				return id;
+			s = dmi_get_system_info(m->slot);
+			if (!s || (m->exact_match ? strcmp(s, m->substr) != 0 :
+			    strstr(s, m->substr) == NULL))
+				break;
+		}
+		if (i == ARRAY_SIZE(id->matches))
+			return id;
 	}
+	return NULL;
+}
 
-	return false;
+int
+dmi_check_system(const struct dmi_system_id *id)
+{
+	int count = 0;
+
+	while ((id = dmi_first_match(id)) != NULL) {
+		++count;
+		if (id->callback && id->callback(id))
+			break;
+		++id;
+	}
+	return count;
 }
