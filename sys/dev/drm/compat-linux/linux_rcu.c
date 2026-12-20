@@ -65,57 +65,109 @@ typedef struct rcu_pcpu {
 static rcu_pcpu_t *rcupcpu;
 
 /*
- * Count nested readers across CPUs, including readers that migrate or
- * are preempted.  Count and generation share a word so the last unlock
- * cannot publish a grace period after a new reader has entered.  A
- * zero-reader observation suffices even if the next reader starts
- * immediately.  Under continuous overlap this can delay reclamation.
+ * Only the local CPU touches its reader state.  Ordinary LWKT switches,
+ * including sleeps, preserve CPU ownership.  A reader must not explicitly
+ * migrate between lock and unlock.  Keep only the accounting in a critical
+ * section so an IPIQ request cannot split a count change and its report.
+ *
+ * CPUs need not be idle together.  Each must reach zero once after its
+ * request.  Continuous overlap on a single CPU can still delay a batch.
  */
-#define RCU_GENERATION (1UL << 32)
-static unsigned long reader_state;
+static struct rcu_reader {
+	unsigned int count;
+	bool need_qs;
+} __cachealign readers[MAXCPU];
+
+/* Even sequences are complete.  Only the last CPU ends an odd sequence. */
+static unsigned long grace_seq;
+static unsigned int grace_remaining;
+
+static void
+rcu_report(void)
+{
+	if (atomic_fetchadd_int(&grace_remaining, -1) == 1) {
+		atomic_add_long(&grace_seq, 1);
+		wakeup(&grace_seq);
+	}
+}
+
+static void
+rcu_request(void *arg __unused)
+{
+	struct rcu_reader *r;
+
+	/* lwkt_send_ipiq() calls us directly on the sending CPU. */
+	crit_enter();
+	r = &readers[mycpuid];
+	KKASSERT(!r->need_qs);
+	if (r->count)
+		r->need_qs = true;
+	else
+		rcu_report();
+	crit_exit();
+}
 
 void
 rcu_read_lock(void)
 {
-	atomic_add_long(&reader_state, 1);
-	cpu_ccfence();
+	crit_enter();
+	++readers[mycpuid].count;
+	crit_exit();
 }
 
 void
 rcu_read_unlock(void)
 {
-	unsigned long old, next;
+	struct rcu_reader *r;
 
-	cpu_ccfence();
-	do {
-		old = READ_ONCE(reader_state);
-		KKASSERT((unsigned int)old != 0);
-		next = old - 1;
-		if ((unsigned int)next == 0)
-			next += RCU_GENERATION;
-	} while (!atomic_cmpset_long(&reader_state, old, next));
+	crit_enter();
+	r = &readers[mycpuid];
+	KKASSERT(r->count != 0);
+	if (--r->count == 0 && r->need_qs) {
+		r->need_qs = false;
+		rcu_report();
+	}
+	crit_exit();
 }
 
 unsigned long
 get_state_synchronize_rcu(void)
 {
 	cpu_mfence();
-	return READ_ONCE(reader_state);
+	/* A round already in flight may have polled a CPU before the unlink. */
+	return (READ_ONCE(grace_seq) + 3) & ~1UL;
 }
 
+/* Start rounds on demand.  Snapshots alone (e.g. i915 requests) send no IPIs. */
 static bool
-grace_complete(unsigned long state)
+rcu_poll_grace(unsigned long state)
 {
-	return (unsigned int)state == 0 ||
-	    ((state ^ READ_ONCE(reader_state)) & ~(RCU_GENERATION - 1)) != 0;
+	unsigned long seq = READ_ONCE(grace_seq);
+
+	if ((long)(seq - state) < 0 && !(seq & 1) &&
+	    atomic_cmpset_long(&grace_seq, seq, seq + 1)) {
+		/* Publish the full count before even the first local reply. */
+		grace_remaining = ncpus;
+		for (int i = 0; i < ncpus; ++i)
+			lwkt_send_ipiq(globaldata_find(i), rcu_request, NULL);
+	}
+	if ((long)(READ_ONCE(grace_seq) - state) < 0)
+		return false;
+	cpu_mfence();
+	return true;
 }
 
 void
 cond_synchronize_rcu(unsigned long state)
 {
-	while (!grace_complete(state))
-		tsleep(&reader_state, 0, "rcusync", 1);
-	cpu_mfence();
+	unsigned long seq;
+
+	while (!rcu_poll_grace(state)) {
+		tsleep_interlock(&grace_seq, 0);
+		seq = READ_ONCE(grace_seq);
+		if ((seq & 1) && (long)(seq - state) < 0)
+			tsleep(&grace_seq, PINTERLOCKED, "rcusync", 0);
+	}
 }
 
 void
@@ -144,7 +196,7 @@ rcu_barrier(void)
 
 /*
  * Only the owning CPU touches the queues, in a critical section. Freeze a
- * batch before sampling the readers. Its youngest entry must also have
+ * batch before requesting a grace period. Its youngest entry must also have
  * aged for a second. Later arrivals cannot extend this batch's wait.
  */
 static void
@@ -159,8 +211,8 @@ rcu_timer(void *arg)
 		rcu->batch_ticks = rcu->last_enqueue;
 		rcu->state = get_state_synchronize_rcu();
 	}
-	if ((unsigned int)ticks - rcu->batch_ticks >= hz &&
-	    grace_complete(rcu->state)) {
+	if (!STAILQ_EMPTY(&rcu->waiting) && rcu_poll_grace(rcu->state) &&
+	    (unsigned int)ticks - rcu->batch_ticks >= hz) {
 		while ((head = STAILQ_FIRST(&rcu->waiting)) != NULL) {
 			/* The callback can free or requeue this very head. */
 			STAILQ_REMOVE_HEAD(&rcu->waiting, entry);
