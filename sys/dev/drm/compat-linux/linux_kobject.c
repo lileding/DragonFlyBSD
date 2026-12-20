@@ -28,11 +28,13 @@
 #include <linux/slab.h>
 #include <linux/kobject.h>
 
-int kobject_init_and_add(struct kobject *kobj, struct kobj_type *ktype,
+int kobject_init_and_add(struct kobject *kobj, const struct kobj_type *ktype,
 			 struct kobject *parent, const char *fmt, ...)
 {
 	va_list ap;
 
+	if (!ktype)
+		return -EINVAL;
 	kobj->ktype = ktype;
 	kref_init(&kobj->kref);
 
@@ -40,16 +42,16 @@ int kobject_init_and_add(struct kobject *kobj, struct kobj_type *ktype,
 	kobj->name = kvasprintf(GFP_KERNEL, fmt, ap);
 	va_end(ap);
 
-	return 0;
+	return kobj->name ? 0 : -ENOMEM;
 }
 
 void kobject_release(struct kref *kref)
 {
 	struct kobject *kobj = container_of(kref, struct kobject, kref);
+	const char *name = kobj->name;
 
+	/* The release callback may free the enclosing allocation. */
 	if (kobj->ktype && kobj->ktype->release)
 		kobj->ktype->release(kobj);
-
-	if (kobj->name)
-		kfree(kobj->name);
+	kfree(name);
 }

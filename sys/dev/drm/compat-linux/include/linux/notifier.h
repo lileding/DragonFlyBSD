@@ -42,6 +42,8 @@
  */
 #define	NOTIFY_DONE	0
 #define NOTIFY_OK	1
+#define NOTIFY_STOP_MASK	0x8000
+#define NOTIFY_BAD	(NOTIFY_STOP_MASK | 0x0002)
 #define	_NOTIFY_COUNT	7
 
 struct notifier_block {
@@ -62,10 +64,7 @@ struct notifier_block {
 struct atomic_notifier_head {
 };
 
-static inline void
-ATOMIC_INIT_NOTIFIER_HEAD(struct atomic_notifier_head *anh)
-{
-}
+#define ATOMIC_INIT_NOTIFIER_HEAD(anh)	do { } while (0)
 
 static inline int
 atomic_notifier_call_chain(struct atomic_notifier_head *anh,

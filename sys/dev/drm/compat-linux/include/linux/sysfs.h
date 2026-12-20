@@ -28,6 +28,7 @@
 #define _LINUX_SYSFS_H_
 
 #include <linux/compiler.h>
+#include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/list.h>
 #include <linux/lockdep.h>
@@ -45,8 +46,50 @@ struct sysfs_ops {
 	ssize_t	(*store)(struct kobject *,struct attribute *,const char *, size_t);
 };
 
-struct attribute_group {
+struct bin_attribute {
+	struct attribute attr;
+	size_t size;
 };
+
+struct attribute_group {
+	const char *name;
+	struct attribute **attrs;
+	const struct bin_attribute *const *bin_attrs;
+	umode_t (*is_visible)(struct kobject *, struct attribute *, int);
+};
+
+#define ATTRIBUTE_GROUPS(n) \
+	static const struct attribute_group n##_group __unused = { .attrs = n##_attrs }
+#define BIN_ATTR(n, m, r, w, len) \
+	struct bin_attribute bin_attr_##n = { { #n, m }, len }
+#define sysfs_emit(buf, ...) sysfs_emit_at(buf, 0, __VA_ARGS__)
+
+/* Like OpenBSD, allow teardown to name attributes omitted with sysfs. */
+static inline int __sysfs_noop(void) { return 0; }
+#define sysfs_create_file(k, a)		__sysfs_noop()
+#define sysfs_remove_file(k, a)		do { } while (0)
+#define sysfs_create_files(k, a)	__sysfs_noop()
+#define sysfs_remove_files(k, a)	do { } while (0)
+#define sysfs_create_bin_file(k, a)	__sysfs_noop()
+#define sysfs_remove_bin_file(k, a)	do { } while (0)
+#define sysfs_bin_attr_init(a)		do { } while (0)
+#define sysfs_create_group(k, a)	__sysfs_noop()
+#define sysfs_remove_group(k, a)	do { } while (0)
+#define sysfs_update_group(k, a)	__sysfs_noop()
+
+static inline int __printf(3, 4)
+sysfs_emit_at(char *buf, int offset, const char *fmt, ...)
+{
+	va_list ap;
+	int len;
+
+	if (offset < 0 || offset >= PAGE_SIZE)
+		return 0;
+	va_start(ap, fmt);
+	len = vscnprintf(buf + offset, PAGE_SIZE - offset, fmt, ap);
+	va_end(ap);
+	return len;
+}
 
 static inline int
 sysfs_create_link(struct kobject *kobj, struct kobject *target, const char *name)

@@ -82,30 +82,10 @@ struct file_operations {
 
 extern loff_t noop_llseek(struct file *file, loff_t offset, int whence);
 
-static inline unsigned long
-invalidate_mapping_pages(struct vm_object *obj, pgoff_t start, pgoff_t end)
-{
-	int start_count, end_count, clean_only = 1;
-
-	/*
-	 * XXX - resident_page_count no longer represents the
-	 *	 number of pages that might be mapped.
-	 *
-	 *	 All current use cases ignore the return value.
-	 */
-	VM_OBJECT_LOCK(obj);
-	start_count = obj->resident_page_count;
-	/* Only non-dirty pages must be freed or invalidated */
-	vm_object_page_remove(obj, start, end, clean_only);
-	end_count = obj->resident_page_count;
-	VM_OBJECT_UNLOCK(obj);
-	return (start_count - end_count);
-}
-
 int pagecache_write_begin(struct vm_object *obj, struct address_space *mapping,
-    loff_t pos, unsigned len, unsigned flags, struct page **pagep, void **fsdata);
+    loff_t pos, unsigned len, unsigned flags, struct vm_page **pagep, void **fsdata);
 
 int pagecache_write_end(struct vm_object *obj, struct address_space *mapping,
-    loff_t pos, unsigned len, unsigned copied, struct page *page, void *fsdata);
+    loff_t pos, unsigned len, unsigned copied, struct vm_page *page, void *fsdata);
 
 #endif	/* _LINUX_FS_H_ */
