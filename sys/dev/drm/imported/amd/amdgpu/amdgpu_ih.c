@@ -46,8 +46,10 @@ int amdgpu_ih_ring_init(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih,
 {
 	u32 rb_bufsz;
 	int r;
+#ifndef __DragonFly__ /* Use the coherent DMA allocator. */
 	struct drm_dmamem *dmah;
 	int flags = 0;
+#endif
 
 	/* Align ring size */
 	rb_bufsz = order_base_2(ring_size / 4);
@@ -66,7 +68,7 @@ int amdgpu_ih_ring_init(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih,
 		/* add 8 bytes for the rptr/wptr shadows and
 		 * add them to the end of the ring allocation.
 		 */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Allocate via compat-linux/linux_dma.c. */
 		ih->ring = dma_alloc_coherent(adev->dev, ih->ring_size + 8,
 					      &dma_addr, GFP_KERNEL);
 		if (ih->ring == NULL)
@@ -141,7 +143,7 @@ void amdgpu_ih_ring_fini(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih)
 		/* add 8 bytes for the rptr/wptr shadows and
 		 * add them to the end of the ring allocation.
 		 */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__) /* Pair coherent allocation and release. */
 		dma_free_coherent(adev->dev, ih->ring_size + 8,
 				  (void *)ih->ring, ih->gpu_addr);
 #else
@@ -238,7 +240,11 @@ int amdgpu_ih_process(struct amdgpu_device *adev, struct amdgpu_ih_ring *ih)
 
 restart_ih:
 	count  = AMDGPU_IH_MAX_NUM_IVS;
+#ifdef __DragonFly__ /* Bound console output in the interrupt path. */
+	drm_dbg_ratelimited(&adev->ddev, "%s: rptr %d, wptr %d\n", __func__, ih->rptr, wptr);
+#else
 	dev_dbg(adev->dev, "%s: rptr %d, wptr %d\n", __func__, ih->rptr, wptr);
+#endif
 
 	/* Order reading of wptr vs. reading of IH ring data */
 	rmb();
