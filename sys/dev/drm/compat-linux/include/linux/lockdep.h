@@ -32,19 +32,43 @@
 
 #include <sys/lock.h>
 
+#define lockdep_is_held(l)		lockowned(l)
+#define lockdep_assert_once(c)		KKASSERT(c)
+#define lockdep_assert_held_once(l)	KKASSERT(lockdep_is_held(l))
+
+#define lockdep_assert_not_held(l) KKASSERT(lockstatus((l), curthread) != LK_EXCLUSIVE)
+
 static inline void
 lockdep_assert_held(struct lock *l)
 {
 	KKASSERT(lockinuse(l));
 }
 
+/* These only describe dependency edges to Linux lockdep. */
+#ifndef CONFIG_LOCKDEP
+#define mutex_acquire(map, subclass, trylock, ip) do { } while (0)
+#define mutex_release(map, ip) do { } while (0)
+#define lockdep_assert_none_held_once() do { } while (0)
+#endif
+
 #define might_lock(lock) do { } while (0)
+
+struct pin_cookie { };
+#define lockdep_init_map(map, name, key, subclass) do { } while (0)
+#define lockdep_pin_lock(l)	((struct pin_cookie){})
+#define lockdep_unpin_lock(l, cookie)	do { } while (0)
+#define lockdep_assert(c)	do { } while (0)
 
 struct lock_class_key {
 };
 
 #define lock_acquire_shared_recursive(lock, b, c, d, e)	do {} while (0)
-#define lock_release(lock, b, c)			do {} while (0)
+#define lock_release(lock, ...)			do {} while (0)
 #define lockdep_set_subclass(a, b)
+
+
+#ifndef lockdep_set_class_and_name
+#define lockdep_set_class_and_name(lock, key, name)	do { } while (0)
+#endif
 
 #endif	/* _LINUX_LOCKDEP_H_ */

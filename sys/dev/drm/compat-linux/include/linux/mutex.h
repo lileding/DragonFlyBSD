@@ -34,12 +34,19 @@
 #include <linux/printk.h>
 #include <asm/processor.h>
 
-#define mutex_is_locked(lock)	(lockinuse(lock))
+#include <sys/drm_mutex.h>
 
-#define mutex_lock(lock)	lockmgr(lock, LK_EXCLUSIVE)
-#define mutex_unlock(lock)	lockmgr(lock, LK_RELEASE)
+#define mutex_is_locked(lock)	lockinuse(drm_lock_ptr(lock))
 
-#define mutex_trylock(lock)	lockmgr_try(lock, LK_EXCLUSIVE)
+#define mutex_lock(lock)	lockmgr(drm_lock_ptr(lock), LK_EXCLUSIVE)
+#define mutex_unlock(lock)	lockmgr(drm_lock_ptr(lock), LK_RELEASE)
+
+#include <linux/cleanup.h>
+
+LINUX_DEFINE_CLASS(mutex, struct lock *, mutex_unlock(_T),
+    (mutex_lock(l), l), struct lock *l)
+
+#define mutex_trylock(lock)	lockmgr_try(drm_lock_ptr(lock), LK_EXCLUSIVE)
 
 static inline int
 mutex_lock_interruptible(struct lock *lock)
@@ -68,6 +75,12 @@ mutex_destroy(struct lock *mutex)
 	lockuninit(mutex);
 }
 
+#define mutex_destroy(l) mutex_destroy(drm_lock_ptr(l))
+
+#define mutex_lock_interruptible_nested(lock, subclass) \
+	mutex_lock_interruptible(lock)
+
+#define mutex_lock_nest_lock(lock, nest) mutex_lock(lock)
 #define mutex_lock_nested(lock, unused)	mutex_lock(lock)
 
 enum mutex_trylock_recursive_enum {

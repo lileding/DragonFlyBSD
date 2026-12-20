@@ -49,60 +49,16 @@
  *
  */
 
-typedef struct {
-	unsigned sequence;
-	struct spinlock lock;
-} seqlock_t;
-
-static inline void
-seqlock_init(seqlock_t *sl)
-{
-	sl->sequence = 0;
-	spin_init(&sl->lock, "lsql");
-}
-
-/*
- * Writers always use a spinlock. We still use store barriers
- * in order to quickly update the state of the sequence variable
- * for readers.
- */
-static inline void
-write_seqlock(seqlock_t *sl)
-{
-	spin_lock(&sl->lock);
-	sl->sequence++;
-	cpu_sfence();
-}
-
-static inline void
-write_sequnlock(seqlock_t *sl)
-{
-	sl->sequence--;
-	spin_unlock(&sl->lock);
-	cpu_sfence();
-}
-
-/*
- * Read functions are fully unlocked.
- * We use load barriers to obtain a reasonably up-to-date state
- * for the sequence number.
- */
-static inline unsigned
-read_seqbegin(const seqlock_t *sl)
-{
-	return READ_ONCE(sl->sequence);
-}
-
-static inline unsigned
-read_seqretry(const seqlock_t *sl, unsigned start)
-{
-	cpu_lfence();
-	return (sl->sequence != start);
-}
-
 typedef struct seqcount {
 	unsigned sequence;
 } seqcount_t;
+
+typedef struct {
+	seqcount_t seq;
+} seqcount_mutex_t;
+#define seqprop_sequence(s) READ_ONCE((s)->seq.sequence)
+#define seqcount_init(s) __seqcount_init(s, NULL, NULL)
+#define seqcount_mutex_init(s, lock) seqcount_init(&(s)->seq)
 
 static inline void
 __seqcount_init(seqcount_t *s, const char *name, struct lock_class_key *key)
@@ -139,7 +95,7 @@ read_seqcount_begin(const seqcount_t *s)
 static inline int
 __read_seqcount_retry(const seqcount_t *s, unsigned start)
 {
-	return (s->sequence != start);
+	return (READ_ONCE(s->sequence) != start);
 }
 
 static inline int
@@ -171,19 +127,59 @@ raw_read_seqcount(const seqcount_t *s)
 	return value;
 }
 
+typedef struct {
+	seqcount_t seq;
+	struct spinlock lock;
+} seqlock_t;
+
 static inline void
-write_seqlock_irqsave(seqlock_t *sl, unsigned long flags)
+__drm_seqlock_init(seqlock_t *sl)
 {
-	local_irq_save(flags);
-	spin_lock(&sl->lock);
-	sl->sequence++;
+	seqcount_init(&sl->seq);
+	spin_init(&sl->lock, "lsql");
 }
+#define __drm_seqlock_init_1(sl)		__drm_seqlock_init(sl)
+#define __drm_seqlock_init_2(sl, ipl)		__drm_seqlock_init(sl)
+#define __drm_seqlock_select(_1, _2, fn, ...)	fn
+#define seqlock_init(...)	\
+	__drm_seqlock_select(__VA_ARGS__, __drm_seqlock_init_2, __drm_seqlock_init_1)(__VA_ARGS__)
+
+/* The native spinlock also keeps the writer in a critical section. */
+static inline void
+write_seqlock(seqlock_t *sl)
+{
+	spin_lock(&sl->lock);
+	write_seqcount_begin(&sl->seq);
+}
+
+static inline void
+write_sequnlock(seqlock_t *sl)
+{
+	write_seqcount_end(&sl->seq);
+	spin_unlock(&sl->lock);
+}
+
+static inline unsigned
+read_seqbegin(const seqlock_t *sl)
+{
+	return read_seqcount_begin(&sl->seq);
+}
+
+static inline unsigned
+read_seqretry(const seqlock_t *sl, unsigned start)
+{
+	return read_seqcount_retry(&sl->seq, start);
+}
+
+#define write_seqlock_irqsave(sl, flags) do {	\
+	local_irq_save(flags);			\
+	write_seqlock(sl);			\
+} while (0)
 
 static inline void
 write_sequnlock_irqrestore(seqlock_t *sl, unsigned long flags)
 {
-	sl->sequence--;
-	spin_unlock(&sl->lock);
+	write_sequnlock(sl);
 	local_irq_restore(flags);
 }
 

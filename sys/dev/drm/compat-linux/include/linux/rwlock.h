@@ -27,7 +27,11 @@
 #ifndef _LINUX_RWLOCK_H_
 #define _LINUX_RWLOCK_H_
 
-#define write_lock(lock)	lockmgr((lock), LK_EXCLUSIVE)
-#define write_unlock(lock)	lockmgr((lock), LK_RELEASE)
+#include <sys/drm_mutex.h>
+
+#define read_lock(lock)		lockmgr(drm_lock_ptr(lock), LK_SHARED)
+#define read_unlock(lock)	lockmgr(drm_lock_ptr(lock), LK_RELEASE)
+#define write_lock(lock)	lockmgr(drm_lock_ptr(lock), LK_EXCLUSIVE)
+#define write_unlock(lock)	lockmgr(drm_lock_ptr(lock), LK_RELEASE)
 
 #endif	/* _LINUX_RWLOCK_H_ */
