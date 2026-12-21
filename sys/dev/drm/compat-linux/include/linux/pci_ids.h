@@ -33,6 +33,8 @@
 
 #define PCI_VENDOR_ID_IBM		0x1014
 
+#define PCI_VENDOR_ID_AMD		0x1022
+
 #define PCI_VENDOR_ID_DELL		0x1028
 
 #define PCI_VENDOR_ID_HP		0x103c

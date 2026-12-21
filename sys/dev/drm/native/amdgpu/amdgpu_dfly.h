@@ -54,12 +54,7 @@ extern const struct cdev_pager_ops amdgpu_gem_vm_ops;
 #define TUNABLE_hexint TUNABLE_uint
 #define TUNABLE_bint TUNABLE_int
 #define TUNABLE_ullong(name, var) TUNABLE_ULONG(_TUNABLE_VAR(.name), (u_long *)&(var))
-#define PCI_CLASS_DISPLAY_VGA ((PCIC_DISPLAY << 8) | PCIS_DISPLAY_VGA)
-#define PCI_CLASS_DISPLAY_OTHER ((PCIC_DISPLAY << 8) | PCIS_DISPLAY_OTHER)
-#define PCI_CLASS_ACCELERATOR_PROCESSING 0x1200
 #define X86_HYPER_MS_HYPERV 2
-#define PCI_VENDOR_ID_AMD 0x1022
-#define PCI_EXP_TYPE_UPSTREAM 5
 #define ZERO_OR_NULL_PTR(p) ((uintptr_t)(p) <= (uintptr_t)ZERO_SIZE_PTR)
 #define in_interrupt() (mycpu->gd_intr_nesting_level != 0)
 #define num_possible_nodes() 1
@@ -99,12 +94,6 @@ strnstr(const char *s, const char *needle, size_t len)
 #ifndef FW_BUG
 #define FW_BUG "[Firmware Bug]: "
 #endif
-static inline u16
-pci_dev_id(struct pci_dev *pdev)
-{
-	return (((pdev->bus != NULL ? pdev->bus->number : 0) & 0xff) << 8) |
-	    (pdev->devfn & 0xff);
-}
 #define EHWPOISON EIO
 
 #define num_online_nodes() 1
@@ -130,7 +119,6 @@ LINUX_DEFINE_CLASS(rwsem_read, struct lock *, up_read(_T),
 #define SZ_4 4
 #define pfn_to_nid(pfn) 0
 #define dma_buf_is_dynamic(buf) false
-#define PCI_PRIMARY_BUS 0x18
 #define PCI_ERS_RESULT_RECOVERED 1
 #define pci_is_thunderbolt_attached(pdev) false
 #define dev_is_removable(dev) false
@@ -147,65 +135,6 @@ LINUX_DEFINE_CLASS(spinlock_irqsave, struct amdgpu_irq_guard,
     spin_unlock_irqrestore(_T.lock, _T.flags),
     ({ struct amdgpu_irq_guard g = { .lock = l };
        spin_lock_irqsave(l, g.flags); g; }), spinlock_t *l)
-
-static inline bool
-pci_device_is_present(struct pci_dev *pdev)
-{
-	u16 vendor;
-
-	return !pci_read_config_word(pdev, 0, &vendor) && vendor == pdev->vendor;
-}
-
-static inline bool
-pci_is_root_bus(struct pci_bus *bus)
-{
-	return !bus || !bus->number;
-}
-
-static inline struct pci_dev *
-pci_upstream_bridge(struct pci_dev *pdev)
-{
-	return pci_is_root_bus(pdev->bus) ? NULL : pdev->bus->self;
-}
-
-static inline bool
-pcie_aspm_enabled(struct pci_dev *pdev)
-{
-	u16 ctl;
-
-	return !pcie_capability_read_word(pdev, PCI_EXP_LNKCTL, &ctl) &&
-	    (ctl & 3) != 0;
-}
-
-static inline void
-pci_wait_for_pending_transaction(struct pci_dev *pdev)
-{
-	u16 status;
-
-	for (int i = 0; i < 4; i++) {
-		if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
-		    !(status & PCI_EXP_DEVSTA_TRPND))
-			break;
-		msleep(100);
-	}
-}
-
-static inline u32
-pcie_bandwidth_available(struct pci_dev *pdev, struct pci_dev **limiting_dev,
-    enum pci_bus_speed *speed, enum pcie_link_width *width)
-{
-	u16 status;
-
-	if (limiting_dev)
-		*limiting_dev = NULL;
-	if (pcie_capability_read_word(pdev, PCI_EXP_LNKSTA, &status))
-		return 0;
-	if (speed && (status & 15) >= 1 && (status & 15) <= 5)
-		*speed = PCIE_SPEED_2_5GT + (status & 15) - 1;
-	if (width)
-		*width = (status >> 4) & 63;
-	return 0;
-}
 
 /* As in OpenBSD, i2c_add_adapter does not allocate a devres entry. */
 static inline void *

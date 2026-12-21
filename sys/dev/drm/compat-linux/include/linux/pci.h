@@ -92,6 +92,10 @@ typedef unsigned short pci_dev_flags_t;
 typedef unsigned int pci_ers_result_t;
 typedef unsigned int pci_channel_state_t;
 
+#define PCI_CLASS_DISPLAY_VGA		((PCIC_DISPLAY << 8) | PCIS_DISPLAY_VGA)
+#define PCI_CLASS_DISPLAY_OTHER		((PCIC_DISPLAY << 8) | PCIS_DISPLAY_OTHER)
+#define PCI_CLASS_ACCELERATOR_PROCESSING	0x1200
+#define PCI_PRIMARY_BUS			PCIR_PRIBUS_1
 #define PCI_COMMAND PCIR_COMMAND
 #define PCI_POSSIBLE_ERROR(r) ((r) == 0xffffffffU)
 
@@ -142,6 +146,25 @@ struct pci_bus {
 	uint32_t domain;
 };
 
+static inline u16
+pci_dev_id(const struct pci_dev *pdev)
+{
+	return ((pdev->bus ? pdev->bus->number : 0) << 8) | (pdev->devfn & 0xff);
+}
+
+/* drm_init_pdev() stores the vgapci parent in self on bus zero. */
+static inline bool
+pci_is_root_bus(const struct pci_bus *bus)
+{
+	return bus == NULL || bus->number == 0;
+}
+
+static inline struct pci_dev *
+pci_upstream_bridge(struct pci_dev *pdev)
+{
+	return pci_is_root_bus(pdev->bus) ? NULL : pdev->bus->self;
+}
+
 static inline int
 pci_domain_nr(struct pci_bus *bus)
 {
@@ -179,6 +202,15 @@ pci_read_config_word(struct pci_dev *pdev, int where, u16 *val)
 	return 0;
 }
 
+static inline bool
+pci_device_is_present(struct pci_dev *pdev)
+{
+	u16 vendor;
+
+	return !pci_read_config_word(pdev, PCIR_VENDOR, &vendor) &&
+	    vendor != 0xffff && vendor == pdev->vendor;
+}
+
 static inline int
 pci_read_config_dword(struct pci_dev *pdev, int where, u32 *val)
 {
@@ -204,45 +236,6 @@ static inline int
 pci_write_config_dword(struct pci_dev *pdev, int where, u32 val)
 {
 	pci_write_config(pdev->dev.bsddev, where, val, 4);
-	return 0;
-}
-
-/* extracted from drm/radeon/evergreen.c */
-static inline int
-pcie_get_readrq(struct pci_dev *pdev)
-{
-	u16 ctl;
-	int err, cap;
-
-	err = pci_find_extcap(pdev->dev.bsddev, PCIY_EXPRESS, &cap);
-
-	cap += PCIER_DEVCTRL;
-
-	ctl = pci_read_config(pdev->dev.bsddev, cap, 2);
-
-	return 128 << ((ctl & PCIEM_DEVCTL_MAX_READRQ_MASK) >> 12);
-}
-
-/* valid rq sizes: 128, 256, 512, 1024, 2048, 4096 (^2N) */
-static inline int
-pcie_set_readrq(struct pci_dev *pdev, int rq)
-{
-	u16 ctl;
-	int err, cap;
-
-	if (rq < 128 || rq > 4096 || !is_power_of_2(rq))
-		return -EINVAL;
-
-	err = pci_find_extcap(pdev->dev.bsddev, PCIY_EXPRESS, &cap);
-	if (err)
-		return (-1);
-
-	cap += PCIER_DEVCTRL;
-
-	ctl = pci_read_config(pdev->dev.bsddev, cap, 2);
-	ctl &= ~PCIEM_DEVCTL_MAX_READRQ_MASK;
-	ctl |= ((ffs(rq) - 8) << 12);
-	pci_write_config(pdev->dev.bsddev, cap, ctl, 2);
 	return 0;
 }
 
@@ -564,6 +557,8 @@ static inline bool pcie_cap_has_lnkctl(struct pci_dev *dev)
 
 	return pcie_cap_version(dev) > 1 ||
 	       type == PCI_EXP_TYPE_ROOT_PORT ||
+	       type == PCI_EXP_TYPE_UPSTREAM ||
+	       type == PCI_EXP_TYPE_DOWNSTREAM ||
 	       type == PCI_EXP_TYPE_ENDPOINT ||
 	       type == PCI_EXP_TYPE_LEG_END;
 }
@@ -682,60 +677,14 @@ enum pcie_link_width {
 int pcie_capability_read_word(struct pci_dev *dev, int pos, u16 *val);
 int pcie_capability_read_dword(struct pci_dev *dev, int pos, u32 *val);
 
-#define	PCIER_LINK_CAP		0xc
-
-static inline enum pci_bus_speed
-pcie_get_speed_cap(struct pci_dev *dev)
-{
-	u32 lnkcap2 = 0, lnkcap = 0;
-
-	if (dev == NULL || dev->dev.bsddev == NULL)
-		return (PCI_SPEED_UNKNOWN);
-
-	if (pcie_capability_read_dword(dev, PCI_EXP_LNKCAP2, &lnkcap2) == 0 &&
-	    lnkcap2 != 0) {	/* PCIe r3.0-compliant */
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_32_0GB)
-			return (PCIE_SPEED_32_0GT);
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_16_0GB)
-			return (PCIE_SPEED_16_0GT);
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_8_0GB)
-			return (PCIE_SPEED_8_0GT);
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_5_0GB)
-			return (PCIE_SPEED_5_0GT);
-		if (lnkcap2 & PCI_EXP_LNKCAP2_SLS_2_5GB)
-			return (PCIE_SPEED_2_5GT);
-	}
-
-	if (pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &lnkcap) == 0 &&
-	    lnkcap != 0) {
-		switch (lnkcap & PCI_EXP_LNKCAP_SLS) {
-		case PCI_EXP_LNKCAP_SLS_32_0GB:
-			return (PCIE_SPEED_32_0GT);
-		case PCI_EXP_LNKCAP_SLS_16_0GB:
-			return (PCIE_SPEED_16_0GT);
-		case PCI_EXP_LNKCAP_SLS_8_0GB:
-			return (PCIE_SPEED_8_0GT);
-		case PCI_EXP_LNKCAP_SLS_5_0GB:
-			return (PCIE_SPEED_5_0GT);
-		case PCI_EXP_LNKCAP_SLS_2_5GB:
-			return (PCIE_SPEED_2_5GT);
-		}
-	}
-	return (PCI_SPEED_UNKNOWN);
-}
-
-static inline enum pcie_link_width
-pcie_get_width_cap(struct pci_dev *dev)
-{
-	u32 lnkcap = 0;
-
-	if (dev != NULL &&
-	    pcie_capability_read_dword(dev, PCI_EXP_LNKCAP, &lnkcap) == 0 &&
-	    lnkcap != 0)
-		return ((lnkcap & PCI_EXP_LNKCAP_MLW) >> 4);
-
-	return (PCIE_LNK_WIDTH_UNKNOWN);
-}
+int pcie_get_readrq(struct pci_dev *);
+int pcie_set_readrq(struct pci_dev *, int);
+enum pci_bus_speed pcie_get_speed_cap(struct pci_dev *);
+enum pcie_link_width pcie_get_width_cap(struct pci_dev *);
+u32 pcie_bandwidth_available(struct pci_dev *, struct pci_dev **,
+    enum pci_bus_speed *, enum pcie_link_width *);
+bool pcie_aspm_enabled(struct pci_dev *);
+int pci_wait_for_pending_transaction(struct pci_dev *);
 
 #include <linux/pci-dma-compat.h>
 
