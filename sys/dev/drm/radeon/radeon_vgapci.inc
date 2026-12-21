@@ -246,4 +246,4 @@ static driver_t radeon_vgapci_driver = {
 static devclass_t radeon_devclass;
 
 DRIVER_MODULE(radeon, vgapci, radeon_vgapci_driver, radeon_devclass, NULL, NULL);
-MODULE_DEPEND(radeon, drm, 2, 2, 2);
+MODULE_DEPEND(radeon, drm, 4, 4, 4);
