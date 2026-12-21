@@ -43,6 +43,7 @@ SRCS = ${DRM_UPSTREAM_SRCS:T} \
 	linux_pci.c \
 	linux_pm_qos.c \
 	linux_printf.c \
+	linux_ratelimit.c \
 	linux_rcu.c \
 	linux_scatterlist.c \
 	linux_sched.c \

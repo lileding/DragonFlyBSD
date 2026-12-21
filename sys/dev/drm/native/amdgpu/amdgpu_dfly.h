@@ -65,10 +65,6 @@ extern const struct cdev_pager_ops amdgpu_gem_vm_ops;
 #define num_possible_nodes() 1
 #define ktime_divns(t, d) ((t) / (d))
 #define usleep_range_state(lo, hi, state) usleep_range(lo, hi)
-#define pr_info_ratelimited(fmt, ...) do { \
-	static struct timeval last; static int count; \
-	if (ppsratecheck(&last, &count, 10)) pr_info(fmt, ##__VA_ARGS__); \
-} while (0)
 #define orderly_poweroff(force) shutdown_nice(RB_POWEROFF)
 
 struct dentry;
@@ -141,14 +137,6 @@ LINUX_DEFINE_CLASS(rwsem_read, struct lock *, up_read(_T),
 #define apple_gmux_detect(a, b) false
 #define component_add(dev, ops) component_add_typed(dev, ops, 0)
 #define pci_dev_is_disconnected(pdev) (!pci_device_is_present(pdev))
-#define dev_dbg_ratelimited(dev, fmt, ...) do {			\
-	static struct timeval last; static int count;			\
-	if (ppsratecheck(&last, &count, 10)) dev_dbg(dev, fmt, ##__VA_ARGS__); \
-} while (0)
-#define dev_warn_ratelimited(dev, fmt, ...) do {			\
-	static struct timeval last; static int count;			\
-	if (ppsratecheck(&last, &count, 10)) dev_warn(dev, fmt, ##__VA_ARGS__); \
-} while (0)
 
 struct amdgpu_irq_guard {
 	spinlock_t *lock;

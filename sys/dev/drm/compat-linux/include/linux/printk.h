@@ -30,6 +30,7 @@
 #include <sys/stdarg.h>
 #include <linux/init.h>
 #include <linux/cache.h>
+#include <linux/ratelimit.h>
 
 #include <sys/types.h>
 #include <sys/systm.h>
@@ -66,12 +67,8 @@ struct va_format {
 #define pr_warning(fmt, ...) \
 	printk(KERN_WARNING pr_fmt(fmt), ##__VA_ARGS__)
 #define pr_warn pr_warning
-#define pr_warn_ratelimited(fmt, ...) do { \
-	static struct timeval __last; \
-	static int __count; \
-	if (ppsratecheck(&__last, &__count, 10)) \
-		pr_warn(fmt, ##__VA_ARGS__); \
-} while (0)
+#define pr_warn_ratelimited(...)	linux_ratelimited(pr_warn(__VA_ARGS__))
+#define pr_info_ratelimited(...)	linux_ratelimited(pr_info(__VA_ARGS__))
 #define pr_notice(fmt, ...) \
 	printk(KERN_NOTICE pr_fmt(fmt), ##__VA_ARGS__)
 #define pr_info(fmt, ...) \
@@ -134,6 +131,6 @@ print_hex_dump(const char *level, const char *prefix_str, int prefix_type,
 	hexdump(buf, len, prefix_str, flags);
 }
 
-#define printk_ratelimit()	1
+int printk_ratelimit(void);
 
 #endif	/* _LINUX_PRINTK_H_ */
