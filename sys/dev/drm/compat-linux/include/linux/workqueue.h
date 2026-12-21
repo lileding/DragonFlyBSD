@@ -39,31 +39,16 @@
 #define WQ_HIGHPRI	1
 #define WQ_FREEZABLE	2
 #define WQ_UNBOUND	4
+#define WQ_UNBOUND_MAX_ACTIVE	4
 
-struct workqueue_worker;
+struct workqueue_struct;
 
 struct work_struct {
 	STAILQ_ENTRY(work_struct) ws_entries;
 	void	(*func)(struct work_struct *);
-	struct workqueue_worker *worker; /* last owner, a hint */
-	bool	on_queue;
-	unsigned int canceling;	/* cancels in progress */
-};
-
-struct workqueue_worker {
-	SLIST_ENTRY(workqueue_worker) live_entry;
-	bool stopping;
-	STAILQ_HEAD(ws_list, work_struct) ws_list_head;
-	struct thread *worker_thread;
-	struct lock worker_lock;
-	struct work_struct *ws_current;
-	struct workqueue_struct *wq;
-};
-
-struct workqueue_struct {
-	unsigned int nr_drainers;
-	int	num_workers;
-	struct	workqueue_worker (*workers)[];
+	struct workqueue_struct *pending;
+	uint64_t ticket;		/* pending submission */
+	uint64_t last;			/* last invocation, possibly retired */
 };
 
 struct delayed_work {
@@ -72,7 +57,6 @@ struct delayed_work {
 	struct lock		dw_lock;
 	struct workqueue_struct	*wq;
 	bool			pending;	/* an arm is logically outstanding */
-	bool			suppressed;	/* its queue was refused */
 	int			expires;	/* absolute deadline of that arm */
 };
 
@@ -87,9 +71,9 @@ to_delayed_work(struct work_struct *work)
 do {						\
 	(work)->ws_entries.stqe_next = NULL;	\
 	(work)->func = (_func);			\
-	(work)->worker = NULL;			\
-	(work)->on_queue = false;		\
-	(work)->canceling = 0;			\
+	(work)->pending = NULL;			\
+	(work)->ticket = 0;			\
+	(work)->last = 0;			\
 } while (0)
 
 #define INIT_WORK_ONSTACK(work, _func)	INIT_WORK(work, _func)
@@ -101,7 +85,6 @@ do {									\
 	callout_init_lk(&(_work)->timer, &(_work)->dw_lock);		\
 	(_work)->wq = NULL;						\
 	(_work)->pending = false;					\
-	(_work)->suppressed = false;					\
 	(_work)->expires = 0;						\
 } while (0)
 
@@ -118,12 +101,13 @@ extern struct workqueue_struct *system_power_efficient_wq;
 	_create_workqueue_common(name, (flags) | WQ_UNBOUND)
 
 #define alloc_workqueue(name, flags, max_active) \
-	_create_workqueue_common(name, flags)
+	_alloc_workqueue(name, (flags), max_active)
 
 #define create_singlethread_workqueue(name) \
-	_create_workqueue_common(name, WQ_UNBOUND)
+	alloc_ordered_workqueue(name, 0)
 
 struct workqueue_struct *_create_workqueue_common(const char *name, int flags);
+struct workqueue_struct *_alloc_workqueue(const char *, int, int);
 
 bool queue_work(struct workqueue_struct *wq, struct work_struct *work);
 bool queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *work,
@@ -146,21 +130,9 @@ bool cancel_work_sync(struct work_struct *work);
 bool cancel_delayed_work(struct delayed_work *dwork);
 bool cancel_delayed_work_sync(struct delayed_work *dwork);
 
-/*
- * Returns true if the work was pending (armed or queued) before this call.
- * The new delay is applied unless a concurrent cancel or arm wins; a caller
- * must not rely on it being applied atomically.
- */
-static inline bool
-mod_delayed_work(struct workqueue_struct *wq,
-		 struct delayed_work *dwork, unsigned long delay)
-{
-	bool pending;
-
-	pending = cancel_delayed_work(dwork);
-	queue_delayed_work(wq, dwork, delay);
-	return (pending);
-}
+/* Atomically cancel the old arm and publish the new delayed work. */
+bool mod_delayed_work(struct workqueue_struct *wq,
+    struct delayed_work *dwork, unsigned long delay);
 
 void drain_workqueue(struct workqueue_struct *wq);
 void flush_workqueue(struct workqueue_struct *wq);
