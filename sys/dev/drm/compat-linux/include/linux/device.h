@@ -105,18 +105,10 @@ devm_device_add_group(struct device *dev, const struct attribute_group *group)
 	if (atomic_cmpset_int(&__printed, 0, 1)) \
 		dev_err(dev, fmt, ##__VA_ARGS__); \
 } while (0)
-#define dev_err_ratelimited(dev, fmt, ...) do { \
-	static struct timeval __last; \
-	static int __count; \
-	if (ppsratecheck(&__last, &__count, 10)) \
-		dev_err(dev, fmt, ##__VA_ARGS__); \
-} while (0)
-#define dev_notice_ratelimited(dev, fmt, ...) do { \
-	static struct timeval __last; \
-	static int __count; \
-	if (ppsratecheck(&__last, &__count, 10)) \
-		dev_notice(dev, fmt, ##__VA_ARGS__); \
-} while (0)
+#define dev_err_ratelimited(...)	linux_ratelimited(dev_err(__VA_ARGS__))
+#define dev_notice_ratelimited(...)	linux_ratelimited(dev_notice(__VA_ARGS__))
+#define dev_warn_ratelimited(...)	linux_ratelimited(dev_warn(__VA_ARGS__))
+#define dev_dbg_ratelimited(...)	linux_ratelimited(dev_dbg(__VA_ARGS__))
 #define	dev_warn(dev, fmt, ...)						\
 	device_printf((dev)->bsddev, "warning: " fmt, ## __VA_ARGS__)
 #define dev_warn_once(dev, fmt, ...) do {			\

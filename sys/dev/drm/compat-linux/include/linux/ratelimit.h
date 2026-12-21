@@ -28,34 +28,49 @@
 #ifndef _LINUX_RATELIMIT_H_
 #define _LINUX_RATELIMIT_H_
 
-#include <linux/spinlock.h>
+#include <sys/spinlock.h>
 
-#define DEFINE_RATELIMIT_STATE(name, interval_init, burst_init)		\
-	int name __used = 1;
-
-#define __ratelimit(x)	(1)
+/* hz is a runtime variable. Resolve the default on first use. */
+#define DEFAULT_RATELIMIT_INTERVAL	(-1)
+#define DEFAULT_RATELIMIT_BURST		10
+#define RATELIMIT_MSG_ON_RELEASE	(1UL << 0)
 
 struct ratelimit_state {
+	struct spinlock lock;
+	unsigned long begin;
+	int interval;
+	int burst;
+	int used;
+	int missed;
+	unsigned int flags;
 };
 
-
-#ifndef RATELIMIT_MSG_ON_RELEASE
-#define RATELIMIT_MSG_ON_RELEASE	(1UL << 0)
-#endif
+#define DEFINE_RATELIMIT_STATE(name, interval_init, burst_init)		\
+	struct ratelimit_state name = {					\
+		.interval = (interval_init), .burst = (burst_init)	\
+	}
 
 static inline void
 ratelimit_state_init(struct ratelimit_state *rs, int interval, int burst)
 {
-	(void)rs;
-	(void)interval;
-	(void)burst;
+	*rs = (struct ratelimit_state){ .interval = interval, .burst = burst };
 }
 
 static inline void
 ratelimit_set_flags(struct ratelimit_state *rs, unsigned long flags)
 {
-	(void)rs;
-	(void)flags;
+	rs->flags = flags;
 }
+
+int linux_ratelimit(struct ratelimit_state *, const char *);
+#define __ratelimit(rs)	linux_ratelimit((rs), __func__)
+
+/* Each expansion owns its window. Evaluate arguments only on admission. */
+#define linux_ratelimited(...) do {					\
+	static DEFINE_RATELIMIT_STATE(_rs, DEFAULT_RATELIMIT_INTERVAL,	\
+	    DEFAULT_RATELIMIT_BURST);					\
+	if (__ratelimit(&_rs))						\
+		__VA_ARGS__;						\
+} while (0)
 
 #endif	/* _LINUX_RATELIMIT_H_ */
