@@ -4,7 +4,6 @@
 
 #include "../../kconfig.h"
 #define I915 1
-
 /* Keep globaldata's forward declaration separate from i915's enum pipe. */
 #define pipe dfly_pipe
 #include <sys/globaldata.h>

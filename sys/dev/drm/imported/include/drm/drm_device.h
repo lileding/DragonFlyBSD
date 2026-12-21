@@ -164,6 +164,7 @@ struct drm_device {
 
 #ifdef __DragonFly__ /* Use lockmgr for device quiescence. */
 	struct lock	quiesce_mtx;
+	volatile u_int	commit_refs;	/* Nonblocking helper commits through cleanup. */
 #else
 	struct mutex	quiesce_mtx;
 #endif

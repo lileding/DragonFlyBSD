@@ -25,6 +25,10 @@
  * Daniel Vetter <daniel.vetter@ffwll.ch>
  */
 
+#ifdef __DragonFly__ /* Drain this device's commits before releasing KMS. */
+#include <sys/param.h>
+#include <sys/refcount.h>
+#endif
 #include <linux/export.h>
 #include <linux/dma-fence.h>
 #include <linux/ktime.h>
@@ -2092,7 +2096,14 @@ static void commit_work(struct work_struct *work)
 	struct drm_atomic_state *state = container_of(work,
 						      struct drm_atomic_state,
 						      commit_work);
+#ifdef __DragonFly__ /* The tail can release the last state reference. */
+	struct drm_device *dev = state->dev;
+#endif
 	commit_tail(state);
+#ifdef __DragonFly__
+	refcount_release_wakeup(&dev->commit_refs);
+	drm_dev_put(dev);
+#endif
 }
 
 /**
@@ -2309,9 +2320,18 @@ int drm_atomic_helper_commit(struct drm_device *dev,
 	 */
 
 	drm_atomic_state_get(state);
+#ifdef __DragonFly__ /* Keep the device alive through asynchronous cleanup. */
+	if (nonblock) {
+		drm_dev_get(dev);
+		refcount_acquire(&dev->commit_refs);
+		if (!queue_work(system_unbound_wq, &state->commit_work))
+			commit_work(&state->commit_work);
+	} else
+#else
 	if (nonblock)
 		queue_work(system_unbound_wq, &state->commit_work);
 	else
+#endif
 		commit_tail(state);
 
 	return 0;
@@ -3680,6 +3700,9 @@ void drm_atomic_helper_shutdown(struct drm_device *dev)
 			ret);
 
 	DRM_MODESET_LOCK_ALL_END(dev, ctx, ret);
+#ifdef __DragonFly__ /* Also wait for cleanup after hw_done, without modeset locks. */
+	refcount_wait(&dev->commit_refs, "drmflip");
+#endif
 }
 EXPORT_SYMBOL(drm_atomic_helper_shutdown);
 

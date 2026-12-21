@@ -426,4 +426,4 @@ static driver_t amdgpu_vgapci_driver = {
 static devclass_t amdgpu_devclass;
 
 DRIVER_MODULE(amdgpu, vgapci, amdgpu_vgapci_driver, amdgpu_devclass, NULL, NULL);
-MODULE_DEPEND(amdgpu, drm, 2, 2, 2);
+MODULE_DEPEND(amdgpu, drm, 4, 4, 4);

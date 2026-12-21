@@ -1226,8 +1226,8 @@ drm_modevent(module_t mod, int type, void *data)
 
 static moduledata_t drm_mod = { "drm", drm_modevent, NULL };
 DECLARE_MODULE(drm, drm_mod, SI_SUB_DRIVERS, SI_ORDER_FIRST);
-/* Version 2 uses the upstream drm_ioctl_desc layout. */
-MODULE_VERSION(drm, 2);
+/* Version 4 restores work items in atomic states and TTM objects. */
+MODULE_VERSION(drm, 4);
 MODULE_DEPEND(drm, pci, 1, 1, 1);
 
 /* DragonFly exposes device changes to userland through devctl. */
