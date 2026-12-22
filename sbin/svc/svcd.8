@@ -1,0 +1,73 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 23, 2026
+.Dt SVCD 8
+.Os
+.Sh NAME
+.Nm svcd
+.Nd start services on behalf of login sessions
+.Sh SYNOPSIS
+.Nm
+.Sh DESCRIPTION
+A process can only move down in the namespace tree described in
+.Xr jailfs 5 .
+A service started from a login session would therefore stay in the session and
+be killed together with it, even if it was started by root.
+.Pp
+.Nm
+runs in the root namespace.
+If root runs the
+.Ar init
+directive of
+.Xr svc 8
+in any other namespace,
+.Xr svc 8
+passes the command to
+.Nm ,
+which runs it and returns the output and the exit code.
+.Pp
+The command runs with the environment, resource limits, and working directory
+.Pq Pa /
+of services started at boot.
+Nothing is taken over from the caller.
+.Pp
+.Nm
+does not supervise services and keeps no state.
+Services are not affected if it exits.
+.Pp
+.Xr init 8
+starts
+.Nm
+once the system is multi-user, and restarts it when it exits, because of this
+line in
+.Xr ttys 5 :
+.Bd -literal -offset indent
+svcd	"/sbin/svcd"	unknown	on
+.Ed
+.Pp
+After adding the line to a running system, use
+.Dl kill -HUP 1
+.Pp
+Services started by
+.Xr rc 8
+during boot do not need
+.Nm
+because
+.Xr rc 8
+itself runs in the root namespace.
+.Sh FILES
+.Bl -tag -width /var/run/svcd.pid -compact
+.It Pa /var/run/svcd.sk
+socket, only accessible to root
+.It Pa /var/run/svcd.pid
+process ID, locked while
+.Nm
+is running
+.El
+.Sh DIAGNOSTICS
+Errors are reported to
+.Xr syslogd 8 .
+.Sh SEE ALSO
+.Xr jailfs 5 ,
+.Xr ttys 5 ,
+.Xr init 8 ,
+.Xr svc 8

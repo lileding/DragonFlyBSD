@@ -29,7 +29,7 @@
 .\" OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd December 22, 2026
+.Dd December 23, 2026
 .Dt SVC 8
 .Os
 .Sh NAME
@@ -223,6 +223,7 @@ and the service in a namespace of its own named
 so killing the service namespace never affects the service demon.
 .Nm
 appends a unique suffix if another service demon already uses that name.
+Unless the service is started by root,
 .Ar parent
 must be the namespace of the caller or be located below it.
 .Pp
@@ -230,10 +231,9 @@ By default
 .Ar parent
 is
 .Pa /var/run/jailfs/services
-for root processes in the root namespace, and the namespace of the caller,
-as reported by
+for root, and the namespace of the caller, as reported by
 .Pa /proc/curproc/jail ,
-for everything else.
+for other users.
 .It Fl C Ar cap Ns Op ,...
 Repeatable.
 Restrict system capabilities via
@@ -357,6 +357,25 @@ Start a new service with the specified label.
 This command will fail if the label is already in-use.
 This command will detach a new service demon, create a pidfile, and
 output the pid of the new service demon to stdout before returning.
+.Pp
+If root uses this directive outside of the root jailfs namespace, for example
+after
+.Xr su 1
+in a login session,
+.Xr svcd 8
+starts the service instead, so that it does not belong to the session.
+The service then does not inherit the environment, the working directory, or
+the resource limits of the caller.
+Paths must be absolute, including those in
+.Ar arguments ,
+which cannot be checked;
+.Fl f
+and
+.Fl d
+are not available.
+The command fails if
+.Xr svcd 8
+is not running.
 .Pp
 If the
 .Ar exec-command
@@ -547,6 +566,9 @@ The service demon will execute the
 .Ar restart
 directive.
 .El
+.Sh SEE ALSO
+.Xr jailfs 5 ,
+.Xr svcd 8
 .Sh HISTORY
 The
 .Nm

@@ -58,6 +58,7 @@ usage(void)
 	    "  jftest socket inet|local\n"
 	    "  jftest unix-serve stream|dgram <path>\n"
 	    "  jftest unix-connect stream|dgram <path>\n"
+	    "  jftest unix-request <path>\n"
 	    "  jftest access exists|read|exec <path>\n"
 	    "  jftest realpath <path>\n"
 	    "  jftest pty-run <cmd> [args...]\n"
@@ -421,6 +422,43 @@ cmd_unix_connect(const char *kind, const char *path)
 	    sun.sun_len) < 0) {
 		err(1, "sendto %s", path);
 	}
+	close(fd);
+	return (0);
+}
+
+static void
+copy_all(int from, int to)
+{
+	char buf[4096];
+	ssize_t n;
+
+	while ((n = read(from, buf, sizeof(buf))) > 0) {
+		if (write_all(to, buf, (size_t)n) < 0) {
+			/* The reply of a peer that hung up can still be read. */
+			if (errno == EPIPE)
+				return;
+			err(1, "write");
+		}
+	}
+	if (n < 0)
+		err(1, "read");
+}
+
+/* Sends stdin to a stream socket, then copies the reply to stdout. */
+static int
+cmd_unix_request(const char *path)
+{
+	struct sockaddr_un sun;
+	int fd;
+
+	fd = unix_socket("stream", path, &sun);
+	if (connect(fd, (struct sockaddr *)&sun, sun.sun_len) < 0)
+		err(1, "connect %s", path);
+	signal(SIGPIPE, SIG_IGN);
+	copy_all(STDIN_FILENO, fd);
+	if (shutdown(fd, SHUT_WR) < 0 && errno != ENOTCONN && errno != EPIPE)
+		err(1, "shutdown");
+	copy_all(fd, STDOUT_FILENO);
 	close(fd);
 	return (0);
 }
@@ -2074,6 +2112,8 @@ main(int argc, char **argv)
 		return (cmd_unix_serve(argv[2], argv[3]));
 	if (strcmp(argv[1], "unix-connect") == 0 && argc == 4)
 		return (cmd_unix_connect(argv[2], argv[3]));
+	if (strcmp(argv[1], "unix-request") == 0 && argc == 3)
+		return (cmd_unix_request(argv[2]));
 	if (strcmp(argv[1], "access") == 0 && argc == 4)
 		return (cmd_access(argv[2], argv[3]));
 	if (strcmp(argv[1], "realpath") == 0 && argc == 3)

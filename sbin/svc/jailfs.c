@@ -172,6 +172,16 @@ jailfs_mkdir_unique(const char *parent, const char *label, char *out,
 }
 
 /*
+ * True if jailfs is in use and the caller is not in the root namespace.
+ */
+int
+jailfs_outside_root(void)
+{
+	return (jailfs_is_dir(JAILFS_MOUNT_ROOT) &&
+	    !jailfs_pid_in_file(JAILFS_MOUNT_ROOT "/jail.pids", getpid()));
+}
+
+/*
  * Choose the namespace the service demon will run in: root services go to
  * the services directory, anything else stays where the caller is.
  */
@@ -181,7 +191,7 @@ jailfs_default_parent(char *parent, size_t size)
 	ssize_t len;
 
 	if (geteuid() == 0 && jailfs_is_dir(JAILFS_SERVICES_DIR) &&
-	    jailfs_pid_in_file(JAILFS_MOUNT_ROOT "/jail.pids", getpid())) {
+	    !jailfs_outside_root()) {
 		strlcpy(parent, JAILFS_SERVICES_DIR, size);
 		return (0);
 	}

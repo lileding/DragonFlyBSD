@@ -30,6 +30,9 @@
 # when going to single-user mode.
 console	none				unknown	off secure
 #
+# Not a terminal: init(8) keeps the service starter svcd(8) running.
+svcd	"/sbin/svcd"			unknown	on
+#
 ttyv0	"/usr/libexec/getty Pc"		cons25	on  secure ifexists
 # Virtual terminals
 ttyv1	"/usr/libexec/getty Pc"		cons25	on  secure ifexists

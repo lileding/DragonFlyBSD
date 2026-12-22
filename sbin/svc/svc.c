@@ -53,9 +53,15 @@ int
 main(int ac, char **av)
 {
 	command_t cmd;
+	const char *name;
 	int rc;
 
 	signal(SIGPIPE, SIG_IGN);
+
+	name = strrchr(av[0], '/');
+	name = (name != NULL) ? name + 1 : av[0];
+	if (strcmp(name, "svcd") == 0)
+		return (svcd_main(ac));
 
 	rc = process_cmd(&cmd, stdout, ac, av);
 	cmd.cmdline = 1;	/* commanded from front-end */
@@ -344,7 +350,15 @@ execute_cmd(command_t *cmd)
 	 * function.
 	 */
 	if (strcmp(directive, "init") == 0) {
-		rc = execute_init(cmd);
+		if (cmd->cmdline == 0) {
+			fprintf(cmd->fp,
+				"init is not accepted by a running service\n");
+			rc = 1;
+		} else if (geteuid() == 0 && jailfs_outside_root()) {
+			rc = svcd_forward(cmd);
+		} else {
+			rc = execute_init(cmd);
+		}
 	} else if (strcmp(directive, "help") == 0) {
 		rc = execute_help(cmd);
 	} else if (strcmp(directive, "start") == 0) {

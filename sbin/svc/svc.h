@@ -158,6 +158,10 @@ int execute_log(command_t *cmd);
 int execute_logfile(command_t *cmd);
 int execute_help(command_t *cmd);
 
+int svcd_main(int ac);
+int svcd_forward(command_t *cmd);
+
+int jailfs_outside_root(void);
 int jailfs_write_file(const char *dir, const char *name, const char *data);
 int jailfs_init_ns(command_t *cmd);
 int jailfs_enter_parent(const command_t *cmd);

@@ -7,6 +7,16 @@ PATH=/sbin:/bin:/usr/sbin:/usr/bin
 export PATH
 
 echo "=== jailfs harness start ==="
+if [ -r /root/svcd_test.sh ]; then
+	# init starts svcd after rc has finished, so test in the background.
+	(
+		/bin/sh /root/svcd_test.sh 2>&1
+		echo "RESULT svcd: $?"
+		sync
+		halt -p
+	) &
+	exit 0
+fi
 s4_status=0
 if [ -r /root/stage4_test.sh ]; then
 	if /bin/sh /root/stage4_test.sh 2>&1; then
