@@ -139,33 +139,24 @@ jailfs_create_file(const char *dir, const char *name, const char *data)
 	return (jailfs_write_file_ex(dir, name, data, 1));
 }
 
+/*
+ * Create a service namespace under parent.  Another service demon may
+ * already own the plain name, so fall back to a unique one.
+ */
 static int
-jailfs_mkdir_unique(const char *parent, const char *prefix, int try_bare,
-    char *out, size_t outsz)
+jailfs_mkdir_unique(const char *parent, const char *label, char *out,
+    size_t outsz)
 {
 	pid_t self = getpid();
-	int i;
+	int i, len;
 
-	if (try_bare) {
-		if ((size_t)snprintf(out, outsz, "%s/%s",
-		    strcmp(parent, "/") == 0 ? "" : parent, prefix) >= outsz) {
-			errno = ENAMETOOLONG;
-			return (-1);
-		}
-		if (mkdir(out, 0755) == 0) {
-			(void)chmod(out, 0755);
-			return (0);
-		}
-		if (errno != EEXIST)
-			return (-1);
-	}
 	for (i = 0; i < 16; i++) {
-		int len = (i == 0) ?
-		    snprintf(out, outsz, "%s/%s-%ld",
-		    strcmp(parent, "/") == 0 ? "" : parent, prefix, (long)self) :
-		    snprintf(out, outsz, "%s/%s-%ld-%d",
-		    strcmp(parent, "/") == 0 ? "" : parent, prefix,
-		    (long)self, i);
+		if (i == 0)
+			len = snprintf(out, outsz, "%s/service.%s",
+			    parent, label);
+		else
+			len = snprintf(out, outsz, "%s/service.%s-%ld-%d",
+			    parent, label, (long)self, i);
 		if (len < 0 || (size_t)len >= outsz) {
 			errno = ENAMETOOLONG;
 			return (-1);
@@ -177,148 +168,94 @@ jailfs_mkdir_unique(const char *parent, const char *prefix, int try_bare,
 		if (errno != EEXIST)
 			return (-1);
 	}
-	errno = EEXIST;
 	return (-1);
 }
 
+/*
+ * Choose the namespace the service demon will run in: root services go to
+ * the services directory, anything else stays where the caller is.
+ */
 static int
-jailfs_is_services_parent(const char *parent)
+jailfs_default_parent(char *parent, size_t size)
 {
-	struct statfs psfs;
-	struct stat pst, sst;
-	char cand[PATH_MAX];
-	const char *s, *e;
-	size_t slen;
+	ssize_t len;
 
-	if (stat(parent, &pst) != 0 || statfs(parent, &psfs) != 0 ||
-	    strcmp(psfs.f_fstypename, "jailfs") != 0)
+	if (geteuid() == 0 && jailfs_is_dir(JAILFS_SERVICES_DIR) &&
+	    jailfs_pid_in_file(JAILFS_MOUNT_ROOT "/jail.pids", getpid())) {
+		strlcpy(parent, JAILFS_SERVICES_DIR, size);
 		return (0);
-	if (jailfs_is_dir(JAILFS_SERVICES_DIR) &&
-	    stat(JAILFS_SERVICES_DIR, &sst) == 0 &&
-	    pst.st_ino == sst.st_ino)
-		return (1);
-	s = psfs.f_mntfromname;
-	while (*s == '/')
-		++s;
-	e = s + strlen(s);
-	while (e > s && e[-1] == '/')
-		--e;
-	slen = (size_t)(e - s);
-	if (slen == 0) {
-		if ((size_t)snprintf(cand, sizeof(cand), "%s/services",
-		    strcmp(psfs.f_mntonname, "/") == 0 ? "" :
-		    psfs.f_mntonname) < sizeof(cand) &&
-		    stat(cand, &sst) == 0 && pst.st_ino == sst.st_ino)
-			return (1);
-	} else if (slen == 8 && strncmp(s, "services", 8) == 0) {
-		if (stat(psfs.f_mntonname, &sst) == 0 &&
-		    pst.st_ino == sst.st_ino)
-			return (1);
 	}
+	len = readlink("/proc/curproc/jail", parent, size - 1);
+	if (len <= 0 || (size_t)len >= size - 1)
+		return (-1);
+	parent[len] = '\0';
+	if (!jailfs_is_dir(parent) || access(parent, W_OK | X_OK) != 0)
+		return (-1);
 	return (0);
 }
 
+/*
+ * Create the service namespace.  Without -J the service simply runs
+ * untracked when no suitable parent is available.
+ */
 int
 jailfs_init_ns(command_t *cmd)
 {
-	char target[PATH_MAX], parent[PATH_MAX], cur[PATH_MAX], own[PATH_MAX];
-	char prefix[NAME_MAX + 1];
-	char *slash;
+	char parent[PATH_MAX], own[PATH_MAX];
 	size_t len;
-	ssize_t rlen;
 
 	if (cmd->jailfs_disabled)
 		return (0);
 
-	if (cmd->jailfs_explicit || cmd->jailfs_path != NULL) {
-		if (cmd->jailfs_path == NULL) {
-			fprintf(cmd->fp, "missing explicit jailfs path\n");
+	if (cmd->jailfs_parent != NULL) {
+		if (!jailfs_valid_name(cmd->label)) {
+			fprintf(cmd->fp, "label \"%s\" cannot name a jailfs "
+			    "namespace\n", cmd->label);
 			return (1);
 		}
-		len = strlcpy(target, cmd->jailfs_path, sizeof(target));
-		if (len >= sizeof(target) || target[0] != '/') {
-			fprintf(cmd->fp, "invalid jailfs path \"%s\"\n",
-			    cmd->jailfs_path);
-			return (1);
-		}
-		while (len > 1 && target[len - 1] == '/')
-			target[--len] = '\0';
-		if (len <= 1) {
-			fprintf(cmd->fp, "invalid jailfs path \"%s\"\n",
-			    cmd->jailfs_path);
-			return (1);
-		}
-		strlcpy(parent, target, sizeof(parent));
-		slash = strrchr(parent, '/');
-		if (slash == NULL || slash == parent) {
-			fprintf(cmd->fp, "invalid jailfs parent for \"%s\"\n",
-			    target);
-			return (1);
-		}
-		*slash = '\0';
-		if (!jailfs_is_dir(parent)) {
-			fprintf(cmd->fp, "jailfs parent \"%s\" is not jailfs\n",
-			    parent);
-			return (1);
-		}
-		if (jailfs_is_services_parent(parent) &&
-		    (strncmp(slash + 1, "service.", 8) != 0 ||
-		     slash[9] == '\0')) {
+		len = strlcpy(parent, cmd->jailfs_parent, sizeof(parent));
+		if (len >= sizeof(parent) || parent[0] != '/' ||
+		    !jailfs_is_dir(parent)) {
 			fprintf(cmd->fp,
-			    "explicit -J under %s must use a service.<name> leaf\n",
-			    JAILFS_SERVICES_DIR);
+			    "\"%s\" is not a jailfs namespace directory\n",
+			    cmd->jailfs_parent);
 			return (1);
 		}
-		if (mkdir(target, 0755) != 0) {
-			fprintf(cmd->fp, "unable to create jailfs \"%s\": %s\n",
-			    target, strerror(errno));
-			return (1);
-		}
-		(void)chmod(target, 0755);
-		if (sreplace_checked(&cmd->jailfs_path, target) != 0 ||
-		    sreplace_checked(&cmd->jailfs_active, target) != 0) {
-			(void)rmdir(target);
-			fprintf(cmd->fp, "out of memory for jailfs path\n");
-			return (1);
-		}
-		cmd->jailfs_created = 1;
+	} else if (!jailfs_valid_name(cmd->label) ||
+	    jailfs_default_parent(parent, sizeof(parent)) != 0) {
 		return (0);
 	}
+	len = strlen(parent);
+	while (len > 1 && parent[len - 1] == '/')
+		parent[--len] = '\0';
 
-	if (!jailfs_valid_name(cmd->label))
-		return (0);
-
-	if (geteuid() == 0 && jailfs_is_dir(JAILFS_SERVICES_DIR) &&
-	    jailfs_pid_in_file(JAILFS_MOUNT_ROOT "/jail.pids", getpid())) {
-		strlcpy(parent, JAILFS_SERVICES_DIR, sizeof(parent));
-	} else {
-		rlen = readlink("/proc/curproc/jail", cur, sizeof(cur) - 1);
-		if (rlen <= 0 || (size_t)rlen >= sizeof(cur) - 1)
+	if (jailfs_mkdir_unique(parent, cmd->label, own, sizeof(own)) != 0) {
+		if (cmd->jailfs_parent == NULL)
 			return (0);
-		cur[rlen] = '\0';
-		while (rlen > 1 && cur[rlen - 1] == '/')
-			cur[--rlen] = '\0';
-		if (!jailfs_is_dir(cur) || access(cur, W_OK | X_OK) != 0)
-			return (0);
-		strlcpy(parent, cur, sizeof(parent));
-	}
-	if (jailfs_is_services_parent(parent)) {
-		if ((size_t)snprintf(prefix, sizeof(prefix), "service.%s",
-		    cmd->label) >= sizeof(prefix))
-			return (0);
-	} else {
-		strlcpy(prefix, cmd->label, sizeof(prefix));
-	}
-
-	if (jailfs_mkdir_unique(parent, prefix, 1, own, sizeof(own)) != 0)
-		return (0);
-	if (sreplace_checked(&cmd->jailfs_path, own) != 0 ||
-	    sreplace_checked(&cmd->jailfs_active, own) != 0) {
-		(void)rmdir(own);
+		fprintf(cmd->fp, "unable to create a namespace in \"%s\": %s\n",
+		    parent, strerror(errno));
 		return (1);
 	}
-	cmd->jailfs_created = 1;
+	if (sreplace_checked(&cmd->jailfs_parent, parent) != 0 ||
+	    sreplace_checked(&cmd->jailfs_path, own) != 0 ||
+	    sreplace_checked(&cmd->jailfs_active, own) != 0) {
+		(void)rmdir(own);
+		fprintf(cmd->fp, "out of memory for jailfs path\n");
+		return (1);
+	}
 	return (0);
+}
+
+/*
+ * Move the service demon next to the service namespace, so that jail.kill
+ * on the latter never hits the demon itself.
+ */
+int
+jailfs_enter_parent(const command_t *cmd)
+{
+	if (cmd->jailfs_path == NULL)
+		return (0);
+	return (jailfs_enter_bare(cmd->jailfs_parent));
 }
 
 static int
@@ -359,10 +296,7 @@ jailfs_cleanup_ns(command_t *cmd)
 		}
 		closedir(dir);
 	}
-	if (cmd->jailfs_created) {
-		if (rmdir(cmd->jailfs_path) == 0 || errno == ENOENT)
-			cmd->jailfs_created = 0;
-	}
+	(void)rmdir(cmd->jailfs_path);
 }
 
 int

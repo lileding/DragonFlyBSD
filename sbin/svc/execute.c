@@ -51,7 +51,10 @@ static int StopActive;
 static int StopKillAll;
 static int StopTimo;
 static time_t StopDeadline;
+static pthread_cond_t StateCond;	/* RunState or exit_mode changed */
 
+static void state_cond_init(void);
+static void state_wait(int seconds);
 static void *logger_thread(void *arg);
 static void setstate_stopped(command_t *cmd, struct timespec *ts);
 static int setup_gid(command_t *cmd);
@@ -140,6 +143,7 @@ execute_init(command_t *cmd)
 			close(xfd);
 			return 1;
 		}
+		fflush(cmd->fp);
 		pid = fork();
 	}
 
@@ -169,19 +173,28 @@ execute_init(command_t *cmd)
 
 		/*
 		 * Wait for child to completely detach from the tty
-		 * before returning.
+		 * before returning.  It exits without a word if it could
+		 * not be set up.
 		 */
-		read(fds[0], &c, 1);
+		rc = (read(fds[0], &c, 1) == 1) ? 0 : 1;
 		close(fds[0]);
 
-		return 0;
+		return rc;
         }
 
 	/*
 	 * Forked child is now the service demon.
 	 *
-	 * Detach from terminal, scrap tty, set process title.
+	 * Enter our namespace while errors can still be reported, then
+	 * detach from terminal, scrap tty, set process title.
 	 */
+	if (jailfs_enter_parent(cmd) != 0) {
+		fprintf(cmd->fp, "unable to enter jailfs \"%s\": %s\n",
+			cmd->jailfs_parent, strerror(errno));
+		jailfs_cleanup_ns(cmd);
+		remove_pid_and_socket(cmd, cmd->label);
+		exit(1);
+	}
 	if (cmd->proctitle) {
 		setproctitle("%s - %s", cmd->label, cmd->proctitle);
 	} else {
@@ -254,6 +267,7 @@ execute_init(command_t *cmd)
 	}
 
 	pthread_cond_init(&cmd->logcond, NULL);
+	state_cond_init();
 
 	/*
 	 * Start accept thread for unix domain listen socket.
@@ -402,7 +416,6 @@ execute_init(command_t *cmd)
 				fprintf(cmd->fp,
 					"svc %s: service demon exiting\n",
 					cmd->label);
-				remove_pid_and_socket(cmd, cmd->label);
 				goto exitloop;
 			} else if (cmd->manual_stop) {
 				/*
@@ -411,12 +424,7 @@ execute_init(command_t *cmd)
 				 * do not auto-restart the service in
 				 * this situation.
 				 */
-				pthread_mutex_unlock(&serial_mtx);
-				if (dt < 0 || dt > 60)
-					sleep(60);
-				else
-					sleep(1);
-				pthread_mutex_lock(&serial_mtx);
+				state_wait((dt < 0 || dt > 60) ? 60 : 1);
 			} else if (cmd->restart_some || cmd->restart_all) {
 				/*
 				 * Handle automatic restarts
@@ -424,21 +432,14 @@ execute_init(command_t *cmd)
 				if (dt > cmd->restart_timo) {
 					execute_start(cmd);
 				} else {
-					pthread_mutex_unlock(&serial_mtx);
-					sleep(1);
-					pthread_mutex_lock(&serial_mtx);
+					state_wait(1);
 				}
 			} else {
 				/*
 				 * No automatic restart was configured,
 				 * wait for commanded action.
 				 */
-				pthread_mutex_unlock(&serial_mtx);
-				if (dt < 0 || dt > 60)
-					sleep(60);
-				else
-					sleep(1);
-				pthread_mutex_lock(&serial_mtx);
+				state_wait((dt < 0 || dt > 60) ? 60 : 1);
 			}
 			break;
 		case RS_STOPPING1:
@@ -459,9 +460,7 @@ execute_init(command_t *cmd)
 						cmd->label, stoppingpid);
 				}
 				RunState = RS_STOPPING3;
-				pthread_mutex_unlock(&serial_mtx);
-				sleep(1);
-				pthread_mutex_lock(&serial_mtx);
+				state_wait(1);
 				break;
 			}
 			RunState = RS_STOPPING3;
@@ -480,21 +479,23 @@ execute_init(command_t *cmd)
 					kill(stoppingpid, SIGKILL);
 				}
 			}
-			pthread_mutex_unlock(&serial_mtx);
-			sleep(1);
-			pthread_mutex_lock(&serial_mtx);
+			state_wait(1);
 			break;
 		}
 	}
 exitloop:
+	/*
+	 * Keep holding serial_mtx so no further command runs.  Removing the
+	 * pid file and socket comes last, it allows the label to be reused.
+	 */
 	jailfs_cleanup_ns(cmd);
-	pthread_mutex_unlock(&serial_mtx);
 	if (cmd->mountdev) {
 		if (cmd->jaildir)
 			setup_devfs(cmd, cmd->jaildir, 0);
 		else if (cmd->rootdir)
 			setup_devfs(cmd, cmd->rootdir, 0);
 	}
+	remove_pid_and_socket(cmd, cmd->label);
 	exit(0);
 	/* does not return */
 }
@@ -524,9 +525,7 @@ execute_start(command_t *cmd)
 			"svc %s: Waiting for previous action to complete\n",
 			cmd->label);
 		fflush(cmd->fp);
-		pthread_mutex_unlock(&serial_mtx);
-		sleep(1);
-		pthread_mutex_lock(&serial_mtx);
+		state_wait(1);
 	}
 	if (RunState == RS_STARTED) {
 		fprintf(cmd->fp, "svc %s: Already started pid %d\n",
@@ -607,6 +606,7 @@ execute_start(command_t *cmd)
 		return 1;
 	}
 	InitCmd->manual_stop = 0;
+	pthread_cond_broadcast(&StateCond);
 	fprintf(cmd->fp, "svc %s: Starting pid %d\n", cmd->label, DirectPid);
 	fflush(cmd->fp);
 
@@ -699,6 +699,7 @@ execute_stop(command_t *cmd)
 
 	LastStop = ts.tv_sec;
 	RunState = RS_STOPPING1;
+	pthread_cond_broadcast(&StateCond);
 
 	/*
 	 * If commanded (verses automatic), we are running remote in our
@@ -731,9 +732,7 @@ execute_stop(command_t *cmd)
 				"svc %s: Waiting for service to stop\n",
 				cmd->label);
 			fflush(cmd->fp);
-			pthread_mutex_unlock(&serial_mtx);
-			sleep(1);
-			pthread_mutex_lock(&serial_mtx);
+			state_wait(1);
 		}
 	}
 
@@ -743,6 +742,10 @@ execute_stop(command_t *cmd)
 int
 execute_exit(command_t *cmd)
 {
+	struct timespec ts;
+	time_t wait_limit;
+	int rc;
+
 	if (cmd->commanded) {
 		InitCmd->restart_some = 0;
 		InitCmd->restart_all = 1;	/* kill all children */
@@ -751,7 +754,24 @@ execute_exit(command_t *cmd)
 		cmd->exit_mode = 1;
 	}
 	fprintf(cmd->fp, "svc %s: Stopping and Exiting\n", cmd->label);
-	return execute_stop(cmd);
+	fflush(cmd->fp);
+	rc = execute_stop(cmd);
+	if (rc != 0 || cmd->commanded == 0)
+		return rc;
+
+	/*
+	 * Have the master loop clean up.  It exits when done, which closes
+	 * the connection and thereby completes the command for the client.
+	 */
+	pthread_cond_broadcast(&StateCond);
+	clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+	wait_limit = ts.tv_sec + 60;
+	while (ts.tv_sec <= wait_limit) {
+		state_wait(1);
+		clock_gettime(CLOCK_MONOTONIC_FAST, &ts);
+	}
+	fprintf(cmd->fp, "svc %s: Giving up waiting for exit\n", cmd->label);
+	return 1;
 }
 
 int
@@ -989,6 +1009,33 @@ logger_thread(void *arg)
 	return NULL;
 }
 
+static
+void
+state_cond_init(void)
+{
+	pthread_condattr_t attr;
+
+	pthread_condattr_init(&attr);
+	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&StateCond, &attr);
+	pthread_condattr_destroy(&attr);
+}
+
+/*
+ * Release serial_mtx until the service state changes or the given time has
+ * passed.
+ */
+static
+void
+state_wait(int seconds)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	ts.tv_sec += seconds;
+	pthread_cond_timedwait(&StateCond, &serial_mtx, &ts);
+}
+
 /*
  * Put us in the STOPPED state if we are not already there, and
  * handle post-stop options (aka sync).
@@ -1001,6 +1048,7 @@ setstate_stopped(command_t *cmd, struct timespec *ts)
 	if (RunState != RS_STOPPED) {
 		RunState = RS_STOPPED;
 		LastStop = ts->tv_sec;
+		pthread_cond_broadcast(&StateCond);
 		if (cmd->sync_mode)	/* support -s option */
 			sync();
 	}

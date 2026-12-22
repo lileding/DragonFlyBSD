@@ -77,13 +77,12 @@ typedef struct SvcCommand {
 	int	commanded : 1;		/* command by system operator */
 	int	force_remove_files : 1;
 	int	jailfs_disabled : 1;	/* -J none */
-	int	jailfs_explicit : 1;	/* -J <path> */
-	int	jailfs_created : 1;	/* svc created jailfs_path */
 	FILE	*fp;			/* nominal output */
 	char	*piddir;
 	char	*rootdir;
 	char	*jaildir;
-	char	*jailfs_path;
+	char	*jailfs_parent;		/* namespace the service demon runs in */
+	char	*jailfs_path;		/* service namespace below it */
 	char	*jailfs_active;
 	char	*jailfs_sb;
 	char	*jailfs_caps;
@@ -161,6 +160,7 @@ int execute_help(command_t *cmd);
 
 int jailfs_write_file(const char *dir, const char *name, const char *data);
 int jailfs_init_ns(command_t *cmd);
+int jailfs_enter_parent(const command_t *cmd);
 void jailfs_cleanup_ns(command_t *cmd);
 int jailfs_is_populated(const char *nsdir);
 int jailfs_kill_ns(const char *nsdir);

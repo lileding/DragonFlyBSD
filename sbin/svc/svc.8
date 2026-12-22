@@ -29,7 +29,7 @@
 .\" OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd November 10, 2014
+.Dd December 22, 2026
 .Dt SVC 8
 .Os
 .Sh NAME
@@ -209,26 +209,31 @@ and
 in a transient per-run namespace.
 .It Fl k Ar jail-spec
 Additional specification for the jail.  See below.
-.It Fl J Ar path | none
-Specify an explicit, non-existent jailfs
-namespace directory for exclusive ownership by the service, or
+.It Fl J Ar parent | none
+Run the service below the existing jailfs namespace directory
+.Ar parent ,
+or do not use jailfs at all if
 .Ar none
-to disable jailfs
-integration (see
+is specified (see
 .Xr mount_jailfs 8 ) .
-Explicit paths placed directly under
+The service demon itself runs in
+.Ar parent
+and the service in a namespace of its own named
+.Pa <parent>/service.<label> ,
+so killing the service namespace never affects the service demon.
+.Nm
+appends a unique suffix if another service demon already uses that name.
+.Ar parent
+must be the namespace of the caller or be located below it.
+.Pp
+By default
+.Ar parent
+is
 .Pa /var/run/jailfs/services
-must use a
-.Pa service.<name>
-leaf to stay disjoint from
-.Xr rc.subr 8
-service namespaces.
-By default, root processes on the root orbit create
-.Pa /var/run/jailfs/services/service.<label> ,
-and unprivileged callers inside a writable session namespace discovered via
-.Pa /proc/curproc/jail
-create
-.Pa <session>/<label> .
+for root processes in the root namespace, and the namespace of the caller,
+as reported by
+.Pa /proc/curproc/jail ,
+for everything else.
 .It Fl C Ar cap Ns Op ,...
 Repeatable.
 Restrict system capabilities via

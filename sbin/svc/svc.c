@@ -231,12 +231,10 @@ process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 		case 'J':
 			if (strcmp(optarg, "none") == 0) {
 				cmd->jailfs_disabled = 1;
-				cmd->jailfs_explicit = 0;
-				sreplace(&cmd->jailfs_path, NULL);
+				sreplace(&cmd->jailfs_parent, NULL);
 			} else {
 				cmd->jailfs_disabled = 0;
-				cmd->jailfs_explicit = 1;
-				if (sreplace_checked(&cmd->jailfs_path,
+				if (sreplace_checked(&cmd->jailfs_parent,
 				    optarg) != 0) {
 					fprintf(fp, "out of memory\n");
 					goto failed;
@@ -486,6 +484,7 @@ free_cmd(command_t *cmd)
 	sfree(&cmd->logfile);
 	sfree(&cmd->rootdir);
 	sfree(&cmd->jaildir);
+	sfree(&cmd->jailfs_parent);
 	sfree(&cmd->jailfs_path);
 	sfree(&cmd->jailfs_active);
 	sfree(&cmd->jailfs_sb);

@@ -115,6 +115,8 @@ cleanup() {
 	    /var/run/jailfs/services/s4other \
 	    /var/run/jailfs/services/s4same \
 	    /var/run/jailfs/services/service.s4* \
+	    /var/run/jailfs/s4slice \
+	    /var/run/jailfs/s4denied \
 	    /var/run/jailfs/custom_u; do
 		[ -d "${d}" ] && rmdir "${d}" 2>/dev/null || true
 	done
@@ -518,6 +520,14 @@ expect_eq "setusercontext non-jailfs base skip" \
     "/var/run/jailfs"
 
 echo "--- 4.4 sbin/svc jailfs tracking, kill, sandbox, jail.root, and unprivileged svc"
+# Services left stopped for over a minute; checked in 4.5b
+for idle in s4idle1 s4idle2; do
+	/sbin/svc -p "${svc_piddir}" init "${idle}" /bin/sh -c \
+	    "[ ! -e '${workdir}/crash' ] || exit 1; exec /bin/sleep 600" >/dev/null
+	/sbin/svc -p "${svc_piddir}" -t 1 stop "${idle}" >/dev/null
+done
+idle_since=$(date +%s)
+
 # 4.4a Bare tracking + nested sub-reaper + jail.kill
 cat > "${workdir}/subreap_svc.sh" <<EOF
 #!/bin/sh
@@ -536,8 +546,8 @@ wait_file_nonempty "${workdir}/s4bare.gcpid" || fail "s4bare did not start grand
 expect_eq "svc bare tracking namespace" "$(cat "${workdir}/s4bare.ns")" \
     "/var/run/jailfs/services/service.s4bare"
 svcpid=$(cat "${svc_piddir}/service.s4bare.pid")
-expect_eq "svc supervisor stays on root orbit" \
-    "$("${JFTEST}" readlink "/proc/${svcpid}/jail")" "/var/run/jailfs"
+expect_eq "svc supervisor stays above the service namespace" \
+    "$("${JFTEST}" readlink "/proc/${svcpid}/jail")" "/var/run/jailfs/services"
 st_out=$(/sbin/svc -p "${svc_piddir}" status s4bare)
 expect_match "svc status reports jailfs populated=1" "${st_out}" \
     "*running*jailfs=/var/run/jailfs/services/service.s4bare populated=1*"
@@ -712,6 +722,9 @@ wait_gone /var/run/jailfs/services/service.s4jailip ||
 
 # 4.4f -J none fallback and option validation
 /sbin/svc -p "${svc_piddir}" -J none init s4nojail /bin/sleep 30 >/dev/null
+expect_eq "-J none supervisor stays in the caller's namespace" \
+    "$("${JFTEST}" readlink "/proc/$(cat "${svc_piddir}/service.s4nojail.pid")/jail")" \
+    "/var/run/jailfs"
 st_out=$(/sbin/svc -p "${svc_piddir}" status s4nojail)
 case "${st_out}" in
 *jailfs=*) fail "-J none unexpectedly enabled jailfs: ${st_out}" ;;
@@ -776,23 +789,41 @@ kill -0 "$(cat "${workdir}/dup1.pid")" 2>/dev/null ||
 /sbin/svc -p "${svc_piddir}" kill s4dup >/dev/null
 wait_gone "${dup1_ns}" || fail "s4dup #1 ns not cleaned"
 
-# Reject explicit -J under /var/run/jailfs/services without service.<name> leaf
-for bad_jpath in /var/run/jailfs/services/s4badex \
-    /var/run/jailfs//services/s4badex \
-    /var/run/jailfs/services/service.; do
+# -J names an existing parent; the supervisor runs there, the service below it
+mkdir /var/run/jailfs/s4slice
+/sbin/svc -p "${svc_piddir}" -J /var/run/jailfs/s4slice/ init s4ex /bin/sh -c \
+    "\"${JFTEST}\" readlink /proc/curproc/jail > \"${workdir}/ex.ns\"; exec /bin/sleep 60" >/dev/null
+wait_file_nonempty "${workdir}/ex.ns" || fail "s4ex did not start"
+expect_eq "-J service namespace" "$(cat "${workdir}/ex.ns")" \
+    "/var/run/jailfs/s4slice/service.s4ex"
+expect_eq "-J supervisor namespace" \
+    "$("${JFTEST}" readlink "/proc/$(cat "${svc_piddir}/service.s4ex.pid")/jail")" \
+    "/var/run/jailfs/s4slice"
+/sbin/svc -p "${svc_piddir}" kill s4ex >/dev/null
+[ ! -e /var/run/jailfs/s4slice/service.s4ex ] ||
+    fail "service.s4ex not cleaned after kill"
+rmdir /var/run/jailfs/s4slice || fail "s4slice still in use after kill"
+
+for bad_jpath in /var/run/jailfs/s4missing "${workdir}" services /; do
 	if /sbin/svc -p "${svc_piddir}" -J "${bad_jpath}" init s4exbad /bin/sleep 60 >/dev/null 2>&1; then
 		/sbin/svc -p "${svc_piddir}" kill s4exbad >/dev/null 2>&1 || true
-		fail "explicit -J ${bad_jpath} should be rejected"
+		fail "-J ${bad_jpath} should be rejected"
 	fi
 done
-/sbin/svc -p "${svc_piddir}" -J /var/run/jailfs/services/service.s4ex init s4ex1 /bin/sleep 60 >/dev/null
-if /sbin/svc -p "${svc_piddir2}" -J /var/run/jailfs/services/service.s4ex init s4ex2 /bin/sleep 60 >/dev/null 2>&1; then
-	/sbin/svc -p "${svc_piddir2}" kill s4ex2 >/dev/null 2>&1 || true
-	fail "duplicate explicit -J path should have been rejected"
+[ ! -e /var/run/jailfs/s4missing ] || fail "-J created its parent"
+
+# init fails and leaves nothing behind if the supervisor cannot enter the parent
+mkdir /var/run/jailfs/s4denied
+echo nonet > /var/run/jailfs/s4denied/jail.capability
+if /sbin/svc -p "${svc_piddir}" -J /var/run/jailfs/s4denied init s4den \
+    /usr/bin/touch "${workdir}/s4den.ran" >/dev/null 2>&1; then
+	/sbin/svc -p "${svc_piddir}" kill s4den >/dev/null 2>&1 || true
+	fail "init should fail when the supervisor cannot enter its parent"
 fi
-/sbin/svc -p "${svc_piddir}" kill s4ex1 >/dev/null
-wait_gone /var/run/jailfs/services/service.s4ex ||
-    fail "service.s4ex not cleaned after kill"
+[ ! -e "${workdir}/s4den.ran" ] || fail "s4den ran outside its namespace"
+expect_eq "failed init leaves no pid or socket" \
+    "$(ls "${svc_piddir}" | grep -c s4den || true)" "0"
+rmdir /var/run/jailfs/s4denied || fail "failed init left a namespace behind"
 
 # Verify -x -r issues stopall for surviving descendants before exiting
 cat > "${workdir}/xr_desc.sh" <<'EOF'
@@ -872,6 +903,11 @@ cat > "${workdir}/usvc_runner.sh" <<EOF
 #!/bin/sh
 set -eu
 cur=\$("${JFTEST}" readlink /proc/curproc/jail)
+/sbin/svc -p "${user_piddir}" init uplain /bin/sleep 60 >/dev/null
+sup=\$("${JFTEST}" readlink "/proc/\$(cat "${user_piddir}/service.uplain.pid")/jail")
+[ "\${sup}" = "\${cur}" ] || exit 43
+/sbin/svc -p "${user_piddir}" kill uplain >/dev/null
+[ ! -e "\${cur}/service.uplain" ] || exit 44
 /sbin/svc -p "${user_piddir}" -I proc -C nonet -O init=1 \
     init uwork /bin/sh "${workdir}/usvc_child.sh" >/dev/null
 i=0
@@ -883,21 +919,84 @@ st=\$(/sbin/svc -p "${user_piddir}" status uwork)
 printf '%s\n' "\${st}" > "${u_out}.status"
 /sbin/svc -p "${user_piddir}" kill uwork >/dev/null
 i=0
-while [ "\${i}" -lt 100 ] && [ -e "\${cur}/uwork" ]; do
+while [ "\${i}" -lt 100 ] && [ -e "\${cur}/service.uwork" ]; do
     sleep 0.05
     i=\$((i + 1))
 done
-[ ! -e "\${cur}/uwork" ] || exit 42
+[ ! -e "\${cur}/service.uwork" ] || exit 42
 EOF
 chmod 0755 "${workdir}/usvc_child.sh" "${workdir}/usvc_runner.sh"
 /usr/bin/su -m nobody -c "/bin/sh ${workdir}/usvc_runner.sh" ||
     fail "unprivileged svc session flow failed"
 expect_match "unprivileged svc child in user session run-1" \
-    "$(cat "${u_out}")" "/var/run/jailfs/users/nobody/s-*/uwork/run-1:1:1"
+    "$(cat "${u_out}")" "/var/run/jailfs/users/nobody/s-*/service.uwork/run-1:1:1"
 expect_match "unprivileged svc status" \
-    "$(cat "${u_out}.status")" "*running*jailfs=/var/run/jailfs/users/nobody/s-*/uwork/run-1 populated=1*"
+    "$(cat "${u_out}.status")" "*running*jailfs=/var/run/jailfs/users/nobody/s-*/service.uwork/run-1 populated=1*"
 wait_gone /var/run/jailfs/users/nobody ||
     fail "users/nobody did not auto-evict after unprivileged svc"
+
+echo "--- 4.5 svc independence, exit completion, and wakeups"
+rsvc() {
+	/sbin/svc -p "${svc_piddir}" "$@"
+}
+expect_released() {
+	[ ! -e "${svc_piddir}/service.$1.pid" ] &&
+	    [ ! -e "${svc_piddir}/service.$1.sk" ] &&
+	    [ ! -e "/var/run/jailfs/services/service.$1" ] ||
+	    fail "$2 returned before $1 was cleaned up"
+}
+
+# 4.5a Killing one service leaves its neighbours and their supervisors alone
+rsvc init s4one /bin/sleep 600 >/dev/null
+rsvc -r 0 init s4two /bin/sleep 600 >/dev/null
+one_sup=$(cat "${svc_piddir}/service.s4one.pid")
+sleep 0.5
+one_svc=$(cat /var/run/jailfs/services/service.s4one/jail.pids)
+rsvc kill s4two >/dev/null
+expect_released s4two kill
+sleep 2
+expect_released s4two "kill of an auto-restarting service"
+kill -0 "${one_sup}" 2>/dev/null || fail "kill s4two hit the s4one supervisor"
+kill -0 "${one_svc}" 2>/dev/null || fail "kill s4two hit the s4one service"
+expect_match "s4one unaffected" "$(rsvc status s4one)" "*running*populated=1*"
+rsvc kill s4one >/dev/null
+
+# The same label can be reused as soon as kill or exit returns
+for how in kill exit; do
+	i=0
+	while [ "${i}" -lt 20 ]; do
+		rsvc init s4again /bin/sleep 600 >/dev/null ||
+		    fail "init after ${how} ${i} failed"
+		expect_match "run ${i} before ${how}" "$(rsvc status s4again)" \
+		    "*running*jailfs=/var/run/jailfs/services/service.s4again populated=*"
+		rsvc "${how}" s4again >/dev/null
+		expect_released s4again "${how}"
+		i=$((i + 1))
+	done
+done
+
+# 4.5b A supervisor idle for over a minute still reacts at once
+while [ $(($(date +%s) - idle_since)) -lt 65 ]; do
+	sleep 1
+done
+t0=$(date +%s)
+rsvc exit s4idle1 >/dev/null
+expect_released s4idle1 "exit of an idle service"
+dt=$(($(date +%s) - t0))
+[ "${dt}" -le 3 ] || fail "exit of an idle service took ${dt}s"
+
+touch "${workdir}/crash"
+rsvc start s4idle2 >/dev/null
+sleep 2
+expect_match "crash after a long idle period is noticed" \
+    "$(rsvc status s4idle2)" "*stopped*populated=0*"
+rm "${workdir}/crash"
+rsvc start s4idle2 >/dev/null
+sleep 1
+expect_match "idle service can be started again" \
+    "$(rsvc status s4idle2)" "*running*populated=1*"
+rsvc kill s4idle2 >/dev/null
+expect_released s4idle2 kill
 
 # Tear down jroot and verify zero kernel leaks
 teardown_jroot "${jroot}"
