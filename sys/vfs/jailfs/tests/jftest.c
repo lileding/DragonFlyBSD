@@ -21,6 +21,8 @@
 #include <sys/syscall.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/ttycom.h>
+#include <sys/un.h>
 #include <sys/varsym.h>
 #include <sys/wait.h>
 
@@ -54,6 +56,12 @@ usage(void)
 	    "  jftest write-hold <file> <text>\n"
 	    "  jftest wait kqueue|poll <file> <seconds>\n"
 	    "  jftest socket inet|local\n"
+	    "  jftest unix-serve stream|dgram <path>\n"
+	    "  jftest unix-connect stream|dgram <path>\n"
+	    "  jftest access exists|read|exec <path>\n"
+	    "  jftest realpath <path>\n"
+	    "  jftest pty-run <cmd> [args...]\n"
+	    "  jftest tty-inject <line>\n"
 	    "  jftest rename <src> <dst>\n"
 	    "  jftest link <src> <dst>\n"
 	    "  jftest enter <pids_file> <cmd> [args...]\n"
@@ -356,6 +364,154 @@ cmd_socket(const char *kind)
 	if (fd < 0)
 		err(1, "socket %s", kind);
 	close(fd);
+	return (0);
+}
+
+static int
+unix_socket(const char *kind, const char *path, struct sockaddr_un *sun)
+{
+	int fd, type;
+
+	if (strcmp(kind, "stream") == 0)
+		type = SOCK_STREAM;
+	else if (strcmp(kind, "dgram") == 0)
+		type = SOCK_DGRAM;
+	else
+		usage();
+	memset(sun, 0, sizeof(*sun));
+	sun->sun_family = AF_UNIX;
+	if (strlcpy(sun->sun_path, path, sizeof(sun->sun_path)) >=
+	    sizeof(sun->sun_path))
+		errx(2, "socket path too long: %s", path);
+	sun->sun_len = SUN_LEN(sun);
+	fd = socket(AF_UNIX, type, 0);
+	if (fd < 0)
+		err(1, "socket %s", kind);
+	return (fd);
+}
+
+/* Holds a bound socket open until killed. */
+static int
+cmd_unix_serve(const char *kind, const char *path)
+{
+	struct sockaddr_un sun;
+	int fd;
+
+	fd = unix_socket(kind, path, &sun);
+	if (bind(fd, (struct sockaddr *)&sun, sun.sun_len) < 0)
+		err(1, "bind %s", path);
+	if (strcmp(kind, "stream") == 0 && listen(fd, 16) < 0)
+		err(1, "listen %s", path);
+	fprintf(stderr, "ready\n");
+	for (;;)
+		pause();
+}
+
+static int
+cmd_unix_connect(const char *kind, const char *path)
+{
+	struct sockaddr_un sun;
+	int fd;
+
+	fd = unix_socket(kind, path, &sun);
+	if (strcmp(kind, "stream") == 0) {
+		if (connect(fd, (struct sockaddr *)&sun, sun.sun_len) < 0)
+			err(1, "connect %s", path);
+	} else if (sendto(fd, "x", 1, 0, (struct sockaddr *)&sun,
+	    sun.sun_len) < 0) {
+		err(1, "sendto %s", path);
+	}
+	close(fd);
+	return (0);
+}
+
+static int
+cmd_access(const char *kind, const char *path)
+{
+	int mode;
+
+	if (strcmp(kind, "exists") == 0)
+		mode = F_OK;
+	else if (strcmp(kind, "read") == 0)
+		mode = R_OK;
+	else if (strcmp(kind, "exec") == 0)
+		mode = X_OK;
+	else
+		usage();
+	if (access(path, mode) < 0)
+		err(1, "access %s", path);
+	return (0);
+}
+
+static int
+cmd_realpath(const char *path)
+{
+	char resolved[PATH_MAX];
+
+	if (realpath(path, resolved) == NULL)
+		err(1, "realpath %s", path);
+	puts(resolved);
+	return (0);
+}
+
+/*
+ * Runs a command as the leader of a new session on its own terminal and
+ * copies the terminal output to stdout.
+ */
+static int
+cmd_pty_run(char **argv)
+{
+	char buf[1024], *name;
+	ssize_t n;
+	pid_t pid;
+	int master, slave, status;
+
+	master = posix_openpt(O_RDWR | O_NOCTTY);
+	if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0 ||
+	    (name = ptsname(master)) == NULL)
+		err(1, "openpt");
+	pid = fork();
+	if (pid < 0)
+		err(1, "fork");
+	if (pid == 0) {
+		if (setsid() < 0)
+			err(1, "setsid");
+		slave = open(name, O_RDWR);
+		if (slave < 0)
+			err(1, "open %s", name);
+		if (ioctl(slave, TIOCSCTTY, NULL) < 0)
+			err(1, "TIOCSCTTY");
+		close(master);
+		if (dup2(slave, 0) < 0 || dup2(slave, 1) < 0 ||
+		    dup2(slave, 2) < 0)
+			err(1, "dup2");
+		if (slave > 2)
+			close(slave);
+		execv(argv[0], argv);
+		err(1, "execv %s", argv[0]);
+	}
+	while ((n = read(master, buf, sizeof(buf))) > 0) {
+		if (write_all(STDOUT_FILENO, buf, (size_t)n) < 0)
+			err(1, "write");
+	}
+	if (waitpid(pid, &status, 0) < 0)
+		err(1, "waitpid");
+	close(master);
+	return (WIFEXITED(status) ? WEXITSTATUS(status) : 1);
+}
+
+/* Types a line into the terminal on stdin. */
+static int
+cmd_tty_inject(const char *line)
+{
+	const char *p;
+
+	for (p = line; *p != '\0'; ++p) {
+		if (ioctl(STDIN_FILENO, TIOCSTI, p) < 0)
+			err(1, "TIOCSTI");
+	}
+	if (ioctl(STDIN_FILENO, TIOCSTI, "\n") < 0)
+		err(1, "TIOCSTI");
 	return (0);
 }
 
@@ -1914,6 +2070,18 @@ main(int argc, char **argv)
 		return (cmd_wait(argv[2], argv[3], argv[4]));
 	if (strcmp(argv[1], "socket") == 0 && argc == 3)
 		return (cmd_socket(argv[2]));
+	if (strcmp(argv[1], "unix-serve") == 0 && argc == 4)
+		return (cmd_unix_serve(argv[2], argv[3]));
+	if (strcmp(argv[1], "unix-connect") == 0 && argc == 4)
+		return (cmd_unix_connect(argv[2], argv[3]));
+	if (strcmp(argv[1], "access") == 0 && argc == 4)
+		return (cmd_access(argv[2], argv[3]));
+	if (strcmp(argv[1], "realpath") == 0 && argc == 3)
+		return (cmd_realpath(argv[2]));
+	if (strcmp(argv[1], "pty-run") == 0 && argc >= 3)
+		return (cmd_pty_run(&argv[2]));
+	if (strcmp(argv[1], "tty-inject") == 0 && argc == 3)
+		return (cmd_tty_inject(argv[2]));
 	if (strcmp(argv[1], "rename") == 0 && argc == 4)
 		return (cmd_rename(argv[2], argv[3]));
 	if (strcmp(argv[1], "link") == 0 && argc == 4)

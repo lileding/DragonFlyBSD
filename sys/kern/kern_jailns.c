@@ -3381,9 +3381,11 @@ jailns_vis_check_nch(struct thread *td, struct nchandle *nch,
 	char stackbuf[256];
 	char *heapbuf, *path;
 	size_t pathlen;
+	bool allow_ancestor = (req & JAILNS_VIS_ANCESTOR) != 0;
 	bool denied_perm = false;
 	int error;
 
+	req &= JAILNS_VIS_ALL;
 	vis = jailns_vis_get_proc(td);
 	if (vis == NULL)
 		return (0);
@@ -3400,6 +3402,7 @@ jailns_vis_check_nch(struct thread *td, struct nchandle *nch,
 	for (v = vis; v != NULL; v = v->parent) {
 		uint16_t best_len = 0;
 		uint8_t best_perms = 0;
+		bool is_ancestor = false;
 		u_int i;
 
 		for (i = 0; i < v->nrules; ++i) {
@@ -3408,8 +3411,13 @@ jailns_vis_check_nch(struct thread *td, struct nchandle *nch,
 				best_len = v->rules[i].pathlen;
 				best_perms = v->rules[i].perms;
 			}
+			if (allow_ancestor && jailns_vis_path_is_prefix(path,
+			    pathlen, &v->rules[i]))
+				is_ancestor = true;
 		}
 		if (best_len == 0) {
+			if (is_ancestor)
+				continue;
 			error = ENOENT;
 			break;
 		}

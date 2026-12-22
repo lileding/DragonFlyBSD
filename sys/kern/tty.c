@@ -91,6 +91,7 @@
 #include <sys/vnode.h>
 #include <sys/signalvar.h>
 #include <sys/signal2.h>
+#include <sys/spinlock2.h>
 #include <sys/resourcevar.h>
 #include <sys/filedesc.h>
 #include <sys/sysctl.h>
@@ -106,6 +107,7 @@ MALLOC_DEFINE(M_TTYS, "ttys", "tty data structures");
 
 static int	proc_compare (struct proc *p1, struct proc *p2);
 static int	ttnread (struct tty *tp);
+static int	ttsti_check (struct tty *tp, struct ucred *cred);
 static void	ttyecho (int c, struct tty *tp);
 static int	ttyoutput (int c, struct tty *tp);
 static void	ttypend (struct tty *tp);
@@ -844,6 +846,34 @@ ttyoutput(int c, struct tty *tp)
 }
 
 /*
+ * Simulated input runs with the authority of whoever reads the terminal.
+ * A process in an isolated domain may only type into a terminal whose
+ * session leader belongs to that domain or to one nested in it.
+ *
+ * The caller holds t_token.
+ */
+static int
+ttsti_check(struct tty *tp, struct ucred *cred)
+{
+	struct proc *leader;
+	int allowed;
+
+	if (cred->cr_proc_dom == NULL)
+		return (0);
+	if (tp->t_session == NULL)
+		return (EPERM);
+	leader = pfind(tp->t_session->s_sid);
+	if (leader == NULL)
+		return (EPERM);
+	spin_lock(&leader->p_spin);
+	allowed = jailns_proc_dom_allows(cred->cr_proc_dom,
+	    leader->p_ucred->cr_proc_dom);
+	spin_unlock(&leader->p_spin);
+	PRELE(leader);
+	return (allowed ? 0 : EPERM);
+}
+
+/*
  * Ioctls for all tty devices.  Called after line-discipline specific ioctl
  * has been called to do discipline-specific functions and/or reject any
  * of these ioctl commands.
@@ -1156,6 +1186,12 @@ ttioctl(struct tty *tp, u_long cmd, void *data, int flag)
 		}
 		break;
 	case TIOCSTI:			/* simulate terminal input */
+		error = ttsti_check(tp, td->td_ucred);
+		if (error) {
+			lwkt_reltoken(&p->p_token);
+			lwkt_reltoken(&tp->t_token);
+			return (error);
+		}
 		if ((flag & FREAD) == 0 &&
 		    caps_priv_check_td(td, SYSCAP_RESTRICTEDROOT))
 		{

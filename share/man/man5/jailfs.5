@@ -1,0 +1,256 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.Dd December 22, 2026
+.Dt JAILFS 5
+.Os
+.Sh NAME
+.Nm jailfs
+.Nd process namespace file system
+.Sh SYNOPSIS
+.Bd -literal
+/		/var/run/jailfs	jailfs	rw 0 0
+.Ed
+.Sh DESCRIPTION
+The kernel keeps every process in exactly one namespace.
+Namespaces form a single tree which always exists;
+.Nm
+is a view of that tree.
+Directories are namespaces and the files in them control the namespace.
+The same mechanism is used to group services, to sandbox programs, and to
+manage traditional jails.
+.Pp
+.Xr mkdir 2
+creates a namespace below an existing one and
+.Xr rmdir 2
+removes one that has neither processes nor children.
+The creator owns the new directory and its files.
+Ownership and mode can be changed with
+.Xr chown 8
+and
+.Xr chmod 1
+to delegate a subtree.
+.Pp
+A process starts in the namespace of its parent process and can only move
+to a descendant of its current namespace, never upward or sideways.
+Namespaces do not change
+.Ux
+permissions between processes unless a restriction below says so.
+.Ss Control files
+A value is applied when the last descriptor of the written file is closed, so
+.Xr close 2
+reports invalid values.
+In files with a list syntax,
+.Ql #
+starts a comment.
+.Bl -tag -width indent
+.It Pa jail.pids
+The processes in this namespace, one per line, without those in descendants.
+Writing a process ID moves that process here; 0 stands for the writer.
+This only works if both namespaces have the same restrictions.
+Use
+.Pa jail.exec
+to enter a namespace with additional ones.
+.It Pa jail.events
+.Dq populated 1
+while the namespace or a descendant has a live process, otherwise
+.Dq populated 0 .
+Changes can be awaited with
+.Xr kqueue 2 .
+.It Pa jail.kill
+Writing 1 sends
+.Dv SIGKILL
+to all processes in the namespace and its descendants.
+.It Pa jail.exec
+Exists once the namespace has a restriction.
+Writing 1 makes the writer enter the namespace at its next successful
+.Xr execve 2 ;
+writing 0 cancels this.
+Reading returns 1 if the reader has requested to enter this namespace.
+The request is neither inherited by child processes nor cleared by a failed
+.Xr execve 2 .
+.It Pa jail.id
+The jail ID, for namespaces inside a traditional jail.
+.El
+.Pp
+The following files do not exist initially and are created by writing them.
+They become read-only when the namespace is first used, either by a process
+or by a child namespace.
+Restrictions add up along the tree: a descendant can only restrict further.
+.Bl -tag -width indent
+.It Pa jail.conf
+Lines of the form
+.Dq key = value .
+.Bl -tag -width transient
+.It Cm transient
+If 1, the namespace is removed when its last process exits.
+A namespace that never had a process is not removed.
+.It Cm init
+If 1, the first process that enters adopts orphaned processes, and all
+other processes are killed when it exits.
+Requires
+.Pa jail.isolation
+or
+.Pa jail.root .
+.El
+.Pp
+The keys
+.Cm hostname ,
+.Cm ipv4 ,
+.Cm ipv6 ,
+and
+.Cm allow_*
+configure the traditional jail created by
+.Pa jail.root .
+.It Pa jail.capability
+A list of operations to deny, separated by white space, for example:
+.Pp
+.Bl -tag -width novarsym_user -compact
+.It Cm nonet
+creating sockets other than
+.Ux Ns -domain
+sockets, including for loopback
+.It Cm noipc
+System V IPC and POSIX message queues
+.It Cm noexec
+executing programs
+.It Cm novarsym_user
+setting per-user
+.Xr varsym 1
+variables
+.It Cm restricted_root
+dangerous operations of the super-user
+.El
+.It Pa jail.isolation
+The only value is
+.Cm proc .
+Processes can neither see nor signal processes outside of the namespace and
+its descendants.
+They also cannot simulate input
+.Pq Dv TIOCSTI
+on a terminal that is controlled by an outside process.
+.It Pa jail.visibility
+The visible part of the file system.
+Each line consists of an absolute path and one or more permissions.
+A rule covers everything below its path and the rule with the longest matching
+path applies.
+Paths without a rule do not exist for the process.
+An empty file hides everything.
+.Pp
+.Bl -tag -width indent -compact
+.It Cm r
+read
+.It Cm w
+modify existing files and connect to
+.Ux Ns -domain
+sockets
+.It Cm x
+execute files and change to directories
+.It Cm c
+create, remove, rename, and link
+.El
+.Pp
+These permissions are checked in addition to the file's own mode.
+The directories leading to a visible path can be examined with
+.Xr stat 2 ,
+.Xr access 2
+with
+.Dv F_OK ,
+and
+.Xr realpath 3 ,
+but cannot be listed or opened.
+.Pp
+Rules are compared with the path after symbolic links have been resolved.
+A path cannot contain white space or
+.Ql # .
+.It Pa jail.root
+The root directory of a traditional jail; see
+.Xr jail 8 .
+.El
+.Sh FILES
+.Bl -tag -width /var/run/jailfs/services -compact
+.It Pa /var/run/jailfs
+default mount point
+.It Pa /var/run/jailfs/services
+system services
+.It Pa /var/run/jailfs/users
+login sessions, owned by their users
+.It Pa /proc/curproc/jail
+symbolic link to the namespace of the current process
+.El
+.Sh EXAMPLES
+The following script runs a command in a sandbox.
+It needs no privileges in a login session, because the session's namespace
+belongs to the user.
+The command can read the base system and modify the current directory.
+It has no network access, cannot see other processes, and is killed together
+with its background processes when it exits.
+.Bd -literal
+.\" BEGIN sandbox
+#!/bin/sh
+# usage: sandbox command [argument ...]
+set -eu
+
+ns=$(readlink /proc/curproc/jail)/sandbox.$$
+dir=$(realpath .)
+mkdir "$ns"
+trap 'rmdir "$ns"' EXIT
+
+cat > "$ns/jail.conf" <<END
+transient = 1
+init = 1
+END
+cat > "$ns/jail.isolation" <<END
+proc
+END
+cat > "$ns/jail.capability" <<END
+nonet noipc novarsym_user restricted_root
+END
+cat > "$ns/jail.visibility" <<END
+/bin rx
+/sbin rx
+/lib rx
+/libexec rx
+/usr rx
+/etc r
+/proc r
+/var/run/ld-elf.so.hints r
+/dev/null rw
+$dir rwxc
+END
+
+echo 1 > "$ns/jail.exec"
+read armed < "$ns/jail.exec"
+[ "$armed" = 1 ]
+exec "$@"
+.\" END sandbox
+.Ed
+.Pp
+The files are written with
+.Xr cat 1
+because it reports errors from
+.Xr close 2 ,
+which the shell ignores for its built-in commands.
+For the same reason the script reads
+.Pa jail.exec
+back before it runs the command; without this check, a failure would run the
+command without any restrictions.
+.Sh SEE ALSO
+.Xr procfs 5 ,
+.Xr jail 8 ,
+.Xr mount_jailfs 8 ,
+.Xr svc 8
+.Sh CAVEATS
+Restrictions apply when a file or socket is opened.
+Descriptors that are already open when a namespace is entered, such as network
+connections, keep working and should be closed first.
+.Pp
+There is no private
+.Pa /tmp .
+Programs that need temporary files should be given a writable directory in
+.Ev TMPDIR .
+Making the shared
+.Pa /tmp
+writable also permits connecting to the sockets in it, which may belong to
+programs that run commands on request.
+.Pp
+A program that connects to a socket of an outside process can do whatever that
+process does on its behalf.

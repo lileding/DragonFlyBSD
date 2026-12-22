@@ -3077,6 +3077,8 @@ kern_access(struct nlookupdata *nd, int amode, int flags)
 		nd->nl_vis_req |= JAILNS_VIS_W;
 	if (amode & X_OK)
 		nd->nl_vis_req |= JAILNS_VIS_X;
+	if (amode == F_OK)
+		nd->nl_vis_req |= JAILNS_VIS_ANCESTOR;
 	nd->nl_flags |= NLC_SHAREDLOCK;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
@@ -3194,6 +3196,7 @@ kern_stat(struct nlookupdata *nd, struct stat *st)
 	int error;
 	struct vnode *vp;
 
+	nd->nl_vis_req |= JAILNS_VIS_ANCESTOR;
 	nd->nl_flags |= NLC_SHAREDLOCK;
 	if ((error = nlookup(nd)) != 0)
 		return (error);
@@ -5719,6 +5722,7 @@ sys___realpath(struct sysmsg *sysmsg, const struct __realpath_args *uap)
 	if (error)
 		goto done;
 
+	nd.nl_vis_req |= JAILNS_VIS_ANCESTOR;
 	nd.nl_flags |= NLC_SHAREDLOCK;
 	error = nlookup(&nd);
 	if (error)

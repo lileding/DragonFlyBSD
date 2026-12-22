@@ -39,6 +39,7 @@
 #include <sys/proc.h>
 #include <sys/file.h>
 #include <sys/filedesc.h>
+#include <sys/jailns.h>
 #include <sys/mbuf.h>
 #include <sys/nlookup.h>
 #include <sys/protosw.h>
@@ -2431,8 +2432,10 @@ unp_find_lockref(struct sockaddr *nam, struct thread *td, short type,
 	buf[len] = 0;
 
 	error = nlookup_init(&nd, buf, UIO_SYSSPACE, NLC_FOLLOW);
-	if (error == 0)
+	if (error == 0) {
+		nd.nl_vis_req |= JAILNS_VIS_W;
 		error = nlookup(&nd);
+	}
 	if (error == 0)
 		error = cache_vget(&nd.nl_nch, nd.nl_cred, LK_EXCLUSIVE, &vp);
 	nlookup_done(&nd);

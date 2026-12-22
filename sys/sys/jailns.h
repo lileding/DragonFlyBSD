@@ -56,6 +56,8 @@ struct vnode;
 #define JAILNS_VIS_C		0x08
 #define JAILNS_VIS_ALL		(JAILNS_VIS_R | JAILNS_VIS_W | \
 				 JAILNS_VIS_X | JAILNS_VIS_C)
+/* Lookup request flag: also accept a directory leading to a visible path. */
+#define JAILNS_VIS_ANCESTOR	0x80
 #define JAILNS_VIS_MAX_RULES	256
 
 struct jailns_vis_spec {

@@ -6,6 +6,7 @@
 set -eu
 
 JFTEST_ORIG=${JFTEST:-/root/jftest}
+JAILFS_MAN=${JAILFS_MAN:-/root/jailfs.5}
 jftest_dir=$(mktemp -d /tmp/jftest-bin.XXXXXX)
 chmod 0755 "${jftest_dir}"
 JFTEST="${jftest_dir}/jftest"
@@ -52,6 +53,11 @@ cleanup() {
 	done
 	[ -n "${codex_tmp:-}" ] && rm -rf "${codex_tmp}" 2>/dev/null || true
 	[ -n "${init_tmp:-}" ] && rm -rf "${init_tmp}" 2>/dev/null || true
+	for bg_pid in "${us_stream_pid:-}" "${us_dgram_pid:-}"; do
+		[ -n "${bg_pid}" ] && kill "${bg_pid}" 2>/dev/null || true
+	done
+	[ -n "${sb_tmp:-}" ] && rm -rf "${sb_tmp}" 2>/dev/null || true
+	[ -n "${sb_usr:-}" ] && rm -rf "${sb_usr}" 2>/dev/null || true
 	if [ "${mounted_proc:-0}" -eq 1 ]; then
 		is_mounted /proc && umount -f /proc 2>/dev/null || true
 	fi
@@ -2691,6 +2697,258 @@ teardown_jroot "${jroot}"
 teardown_jroot "${jroot2}"
 jroot=""
 jroot2=""
+
+sb_tmp=$(mktemp -d /tmp/jsbox.XXXXXX)
+chmod 0755 "${sb_tmp}"
+
+# sb_run <extra visibility rules> <command...>: run in a fresh sandbox that
+# exposes the base system plus the given rules.
+sb_run() {
+	sb_rules=$1
+	shift
+	mkdir "${root}/sbox"
+	cat > "${root}/sbox/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+${jftest_dir} rx
+${sb_rules}
+EOF
+	sb_rc=0
+	"${JFTEST}" exec-enter "${root}/sbox/jail.exec" "$@" || sb_rc=$?
+	wait_populated "${root}/sbox" 0
+	rmdir "${root}/sbox"
+	return "${sb_rc}"
+}
+
+echo "--- 6j. unix socket access requires w visibility"
+mkdir "${sb_tmp}/s"
+"${JFTEST}" unix-serve stream "${sb_tmp}/s/stream" 2>"${sb_tmp}/stream.rdy" &
+us_stream_pid=$!
+"${JFTEST}" unix-serve dgram "${sb_tmp}/s/dgram" 2>"${sb_tmp}/dgram.rdy" &
+us_dgram_pid=$!
+for us_kind in stream dgram; do
+	us_sock="${sb_tmp}/s/${us_kind}"
+	tries=0
+	while [ "${tries}" -lt 50 ] && ! grep -q '^ready$' "${sb_tmp}/${us_kind}.rdy"; do
+		sleep 0.05
+		tries=$((tries + 1))
+	done
+	grep -q '^ready$' "${sb_tmp}/${us_kind}.rdy" ||
+	    fail "${us_kind} server: $(cat "${sb_tmp}/${us_kind}.rdy")"
+	"${JFTEST}" unix-connect "${us_kind}" "${us_sock}" ||
+	    fail "${us_kind} connect without visibility policy failed"
+	expect_error "${us_kind} connect with r only" "Permission denied" \
+	    sb_run "${sb_tmp}/s r" "${JFTEST}" unix-connect "${us_kind}" "${us_sock}"
+	expect_error "${us_kind} connect with rxc" "Permission denied" \
+	    sb_run "${sb_tmp}/s rxc" "${JFTEST}" unix-connect "${us_kind}" "${us_sock}"
+	expect_error "${us_kind} connect to hidden socket" \
+	    "No such file or directory" \
+	    sb_run "" "${JFTEST}" unix-connect "${us_kind}" "${us_sock}"
+	sb_run "${sb_tmp}/s rw" "${JFTEST}" unix-connect "${us_kind}" "${us_sock}" ||
+	    fail "${us_kind} connect with rw failed"
+done
+kill "${us_stream_pid}" "${us_dgram_pid}" 2>/dev/null || true
+wait "${us_stream_pid}" 2>/dev/null || true
+wait "${us_dgram_pid}" 2>/dev/null || true
+us_stream_pid=""
+us_dgram_pid=""
+
+echo "--- 6k. ancestors of visible paths can be stat'ed but not opened"
+mkdir -p "${sb_tmp}/a/b/c" "${sb_tmp}/a/hidden" "${sb_tmp}/ab"
+echo data > "${sb_tmp}/a/b/c/file"
+chmod 0711 "${sb_tmp}/a"
+anc="${sb_tmp}/a/b/c r"
+for anc_dir in / /tmp "${sb_tmp}" "${sb_tmp}/a" "${sb_tmp}/a/b"; do
+	anc_mode=$(stat -f %p "${anc_dir}")
+	sb_run "${anc}" /usr/bin/stat -f %i "${anc_dir}" >"${errfile}" 2>&1 ||
+	    fail "lstat ancestor ${anc_dir}: $(cat "${errfile}")"
+	sb_run "${anc}" /usr/bin/stat -L -f %i "${anc_dir}" >/dev/null 2>&1 ||
+	    fail "stat ancestor ${anc_dir}"
+	sb_run "${anc}" "${JFTEST}" access exists "${anc_dir}" 2>/dev/null ||
+	    fail "access F_OK ancestor ${anc_dir}"
+	expect_eq "realpath ancestor ${anc_dir}" \
+	    "$(sb_run "${anc}" "${JFTEST}" realpath "${anc_dir}" 2>&1)" "${anc_dir}"
+	expect_error "access R_OK ancestor ${anc_dir}" "No such file or directory" \
+	    sb_run "${anc}" "${JFTEST}" access read "${anc_dir}"
+	expect_error "access X_OK ancestor ${anc_dir}" "No such file or directory" \
+	    sb_run "${anc}" "${JFTEST}" access exec "${anc_dir}"
+	expect_error "list ancestor ${anc_dir}" "No such file or directory" \
+	    sb_run "${anc}" /bin/ls "${anc_dir}"
+	expect_error "read ancestor ${anc_dir}" "No such file or directory" \
+	    sb_run "${anc}" /bin/cat "${anc_dir}"
+	expect_error "chdir ancestor ${anc_dir}" "" \
+	    sb_run "${anc}" /bin/sh -c "cd '${anc_dir}'"
+	expect_error "chmod ancestor ${anc_dir}" "No such file or directory" \
+	    sb_run "${anc}" /bin/chmod 0700 "${anc_dir}"
+	expect_eq "mode of ancestor ${anc_dir}" \
+	    "$(stat -f %p "${anc_dir}")" "${anc_mode}"
+done
+expect_eq "relative stat of ancestor through .." \
+    "$(sb_run "${anc}x" /bin/sh -c "cd '${sb_tmp}/a/b/c' && stat -f %i ../..")" \
+    "$(stat -f %i "${sb_tmp}/a")"
+# Siblings, including those sharing a name prefix, stay hidden.
+for path in "${sb_tmp}/a/hidden" "${sb_tmp}/ab" "${sb_tmp}/s" /etc \
+    "${sb_tmp}/a/nonexistent"; do
+	expect_error "stat hidden ${path}" "No such file or directory" \
+	    sb_run "${anc}" /usr/bin/stat -f %i "${path}"
+	expect_error "access hidden ${path}" "No such file or directory" \
+	    sb_run "${anc}" "${JFTEST}" access exists "${path}"
+	expect_error "realpath hidden ${path}" "No such file or directory" \
+	    sb_run "${anc}" "${JFTEST}" realpath "${path}"
+done
+sb_run "${sb_tmp}/a/b rwc" /bin/mkdir -p "${sb_tmp}/a/b/new/deep" ||
+    fail "mkdir -p below ancestors failed"
+expect_exists "${sb_tmp}/a/b/new/deep"
+
+# Every layer has to expose the path or something below it.
+mkdir "${root}/outer"
+cat > "${root}/outer/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+${jftest_dir} rx
+${sb_tmp}/a/b r
+EOF
+mkdir "${root}/outer/inner"
+cat > "${root}/outer/inner/jail.visibility" <<EOF
+/bin rx
+/usr rx
+/lib rx
+/libexec rx
+${jftest_dir} rx
+${sb_tmp}/a/b/c r
+${sb_tmp}/ab/x r
+EOF
+for path in "${sb_tmp}/a" "${sb_tmp}/a/b" "${sb_tmp}/a/b/c/file"; do
+	"${JFTEST}" exec-enter "${root}/outer/inner/jail.exec" \
+	    /usr/bin/stat -f %i "${path}" >/dev/null 2>&1 ||
+	    fail "nested stat ${path}"
+done
+expect_error "nested open of path narrowed to ancestor" \
+    "No such file or directory" "${JFTEST}" exec-enter \
+    "${root}/outer/inner/jail.exec" /bin/ls "${sb_tmp}/a/b"
+expect_error "inner ancestor hidden by outer policy" \
+    "No such file or directory" "${JFTEST}" exec-enter \
+    "${root}/outer/inner/jail.exec" /usr/bin/stat -f %i "${sb_tmp}/ab"
+wait_populated "${root}/outer" 0
+rmdir "${root}/outer/inner" "${root}/outer"
+
+echo "--- 6l. isolated processes cannot type into an outer terminal"
+mkdir "${root}/tty" "${root}/ttyfree"
+echo proc > "${root}/tty/jail.isolation"
+echo noipc > "${root}/ttyfree/jail.capability"
+# The outer shell reads whatever the inner command typed into its terminal.
+cat > "${sb_tmp}/outer.sh" <<'EOF'
+#!/bin/sh
+"$@"
+echo "inject rc=$?"
+if read -t 2 line; then
+	echo "outer shell got <${line}>"
+else
+	echo "outer shell got nothing"
+fi
+EOF
+chmod 0755 "${sb_tmp}/outer.sh"
+tty_run() {
+	"${JFTEST}" pty-run "${sb_tmp}/outer.sh" "$@" 2>&1 | tr -d '\r'
+}
+tty_expect() {
+	case "$2" in
+	*"$3"*) ;;
+	*) fail "$1: expected '$3', got '$2'" ;;
+	esac
+}
+tty_expect "injection outside any namespace works" \
+    "$(tty_run "${JFTEST}" tty-inject evil)" "outer shell got <evil>"
+tty_expect "injection without process isolation is unchanged" \
+    "$(tty_run "${JFTEST}" exec-enter "${root}/ttyfree/jail.exec" \
+    "${JFTEST}" tty-inject evil)" "outer shell got <evil>"
+tty_out=$(tty_run "${JFTEST}" exec-enter "${root}/tty/jail.exec" \
+    "${JFTEST}" tty-inject evil)
+tty_expect "isolated root cannot inject" "${tty_out}" "TIOCSTI: Operation not permitted"
+tty_expect "isolated root injection is not delivered" "${tty_out}" "outer shell got nothing"
+tty_out=$(tty_run "${JFTEST}" exec-enter-as 65534 65534 "${root}/tty/jail.exec" \
+    "${JFTEST}" tty-inject evil)
+tty_expect "isolated user cannot inject" "${tty_out}" "TIOCSTI: Operation not permitted"
+tty_expect "isolated user injection is not delivered" "${tty_out}" "outer shell got nothing"
+tty_expect "isolated session may use its own terminal" \
+    "$("${JFTEST}" exec-enter "${root}/tty/jail.exec" "${JFTEST}" pty-run \
+    "${sb_tmp}/outer.sh" "${JFTEST}" tty-inject own 2>&1 | tr -d '\r')" \
+    "outer shell got <own>"
+mkdir "${root}/tty/in"
+echo proc > "${root}/tty/in/jail.isolation"
+tty_out=$("${JFTEST}" exec-enter "${root}/tty/jail.exec" "${JFTEST}" pty-run \
+    "${sb_tmp}/outer.sh" "${JFTEST}" exec-enter "${root}/tty/in/jail.exec" \
+    "${JFTEST}" tty-inject evil 2>&1 | tr -d '\r')
+tty_expect "nested domain cannot inject into its parent" "${tty_out}" \
+    "TIOCSTI: Operation not permitted"
+wait_populated "${root}/tty" 0
+wait_populated "${root}/ttyfree" 0
+rmdir "${root}/tty/in" "${root}/tty" "${root}/ttyfree"
+
+echo "--- 6m. sandbox script from jailfs(5)"
+if [ -r "${JAILFS_MAN}" ]; then
+	sed -n '/^\.\\" BEGIN sandbox$/,/^\.\\" END sandbox$/p' "${JAILFS_MAN}" |
+	    grep -v '^\.' > "${sb_tmp}/sandbox"
+else
+	fail "manual page ${JAILFS_MAN} is missing"
+fi
+[ -s "${sb_tmp}/sandbox" ] || fail "no sandbox script in ${JAILFS_MAN}"
+chmod 0755 "${sb_tmp}/sandbox"
+mkdir "${sb_tmp}/work" "${root}/sess"
+cp "${JFTEST}" "${sb_tmp}/work/jftest"
+sb_usr=$(mktemp -d /usr/jsbox.XXXXXX)
+chmod 0777 "${sb_usr}"
+echo old > "${sb_usr}/old"
+chmod 0666 "${sb_usr}/old"
+echo secret > "${sb_tmp}/secret"
+chmod 0644 "${sb_tmp}/secret"
+chown -R 65534:65534 "${sb_tmp}/work" "${root}/sess"
+chown 65534:65534 "${root}/sess/jail.pids"
+# man_run <shell script>: run it as nobody in the documented sandbox, from
+# a namespace owned by nobody, with the work directory as cwd.
+man_run() {
+	(cd "${3:-${sb_tmp}/work}" && "${JFTEST}" enter-as 65534 65534 \
+	    "${root}/sess/jail.pids" "${sb_tmp}/sandbox" "${2:-/bin/sh}" -c "$1")
+}
+expect_eq "sandbox runs a command in the work directory" \
+    "$(man_run 'echo hello > out && cat out && pwd' 2>&1)" "hello
+${sb_tmp}/work"
+expect_error "sandbox has no network" "Operation not permitted" \
+    man_run "./jftest socket inet"
+mr_rc=0
+man_run 'exit 7' || mr_rc=$?
+expect_eq "sandbox returns the exit status" "${mr_rc}" "7"
+expect_error "sandbox hides other files" "No such file or directory" \
+    man_run "cat '${sb_tmp}/secret'"
+expect_error "sandbox keeps the system read-only" "Permission denied" \
+    man_run "./jftest write '${sb_usr}/old' x"
+expect_error "sandbox cannot create system files" "Permission denied" \
+    man_run "touch '${sb_usr}/file'"
+rm -rf "${sb_usr}"
+sb_usr=""
+expect_error "sandbox cannot signal outside processes" "Operation not permitted" \
+    man_run "kill -0 $$"
+expect_error "sandbox hides the namespace tree" "No such file or directory" \
+    man_run "cat '${root}/jail.pids'"
+man_run "sleep 987 & exit 0" || fail "sandbox with a background process failed"
+sleep 0.5
+! pgrep -f "sleep 987" >/dev/null || fail "background process outlived the sandbox"
+expect_error "sandbox reports a missing command" "" man_run : /nonexistent
+mkdir "${sb_tmp}/has space"
+chown 65534:65534 "${sb_tmp}/has space"
+expect_error "sandbox refuses an unusable path" "Invalid argument" \
+    man_run "echo ran > ran" /bin/sh "${sb_tmp}/has space"
+expect_absent "${sb_tmp}/has space/ran"
+wait_populated "${root}/sess" 0
+expect_eq "sandbox leaves no namespace behind" \
+    "$(ls "${root}/sess" | grep -v '^jail\.' || true)" ""
+rmdir "${root}/sess"
+rm -rf "${sb_tmp}"
+sb_tmp=""
 
 echo "--- 7. leak check"
 baseline_ns=$(malloc_count jailns)
