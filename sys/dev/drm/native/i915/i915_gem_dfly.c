@@ -17,6 +17,21 @@
 #include "gem/i915_gem_object.h"
 #include "gem/i915_gem_region.h"
 
+static struct vm_object *
+i915_mmap_reference(struct drm_i915_gem_object *obj, vm_memattr_t attr)
+{
+	/*
+	 * iHD keeps a WB mapping of its AVC constant buffer while requesting
+	 * a WC view.  Reuse WB only where CPU writes are coherent with the
+	 * GPU.  User-selected PAT indices bypass cache_coherent tracking.
+	 */
+	if (attr == VM_MEMATTR_WRITE_COMBINING && !obj->pat_set_by_user &&
+	    (obj->cache_coherent & I915_BO_CACHE_COHERENT_FOR_WRITE) &&
+	    HAS_LLC(to_i915(obj->base.dev)) && i915_gem_object_is_shmem(obj))
+		return i915_vm_reference_coherent_wc(obj->base.uao);
+	return i915_vm_reference(obj->base.uao, attr);
+}
+
 int
 i915_dfly_mmap_ioctl_map(struct drm_i915_gem_object *obj,
 			 struct drm_i915_gem_mmap *args,
@@ -29,7 +44,7 @@ i915_dfly_mmap_ioctl_map(struct drm_i915_gem_object *obj,
 
 	if (i915_gem_object_is_readonly(obj))
 		return -EACCES;
-	vm = i915_vm_reference(obj->base.uao, (args->flags & I915_MMAP_WC) ?
+	vm = i915_mmap_reference(obj, (args->flags & I915_MMAP_WC) ?
 	    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_DEFAULT);
 	if (!vm)
 		return -EBUSY;
@@ -106,7 +121,7 @@ i915_gem_mmap(struct file *filp, vm_prot_t accessprot,
 		default:
 			goto out;
 		}
-		vm = i915_vm_reference(obj->base.uao, attr);
+		vm = i915_mmap_reference(obj, attr);
 	}
 out:
 	i915_gem_object_put(obj);

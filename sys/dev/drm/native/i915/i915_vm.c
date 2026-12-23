@@ -12,12 +12,14 @@
 
 /* DragonFly applies the cache attribute to the entire VM object. Do not
  * change it under an existing mapping with a different cache policy. */
-struct vm_object *
-i915_vm_reference(struct vm_object *vm, vm_memattr_t attr)
+static struct vm_object *
+vm_reference_attr(struct vm_object *vm, vm_memattr_t attr, bool allow_wb)
 {
 	if (!vm)
 		return NULL;
 	vm_object_hold(vm);
+	if (allow_wb && vm->memattr == VM_MEMATTR_DEFAULT && vm->ref_count != 1)
+		attr = VM_MEMATTR_DEFAULT;
 	if (vm->memattr != attr && vm->ref_count != 1) {
 		vm_object_drop(vm);
 		return NULL;
@@ -26,6 +28,18 @@ i915_vm_reference(struct vm_object *vm, vm_memattr_t attr)
 	vm_object_reference_locked(vm);
 	vm_object_drop(vm);
 	return vm;
+}
+
+struct vm_object *
+i915_vm_reference(struct vm_object *vm, vm_memattr_t attr)
+{
+	return vm_reference_attr(vm, attr, false);
+}
+
+struct vm_object *
+i915_vm_reference_coherent_wc(struct vm_object *vm)
+{
+	return vm_reference_attr(vm, VM_MEMATTR_WRITE_COMBINING, true);
 }
 
 void
