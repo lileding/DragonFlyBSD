@@ -129,9 +129,14 @@ static bool dma_fence_array_signaled(struct dma_fence *fence)
 	 */
 	pending = atomic_read_acquire(&array->num_pending);
 	if (!test_bit(DMA_FENCE_FLAG_ENABLE_SIGNAL_BIT, &fence->flags)) {
-		for (i = 0; i < array->num_fences && pending > 0; i++)
-			if (dma_fence_is_signaled(array->fences[i]))
+		for (i = 0; i < array->num_fences && pending > 0; i++) {
+			if (dma_fence_is_signaled(array->fences[i])) {
+				/* Polling must propagate errors just like the callback. */
+				dma_fence_array_set_pending_error(array,
+				    array->fences[i]->error);
 				pending--;
+			}
+		}
 	}
 	if (pending > 0)
 		return false;
