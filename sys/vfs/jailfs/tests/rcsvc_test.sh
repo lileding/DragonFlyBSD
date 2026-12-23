@@ -113,6 +113,10 @@ sleep 1
 echo $! > "$1.helper"
 /bin/sleep 601 </dev/null >/dev/null 2>&1 &
 echo $! > "$1.pid"
+# rc.subr looks for the process name, which changes with exec.
+until ps -o ucomm= -p $! | grep -q sleep; do
+	sleep 0.1
+done
 exit 0
 EOF
 mkdir -p "${RCD}"
@@ -397,6 +401,26 @@ done
 wait_for 50 grep -q . "${NS}/services/service.rwnest/a/b/c/jail.pids" || fail "nested namespace"
 /sbin/svc -e exit rwnest >/dev/null || fail "exit with nested namespaces"
 clean rwnest || fail "nested namespaces left behind"
+# Output that fills the log pipe must not block the service demon.
+i=0
+while [ "${i}" -lt 25 ]; do
+	/sbin/svc init rwloud /bin/sh -c 'while :; do echo 0123456789012345678901234567890123456789; done' >/dev/null
+	sleep 0.1
+	timeout --foreground 20 /sbin/svc -t 1 -e exit rwloud >/dev/null 2>&1 || break
+	timeout --foreground 20 /sbin/svc -w -x -R 0 init rwbulk /usr/bin/jot 40000 >/dev/null || break
+	wait_for 200 no_service rwbulk || break
+	i=$((i + 1))
+done
+expect_eq "rounds with much output" "${i}" "25"
+/sbin/svc init rwtail /bin/sh -c 'while :; do echo 0123456789; done' >/dev/null
+/sbin/svc -e tailf rwtail > /dev/null 2>&1 &
+tail_pid=$!
+sleep 0.5
+/sbin/svc -e logfile rwtail "${work}/tail.log" >/dev/null
+expect_match "status during tailf" "$(timeout --foreground 20 /sbin/svc status rwtail)" "*running*"
+timeout --foreground 20 /sbin/svc -e exit rwtail >/dev/null || fail "exit during tailf"
+wait_for 100 gone "${tail_pid}" || fail "tailf outlives the service"
+[ -s "${work}/tail.log" ] || fail "nothing in the new log file"
 # The longest label whose socket path fits, and the first that does not.
 long=rw$(jot -b x -s '' 81)
 /sbin/svc init "${long}" /bin/sleep 600 >/dev/null || fail "83 character label"

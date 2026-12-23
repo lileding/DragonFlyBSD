@@ -44,6 +44,13 @@
 extern char **environ;
 
 pthread_mutex_t serial_mtx;
+
+/*
+ * Protects the log buffer and log file of InitCmd, and is taken after
+ * serial_mtx.  The logger thread must not need serial_mtx: its holder may be
+ * waiting for room in the log pipe, which only the logger thread provides.
+ */
+static pthread_mutex_t log_mtx = PTHREAD_MUTEX_INITIALIZER;
 time_t LastStart;	/* uptime */
 time_t LastStop;	/* uptime */
 pid_t DirectPid = -1;
@@ -933,6 +940,9 @@ execute_log(command_t *cmd)
 
 	assert(InitCmd);
 
+	pthread_mutex_unlock(&serial_mtx);
+	pthread_mutex_lock(&log_mtx);
+
 	/*
 	 * mode 0 - Dump everything then exit
 	 * mode 1 - Dump everything then block/loop
@@ -953,9 +963,9 @@ execute_log(command_t *cmd)
 		n = InitCmd->logwindex - windex;
 		if (n < 0 || n > InitCmd->logcount) {
 			windex = InitCmd->logwindex - InitCmd->logcount;
-			pthread_mutex_unlock(&serial_mtx);
+			pthread_mutex_unlock(&log_mtx);
 			fprintf(cmd->fp, "\n(LOG DATA LOST)\n");
-			pthread_mutex_lock(&serial_mtx);
+			pthread_mutex_lock(&log_mtx);
 			continue;
 		}
 
@@ -970,7 +980,7 @@ execute_log(command_t *cmd)
 		if (n == 0) {
 			if (cmd->tail_mode == 0)
 				break;
-			pthread_cond_wait(&InitCmd->logcond, &serial_mtx);
+			pthread_cond_wait(&InitCmd->logcond, &log_mtx);
 			continue;
 		}
 		bcopy(InitCmd->logbuf + (windex & lbmask), buf, n);
@@ -978,22 +988,21 @@ execute_log(command_t *cmd)
 		/*
 		 * Dump log output, escape any '.' on a line by itself.
 		 */
-		pthread_mutex_unlock(&serial_mtx);
+		pthread_mutex_unlock(&log_mtx);
 		n = escapewrite(cmd->fp, buf, n, &dotstate);
 		fflush(cmd->fp);
 		if (n > 0)
 			lastnl = (buf[n-1] == '\n');
-		pthread_mutex_lock(&serial_mtx);
+		pthread_mutex_lock(&log_mtx);
 
 		if (n < 0)
 			break;
 		windex += n;
 	}
-	if (lastnl == 0) {
-		pthread_mutex_unlock(&serial_mtx);
+	pthread_mutex_unlock(&log_mtx);
+	if (lastnl == 0)
 		fprintf(cmd->fp, "\n");
-		pthread_mutex_lock(&serial_mtx);
-	}
+	pthread_mutex_lock(&serial_mtx);
 	return 0;
 }
 
@@ -1025,6 +1034,7 @@ execute_logfile(command_t *cmd)
 			fprintf(cmd->fp, "svc %s: Change logfile to %s\n",
 				cmd->label, logfile);
 		}
+		pthread_mutex_lock(&log_mtx);
 		if (InitCmd->logfd >= 0) {
 			close(InitCmd->logfd);
 			InitCmd->logfd = -1;
@@ -1045,6 +1055,7 @@ execute_logfile(command_t *cmd)
 				rc = 1;
 			}
 		}
+		pthread_mutex_unlock(&log_mtx);
 	}
 	return rc;
 }
@@ -1216,7 +1227,7 @@ logger_thread(void *arg)
 	int n;
 
 	pthread_detach(pthread_self());
-	pthread_mutex_lock(&serial_mtx);
+	pthread_mutex_lock(&log_mtx);
 	for (;;) {
 		/*
 		 * slip circular buffer to make room for new data.
@@ -1230,9 +1241,9 @@ logger_thread(void *arg)
 		n = lbsize - windex;
 		if (n > LOGCHUNK)
 			n = LOGCHUNK;
-		pthread_mutex_unlock(&serial_mtx);
+		pthread_mutex_unlock(&log_mtx);
 		n = read(cmd->logfds[0], cmd->logbuf + windex, n);
-		pthread_mutex_lock(&serial_mtx);
+		pthread_mutex_lock(&log_mtx);
 		if (n > 0) {
 			if (cmd->logfd >= 0)
 				write(cmd->logfd, cmd->logbuf + windex, n);
@@ -1243,7 +1254,7 @@ logger_thread(void *arg)
 		if (n == 0 || (n < 0 && errno != EINTR))
 			break;
 	}
-	pthread_mutex_unlock(&serial_mtx);
+	pthread_mutex_unlock(&log_mtx);
 	return NULL;
 }
 
