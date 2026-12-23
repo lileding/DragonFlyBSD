@@ -123,8 +123,10 @@ i915_attach(device_t dev)
 	}
 	sc->sc_drm = &i915->drm;
 	error = i915_driver_probe(i915, id);
-	if (!error)
+	if (!error) {
+		i915_error_sysctls(dev, i915);
 		return 0;
+	}
 	drm_dev_put(sc->sc_drm);
 	sc->sc_drm = NULL;
 fail:

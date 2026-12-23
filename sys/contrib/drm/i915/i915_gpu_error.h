@@ -217,6 +217,11 @@ struct i915_gpu_coredump {
 };
 
 struct i915_gpu_error {
+#ifdef __DragonFly__
+	/* Storage for the first error, reserved before reset is needed. */
+	atomic_t snapshot_state;
+	char snapshot[256 + 256 * I915_NUM_ENGINES];
+#endif
 	/* For reset and error_state handling. */
 	spinlock_t lock;
 	/* Protected by the above dev->gpu_error.lock. */

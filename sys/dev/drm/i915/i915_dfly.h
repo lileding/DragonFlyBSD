@@ -51,6 +51,7 @@ struct i915_early_regs {
 };
 
 int i915_init(void);
+void i915_error_sysctls(struct bsd_device *, struct drm_i915_private *);
 struct intel_display *i915_probe_early(struct drm_i915_private *);
 struct drm_i915_private *i915_driver_create(struct pci_dev *pdev,
 					   const struct pci_device_id *ent);
