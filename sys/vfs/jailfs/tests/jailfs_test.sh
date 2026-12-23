@@ -162,6 +162,15 @@ wait_populated() {
 	return 1
 }
 
+wait_file_nonempty() {
+	wf_tries=0
+	while [ "${wf_tries}" -lt 80 ] && [ ! -s "$1" ]; do
+		sleep 0.05
+		wf_tries=$((wf_tries + 1))
+	done
+	[ -s "$1" ] || fail "timeout waiting for $1"
+}
+
 start_probe() {
 	sp_nthreads=$1
 	sp_selfcap=$2
@@ -1500,8 +1509,8 @@ expect_error "jail.root sealed after jexec" "Read-only file system" \
     "${JFTEST}" write "${root}/junsealed/jail.root" "${jroot2}"
 rmdir "${root}/junsealed"
 
-# Bidirectional jail(2): default /legacy/<jid> (when absent), custom
-# legacy_parent, non-root orbit placement, jail.kill, and sideways jexec.
+# jail(2): placement below legacy_parent, also from other namespaces,
+# jail.kill, and jail_attach(2) from other namespaces.
 pick_absent_ns() {
 	pan_base=$1
 	pan_n=0
@@ -1523,6 +1532,7 @@ find_jid_by_pid() {
 	return 1
 }
 orig_legacy_parent=$(sysctl -n kern.jailns.legacy_parent)
+expect_eq "default legacy_parent" "${orig_legacy_parent}" "/legacy/jails"
 legacy_parent_saved=1
 created_leg_parents=""
 if [ ! -e "${root}/legacy" ]; then
@@ -1672,39 +1682,177 @@ done
 rmdir "${root}/${rleg}"
 sysctl "kern.jailns.legacy_parent=/${leg_base}" >/dev/null
 
-# jail(2) from non-root management orbit /orb lands in /orb/<jid>;
-# sideways jail_attach from /orb1 into /orb2/j is rejected EPERM.
-mkdir "${root}/orb" "${root}/orb2" "${root}/orb2/j"
+# jail(2) and jail_attach(2) enter the children of legacy_parent from anywhere.
+leg="${root}/${leg_base}"
+wait_absent() {
+	tries=0
+	while [ "${tries}" -lt 50 ] && [ -e "$1" ]; do
+		sleep 0.05
+		tries=$((tries + 1))
+	done
+	expect_absent "$1"
+}
+wait_jid() {
+	tries=0
+	while [ "${tries}" -lt 50 ]; do
+		find_jid_by_pid "$1" "$2" && return 0
+		sleep 0.05
+		tries=$((tries + 1))
+	done
+	return 1
+}
+from() {
+	from_ns=$1
+	shift
+	"${JFTEST}" enter "${root}/${from_ns}/jail.pids" "${JFTEST}" "$@"
+}
+[ -d "${leg}" ] && rmdir "${leg}"
+mkdir "${root}/orb" "${root}/orb/sub" "${root}/orb2" "${root}/orb2/j" "${root}/orbt"
+printf 'transient = 1\n' > "${root}/orbt/jail.conf"
 printf '%s\n' "${jroot}" > "${root}/orb2/j/jail.root"
 jid_o2=$(cat "${root}/orb2/j/jail.id")
 expect_error "sideways jail_attach orb -> orb2/j denied" \
-    "Operation not permitted" \
-    "${JFTEST}" enter "${root}/orb/jail.pids" \
-    "${JFTEST}" jail-attach "${jid_o2}" /bin/cat /marker
-"${JFTEST}" enter "${root}/orb/jail.pids" \
-    "${JFTEST}" jail-call v1 "${jroot}" "orbleg.test" "none" /bin/sleep 30 &
+    "Operation not permitted" from orb jail-attach "${jid_o2}" /bin/cat /marker
+
+# Creation leaves the caller's namespace, whose counts and events follow.
+from orb/sub jail-call v1 "${jroot}" "orbleg.test" "127.0.0.1" /bin/sleep 60 &
 orb_pid=$!
-tries=0
-orb_jid=""
-while [ "${tries}" -lt 50 ]; do
-	orb_jid=$(find_jid_by_pid "${root}/orb" "${orb_pid}" || true)
-	[ -n "${orb_jid}" ] && break
-	sleep 0.05
-	tries=$((tries + 1))
-done
-[ -n "${orb_jid}" ] || fail "orbit jail(2) did not appear in jls"
-expect_exists "${root}/orb/${orb_jid}"
-expect_absent "${root}/${leg_base}/${orb_jid}"
+orb_jid=$(wait_jid "${leg}" "${orb_pid}") || fail "jail(2) from orb/sub not below legacy_parent"
+expect_eq "orb/sub listing after jail(2)" \
+    "$(ls "${root}/orb/sub" | grep -v '^jail\.')" ""
+wait_populated "${root}/orb/sub" 0
+wait_populated "${root}/orb" 0
+wait_populated "${leg}/${orb_jid}" 1
+wait_populated "${leg}" 1
 "${JFTEST}" write "${root}/orb/jail.kill" "1"
-wait "${orb_pid}" 2>/dev/null || true
-tries=0
-while [ "${tries}" -lt 50 ] && [ -e "${root}/orb/${orb_jid}" ]; do
-	sleep 0.05
-	tries=$((tries + 1))
+rmdir "${root}/orb/sub" || fail "orb/sub still in use"
+kill -0 "${orb_pid}" || fail "jail.kill on the old namespace hit the jail"
+
+# A transient namespace goes away when its last process leaves for a jail.
+from orbt jail-attach "${orb_jid}" /bin/sleep 61 &
+att_pid=$!
+wait_absent "${root}/orbt"
+expect_member "${leg}/${orb_jid}" "${att_pid}"
+kill "${att_pid}"
+wait "${att_pid}" 2>/dev/null || true
+expect_eq "jail_attach from orb2" "$(from orb2 jail-attach "${orb_jid}" /bin/cat /marker)" "in-jroot-1"
+wait_populated "${root}/orb2" 0
+
+# Both sides report the move.
+pw_go=$(mktemp -u /tmp/m5go.XXXXXX)
+mkfifo "${pw_go}"
+"${JFTEST}" enter "${root}/orb/jail.pids" /bin/sh -c \
+    'read -r _; exec "$0" jail-attach "$1" /bin/sleep 62' "${JFTEST}" "${orb_jid}" < "${pw_go}" &
+att_pid=$!
+exec 7> "${pw_go}"
+wait_populated "${root}/orb" 1
+: > "${kq_rdy}"
+: > "${kq_out}"
+"${JFTEST}" wait kqueue "${root}/orb/jail.events" 5 >"${kq_out}" 2>"${kq_rdy}" &
+kq_pid=$!
+wait_file_nonempty "${kq_rdy}"
+echo go >&7
+exec 7>&-
+rm "${pw_go}"
+wait "${kq_pid}" || fail "no event for a process that left for a jail"
+expect_eq "event of the old namespace" "$(cat "${kq_out}")" "write"
+wait_populated "${root}/orb" 0
+kill "${att_pid}"
+wait "${att_pid}" 2>/dev/null || true
+
+# Only direct children of legacy_parent, whoever made them.
+mkdir "${leg}/hand" "${leg}/deep" "${leg}/deep/j"
+printf '%s\n' "${jroot2}" > "${leg}/hand/jail.root"
+printf '%s\n' "${jroot2}" > "${leg}/deep/j/jail.root"
+hand_jid=$(cat "${leg}/hand/jail.id")
+deep_jid=$(cat "${leg}/deep/j/jail.id")
+expect_eq "jail_attach to a jail made by hand" \
+    "$(from orb jail-attach "${hand_jid}" /bin/cat /marker)" "in-jroot-2"
+expect_error "jail_attach below a child of legacy_parent" "Operation not permitted" \
+    from orb jail-attach "${deep_jid}" /bin/cat /marker
+expect_error "jail.pids stays downward" "Operation not permitted" \
+    from orb write "${leg}/deep/jail.pids" 0
+expect_error "jail.exec stays downward" "Operation not permitted" \
+    from orb exec-enter "${leg}/hand/jail.exec" /bin/cat /marker
+rmdir "${leg}/hand" "${leg}/deep/j" "${leg}/deep"
+
+# The exception follows the setting.
+sysctl kern.jailns.legacy_parent=/elsewhere >/dev/null
+expect_error "jail below the previous legacy_parent" "Operation not permitted" \
+    from orb jail-attach "${orb_jid}" /bin/cat /marker
+expect_eq "jail_attach from the root namespace" \
+    "$(/usr/sbin/jexec "${orb_jid}" /bin/cat /marker)" "in-jroot-1"
+sysctl "kern.jailns.legacy_parent=/${leg_base}" >/dev/null
+
+# Restricted processes.
+expect_error "jail_attach inside a jail" "Operation not permitted" \
+    /usr/sbin/jexec "${orb_jid}" /jftest jail-attach "${orb_jid}" /bin/cat /marker
+expect_error "jail(2) inside a jail" "Operation not permitted" \
+    /usr/sbin/jexec "${orb_jid}" /jftest jail-call v1 / nested none /bin/cat /marker
+mkdir "${root}/riso" "${root}/rvis" "${root}/rnoj" "${root}/rnet"
+printf 'proc\n' > "${root}/riso/jail.isolation"
+printf 'nojail\n' > "${root}/rnoj/jail.capability"
+printf 'nonet\n' > "${root}/rnet/jail.capability"
+for dir in /bin /lib /libexec /usr /etc "$(dirname "$(realpath "${JFTEST}")")" "$(realpath "${jroot}")"; do
+	printf '%s rx\n' "${dir}"
+done > "${root}/rvis/jail.visibility"
+for ns in riso rvis rnoj; do
+	"${JFTEST}" exec-enter "${root}/${ns}/jail.exec" "${JFTEST}" readlink /nonexistent 2>&1 |
+	    grep -q nonexistent || fail "${ns}: cannot run jftest"
+	expect_error "jail_attach from ${ns}" "Operation not permitted" \
+	    "${JFTEST}" exec-enter "${root}/${ns}/jail.exec" \
+	    "${JFTEST}" jail-attach "${orb_jid}" /bin/cat /marker
 done
-expect_absent "${root}/orb/${orb_jid}"
-rmdir "${root}/orb" "${root}/orb2/j" "${root}/orb2"
-[ -d "${root}/${leg_base}" ] && rmdir "${root}/${leg_base}"
+for ns in rvis rnoj; do
+	expect_error "jail(2) from ${ns}" "Operation not permitted" \
+	    "${JFTEST}" exec-enter "${root}/${ns}/jail.exec" \
+	    "${JFTEST}" jail-call v1 "${jroot}" "${ns}.test" none /bin/cat /marker
+done
+"${JFTEST}" exec-enter "${root}/riso/jail.exec" \
+    "${JFTEST}" jail-call v1 "${jroot}" "riso.test" none /bin/sleep 63 &
+iso_pid=$!
+iso_jid=$(wait_jid "${root}/riso" "${iso_pid}") || fail "isolated jail(2) left its domain"
+"${JFTEST}" write "${root}/riso/jail.kill" 1
+wait "${iso_pid}" 2>/dev/null || true
+wait_absent "${root}/riso/${iso_jid}"
+expect_error "nonet is kept in the jail" "Operation not permitted" \
+    "${JFTEST}" exec-enter "${root}/rnet/jail.exec" \
+    "${JFTEST}" jail-attach "${orb_jid}" /jftest socket inet
+from orb jail-attach "${orb_jid}" /jftest socket inet || fail "jail has no network"
+rmdir "${root}/riso" "${root}/rvis" "${root}/rnoj" "${root}/rnet"
+
+# Creation, attach, exit, and jail.kill at the same time.
+m5_worker() {
+	mw_i=0
+	while [ "${mw_i}" -lt 25 ]; do
+		mw_ns="${root}/m5_$1_${mw_i}"
+		mkdir "${mw_ns}" || return 1
+		printf 'transient = 1\n' > "${mw_ns}/jail.conf"
+		from "m5_$1_${mw_i}" jail-call v1 "${jroot}" "m5.test" none /usr/bin/true 2>/dev/null &
+		from "m5_$1_${mw_i}" jail-attach "${orb_jid}" /usr/bin/true 2>/dev/null &
+		[ $((mw_i % 2)) -eq 0 ] ||
+		    "${JFTEST}" write "${mw_ns}/jail.kill" 1 2>/dev/null || true
+		wait
+		mw_i=$((mw_i + 1))
+	done
+}
+for n in 1 2 3 4; do
+	m5_worker "${n}" 2>/dev/null &
+	eval "m5_${n}=\$!"
+done
+for n in 1 2 3 4; do
+	eval "wait \${m5_${n}}" || fail "concurrent jail worker ${n}"
+done
+# A worker's namespace is only evicted if a process got there before a kill.
+rmdir "${root}"/m5_* 2>/dev/null || true
+expect_eq "namespaces after concurrent jails" "$(ls "${root}" | grep -c '^m5_')" "0"
+kill -0 "${orb_pid}" || fail "jail died during concurrent use"
+"${JFTEST}" write "${leg}/${orb_jid}/jail.kill" "1"
+wait "${orb_pid}" 2>/dev/null || true
+wait_absent "${leg}/${orb_jid}"
+expect_eq "jails after concurrent use" "$(ls "${leg}" | grep -v '^jail\.')" ""
+wait_populated "${leg}" 0
+rmdir "${root}/orb" "${root}/orb2/j" "${root}/orb2" "${leg}"
 
 # 2-CPU concurrent jail.root / jail.conf / jail.exec / jls churn stress.
 stress_worker() {
@@ -2419,14 +2567,6 @@ expect_eq "all Stage 3B stress transient nodes evicted" \
 rmdir "${root}/stress3b"
 
 echo "--- 6i. init = 1 domain reaper, orphan reparenting, and ESHUTDOWN"
-wait_file_nonempty() {
-	wf_tries=0
-	while [ "${wf_tries}" -lt 80 ] && [ ! -s "$1" ]; do
-		sleep 0.05
-		wf_tries=$((wf_tries + 1))
-	done
-	[ -s "$1" ] || fail "timeout waiting for $1"
-}
 wait_line_in() {
 	wl_tries=0
 	while [ "${wl_tries}" -lt 80 ] && ! grep -qx "$1" "$2" 2>/dev/null; do

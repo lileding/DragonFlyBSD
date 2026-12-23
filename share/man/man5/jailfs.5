@@ -31,6 +31,7 @@ to delegate a subtree.
 .Pp
 A process starts in the namespace of its parent process and can only move
 to a descendant of its current namespace, never upward or sideways.
+The only exception are traditional jails, see below.
 Namespaces do not change
 .Ux
 permissions between processes unless a restriction below says so.
@@ -165,7 +166,35 @@ A path cannot contain white space or
 The root directory of a traditional jail; see
 .Xr jail 8 .
 .El
-.Sh FILES
+.Ss Traditional jails
+A jail created by
+.Xr jail 2
+is a namespace named after its jail ID in
+.Pa /legacy/jails .
+It disappears with its last process.
+.Pp
+.Xr jail 2
+and
+.Xr jail_attach 2
+can enter the namespaces directly below
+.Pa /legacy/jails
+from anywhere in the tree.
+A jail therefore outlives the login session it was started from, and
+.Xr jexec 8
+works in every session.
+Processes that are in a jail or have a
+.Pa jail.visibility
+cannot use these system calls.
+A process restricted by
+.Pa jail.isolation
+can only create jails in its own namespace and enter jails below it.
+Other restrictions are kept in the jail.
+.Pp
+The
+.Va kern.jailns.legacy_parent
+sysctl names the namespace to use instead of
+.Pa /legacy/jails .
+The exception does not apply to jails below its previous value.
 .Bl -tag -width /var/run/jailfs/services -compact
 .It Pa /var/run/jailfs
 default mount point
@@ -173,6 +202,8 @@ default mount point
 system services
 .It Pa /var/run/jailfs/users
 login sessions, owned by their users
+.It Pa /var/run/jailfs/legacy/jails
+traditional jails
 .It Pa /proc/curproc/jail
 symbolic link to the namespace of the current process
 .El
@@ -234,8 +265,11 @@ For the same reason the script reads
 back before it runs the command; without this check, a failure would run the
 command without any restrictions.
 .Sh SEE ALSO
+.Xr jail 2 ,
+.Xr jail_attach 2 ,
 .Xr procfs 5 ,
 .Xr jail 8 ,
+.Xr jexec 8 ,
 .Xr mount_jailfs 8 ,
 .Xr svc 8 ,
 .Xr svcd 8

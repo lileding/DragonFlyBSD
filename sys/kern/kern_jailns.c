@@ -118,7 +118,7 @@ static jailns_path_hook_t jailns_path_hook;
 
 static struct lock jailns_legacy_lock =
     LOCK_INITIALIZER("jnsleg", 0, 0);
-static char jailns_legacy_parent[MAXPATHLEN] = "/legacy";
+static char jailns_legacy_parent[MAXPATHLEN] = "/legacy/jails";
 
 SYSCTL_NODE(_kern, OID_AUTO, jailns, CTLFLAG_RW, 0,
     "Jail management namespaces");
@@ -181,7 +181,7 @@ sysctl_jailns_legacy_parent(SYSCTL_HANDLER_ARGS)
 
 SYSCTL_PROC(_kern_jailns, OID_AUTO, legacy_parent,
     CTLTYPE_STRING | CTLFLAG_RW, NULL, 0, sysctl_jailns_legacy_parent, "A",
-    "Default jailfs parent namespace for legacy jail(2) calls");
+    "Parent namespace of the jails created by jail(2)");
 
 static const mode_t jailns_default_modes[JAILNS_ATTR_COUNT] = {
 	[JAILNS_ATTR_DIR] =	0755,
@@ -378,6 +378,14 @@ jailns_is_within(const struct jail_ns *ns, const struct jail_ns *ancestor)
 			return (true);
 	}
 	return (false);
+}
+
+static struct jail_ns *
+jailns_common_ancestor_locked(struct jail_ns *a, const struct jail_ns *b)
+{
+	while (!jailns_is_within(b, a))
+		a = a->parent;
+	return (a);
 }
 
 struct jail_ns *
@@ -970,8 +978,11 @@ jailns_depth(const struct jail_ns *ns)
 static void
 jailns_notify_reserve(struct jailns_notify *n, u_int needed)
 {
+	KKASSERT(n->count == 0);
 	if (needed <= n->capacity)
 		return;
+	if (n->items != n->inline_items)
+		kfree(n->items, M_JAILNS);
 	n->items = kmalloc(sizeof(*n->items) * needed, M_JAILNS, M_WAITOK);
 	n->capacity = needed;
 }
@@ -1691,6 +1702,53 @@ retry:
 	return (error);
 }
 
+/*
+ * Processes only move down the tree.  For compatibility, jail(2) and
+ * jail_attach(2) may also enter the children of kern.jailns.legacy_parent
+ * from anywhere, unless this would leave a process isolation domain.
+ * Other restrictions are either part of the credentials, which are kept,
+ * or rule out both system calls.
+ */
+static bool
+jailns_legacy_allowed_locked(const struct proc *p)
+{
+	return (p->p_ns->eff_iso == 0 && p->p_ucred->cr_proc_dom == NULL);
+}
+
+/* Returns a copy of kern.jailns.legacy_parent, to be freed by the caller. */
+static char *
+jailns_legacy_path(void)
+{
+	char *path;
+
+	path = kmalloc(MAXPATHLEN, M_JAILNS, M_WAITOK);
+	lockmgr(&jailns_legacy_lock, LK_SHARED);
+	strlcpy(path, jailns_legacy_parent, MAXPATHLEN);
+	lockmgr(&jailns_legacy_lock, LK_RELEASE);
+	return (path);
+}
+
+/* Whether ns is a direct child of the namespace at path. */
+static bool
+jailns_is_child_of_path_locked(const struct jail_ns *ns, const char *path)
+{
+	struct jail_ns *cur = &jailns_root_node;
+	const char *s, *e;
+
+	for (s = path; *s != '\0'; s = e) {
+		while (*s == '/')
+			++s;
+		for (e = s; *e != '\0' && *e != '/'; ++e)
+			;
+		if (e == s)
+			break;
+		cur = jailns_child_find(cur, s, (size_t)(e - s));
+		if (cur == NULL)
+			return (false);
+	}
+	return (ns->parent == cur);
+}
+
 static int
 jailns_jail_enter_prep(struct prison *pr, struct nchandle *root_nch,
     struct jailns_fd_root *newfr)
@@ -1734,6 +1792,7 @@ jailns_jail_enter_commit_locked(struct proc *p, struct jail_ns *ns,
 {
 	struct ucred *newcr = *newcrp;
 	struct jailns_vis *vis = ns->eff_vis;
+	struct jail_ns *top;
 	__syscaps_t desired_caps;
 
 	jailns_apply_caps(&p->p_ucred->cr_caps, &ns->eff_caps, &desired_caps);
@@ -1769,11 +1828,13 @@ jailns_jail_enter_commit_locked(struct proc *p, struct jail_ns *ns,
 	ns->flags |= JAILNS_F_SEALED;
 	if (p->p_ns != ns) {
 		*old_nsp = p->p_ns;
+		top = jailns_common_ancestor_locked(p->p_ns, ns);
 		LIST_REMOVE(p, p_nslink);
 		LIST_INSERT_HEAD(&ns->procs, p, p_nslink);
 		jailns_hold(ns);
 		p->p_ns = ns;
-		jailns_nlive_add(ns, *old_nsp, notify);
+		jailns_nlive_add(ns, top, notify);
+		jailns_nlive_sub(*old_nsp, top, notify);
 	}
 	*old_execp = p->p_exec_ns;
 	p->p_exec_ns = NULL;
@@ -1792,6 +1853,7 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 	struct jailns_vis *old_vis = NULL;
 	struct sysreaper *new_reap = NULL, *old_reap = NULL;
 	struct ucred *newcr, *oldcr = NULL, *old_tdcr = NULL;
+	char *legacy_path;
 	int error;
 
 	if ((error = caps_priv_check_td(td, SYSCAP_NOJAIL_ATTACH)) != 0 ||
@@ -1805,10 +1867,12 @@ jailns_jail_attach(struct prison *pr, struct jail_ns *ns)
 		return (error);
 
 	jailns_notify_init(&notify);
-	jailns_notify_reserve(&notify, jailns_depth(ns));
 	newcr = crget();
+	legacy_path = jailns_legacy_path();
 retry:
 	jailns_lock_exclusive();
+	jailns_notify_reserve(&notify, jailns_depth(ns) +
+	    2 * jailns_depth(p->p_ns));
 	lwkt_gettoken(&p->p_token);
 	if (ns->dead || ns->eff_prison != pr ||
 	    !prison_root_matches(pr, &root_nch))
@@ -1818,7 +1882,9 @@ retry:
 	else if (p->p_nthreads > 1 || p->p_fd->fd_refcnt > 1)
 		error = EBUSY;
 	else if (p->p_ucred->cr_prison != NULL ||
-	    !jailns_is_within(ns, p->p_ns))
+	    (!jailns_is_within(ns, p->p_ns) &&
+	    !(jailns_legacy_allowed_locked(p) &&
+	    jailns_is_child_of_path_locked(ns, legacy_path))))
 		error = EPERM;
 	else if (jailns_any_init_dead(p->p_ns) || jailns_any_init_dead(ns))
 		error = ESHUTDOWN;
@@ -1842,6 +1908,7 @@ retry:
 	lwkt_reltoken(&p->p_token);
 	jailns_unlock();
 
+	kfree(legacy_path, M_JAILNS);
 	reaper_free_unused(new_reap);
 	if (old_reap != NULL)
 		reaper_drop(old_reap);
@@ -1861,6 +1928,10 @@ retry:
 	return (error);
 }
 
+/*
+ * Find the namespace for a new jail and create it if necessary.  A process
+ * in an isolation domain gets the jail below its own namespace.
+ */
 static int
 jailns_resolve_legacy_parent(struct proc *p, struct jail_ns **parentp,
     bool *createdp)
@@ -1868,24 +1939,24 @@ jailns_resolve_legacy_parent(struct proc *p, struct jail_ns **parentp,
 	struct jail_ns *cur, *next;
 	char *path;
 	const char *s, *e;
+	bool allowed;
 	int error = 0;
 
 	*createdp = false;
 	jailns_lock_shared();
-	cur = p->p_ns;
-	if (cur != NULL)
-		jailns_hold(cur);
-	jailns_unlock();
-	if (cur == NULL)
+	if (p->p_ns == NULL) {
+		jailns_unlock();
 		return (ESRCH);
-	if (cur != &jailns_root_node) {
+	}
+	allowed = jailns_legacy_allowed_locked(p);
+	cur = allowed ? &jailns_root_node : p->p_ns;
+	jailns_hold(cur);
+	jailns_unlock();
+	if (!allowed) {
 		*parentp = cur;
 		return (0);
 	}
-	path = kmalloc(MAXPATHLEN, M_JAILNS, M_WAITOK);
-	lockmgr(&jailns_legacy_lock, LK_SHARED);
-	strlcpy(path, jailns_legacy_parent, MAXPATHLEN);
-	lockmgr(&jailns_legacy_lock, LK_RELEASE);
+	path = jailns_legacy_path();
 	for (s = path; *s != '\0'; s = e) {
 		size_t clen;
 		int tries = 0;
@@ -1999,17 +2070,19 @@ jailns_jail_create(struct prison *pr, const char *root_path, const char *host,
 	}
 
 	jailns_notify_init(&notify);
-	jailns_notify_reserve(&notify, jailns_depth(parent) + 1);
 	newcr = crget();
 retry:
 	jailns_lock_exclusive();
+	jailns_notify_reserve(&notify, jailns_depth(parent) + 1 +
+	    2 * jailns_depth(p->p_ns));
 	lwkt_gettoken(&p->p_token);
 	if (p->p_ns == NULL || (p->p_flags & P_WEXIT) != 0)
 		error = ESRCH;
 	else if (p->p_nthreads > 1 || p->p_fd->fd_refcnt > 1)
 		error = EBUSY;
 	else if (p->p_ucred->cr_prison != NULL ||
-	    !jailns_is_within(parent, p->p_ns) || parent->eff_vis != NULL)
+	    (!jailns_is_within(parent, p->p_ns) &&
+	    !jailns_legacy_allowed_locked(p)) || parent->eff_vis != NULL)
 		error = EPERM;
 	else if (parent->dead)
 		error = ENOENT;

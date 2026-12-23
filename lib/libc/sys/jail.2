@@ -63,6 +63,10 @@ the prison.
 A process can be attached to a prison by calling
 .Xr jail_attach 2 .
 .Pp
+The calling process leaves its management namespace and moves to a new one
+for the prison, see
+.Xr jailfs 5 .
+.Pp
 Inside the prison, the concept of "superuser" is very diluted.  In general,
 it can be assumed that nothing can be mangled from inside a prison which
 does not exist entirely inside that prison.  For instance the directory
@@ -113,6 +117,7 @@ manual page for details.
 .Xr chdir 2 ,
 .Xr chroot 2 ,
 .Xr jail_attach 2 ,
+.Xr jailfs 5 ,
 .Xr jail 8 ,
 .Xr jexec 8 ,
 .Xr jls 8

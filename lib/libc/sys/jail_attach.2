@@ -58,6 +58,12 @@ will fail if:
 .Bl -tag -width Er
 .It Bq Er EPERM
 The user is not the super user, or is already in a prison.
+.It Bq Er EPERM
+The prison was not created by
+.Xr jail 2
+and its management namespace is not below that of the process, or the process
+is isolated from it, see
+.Xr jailfs 5 .
 .It Bq Er EINVAL
 The prison referenced by
 .Nm id
@@ -66,6 +72,7 @@ does not exist.
 .Sh SEE ALSO
 .Xr chroot 2 ,
 .Xr jail 2 ,
+.Xr jailfs 5 ,
 .Xr jail 8 ,
 .Xr jexec 8 ,
 .Xr jls 8
