@@ -2327,6 +2327,7 @@ void i915_error_state_store(struct i915_gpu_coredump *error)
 		 i915->drm.primary->index);
 }
 
+#ifndef __DragonFly__ /* See native/i915/i915_error.c */
 /**
  * i915_capture_error_state - capture an error record for later analysis
  * @gt: intel_gt which originated the hang
@@ -2356,6 +2357,7 @@ void i915_capture_error_state(struct intel_gt *gt,
 	i915_gpu_coredump_put(error);
 #endif
 }
+#endif
 
 static struct i915_gpu_coredump *
 i915_first_error_state(struct drm_i915_private *i915)

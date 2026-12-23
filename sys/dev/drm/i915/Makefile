@@ -13,6 +13,9 @@ I915_UPSTREAM_SRCS = ${I915_SRCS:Nintel_wakeref.c:Nintel_cpu_info.c:Ngt/agp_inte
 SRCS = ${I915_UPSTREAM_SRCS:T}
 SRCS += i915_wakeref.c i915_cpu_info.c agp_intel_gtt.c intel_gmch.c shmem_utils.c
 SRCS += i915_fbdev.c i915_fbdev_fb.c i915_gem_dfly.c i915_dfly.c i915_vm.c
+.if ${.MAKE.OS} == "DragonFly"
+SRCS += i915_error.c
+.endif
 SRCS += i915_gem_phys.c
 SRCS += opt_ddb.h opt_drm.h opt_acpi.h bus_if.h device_if.h pci_if.h isa_if.h
 
