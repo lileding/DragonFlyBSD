@@ -33,7 +33,7 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 	struct jailfs_mount *kmp;
 	struct jail_ns *view_root;
 	char *source;
-	size_t size;
+	size_t len, size;
 	int error;
 
 	if (mp->mnt_flag & MNT_UPDATE)
@@ -75,16 +75,21 @@ jailfs_mount(struct mount *mp, char *path, caddr_t data, struct ucred *cred)
 	mp->mnt_data = (qaddr_t)kmp;
 	vfs_getnewfsid(mp);
 
+	/*
+	 * Report "jailfs" or "jailfs:/path".  A plain path would be taken
+	 * for a mount point, "/" for the root file system, by mount(8).
+	 */
 	bzero(mp->mnt_stat.f_mntfromname, sizeof(mp->mnt_stat.f_mntfromname));
-	if (jailns_is_root(view_root)) {
-		strlcpy(mp->mnt_stat.f_mntfromname, "/",
-		    sizeof(mp->mnt_stat.f_mntfromname));
-	} else if (jailns_relpath(view_root, jailns_root(),
-	    mp->mnt_stat.f_mntfromname,
-	    sizeof(mp->mnt_stat.f_mntfromname)) != 0 ||
-	    mp->mnt_stat.f_mntfromname[0] == '\0') {
-		strlcpy(mp->mnt_stat.f_mntfromname, "/...",
-		    sizeof(mp->mnt_stat.f_mntfromname));
+	len = strlcpy(mp->mnt_stat.f_mntfromname, "jailfs",
+	    sizeof(mp->mnt_stat.f_mntfromname));
+	if (!jailns_is_root(view_root)) {
+		mp->mnt_stat.f_mntfromname[len++] = ':';
+		if (jailns_relpath(view_root, jailns_root(),
+		    mp->mnt_stat.f_mntfromname + len,
+		    sizeof(mp->mnt_stat.f_mntfromname) - len) != 0) {
+			strlcpy(mp->mnt_stat.f_mntfromname + len, "/...",
+			    sizeof(mp->mnt_stat.f_mntfromname) - len);
+		}
 	}
 	kfree(source, M_JAILFS);
 	bzero(mp->mnt_stat.f_mntonname, sizeof(mp->mnt_stat.f_mntonname));

@@ -269,6 +269,15 @@ expect_error "mount dotdot subns" "Invalid argument" \
 mount -t jailfs / "${other}"
 mount -t jailfs /a "${submnt}"
 
+# The source must not look like a path: mount(8) and umount(8) search it for
+# mount points as well.
+expect_eq "root view source" \
+    "$(mount -p | awk -v mp="${other}" '$2 == mp { print $1 }')" "jailfs"
+expect_eq "sub view source" \
+    "$(mount -p | awk -v mp="${submnt}" '$2 == mp { print $1 }')" "jailfs:/a"
+unmount_checked "${submnt}"
+mount -t jailfs jailfs:/a "${submnt}"
+
 expect_eq "submnt listing" "$(listing "${submnt}")" "b jail.events jail.kill jail.pids"
 expect_absent "${other}/a/c"
 mkdir "${submnt}/c"

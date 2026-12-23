@@ -69,11 +69,24 @@ static int StopKillAll;
 static int StopTimo;
 static time_t StopDeadline;
 static pthread_cond_t StateCond;	/* RunState or exit_mode changed */
+static int RestartActive;	/* restarts in progress, overrides exit_mode */
+static int ExitRequested;	/* exit directive, overrides RestartActive */
+
+/*
+ * Signals the service demon acts on, and what the service gets instead.
+ */
+static sigset_t DemonSignals;
+static sigset_t OrigMask;
+static struct sigaction OrigTerm;
+static struct sigaction OrigHup;
 
 static void state_cond_init(void);
 static void state_wait(int seconds);
 static void *logger_thread(void *arg);
 static void *start_thread(void *arg);
+static void setup_signals(command_t *cmd);
+static void restore_signals(void);
+static void *signal_thread(void *arg);
 static void start_finished(int status);
 static int write_all(int fd, const void *buf, size_t len);
 static void setstate_stopped(command_t *cmd, struct timespec *ts);
@@ -92,6 +105,7 @@ execute_init(command_t *cmd)
 	pid_t stoppingpid = -1;
 	pthread_t logtd;
 	pthread_t starttd;
+	pthread_t sigtd;
 	int lfd;	/* unix domain listen socket */
 	int pfd;	/* pid file */
 	int xfd;
@@ -129,6 +143,13 @@ execute_init(command_t *cmd)
 	}
 	if (cmd->termkill_timo < 0)
 		cmd->termkill_timo = 10;
+	if (jailfs_reclaim_ns(cmd, cmd->label) != 0) {
+		/* Keep the files, exit and init use them to try again. */
+		close(lfd);
+		close(pfd);
+		close(xfd);
+		return 1;
+	}
 	if (jailfs_init_ns(cmd) != 0) {
 		remove_pid_and_socket(cmd, cmd->label);
 		close(lfd);
@@ -220,6 +241,7 @@ execute_init(command_t *cmd)
 	 * Enter our namespace while errors can still be reported, then
 	 * detach from terminal, scrap tty, set process title.
 	 */
+	setup_signals(cmd);
 	if (jailfs_enter_parent(cmd) != 0) {
 		fprintf(cmd->fp, "unable to enter jailfs \"%s\": %s\n",
 			cmd->jailfs_parent, strerror(errno));
@@ -320,6 +342,7 @@ execute_init(command_t *cmd)
 	pthread_mutex_lock(&serial_mtx);
 	pthread_create(&logtd, NULL, logger_thread, cmd);
 	remote_listener(cmd, lfd);
+	pthread_create(&sigtd, NULL, signal_thread, NULL);
 
 	/*
 	 * Become the reaper for all children recursively.
@@ -447,7 +470,8 @@ execute_init(command_t *cmd)
 		case RS_STOPPED:
 			dt = (int)(ts.tv_sec - LastStop);
 
-			if (cmd->exit_mode) {
+			if (cmd->exit_mode &&
+			    (RestartActive == 0 || ExitRequested)) {
 				/*
 				 * Service demon was told to exit on service
 				 * stop (-x passed to init).  Ensure all
@@ -616,6 +640,7 @@ execute_start(command_t *cmd)
 		dup2(outfd, 1);			/* setup stdout */
 		dup2(outfd, 2);			/* setup stderr */
 		closefrom(3);
+		restore_signals();
 
 		if (InitCmd->jailfs_active != NULL) {
 			if (jailfs_child_enter(InitCmd, &sbfd) != 0) {
@@ -679,9 +704,17 @@ execute_restart(command_t *cmd)
 {
 	int rc;
 
+	++RestartActive;
 	rc = execute_stop(cmd);
+	if (rc == 0 && ExitRequested) {
+		fprintf(cmd->fp, "svc %s: Exiting, not restarted\n",
+			cmd->label);
+		rc = 1;
+	}
 	if (rc == 0)
 		rc = execute_start(cmd);
+	--RestartActive;
+	pthread_cond_broadcast(&StateCond);
 	return rc;
 }
 
@@ -807,6 +840,7 @@ execute_exit(command_t *cmd)
 	time_t wait_limit;
 	int rc;
 
+	ExitRequested = 1;
 	if (cmd->commanded) {
 		InitCmd->restart_some = 0;
 		InitCmd->restart_all = 1;	/* kill all children */
@@ -1026,6 +1060,63 @@ execute_help(command_t *cmd)
 		"            help\n"
 	);
 	return 0;
+}
+
+/*
+ * Have signal_thread() take the signals of the service demon.  They stay
+ * pending until it runs.  A demon does not care whether its caller ignored
+ * them, while a service in the foreground is still part of the caller's job.
+ */
+static void
+setup_signals(command_t *cmd)
+{
+	sigemptyset(&DemonSignals);
+	sigaddset(&DemonSignals, SIGTERM);
+	sigaddset(&DemonSignals, SIGHUP);
+	sigprocmask(SIG_BLOCK, &DemonSignals, &OrigMask);
+	sigaction(SIGTERM, NULL, &OrigTerm);
+	sigaction(SIGHUP, NULL, &OrigHup);
+	if (cmd->foreground == 0) {
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGHUP, SIG_DFL);
+	}
+}
+
+static void
+restore_signals(void)
+{
+	sigaction(SIGTERM, &OrigTerm, NULL);
+	sigaction(SIGHUP, &OrigHup, NULL);
+	sigprocmask(SIG_SETMASK, &OrigMask, NULL);
+}
+
+/*
+ * SIGTERM is the exit directive and SIGHUP the restart directive.  In the
+ * foreground SIGHUP means that the terminal is gone, so exit as well.
+ */
+static void *
+signal_thread(void *arg __unused)
+{
+	command_t cmd;
+	int sig;
+
+	pthread_detach(pthread_self());
+	for (;;) {
+		if (sigwait(&DemonSignals, &sig) != 0)
+			continue;
+		pthread_mutex_lock(&serial_mtx);
+		bzero(&cmd, sizeof(cmd));
+		cmd.commanded = 1;
+		cmd.termkill_timo = -1;
+		cmd.fp = InitCmd->fp;
+		cmd.label = InitCmd->label;
+		if (sig == SIGTERM || InitCmd->foreground)
+			execute_exit(&cmd);
+		else
+			execute_restart(&cmd);
+		pthread_mutex_unlock(&serial_mtx);
+	}
+	return (NULL);
 }
 
 static int

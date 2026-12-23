@@ -19,7 +19,7 @@ stop_cmd=":"
 jailfs_mounted()
 {
 	mount -p | awk -v mp="$1" \
-	    '$1 ~ /^\/+$/ && $2 == mp && $3 == "jailfs" { ok = 1 } END { exit !ok }'
+	    '$1 == "jailfs" && $2 == mp && $3 == "jailfs" { ok = 1 } END { exit !ok }'
 }
 
 jailfs_start()
@@ -33,7 +33,7 @@ jailfs_start()
 			return 1
 		fi
 		mkdir -p -m 0755 "${mp}"
-		if ! mount -t jailfs / "${mp}"; then
+		if ! mount -t jailfs jailfs "${mp}"; then
 			warn "Unable to mount jailfs at ${mp}"
 			return 1
 		fi

@@ -205,6 +205,36 @@ jailfs_default_parent(char *parent, size_t size)
 }
 
 /*
+ * A symbolic link next to the pid file names the namespace of the service,
+ * so that it can still be found when the service demon has been killed.
+ */
+static int
+jailfs_link_path(const command_t *cmd, const char *label, char *buf,
+    size_t size)
+{
+	int len;
+
+	len = snprintf(buf, size, "%s/service.%s.ns", cmd->piddir, label);
+	if (len < 0 || (size_t)len >= size) {
+		errno = ENAMETOOLONG;
+		return (-1);
+	}
+	return (0);
+}
+
+static int
+jailfs_link_ns(const command_t *cmd, const char *nsdir)
+{
+	char link[PATH_MAX];
+
+	if (jailfs_link_path(cmd, cmd->label, link, sizeof(link)) != 0)
+		return (-1);
+	if (unlink(link) != 0 && errno != ENOENT)
+		return (-1);
+	return (symlink(nsdir, link));
+}
+
+/*
  * Create the service namespace.  Without -J the service simply runs
  * untracked when no suitable parent is available.
  */
@@ -253,6 +283,12 @@ jailfs_init_ns(command_t *cmd)
 		fprintf(cmd->fp, "out of memory for jailfs path\n");
 		return (1);
 	}
+	if (jailfs_link_ns(cmd, own) != 0) {
+		fprintf(cmd->fp, "unable to record namespace \"%s\": %s\n",
+		    own, strerror(errno));
+		(void)rmdir(own);
+		return (1);
+	}
 	return (0);
 }
 
@@ -287,26 +323,175 @@ jailfs_remove_run_paths(const char *rundir, const char *sbdir)
 	return (-1);
 }
 
+/*
+ * Step to the next namespace in dir and append its name to path, whose
+ * first len bytes name dir.  The path is shared by all levels of a walk.
+ */
+static int
+jailfs_next_child(DIR *dir, char *path, size_t len)
+{
+	struct dirent *den;
+
+	while ((den = readdir(dir)) != NULL) {
+		if (den->d_type != DT_DIR || strcmp(den->d_name, ".") == 0 ||
+		    strcmp(den->d_name, "..") == 0)
+			continue;
+		if ((size_t)snprintf(path + len, PATH_MAX - len, "/%s",
+		    den->d_name) < PATH_MAX - len)
+			return (1);
+	}
+	path[len] = '\0';
+	return (0);
+}
+
+/*
+ * Remove a namespace and everything below it, path is PATH_MAX bytes long.
+ * Directory offsets shift when a namespace goes away, so start over until
+ * nothing more can be removed.
+ */
+static int
+jailfs_remove_tree(char *path)
+{
+	size_t len = strlen(path);
+	DIR *dir;
+	int removed;
+
+	if ((dir = opendir(path)) != NULL) {
+		do {
+			removed = 0;
+			rewinddir(dir);
+			while (jailfs_next_child(dir, path, len)) {
+				if (jailfs_remove_tree(path) == 0)
+					removed = 1;
+			}
+		} while (removed);
+		closedir(dir);
+	}
+	return (jailfs_remove_run_paths(path, NULL));
+}
+
+/*
+ * Send SIGTERM to all processes in a namespace and below it.
+ */
+static void
+jailfs_terminate_tree(char *path)
+{
+	size_t len = strlen(path);
+	char buf[64];
+	FILE *fp;
+	DIR *dir;
+	long pid;
+
+	if ((size_t)snprintf(path + len, PATH_MAX - len, "/jail.pids") <
+	    PATH_MAX - len && (fp = fopen(path, "re")) != NULL) {
+		while (fgets(buf, sizeof(buf), fp) != NULL) {
+			pid = strtol(buf, NULL, 10);
+			/* It may have exited, the caller checks the result. */
+			if (pid > 1 && pid != (long)getpid())
+				(void)kill((pid_t)pid, SIGTERM);
+		}
+		fclose(fp);
+	}
+	path[len] = '\0';
+	if ((dir = opendir(path)) != NULL) {
+		while (jailfs_next_child(dir, path, len))
+			jailfs_terminate_tree(path);
+		closedir(dir);
+	}
+}
+
+/*
+ * Wait up to the given number of seconds for a namespace to become empty.
+ */
+static int
+jailfs_wait_empty(const char *nsdir, int seconds)
+{
+	struct timespec now;
+	time_t limit;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	limit = now.tv_sec + seconds;
+	while (jailfs_is_populated(nsdir) != 0) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		if (now.tv_sec > limit)
+			return (-1);
+		usleep(50000);
+	}
+	return (0);
+}
+
 void
 jailfs_cleanup_ns(command_t *cmd)
 {
-	DIR *dir;
-	struct dirent *den;
-	char child[PATH_MAX];
+	char path[PATH_MAX];
 
 	if (cmd->jailfs_path == NULL)
 		return;
-	if ((dir = opendir(cmd->jailfs_path)) != NULL) {
-		while ((den = readdir(dir)) != NULL) {
-			if (strncmp(den->d_name, "run-", 4) != 0)
-				continue;
-			if ((size_t)snprintf(child, sizeof(child), "%s/%s",
-			    cmd->jailfs_path, den->d_name) < sizeof(child))
-				(void)jailfs_remove_run_paths(child, NULL);
-		}
-		closedir(dir);
+	if (strlcpy(path, cmd->jailfs_path, sizeof(path)) < sizeof(path))
+		(void)jailfs_remove_tree(path);
+	if (jailfs_link_path(cmd, cmd->label, path, sizeof(path)) == 0)
+		(void)unlink(path);
+}
+
+/*
+ * Stop what a service demon that has been killed left running, and remove
+ * its namespace.  The caller holds the lock on the pid file, which proves
+ * that the service demon is gone.
+ */
+int
+jailfs_reclaim_ns(command_t *cmd, const char *label)
+{
+	char link[PATH_MAX], path[PATH_MAX], name[NAME_MAX + 1];
+	const char *base;
+	ssize_t n;
+	int timo;
+
+	if (jailfs_link_path(cmd, label, link, sizeof(link)) != 0)
+		return (0);
+	n = readlink(link, path, sizeof(path) - 1);
+	if (n < 0) {
+		if (errno == ENOENT)
+			return (0);
+		fprintf(cmd->fp, "Unable to read \"%s\": %s\n", link,
+		    strerror(errno));
+		return (1);
 	}
-	(void)rmdir(cmd->jailfs_path);
+	path[n] = '\0';
+
+	/*
+	 * Do not trust the link further than necessary.
+	 */
+	snprintf(name, sizeof(name), "service.%s", label);
+	base = strrchr(path, '/');
+	if (path[0] == '/' && strncmp(base + 1, name, strlen(name)) == 0 &&
+	    (base[1 + strlen(name)] == '\0' || base[1 + strlen(name)] == '-') &&
+	    jailfs_is_dir(path)) {
+		if (jailfs_is_populated(path) != 0) {
+			fprintf(cmd->fp, "Stopping what is left of %s\n",
+			    label);
+			fflush(cmd->fp);
+			timo = (cmd->termkill_timo >= 0) ?
+			    cmd->termkill_timo : 10;
+			if (timo > 0) {
+				jailfs_terminate_tree(path);
+				(void)jailfs_wait_empty(path, timo);
+			}
+		}
+		if (jailfs_is_populated(path) != 0 &&
+		    (jailfs_kill_ns(path) != 0 ||
+		     jailfs_wait_empty(path, 10) != 0)) {
+			fprintf(cmd->fp, "Unable to stop what is left of %s "
+			    "in \"%s\"\n", label, path);
+			return (1);
+		}
+		(void)jailfs_remove_tree(path);
+	}
+	if (unlink(link) != 0) {
+		fprintf(cmd->fp, "Unable to remove \"%s\": %s\n", link,
+		    strerror(errno));
+		return (1);
+	}
+	return (0);
 }
 
 int

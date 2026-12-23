@@ -321,7 +321,92 @@ expect_match "rc through a service socket" "${out}" "*not accepted*"
 [ ! -e "${work}/evil" ] || fail "a service socket ran a script"
 /sbin/svc -e kill rsprobe >/dev/null
 
-echo "--- 7. without svcd"
+echo "--- 7. svc killed, signalled, and unusual services"
+mount -u -o rw / || fail "jailfs is mistaken for the root file system"
+svcpid() { cat "/var/run/service.$1.pid"; }
+no_node() { [ -z "$(ls "${NS}/services" | grep "^service\.$1")" ]; }
+clean() { no_service "$1" && no_node "$1" && [ ! -L "/var/run/service.$1.ns" ]; }
+# A killed svc: both stop and init get rid of what it left behind.
+"${RCD}/rsone" start >/dev/null 2>&1
+expect_eq "namespace link" "$(readlink /var/run/service.rsone.ns)" "${NS}/services/service.rsone"
+helper=$(cat "${work}/rsone.helper")
+kill -9 "$(svcpid rsone)"
+"${RCD}/rsone" stop >/dev/null 2>&1 || fail "stop without svc"
+gone "${helper}" || fail "stop without svc left the helper behind"
+clean rsone || fail "stop without svc left something behind"
+/sbin/svc init rwkill /bin/sh -c 'trap "echo > '"${work}"'/term; exit" TERM; while :; do sleep 0.2; done' >/dev/null
+sleep 1
+main=$(pgrep -P "$(svcpid rwkill)")
+kill -9 "$(svcpid rwkill)"
+/sbin/svc init rwkill /bin/sleep 600 >/dev/null || fail "init after svc was killed"
+gone "${main}" || fail "init left the old service running"
+[ -e "${work}/term" ] || fail "the old service was not asked to terminate"
+sleep 0.5
+expect_eq "namespace is reused" "$(ns_of "$(pgrep -P "$(svcpid rwkill)")")" "${NS}/services/service.rwkill"
+# A live svc whose socket is gone keeps its files.
+rm /var/run/service.rwkill.sk
+/sbin/svc -e exit rwkill >/dev/null 2>&1 && fail "exit without a socket succeeded"
+kill -0 "$(svcpid rwkill)" || fail "exit without a socket removed the pid file"
+kill -TERM "$(svcpid rwkill)"
+wait_for 50 clean rwkill || fail "SIGTERM left something behind"
+# Signals, also when the caller ignores SIGHUP, and with -x.
+(trap '' HUP; "${RCD}/rsone" start >/dev/null 2>&1)
+main=$(svcpid rsone)
+helper=$(cat "${work}/rsone.helper")
+old=$(cat "${work}/rsone.pid")
+kill -HUP "${main}"
+wait_for 100 gone "${old}" || fail "SIGHUP did not stop the service"
+wait_for 100 sh -c 'kill -0 "$(cat "$0")"' "${work}/rsone.pid" || fail "SIGHUP did not restart the service"
+gone "${helper}" || fail "SIGHUP left the helper behind"
+expect_eq "SIGHUP keeps svc" "$(svcpid rsone)" "${main}"
+helper=$(cat "${work}/rsone.helper")
+kill -TERM "${main}"
+wait_for 150 clean rsone || fail "SIGTERM left something behind"
+gone "${helper}" || fail "SIGTERM left the helper behind"
+/sbin/svc -x init rwrest /bin/sleep 600 >/dev/null
+sleep 0.5
+main=$(svcpid rwrest)
+old=$(pgrep -P "${main}")
+/sbin/svc -e restart rwrest >/dev/null || fail "restart with -x"
+gone "${old}" || fail "restart with -x left the old process"
+expect_match "restart with -x" "$(/sbin/svc status rwrest)" "*running*"
+/sbin/svc -e stop rwrest >/dev/null
+wait_for 50 clean rwrest || fail "stop with -x"
+# The service still starts with the signals its caller had set up.
+/sbin/svc init rwsigs /bin/sh -c 'kill -TERM $$; echo survived' >/dev/null
+sleep 1
+expect_match "service signal mask" "$(/sbin/svc log rwsigs; echo end)" "*end*"
+/sbin/svc log rwsigs | grep -q survived && fail "SIGTERM is blocked in the service"
+/sbin/svc -e exit rwsigs >/dev/null
+# The socket mode does not depend on the umask.
+cp "${JFTEST}" "${work}/jftest"
+chmod 0755 "${work}/jftest"
+chroot -u nobody -g nobody / "${work}/jftest" readlink /proc/curproc/jail >/dev/null ||
+    fail "nobody cannot run jftest"
+for mask in 0 077; do
+	(umask "${mask}"; "${RCD}/rsone" start >/dev/null 2>&1)
+	expect_eq "socket mode, umask ${mask}" "$(stat -f %Lp /var/run/service.rsone.sk)" "644"
+	"${JFTEST}" unix-connect stream /var/run/service.rsone.sk || fail "root cannot connect, umask ${mask}"
+	chroot -u nobody -g nobody / "${work}/jftest" unix-connect stream /var/run/service.rsone.sk 2>/dev/null &&
+	    fail "nobody connects, umask ${mask}"
+	"${RCD}/rsone" stop >/dev/null 2>&1
+done
+# Namespaces that the service made for itself.
+/sbin/svc init rwnest /bin/sh -c 'cd '"${NS}"'/services/service.rwnest &&
+    mkdir a a/b a/b/c b c d e f && echo 0 > a/b/c/jail.pids && exec sleep 600' >/dev/null
+wait_for 50 grep -q . "${NS}/services/service.rwnest/a/b/c/jail.pids" || fail "nested namespace"
+/sbin/svc -e exit rwnest >/dev/null || fail "exit with nested namespaces"
+clean rwnest || fail "nested namespaces left behind"
+# The longest label whose socket path fits, and the first that does not.
+long=rw$(jot -b x -s '' 81)
+/sbin/svc init "${long}" /bin/sleep 600 >/dev/null || fail "83 character label"
+/sbin/svc -e exit "${long}" >/dev/null || fail "exit of the 83 character label"
+clean "${long}" || fail "83 character label left something behind"
+out=$(/sbin/svc init "${long}x" /bin/sleep 600 2>&1) && fail "84 character label accepted"
+expect_match "84 character label" "${out}" "*too long*"
+[ -z "$(ls /var/run | grep "${long}")" ] || fail "84 character label left something behind"
+
+echo "--- 8. without svcd"
 cp -p /etc/ttys "${work}/ttys"
 sed 's|^\(svcd.*\)[[:space:]]on|\1 off|' "${work}/ttys" > /etc/ttys
 last=$(cat /var/run/svcd.pid)
@@ -336,7 +421,7 @@ cp -p "${work}/ttys" /etc/ttys
 kill -HUP 1
 
 if grep -qs 'rc_svc_enable="YES"' /etc/rc.conf.local; then
-	echo "--- 8. boot with rc_svc_enable=YES"
+	echo "--- 9. boot with rc_svc_enable=YES"
 	wait_for 400 "${JFTEST}" unix-connect stream /var/run/svcd.sk || fail "svcd did not return"
 	for s in syslogd rpcbind mountd nfsd dntpd sendmail_submit sendmail_clientmqueue; do
 		if [ -d "${NS}/services/service.${s}" ]; then

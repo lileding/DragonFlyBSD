@@ -142,6 +142,8 @@ int sreplace_checked(char **strp, const char *orig);
 void sdup(char **strp);
 void afree(char ***aryp);
 void adup(char ***aryp);
+int service_sockaddr(const command_t *cmd, const char *label,
+	struct sockaddr_un *sou, socklen_t *lenp);
 int setup_pid_and_socket(command_t *cmd, int *lfdp, int *pfdp);
 void remove_pid_and_socket(command_t *cmd, const char *label);
 
@@ -169,6 +171,7 @@ int jailfs_write_file(const char *dir, const char *name, const char *data);
 int jailfs_init_ns(command_t *cmd);
 int jailfs_enter_parent(const command_t *cmd);
 void jailfs_cleanup_ns(command_t *cmd);
+int jailfs_reclaim_ns(command_t *cmd, const char *label);
 int jailfs_is_populated(const char *nsdir);
 int jailfs_kill_ns(const char *nsdir);
 int jailfs_enter_bare(const char *nsdir);

@@ -50,8 +50,11 @@ main(int argc, char **argv)
 		usage();
 
 	source = argv[0];
+	/* Accept what the kernel reports as the source. */
 	if (strcmp(source, "jailfs") == 0)
 		source = "/";
+	else if (strncmp(source, "jailfs:", 7) == 0)
+		source += 7;
 	if (source[0] != '/')
 		errx(EX_USAGE, "source namespace path must be absolute: %s",
 		    source);

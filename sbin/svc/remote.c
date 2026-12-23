@@ -53,6 +53,7 @@ static void *remote_connect_thread(void *arg);
 static void *remote_listener_thread(void *arg);
 static void *remote_accepted_thread(void *arg);
 static void remote_issue(connect_t *conn, command_t *cmd);
+static void remote_cleanup(command_t *cmd, const char *label);
 static int decode_args(connect_t *conn, char ***avp,
 			const char *ptr, size_t len);
 
@@ -91,21 +92,16 @@ remote_connect_thread(void *arg)
 	connect_t *conn;
 	command_t *cmd;
 	struct sockaddr_un sou;
+	socklen_t soulen;
 	size_t len;
 	char *ptr;
 
 	conn = arg;
 	cmd = conn->cmd;
 
-	bzero(&sou, sizeof(sou));
-	if ((conn->fd = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0) {
-		sou.sun_family = AF_UNIX;
-		snprintf(sou.sun_path, sizeof(sou.sun_path),
-			 "%s/service.%s.sk", cmd->piddir, conn->label);
-		len = strlen(sou.sun_path);
-		len = offsetof(struct sockaddr_un, sun_path[len+1]);
-
-		if (connect(conn->fd, (void *)&sou, len) < 0) {
+	if (service_sockaddr(cmd, conn->label, &sou, &soulen) == 0 &&
+	    (conn->fd = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0) {
+		if (connect(conn->fd, (void *)&sou, soulen) < 0) {
 			close(conn->fd);
 			conn->fd = -1;
 		}
@@ -150,14 +146,48 @@ remote_connect_thread(void *arg)
 			conn->label);
 		conn->rc = 1;
 		conn->active = 0;
-		if (cmd->force_remove_files) {
-			fprintf(cmd->fp,
-				"Removing pid and socket files for %s\n",
-				conn->label);
-			remove_pid_and_socket(cmd, conn->label);
-		}
+		if (cmd->force_remove_files)
+			remote_cleanup(cmd, conn->label);
 	}
 	return NULL;
+}
+
+/*
+ * The service demon does not answer.  If it is dead, stop what it left
+ * running and remove its files.  Holding the lock on the pid file keeps
+ * others from starting the service meanwhile.
+ */
+static void
+remote_cleanup(command_t *cmd, const char *label)
+{
+	char *pidfile;
+	int fd;
+
+	if (asprintf(&pidfile, "%s/service.%s.pid", cmd->piddir, label) < 0) {
+		fprintf(cmd->fp, "out of memory\n");
+		return;
+	}
+	fd = open(pidfile, O_RDWR|O_EXLOCK|O_NONBLOCK|O_CLOEXEC);
+	if (fd < 0 && errno != ENOENT) {
+		if (errno == EWOULDBLOCK) {
+			fprintf(cmd->fp, "Service demon of %s is running, "
+				"files not removed\n", label);
+		} else {
+			fprintf(cmd->fp, "Unable to open \"%s\": %s\n",
+				pidfile, strerror(errno));
+		}
+		free(pidfile);
+		return;
+	}
+	free(pidfile);
+
+	if (fd < 0 || jailfs_reclaim_ns(cmd, label) == 0) {
+		fprintf(cmd->fp, "Removing pid and socket files for %s\n",
+			label);
+		remove_pid_and_socket(cmd, label);
+	}
+	if (fd >= 0)
+		close(fd);
 }
 
 /*

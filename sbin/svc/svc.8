@@ -102,6 +102,9 @@ This option is exclusive with
 .It Fl x
 Causes the service demon itself to exit if the service being monitored
 exits or is stopped.
+The
+.Ar restart
+directive does not count as a stop.
 Specify as an option to the left of the
 .Ar init
 directive.
@@ -309,6 +312,10 @@ Note that most directives allow a label prefix to be specified, affecting
 multiple services.
 If your label is postfixed by a number, you should use a fixed-width
 0-fill field for the number or risk some confusion.
+The path of the service socket (see below) must fit into a
+.Xr unix 4
+socket address, which limits a label to 83 characters with the default
+pid directory.
 .El
 .Pp
 All timeouts and delays are specified in seconds.
@@ -341,6 +348,19 @@ In addition, a service socket is created in the pid directory named
 which
 .Nm
 uses to communicate with a running service demon.
+Only its owner and root can use it.
+A service that has its own namespace also has a symbolic link to it named
+.Pa service.<label>.ns .
+.Pp
+If the service demon has been killed, the
+.Ar exit ,
+.Ar kill ,
+and
+.Ar init
+directives use this link to stop the processes it left behind and to remove
+the namespace.
+The namespace of a service is always removed together with all namespaces
+that the service created in it.
 .Pp
 Note that the service demon itself will not exit when the executed command
 exits unless you have used the
@@ -588,7 +608,9 @@ directive.
 .It Dv SIGHUP
 The service demon will execute the
 .Ar restart
-directive.
+directive, or the
+.Ar exit
+directive if it runs in the foreground.
 .El
 .Sh SEE ALSO
 .Xr jailfs 5 ,

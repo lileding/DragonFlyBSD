@@ -110,6 +110,25 @@ adup(char ***aryp)
 }
 
 /*
+ * Address of the socket of a service.  Fails if the label is too long.
+ */
+int
+service_sockaddr(const command_t *cmd, const char *label,
+    struct sockaddr_un *sou, socklen_t *lenp)
+{
+	int len;
+
+	bzero(sou, sizeof(*sou));
+	sou->sun_family = AF_UNIX;
+	len = snprintf(sou->sun_path, sizeof(sou->sun_path),
+	    "%s/service.%s.sk", cmd->piddir, label);
+	if (len < 0 || (size_t)len >= sizeof(sou->sun_path))
+		return (-1);
+	*lenp = offsetof(struct sockaddr_un, sun_path[len + 1]);
+	return (0);
+}
+
+/*
  * Sets up the pidfile and unix domain socket.  We do not yet know the
  * pid to store in the pidfile.
  */
@@ -117,8 +136,16 @@ int
 setup_pid_and_socket(command_t *cmd, int *lfdp, int *pfdp)
 {
 	struct sockaddr_un sou;
-	size_t len;
+	socklen_t len;
+	mode_t mask;
 	char *pidfile;
+	int rc;
+
+	if (service_sockaddr(cmd, cmd->label, &sou, &len) != 0) {
+		fprintf(cmd->fp, "Cannot init, label is too long: %s\n",
+			cmd->label);
+		return 1;
+	}
 
 	/*
 	 * Create and test the pidfile.
@@ -142,20 +169,17 @@ setup_pid_and_socket(command_t *cmd, int *lfdp, int *pfdp)
 	ftruncate(*pfdp, 0);
 
 	/*
-	 * Create the unix-domain socket.
+	 * Create the unix-domain socket.  Only the owner may connect,
+	 * whatever the umask of the caller is.
 	 */
-	bzero(&sou, sizeof(sou));
 	if ((*lfdp = socket(AF_UNIX, SOCK_STREAM, 0)) >= 0) {
-		sou.sun_family = AF_UNIX;
-		snprintf(sou.sun_path, sizeof(sou.sun_path),
-			 "%s/service.%s.sk", cmd->piddir, cmd->label);
-		len = strlen(sou.sun_path);
-		len = offsetof(struct sockaddr_un, sun_path[len+1]);
-
 		/* remove stale file before trying to bind */
 		remove(sou.sun_path);
 
-		if (bind(*lfdp, (void *)&sou, len) < 0) {
+		mask = umask(0133);
+		rc = bind(*lfdp, (void *)&sou, len);
+		umask(mask);
+		if (rc < 0) {
 			fprintf(cmd->fp, "Unable to bind \"%s\"\n",
 				sou.sun_path);
 			close(*lfdp);

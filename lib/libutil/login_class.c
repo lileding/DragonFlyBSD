@@ -370,16 +370,6 @@ jailfs_pid_in_file(const char *path, pid_t self)
     return (found);
 }
 
-static int
-jailfs_is_root_src(const char *src)
-{
-    if (src == NULL || *src == '\0')
-	return (0);
-    while (*src == '/')
-	++src;
-    return (*src == '\0');
-}
-
 static void
 jailfs_enter_session(login_cap_t *lc, const struct passwd *pwd, uid_t uid)
 {
@@ -422,7 +412,7 @@ jailfs_enter_session(login_cap_t *lc, const struct passwd *pwd, uid_t uid)
     if (statfs(base, &sfs) != 0 || strcmp(sfs.f_fstypename, "jailfs") != 0 ||
 	lstat(base, &st) != 0 || !S_ISDIR(st.st_mode))
 	goto out;
-    if (jailfs_is_root_src(sfs.f_mntfromname)) {
+    if (strcmp(sfs.f_mntfromname, "jailfs") == 0) {
 	if ((size_t)snprintf(root_pids, sizeof(root_pids), "%s/jail.pids",
 	    strcmp(sfs.f_mntonname, "/") == 0 ? "" : sfs.f_mntonname) >=
 	    sizeof(root_pids))
@@ -431,7 +421,7 @@ jailfs_enter_session(login_cap_t *lc, const struct passwd *pwd, uid_t uid)
 	struct statfs rsfs;
 	if (statfs("/var/run/jailfs", &rsfs) != 0 ||
 	    strcmp(rsfs.f_fstypename, "jailfs") != 0 ||
-	    !jailfs_is_root_src(rsfs.f_mntfromname) ||
+	    strcmp(rsfs.f_mntfromname, "jailfs") != 0 ||
 	    (size_t)snprintf(root_pids, sizeof(root_pids), "%s/jail.pids",
 	    strcmp(rsfs.f_mntonname, "/") == 0 ? "" : rsfs.f_mntonname) >=
 	    sizeof(root_pids))
