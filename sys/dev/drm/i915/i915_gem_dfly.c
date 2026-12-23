@@ -46,7 +46,17 @@ i915_mmap_reference(struct drm_i915_gem_object *obj, vm_memattr_t attr,
 		return -EFAULT;
 	}
 
-	*vmp = i915_vm_reference(obj->base.uao, attr);
+	/*
+	 * iHD keeps a WB mapping of its AVC constant buffer while requesting
+	 * a WC view.  Reuse WB only where CPU writes are coherent with the
+	 * GPU.  User-selected PAT indices bypass cache_coherent tracking.
+	 */
+	if (attr == VM_MEMATTR_WRITE_COMBINING && !obj->pat_set_by_user &&
+	    (obj->cache_coherent & I915_BO_CACHE_COHERENT_FOR_WRITE) &&
+	    HAS_LLC(to_i915(obj->base.dev)) && i915_gem_object_is_shmem(obj))
+		*vmp = i915_vm_reference_coherent_wc(obj->base.uao);
+	else
+		*vmp = i915_vm_reference(obj->base.uao, attr);
 	i915_gem_object_unlock(obj);
 	return *vmp ? 0 : -EBUSY;
 }
