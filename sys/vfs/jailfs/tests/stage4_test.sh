@@ -1,7 +1,7 @@
 #!/bin/sh
 #
 # jailfs Stage 4 system integration regression test suite.
-# Exercises /etc/rc.d/jailfs, /etc/rc.subr, libutil setusercontext(),
+# Exercises /etc/rc.d/jailfs, libutil setusercontext(),
 # and /sbin/svc inside a booted DragonFly guest kernel.
 
 set -eu
@@ -104,16 +104,7 @@ cleanup() {
 	[ -n "${svc_piddir2}" ] && /sbin/svc -p "${svc_piddir2}" kill all >/dev/null 2>&1 || true
 	/sbin/svc -p "${user_piddir}" kill all >/dev/null 2>&1 || true
 	teardown_jroot "${jroot}"
-	for d in /var/run/jailfs/services/s4daemon \
-	    /var/run/jailfs/services/s4user \
-	    /var/run/jailfs/services/s4kill \
-	    /var/run/jailfs/services/s4dead \
-	    /var/run/jailfs/services/s4cust \
-	    /var/run/jailfs/services/s4custno \
-	    /var/run/jailfs/services/s4umask \
-	    /var/run/jailfs/services/s4disp \
-	    /var/run/jailfs/services/s4other \
-	    /var/run/jailfs/services/s4same \
+	for d in /var/run/jailfs/services/s4other \
 	    /var/run/jailfs/services/service.s4* \
 	    /var/run/jailfs/s4slice \
 	    /var/run/jailfs/s4denied \
@@ -138,9 +129,6 @@ expect_eq "services dir mode" "$(stat -f '%OLp' /var/run/jailfs/services)" "755"
 expect_eq "users dir mode" "$(stat -f '%OLp' /var/run/jailfs/users)" "755"
 expect_eq "root shell starts on /var/run/jailfs" \
     "$("${JFTEST}" readlink /proc/curproc/jail)" "/var/run/jailfs"
-[ -d /var/run/jailfs/services/devd ] &&
-    grep -q 'populated 1' /var/run/jailfs/services/devd/jail.events ||
-    fail "boot daemon devd not tracked in /var/run/jailfs/services/devd"
 
 /etc/rc.d/jailfs start >/dev/null || fail "rc.d/jailfs idempotent start failed"
 expect_eq "single /var/run/jailfs mount after restart" \
@@ -148,235 +136,6 @@ expect_eq "single /var/run/jailfs mount after restart" \
 /etc/rc.d/jailfs stop >/dev/null || fail "rc.d/jailfs stop failed"
 mount | grep -q ' on /var/run/jailfs (jailfs' ||
     fail "rc.d/jailfs stop unmounted /var/run/jailfs"
-
-echo "--- 4.2 rc.subr daemon placement and dispatcher opt-outs"
-for disp in sshd cron inetd ftpd jail; do
-	grep -q "${disp}_jailfs" "/etc/rc.d/${disp}" ||
-	    fail "/etc/rc.d/${disp} missing ${disp}_jailfs opt-out"
-done
-
-cat > "${workdir}/s4_worker.sh" <<EOF
-#!/bin/sh
-out=\$1
-pidf=\$2
-spawn_bg=\${3:-0}
-echo \$\$ > "\${pidf}"
-printf '%s:%s\n' "\$(id -u)" "\$("${JFTEST}" readlink /proc/curproc/jail)" > "\${out}"
-if [ "\${spawn_bg}" = "1" ]; then
-	/bin/sleep 60 &
-	echo \$! > "\${out}.bgpid"
-fi
-exec /bin/sleep 60
-EOF
-chmod 0755 "${workdir}/s4_worker.sh"
-
-# Helper to invoke a synthetic rc.d script through /etc/rc.subr
-run_rc_daemon() {
-	rrd_name=$1
-	rrd_extra=$2
-	rrd_arg=$3
-	rrd_script="${workdir}/rc_${rrd_name}"
-	cat > "${rrd_script}" <<EOF
-#!/bin/sh
-. /etc/rc.subr
-name="${rrd_name}"
-rcvar="${rrd_name}_enable"
-command="/bin/sh"
-procname="/bin/sleep"
-pidfile="${rwdir}/${rrd_name}.pid"
-${rrd_extra}
-load_rc_config "\$name"
-${rrd_name}_enable="YES"
-run_rc_command "\$1"
-EOF
-	chmod 0755 "${rrd_script}"
-	"${rrd_script}" "${rrd_arg}"
-}
-
-# Normal rc.d daemon -> /var/run/jailfs/services/s4daemon
-run_rc_daemon s4daemon \
-    "command_args=\"${workdir}/s4_worker.sh ${rwdir}/d1.out ${rwdir}/s4daemon.pid &\"" \
-    start >/dev/null
-wait_file_nonempty "${rwdir}/d1.out" || fail "s4daemon did not write output"
-expect_eq "rc.subr daemon namespace" "$(cat "${rwdir}/d1.out")" \
-    "0:/var/run/jailfs/services/s4daemon"
-expect_eq "parent shell still on root orbit after rc.subr start" \
-    "$("${JFTEST}" readlink /proc/curproc/jail)" "/var/run/jailfs"
-run_rc_daemon s4daemon "" stop >/dev/null
-rmdir /var/run/jailfs/services/s4daemon
-
-# Daemon with _user="nobody" stays inside /services/s4user (no /users/nobody)
-run_rc_daemon s4user \
-    "s4user_user=\"nobody\"
-command_args=\"${workdir}/s4_worker.sh ${rwdir}/d2.out ${rwdir}/s4user.pid &\"" \
-    start >/dev/null
-wait_file_nonempty "${rwdir}/d2.out" || fail "s4user did not write output"
-expect_eq "rc.subr _user daemon stays in /services/s4user" \
-    "$(cat "${rwdir}/d2.out")" "65534:/var/run/jailfs/services/s4user"
-[ ! -e /var/run/jailfs/users/nobody ] ||
-    fail "rc.subr _user daemon unexpectedly created /var/run/jailfs/users/nobody"
-run_rc_daemon s4user "s4user_user=\"nobody\"" stop >/dev/null
-rmdir /var/run/jailfs/services/s4user
-
-# Daemon with _jailfs_kill="YES" cleans up leftover background child on stop
-run_rc_daemon s4kill \
-    "s4kill_jailfs_kill=\"YES\"
-command_args=\"${workdir}/s4_worker.sh ${rwdir}/d3.out ${rwdir}/s4kill.pid 1 &\"" \
-    start >/dev/null
-wait_file_nonempty "${rwdir}/d3.out.bgpid" || fail "s4kill bgpid missing"
-bgpid=$(cat "${rwdir}/d3.out.bgpid")
-kill -0 "${bgpid}" 2>/dev/null || fail "s4kill bg child not running"
-run_rc_daemon s4kill "s4kill_jailfs_kill=\"YES\"" stop >/dev/null
-i=0
-while [ "${i}" -lt 40 ] && kill -0 "${bgpid}" 2>/dev/null; do
-	sleep 0.05
-	i=$((i + 1))
-done
-if kill -0 "${bgpid}" 2>/dev/null; then
-	kill -9 "${bgpid}" 2>/dev/null || true
-	fail "rc.subr _jailfs_kill did not kill background child ${bgpid}"
-fi
-rmdir /var/run/jailfs/services/s4kill
-
-# Multi-tenant dispatcher with _jailfs="NO" stays on root orbit
-run_rc_daemon s4disp \
-    "s4disp_jailfs=\"NO\"
-command_args=\"${workdir}/s4_worker.sh ${rwdir}/d4.out ${rwdir}/s4disp.pid &\"" \
-    start >/dev/null
-wait_file_nonempty "${rwdir}/d4.out" || fail "s4disp did not write output"
-expect_eq "rc.subr _jailfs=NO stays on root orbit" \
-    "$(cat "${rwdir}/d4.out")" "0:/var/run/jailfs"
-[ ! -e /var/run/jailfs/services/s4disp ] ||
-    fail "_jailfs=NO unexpectedly created /services/s4disp"
-run_rc_daemon s4disp "s4disp_jailfs=\"NO\"" stop >/dev/null
-
-# Starting an rc.d daemon from a non-root orbit warns and degrades cleanly
-mkdir /var/run/jailfs/services/s4other
-(
-	echo 0 > /var/run/jailfs/services/s4other/jail.pids
-	run_rc_daemon s4daemon \
-	    "command_args=\"${workdir}/s4_worker.sh ${rwdir}/d5.out ${rwdir}/s4daemon.pid &\"" \
-	    start >"${rwdir}/d5.log" 2>&1
-)
-wait_file_nonempty "${rwdir}/d5.out" || fail "non-root-orbit rc.subr start failed"
-expect_eq "non-root-orbit rc.subr degrades to current ns" \
-    "$(cat "${rwdir}/d5.out")" "0:/var/run/jailfs/services/s4other"
-grep -q "starting in current namespace" "${rwdir}/d5.log" ||
-    fail "non-root-orbit rc.subr missing degradation warning"
-run_rc_daemon s4daemon "" stop >/dev/null
-rmdir /var/run/jailfs/services/s4other
-
-# umask independence (000 and 077 both create mode 0755 service dirs)
-(
-	umask 000
-	run_rc_daemon s4umask \
-	    "command_args=\"${workdir}/s4_worker.sh ${rwdir}/du1.out ${rwdir}/s4umask.pid &\"" \
-	    start >/dev/null
-)
-wait_file_nonempty "${rwdir}/du1.out" || fail "s4umask (000) did not start"
-expect_eq "rc.subr dir mode under umask 000" \
-    "$(stat -f '%OLp' /var/run/jailfs/services/s4umask)" "755"
-run_rc_daemon s4umask "" stop >/dev/null
-rmdir /var/run/jailfs/services/s4umask
-(
-	umask 077
-	run_rc_daemon s4umask \
-	    "command_args=\"${workdir}/s4_worker.sh ${rwdir}/du2.out ${rwdir}/s4umask.pid &\"" \
-	    start >/dev/null
-)
-wait_file_nonempty "${rwdir}/du2.out" || fail "s4umask (077) did not start"
-expect_eq "rc.subr dir mode under umask 077" \
-    "$(stat -f '%OLp' /var/run/jailfs/services/s4umask)" "755"
-run_rc_daemon s4umask "" stop >/dev/null
-rmdir /var/run/jailfs/services/s4umask
-
-# _jailfs_kill=YES cleans up leftover children even after main PID already exited
-cat > "${workdir}/s4_deadmain.sh" <<EOF
-#!/bin/sh
-/bin/sleep 60 &
-echo \$! > "${rwdir}/dead.bgpid"
-echo \$\$ > "${rwdir}/s4dead.pid"
-exit 0
-EOF
-chmod 0755 "${workdir}/s4_deadmain.sh"
-run_rc_daemon s4dead \
-    "s4dead_jailfs_kill=\"YES\"
-command_args=\"${workdir}/s4_deadmain.sh\"" \
-    start >/dev/null
-wait_file_nonempty "${rwdir}/dead.bgpid" || fail "s4dead bgpid missing"
-dead_bg=$(cat "${rwdir}/dead.bgpid")
-kill -0 "${dead_bg}" 2>/dev/null || fail "s4dead bg child not running"
-run_rc_daemon s4dead "s4dead_jailfs_kill=\"YES\"" stop >/dev/null
-i=0
-while [ "${i}" -lt 40 ] && kill -0 "${dead_bg}" 2>/dev/null; do
-	sleep 0.05
-	i=$((i + 1))
-done
-if kill -0 "${dead_bg}" 2>/dev/null; then
-	kill -9 "${dead_bg}" 2>/dev/null || true
-	fail "rc.subr _jailfs_kill with dead main PID left ${dead_bg} alive"
-fi
-rmdir /var/run/jailfs/services/s4dead
-
-# Custom start_cmd/stop_cmd with _jailfs=YES and _jailfs_kill=YES
-cat > "${workdir}/rc_s4cust" <<EOF
-#!/bin/sh
-. /etc/rc.subr
-name="s4cust"
-rcvar="s4cust_enable"
-start_cmd="s4cust_start"
-stop_cmd="s4cust_stop"
-s4cust_start() {
-	"${JFTEST}" readlink /proc/curproc/jail > "${rwdir}/cust.ns"
-	/bin/sleep 60 &
-	echo \$! > "${rwdir}/cust.bgpid"
-}
-s4cust_stop() {
-	return 0
-}
-load_rc_config "\$name"
-s4cust_enable="YES"
-s4cust_jailfs="YES"
-s4cust_jailfs_kill="YES"
-run_rc_command "\$1"
-EOF
-chmod 0755 "${workdir}/rc_s4cust"
-"${workdir}/rc_s4cust" start >/dev/null
-wait_file_nonempty "${rwdir}/cust.bgpid" || fail "s4cust bgpid missing"
-cust_bg=$(cat "${rwdir}/cust.bgpid")
-expect_eq "custom start_cmd with _jailfs=YES enters /services/s4cust" \
-    "$(cat "${rwdir}/cust.ns")" "/var/run/jailfs/services/s4cust"
-"${workdir}/rc_s4cust" stop >/dev/null
-i=0
-while [ "${i}" -lt 40 ] && kill -0 "${cust_bg}" 2>/dev/null; do
-	sleep 0.05
-	i=$((i + 1))
-done
-if kill -0 "${cust_bg}" 2>/dev/null; then
-	kill -9 "${cust_bg}" 2>/dev/null || true
-	fail "custom stop_cmd with _jailfs_kill=YES left ${cust_bg} alive"
-fi
-rmdir /var/run/jailfs/services/s4cust
-
-cat > "${workdir}/rc_s4custno" <<EOF
-#!/bin/sh
-. /etc/rc.subr
-name="s4custno"
-rcvar="s4custno_enable"
-start_cmd="s4custno_start"
-s4custno_start() {
-	"${JFTEST}" readlink /proc/curproc/jail > "${rwdir}/custno.ns"
-}
-load_rc_config "\$name"
-s4custno_enable="YES"
-run_rc_command "\$1"
-EOF
-chmod 0755 "${workdir}/rc_s4custno"
-"${workdir}/rc_s4custno" start >/dev/null
-expect_eq "custom start_cmd without explicit _jailfs stays on /" \
-    "$(cat "${rwdir}/custno.ns")" "/var/run/jailfs"
-[ ! -e /var/run/jailfs/services/s4custno ] ||
-    fail "custom start_cmd without _jailfs created /services/s4custno"
 
 echo "--- 4.3 libutil setusercontext() user sessions"
 # Real su -m nobody enters /var/run/jailfs/users/nobody/s-<pid> with 0700
@@ -750,22 +509,6 @@ xstop_rc=0
 expect_eq "svc -x + svc stop returns 0 cleanly" "${xstop_rc}" "0"
 wait_gone /var/run/jailfs/services/service.s4xstop ||
     fail "s4xstop did not clean up after -x stop"
-
-# Verify svc and rc.d with the same service name use disjoint namespaces
-/sbin/svc -p "${svc_piddir}" init s4same /bin/sleep 60 >/dev/null
-run_rc_daemon s4same \
-    "command_args=\"${workdir}/s4_worker.sh ${rwdir}/same.out ${rwdir}/s4same.pid &\"" \
-    start >/dev/null
-wait_file_nonempty "${rwdir}/same.out" || fail "rc.d s4same did not start"
-expect_eq "rc.d s4same uses /services/s4same disjoint from svc" \
-    "$(cat "${rwdir}/same.out")" "0:/var/run/jailfs/services/s4same"
-/sbin/svc -p "${svc_piddir}" kill s4same >/dev/null
-wait_gone /var/run/jailfs/services/service.s4same ||
-    fail "svc s4same did not clean up"
-kill -0 "$(cat "${rwdir}/s4same.pid")" 2>/dev/null ||
-    fail "killing svc s4same affected rc.d s4same"
-run_rc_daemon s4same "" stop >/dev/null
-rmdir /var/run/jailfs/services/s4same
 
 # 4.4g Exclusive namespace ownership across two supervisors (auto and explicit -J)
 svc_piddir2="${workdir}/svc-root2"

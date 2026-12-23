@@ -48,4 +48,5 @@ cryptdisks_stop()
 }
 
 load_rc_config $name
+rc_session="YES"		# may ask for a passphrase
 run_rc_command "$1"

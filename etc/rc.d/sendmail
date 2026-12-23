@@ -23,6 +23,11 @@ pidfile=${sendmail_pidfile:-/var/run/sendmail.pid}
 
 load_rc_config $name
 
+# These are daemons although they are started by a start_cmd.
+: ${sendmail_submit_svc:=$rc_svc_enable}
+: ${sendmail_outbound_svc:=$rc_svc_enable}
+: ${sendmail_clientmqueue_svc:=$rc_svc_enable}
+
 case ${sendmail_enable} in
 [Nn][Oo][Nn][Ee])
 	sendmail_enable="NO"

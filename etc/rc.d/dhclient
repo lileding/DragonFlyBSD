@@ -57,6 +57,7 @@ dhclient_stop()
 
 load_rc_config $name
 load_rc_config network
+svc_label="${name}.${ifn}"
 
 # Only complain if a command was specified but no interface.
 if [ -n "$1" ] && [ -z "$ifn" ]; then

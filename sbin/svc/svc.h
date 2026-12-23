@@ -77,6 +77,8 @@ typedef struct SvcCommand {
 	int	commanded : 1;		/* command by system operator */
 	int	force_remove_files : 1;
 	int	jailfs_disabled : 1;	/* -J none */
+	int	wait_start : 1;		/* -w, init waits for the command */
+	int	exact_label : 1;	/* -e, label is not a prefix */
 	FILE	*fp;			/* nominal output */
 	char	*piddir;
 	char	*rootdir;
@@ -160,6 +162,7 @@ int execute_help(command_t *cmd);
 
 int svcd_main(int ac);
 int svcd_forward(command_t *cmd);
+int svcd_forward_rc(command_t *cmd);
 
 int jailfs_outside_root(void);
 int jailfs_write_file(const char *dir, const char *name, const char *data);

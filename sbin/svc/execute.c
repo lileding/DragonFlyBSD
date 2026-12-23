@@ -36,6 +36,9 @@
  */
 
 #include "svc.h"
+
+#include <poll.h>
+#include <stdatomic.h>
 #include <paths.h>
 
 extern char **environ;
@@ -47,6 +50,20 @@ pid_t DirectPid = -1;
 runstate_t RunState = RS_STOPPED;
 command_t *InitCmd;
 int RestartCounter;
+
+/*
+ * init -w: the output of the start command is copied to the caller until the
+ * command exits, and to the log all the time.
+ */
+#define START_OUTPUT_MAX	65536
+
+static int StartPipe[2] = { -1, -1 };
+static int StartOutput = -1;		/* standard output of the caller */
+static int StartNotify = -1;		/* takes the exit code */
+static int StartStatus;
+static atomic_int StartDone;		/* StartStatus is valid */
+static atomic_int StartReported;	/* the caller has been told */
+
 static int StopActive;
 static int StopKillAll;
 static int StopTimo;
@@ -56,6 +73,9 @@ static pthread_cond_t StateCond;	/* RunState or exit_mode changed */
 static void state_cond_init(void);
 static void state_wait(int seconds);
 static void *logger_thread(void *arg);
+static void *start_thread(void *arg);
+static void start_finished(int status);
+static int write_all(int fd, const void *buf, size_t len);
 static void setstate_stopped(command_t *cmd, struct timespec *ts);
 static int setup_gid(command_t *cmd);
 static int setup_uid(command_t *cmd);
@@ -71,6 +91,7 @@ execute_init(command_t *cmd)
         pid_t pid;
 	pid_t stoppingpid = -1;
 	pthread_t logtd;
+	pthread_t starttd;
 	int lfd;	/* unix domain listen socket */
 	int pfd;	/* pid file */
 	int xfd;
@@ -82,7 +103,14 @@ execute_init(command_t *cmd)
 		fprintf(cmd->fp, "init requires a label and command\n");
 		return 1;
 	}
-	fprintf(cmd->fp, "initializing new service: %s\n", cmd->label);
+	if (cmd->wait_start && cmd->foreground) {
+		fprintf(cmd->fp, "-w cannot be combined with -f or -d\n");
+		return 1;
+	}
+	if (cmd->wait_start == 0) {
+		fprintf(cmd->fp, "initializing new service: %s\n",
+			cmd->label);
+	}
 
 	if ((xfd = open("/dev/null", O_RDWR)) < 0) {
 		fprintf(cmd->fp, "Unable to open /dev/null: %s\n",
@@ -177,6 +205,10 @@ execute_init(command_t *cmd)
 		 * not be set up.
 		 */
 		rc = (read(fds[0], &c, 1) == 1) ? 0 : 1;
+		if (rc == 0 && cmd->wait_start) {
+			/* followed by the exit code of the command */
+			rc = (read(fds[0], &c, 1) == 1) ? (unsigned char)c : 1;
+		}
 		close(fds[0]);
 
 		return rc;
@@ -210,6 +242,18 @@ execute_init(command_t *cmd)
 	if (cmd->foreground == 0) {
 		close(fds[0]);
 		fds[0] = -1;
+	}
+
+	if (cmd->wait_start) {
+		StartOutput = fcntl(1, F_DUPFD_CLOEXEC, 3);
+		StartNotify = fds[1];
+		if (StartOutput < 0 || pipe2(StartPipe, O_CLOEXEC) < 0) {
+			fprintf(cmd->fp, "unable to wait for the command: %s\n",
+				strerror(errno));
+			jailfs_cleanup_ns(cmd);
+			remove_pid_and_socket(cmd, cmd->label);
+			exit(1);
+		}
 	}
 
 	if (xfd != 0)				/* scrap tty inputs */
@@ -247,7 +291,8 @@ execute_init(command_t *cmd)
 	c = 1;
 	if (cmd->foreground == 0) {
 		write(fds[1], &c, 1);
-		close(fds[1]);
+		if (cmd->wait_start == 0)
+			close(fds[1]);
 		fds[1] = -1;
 	}
 	InitCmd = cmd;
@@ -288,7 +333,15 @@ execute_init(command_t *cmd)
 	/*
 	 * Initial service start
 	 */
-	execute_start(cmd);
+	if (cmd->wait_start)
+		pthread_create(&starttd, NULL, start_thread, cmd);
+	rc = execute_start(cmd);
+	if (cmd->wait_start) {
+		close(StartPipe[1]);
+		StartPipe[1] = -1;
+		if (rc != 0)
+			start_finished(1);
+	}
 
 	/*
 	 * Main loop is the reaper
@@ -324,6 +377,9 @@ execute_init(command_t *cmd)
 					cmd->label, pid);
 				fflush(cmd->fp);
 				DirectPid = -1;
+				start_finished(WIFEXITED(status) ?
+				    WEXITSTATUS(status) :
+				    128 + WTERMSIG(status));
 				if (cmd->restart_some &&
 				    !(StopActive && StopKillAll)) {
 					setstate_stopped(cmd, &ts);
@@ -496,6 +552,8 @@ exitloop:
 			setup_devfs(cmd, cmd->rootdir, 0);
 	}
 	remove_pid_and_socket(cmd, cmd->label);
+	while (cmd->wait_start && !atomic_load(&StartReported))
+		usleep(10000);
 	exit(0);
 	/* does not return */
 }
@@ -549,11 +607,14 @@ execute_start(command_t *cmd)
 	}
 	if ((DirectPid = fork()) == 0) {
 		int sbfd = -1;
+		int outfd;
 
 		fflush(InitCmd->fp);
 						/* leave stdin /dev/null */
-		dup2(fileno(InitCmd->fp), 1);	/* setup stdout */
-		dup2(fileno(InitCmd->fp), 2);	/* setup stderr */
+		outfd = (StartPipe[1] >= 0) ? StartPipe[1] :
+		    fileno(InitCmd->fp);
+		dup2(outfd, 1);			/* setup stdout */
+		dup2(outfd, 2);			/* setup stderr */
 		closefrom(3);
 
 		if (InitCmd->jailfs_active != NULL) {
@@ -960,11 +1021,97 @@ execute_help(command_t *cmd)
 	fprintf(cmd->fp,
 		"svc [options] directive [label [additional_args]]\n"
 		"\n"
-		"Directives: init start stop stopall restart exit\n"
+		"Directives: init start stop stopall restart exit rc\n"
 		"            kill list status log logf tailf logfile\n"
 		"            help\n"
 	);
 	return 0;
+}
+
+static int
+write_all(int fd, const void *buf, size_t len)
+{
+	const char *p = buf;
+	ssize_t n;
+
+	while (len > 0) {
+		n = write(fd, p, len);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return (-1);
+		}
+		p += n;
+		len -= (size_t)n;
+	}
+	return (0);
+}
+
+static void
+start_finished(int status)
+{
+	if (atomic_load(&StartDone) == 0) {
+		StartStatus = status;
+		atomic_store(&StartDone, 1);
+	}
+}
+
+/*
+ * Copy the output of the start command.  Processes it left behind may keep
+ * the pipe open, so the caller is told when the command has exited and what
+ * it wrote, at most one pipe full, has been copied.
+ */
+static void *
+start_thread(void *arg)
+{
+	command_t *cmd = arg;
+	struct pollfd pfd;
+	char buf[LOGCHUNK];
+	unsigned char code;
+	ssize_t n;
+	size_t late = 0;
+	int is_open = 1;
+	int is_done;
+	int ready;
+
+	pthread_detach(pthread_self());
+	pfd.fd = StartPipe[0];
+	pfd.events = POLLIN;
+	while (is_open || !atomic_load(&StartReported)) {
+		is_done = atomic_load(&StartDone);
+		ready = 0;
+		if (is_open) {
+			ready = poll(&pfd, 1,
+			    atomic_load(&StartReported) ? INFTIM : 10);
+		} else if (!is_done) {
+			usleep(10000);
+		}
+		if (ready > 0) {
+			n = read(StartPipe[0], buf, sizeof(buf));
+			if (n == 0 || (n < 0 && errno != EINTR))
+				is_open = 0;
+			if (n > 0) {
+				/* The caller may be gone, the log is not. */
+				if (StartOutput >= 0)
+					(void)write_all(StartOutput, buf, n);
+				(void)write_all(cmd->logfds[1], buf, n);
+				if (is_done)
+					late += n;
+			}
+			if (is_open && late < START_OUTPUT_MAX)
+				continue;
+		}
+		if (is_done && !atomic_load(&StartReported)) {
+			close(StartOutput);
+			StartOutput = -1;
+			code = (unsigned char)StartStatus;
+			(void)write_all(StartNotify, &code, 1);
+			close(StartNotify);
+			atomic_store(&StartReported, 1);
+		}
+	}
+	close(StartPipe[0]);
+	return (NULL);
 }
 
 static
@@ -1090,7 +1237,6 @@ static
 int
 setup_uid(command_t *cmd)
 {
-	fprintf(stderr, "UIDMODE %d %d\n", cmd->uid_mode, cmd->pwent.pw_uid);
 	if (cmd->uid_mode &&
 	    cmd->gid_mode == 0 &&
 	    cmd->ngroups == 0 &&

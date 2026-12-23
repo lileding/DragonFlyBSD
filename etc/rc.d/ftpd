@@ -13,5 +13,4 @@ command="/usr/libexec/${name}"
 command_args="-D -p $pidfile"
 
 load_rc_config $name
-: ${ftpd_jailfs:="NO"}
 run_rc_command "$1"

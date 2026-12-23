@@ -6,7 +6,9 @@
  * so svc(8) cannot do this by itself.
  *
  * Request:	the number of arguments and the arguments, each terminated
- *		by NUL, followed by a half-close.
+ *		by NUL, followed by a half-close.  The first argument is
+ *		"svc", followed by those of svc(8), or "rc", followed by the
+ *		path and the arguments of an rc.d script.
  * Reply:	the output, a NUL, and the exit code terminated by a newline.
  */
 
@@ -22,7 +24,7 @@
 #define SVCD_PIDFILE	"/var/run/svcd.pid"
 #define SVCD_SVC	"/sbin/svc"
 /* Same as /etc/rc, so that services do not depend on how they are started. */
-#define SVCD_PATH	"/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin"
+#define SVCD_PATH	"/sbin:/bin:/usr/sbin:/usr/bin"
 #define SVCD_REQ_MAX	(1024 * 1024)
 
 extern char **environ;
@@ -70,14 +72,14 @@ check_absolute(command_t *cmd, const char *what, const char *path)
 }
 
 static int
-send_request(int fd, int ac, char **av)
+send_request(int fd, const char *type, int ac, char **av)
 {
 	char count[16];
 	int i, len;
 
 	len = snprintf(count, sizeof(count), "%d", ac);
 	if (write_all(fd, count, (size_t)len + 1) != 0 ||
-	    write_all(fd, "svc", sizeof("svc")) != 0)
+	    write_all(fd, type, strlen(type) + 1) != 0)
 		return (-1);
 	for (i = 1; i < ac; ++i) {
 		if (write_all(fd, av[i], strlen(av[i]) + 1) != 0)
@@ -125,12 +127,53 @@ read_reply(int fd, FILE *fp)
 	return ((int)rc);
 }
 
-int
-svcd_forward(command_t *cmd)
+/*
+ * Have svcd run a request, av[0] is replaced by its type.
+ */
+static int
+forward(command_t *cmd, const char *type, int ac, char **av)
 {
 	struct sockaddr_un sou;
 	int fd, len, rc;
 
+	len = svcd_address(&sou);
+	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0 || connect(fd, (void *)&sou, len) < 0) {
+		fprintf(cmd->fp, "Unable to connect to svcd, which starts "
+		    "services from outside of the root namespace: %s\n",
+		    strerror(errno));
+		if (fd >= 0)
+			close(fd);
+		return (1);
+	}
+	/* If svcd hung up early, its reply tells why. */
+	(void)send_request(fd, type, ac, av);
+	rc = read_reply(fd, cmd->fp);
+	close(fd);
+	if (rc < 0) {
+		fprintf(cmd->fp, "Lost the connection to svcd, the service "
+		    "may or may not have been started\n");
+		return (1);
+	}
+	return (rc);
+}
+
+int
+svcd_forward_rc(command_t *cmd)
+{
+	if (cmd->label == NULL || cmd->ext_ac == 0) {
+		fprintf(cmd->fp, "rc requires a script and an argument\n");
+		return (1);
+	}
+	if (check_absolute(cmd, "script", cmd->label) != 0)
+		return (1);
+	return (forward(cmd, "rc", cmd->ext_ac + 2,
+	    cmd->orig_av + cmd->orig_ac - cmd->ext_ac - 2));
+}
+
+int
+svcd_forward(command_t *cmd)
+{
 	if (cmd->foreground) {
 		fprintf(cmd->fp, "-f and -d are not available when the "
 		    "service is started by svcd\n");
@@ -144,27 +187,7 @@ svcd_forward(command_t *cmd)
 	if (cmd->ext_ac > 0 && strchr(cmd->ext_av[0], '/') != NULL &&
 	    check_absolute(cmd, "command", cmd->ext_av[0]) != 0)
 		return (1);
-
-	len = svcd_address(&sou);
-	fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-	if (fd < 0 || connect(fd, (void *)&sou, len) < 0) {
-		fprintf(cmd->fp, "Unable to connect to svcd, which starts "
-		    "services from outside of the root namespace: %s\n",
-		    strerror(errno));
-		if (fd >= 0)
-			close(fd);
-		return (1);
-	}
-	/* If svcd hung up early, its reply tells why. */
-	(void)send_request(fd, cmd->orig_ac, cmd->orig_av);
-	rc = read_reply(fd, cmd->fp);
-	close(fd);
-	if (rc < 0) {
-		fprintf(cmd->fp, "Lost the connection to svcd, the service "
-		    "may or may not have been started\n");
-		return (1);
-	}
-	return (rc);
+	return (forward(cmd, "svc", cmd->orig_ac, cmd->orig_av));
 }
 
 /*
@@ -245,13 +268,18 @@ copy_output(int from, int to)
 	return (1);
 }
 
+/*
+ * Run a command and copy its output to the client.  Returns the exit code
+ * and the descriptor its output can still be read from, or -1.
+ */
 static int
-run_command(int fd, const char *path, char **av)
+run_command(int fd, const char *path, char **av, int *outputp)
 {
 	struct pollfd pfd;
 	pid_t pid, wpid;
 	int fds[2], open_output = 1, status;
 
+	*outputp = -1;
 	if (pipe2(fds, O_CLOEXEC) < 0 || (pid = fork()) < 0) {
 		syslog(LOG_ERR, "unable to run %s: %m", path);
 		return (1);
@@ -280,7 +308,7 @@ run_command(int fd, const char *path, char **av)
 	}
 	while (open_output && poll(&pfd, 1, 0) > 0)
 		open_output = copy_output(fds[0], fd);
-	close(fds[0]);
+	*outputp = fds[0];
 	if (wpid < 0)
 		return (1);
 	return (WIFEXITED(status) ? WEXITSTATUS(status) :
@@ -291,18 +319,34 @@ static void
 serve(int fd)
 {
 	char **av;
+	char buf[4096];
 	uid_t uid;
 	gid_t gid;
+	int output = -1, rc;
 
 	if (getpeereid(fd, &uid, &gid) != 0 || uid != 0) {
 		reply(fd, "svcd: Permission denied\n", 1);
 	} else if ((av = read_request(fd)) == NULL) {
 		reply(fd, "svcd: malformed request\n", 1);
 	} else if (strcmp(av[0], "svc") == 0) {
-		reply(fd, "", run_command(fd, SVCD_SVC, av));
+		rc = run_command(fd, SVCD_SVC, av, &output);
+		reply(fd, "", rc);
+	} else if (strcmp(av[0], "rc") == 0 && av[1] != NULL &&
+	    av[1][0] == '/' && av[2] != NULL) {
+		rc = run_command(fd, av[1], av + 1, &output);
+		reply(fd, "", rc);
 	} else {
 		reply(fd, "svcd: unknown request\n", 1);
 	}
+	close(fd);
+
+	/*
+	 * A demon started without svc may still write to the pipe, which
+	 * must not kill it.
+	 */
+	while (output >= 0 && (read(output, buf, sizeof(buf)) > 0 ||
+	    errno == EINTR))
+		errno = 0;
 }
 
 static int

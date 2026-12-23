@@ -76,7 +76,7 @@ main(int ac, char **av)
 int
 process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 {
-	const char *optstr = "dfhp:r:R:xst:u:g:G:l:c:mj:k:T:F:J:C:V:I:O:";
+	const char *optstr = "defhp:r:R:xst:u:g:G:l:c:mj:k:T:F:J:C:V:I:O:w";
 	struct group *grent;
 	struct passwd *pwent;
 	char *sub;
@@ -104,6 +104,9 @@ process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 			cmd->debug = 1;
 			cmd->foreground = 1;
 			break;
+		case 'e':
+			cmd->exact_label = 1;
+			break;
 		case 'f':
 			cmd->foreground = 1;
 			break;
@@ -127,6 +130,9 @@ process_cmd(command_t *cmd, FILE *fp, int ac, char **av)
 			cmd->restart_timo = strtol(optarg, NULL, 0);
 			if (cmd->restart_timo < 0)
 				cmd->restart_timo = 0;
+			break;
+		case 'w':
+			cmd->wait_start = 1;
 			break;
 		case 'x':
 			cmd->exit_mode = 1;
@@ -359,6 +365,14 @@ execute_cmd(command_t *cmd)
 		} else {
 			rc = execute_init(cmd);
 		}
+	} else if (strcmp(directive, "rc") == 0) {
+		if (cmd->cmdline == 0) {
+			fprintf(cmd->fp,
+				"rc is not accepted by a running service\n");
+			rc = 1;
+		} else {
+			rc = svcd_forward_rc(cmd);
+		}
 	} else if (strcmp(directive, "help") == 0) {
 		rc = execute_help(cmd);
 	} else if (strcmp(directive, "start") == 0) {
@@ -422,6 +436,11 @@ execute_remote(command_t *cmd, int (*func)(command_t *cmd))
 	 */
 	if (cmd->cmdline == 0) {
 		return (func(cmd));
+	}
+
+	if (cmd->exact_label && cmd->label != NULL) {
+		remote_execute(cmd, cmd->label);
+		return (remote_wait());
 	}
 
 	/*

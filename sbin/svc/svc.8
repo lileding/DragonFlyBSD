@@ -59,6 +59,10 @@ The following options are available:
 Debug mode.  Additional debug output is printed.
 This will also force
 .Fl f .
+.It Fl e
+Match the label exactly.
+Without this option most directives also affect all services whose label
+starts with the given one.
 .It Fl f
 Foreground mode.  Instead of fork/detaching the service, the service itself
 runs in the foreground when the
@@ -117,6 +121,16 @@ This option also issues a
 directive before exiting.  That is, it will still ensure that all processes
 running under the service, either direct or indirect, are dead before the
 service itself exits.
+.It Fl w
+Makes the
+.Ar init
+directive wait until the command exits, copy its output, and exit with its
+exit code, or with 128 plus the signal number if it was killed.
+This is meant for commands that leave a demon behind when they are ready.
+Cannot be combined with
+.Fl f
+or
+.Fl d .
 .It Fl s
 Causes the service demon to issue a
 .Xr sync 2
@@ -489,6 +503,16 @@ changing the logfile.
 If you wish to disable the logfile, set it to /dev/null.
 Disabling the logfile does not prevent you from viewing the
 last ~8KB and/or monitoring any logged data.
+.It Ar rc Ar script Ar arguments
+Have
+.Xr svcd 8
+run an
+.Xr rc.d 8
+script in the root jailfs namespace.
+The path of the script must be absolute.
+This is used by
+.Xr rc.subr 8 ,
+there is no need to use it directly.
 .It Ar help
 Display quick help for directives.
 .El
@@ -568,6 +592,7 @@ directive.
 .El
 .Sh SEE ALSO
 .Xr jailfs 5 ,
+.Xr rc.subr 8 ,
 .Xr svcd 8
 .Sh HISTORY
 The

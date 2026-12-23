@@ -24,7 +24,7 @@
 .\"
 .\" $FreeBSD: src/share/man/man5/rc.conf.5,v 1.197 2003/07/28 13:56:00 mbr Exp $
 .\"
-.Dd December 1, 2026
+.Dd December 23, 2026
 .Dt RC.CONF 5
 .Os
 .Sh NAME
@@ -137,6 +137,35 @@ If set to
 show
 .Dq Starting foo:
 when faststart is used (e.g., at boot time).
+.It Va rc_svc_enable
+.Pq Vt bool
+If set to
+.Dq Li YES ,
+start daemons through
+.Xr svc 8 ,
+each in a
+.Xr jailfs 5
+namespace of its own, so that stopping a service terminates all of its
+processes.
+The default is
+.Dq Li NO .
+.It Ao Ar name Ac Ns Va _svc
+.Pq Vt bool
+Overrides
+.Va rc_svc_enable
+for the service
+.Ar name .
+Services that log users in, such as
+.Xr sshd 8
+or a display manager, or that start other services, such as
+.Xr devd 8 ,
+must stay in the root namespace and need
+.Dq Li NO .
+This is the default for those in the base system.
+Services whose
+.Xr rc.d 8
+script defines its own start command are only affected if this is set to
+.Dq Li YES .
 .It Va swapfile
 .Pq Vt str
 If set to

@@ -16,6 +16,7 @@ rcvar=`set_rcvar`
 load_rc_config $name
 
 ifn="$2"
+svc_label="${name}${ifn:+.$ifn}"
 
 if [ -z "${ifn}" ]; then
 	# got no interface, run single daemon for multiple matching interfaces

@@ -49,6 +49,7 @@ if [ -z "$_file" ]; then
 	_file="$0"
 fi
 provide_list=`rcorder -p $_file`
+_rc_script_args="$*"
 
 if [ -n "${_rc_subr_loaded}" ]; then
 	return
@@ -605,6 +606,17 @@ check_startmsgs()
 #				${rc_arg}_cmd method, if that method
 #				returned a zero exit code.
 #
+#	${name}_svc	n	Start the service through svc(8) (YES/NO).
+#				Defaults to ${rc_svc_enable}, or to NO if
+#				start_cmd is set.
+#
+#	svc_label	n	Label for svc(8) instead of ${name}, needed if
+#				the script handles several instances.
+#
+#	rc_session	n	If set, run the script in the namespace of the
+#				caller even if that is a login session, e.g.
+#				because it needs the terminal.
+#
 #	required_dirs	n	If set, check for the existence of the given
 #				directories before running the default
 #				(re)start command.
@@ -701,9 +713,9 @@ dummy_rc_command()
 	return 0
 }
 
-# rc_jailfs_pid_in pids_file
+# rc_pid_in pids_file
 #	Return 0 if the current shell process is listed in pids_file.
-rc_jailfs_pid_in()
+rc_pid_in()
 {
 	local _file _pid _jpid
 
@@ -716,112 +728,85 @@ rc_jailfs_pid_in()
 	return 1
 }
 
-# rc_jailfs_valid_name name
-rc_jailfs_valid_name()
+# rc_outside_root
+#	Return 0 if jailfs is in use and the current shell process is not in
+#	the root namespace.
+rc_outside_root()
 {
-	case "$1" in
-	""|"."|".."|*/*|service.*) return 1 ;;
-	esac
+	[ -r /var/run/jailfs/jail.pids ] &&
+	    ! rc_pid_in /var/run/jailfs/jail.pids
+}
+
+# rc_use_svc
+#	Return 0 if ${name} is to be started by svc(8).  A custom start_cmd
+#	does not necessarily start a daemon, so it has to ask for this.
+rc_use_svc()
+{
+	if [ -n "$_svc" ]; then
+		checkyesno _svc
+	elif [ -n "$rc_svc_enable" ] && [ -z "$start_cmd" ]; then
+		checkyesno rc_svc_enable
+	else
+		return 1
+	fi
+}
+
+# rc_svc_running
+#	Return 0 if svc(8) has a service for ${name}.
+rc_svc_running()
+{
+	rc_use_svc && [ -S "/var/run/service.${svc_label:-${name}}.sk" ]
+}
+
+# rc_svc_exit
+#	Terminate all processes of ${name}, including its svc(8).
+rc_svc_exit()
+{
+	rc_svc_running || return 0
+	/sbin/svc -e exit "${svc_label:-${name}}" >/dev/null 2>&1
+	if rc_svc_running; then
+		warn "${name}: unable to terminate the remaining processes."
+		return 1
+	fi
 	return 0
 }
 
-# rc_jailfs_is_populated nsdir
-#	Returns 0 if confirmed populated (> 0), 1 if confirmed empty (0),
-#	or 2 if jail.events is unreadable or malformed.
-rc_jailfs_is_populated()
+# rc_svc_start command [args]
+#	Start ${name} below svc(8), which exits when all processes of the
+#	service are gone.  Returns the exit code of the command.
+rc_svc_start()
 {
-	local _k _v
-
-	[ -r "$1/jail.events" ] || return 2
-	while read _k _v; do
-		if [ "$_k" = "populated" ]; then
-			case "$_v" in
-			0) return 1 ;;
-			[1-9]*)
-				[ "$_v" -gt 0 ] 2>/dev/null && return 0
-				return 2
-				;;
-			*) return 2 ;;
-			esac
-		fi
-	done < "$1/jail.events"
-	return 2
-}
-
-# rc_jailfs_run_start cmd
-#	Run cmd inside /var/run/jailfs/services/${name} when enabled and
-#	jailfs is mounted.  Degrades with a warning when invoked from a
-#	non-root orbit, and fails closed if root-orbit setup/migration fails.
-rc_jailfs_run_start()
-{
-	local _rcmd _jdir
-
-	_rcmd=$1
-	if [ ! -r /var/run/jailfs/jail.pids ]; then
-		eval "${_rcmd}"
-		return $?
-	fi
-	if ! rc_jailfs_valid_name "${name}"; then
-		warn "${name}: invalid jailfs service name; aborting start."
-		return 1
-	fi
-	if ! rc_jailfs_pid_in /var/run/jailfs/jail.pids; then
-		warn "${name}: not in root jailfs orbit; starting in current namespace."
-		eval "${_rcmd}"
-		return $?
-	fi
-	if [ ! -w /var/run/jailfs/services/jail.pids ]; then
-		warn "${name}: /var/run/jailfs/services is unavailable; aborting start."
-		return 1
-	fi
-	_jdir="/var/run/jailfs/services/${name}"
-	if [ -L "${_jdir}" ]; then
-		warn "${name}: ${_jdir} is a symlink; refusing jailfs entry."
-		return 1
-	fi
-	if [ ! -d "${_jdir}" ]; then
-		if ! mkdir -m 0755 "${_jdir}" 2>/dev/null && [ ! -d "${_jdir}" ]; then
-			warn "${name}: unable to create ${_jdir}; aborting start."
-			return 1
-		fi
-		chmod 0755 "${_jdir}" 2>/dev/null || true
-	fi
-	( echo 0 > "${_jdir}/jail.pids" 2>/dev/null
-	  if ! rc_jailfs_pid_in "${_jdir}/jail.pids"; then
-		warn "${name}: failed to enter ${_jdir}; aborting start."
-		exit 1
-	  fi
-	  eval "${_rcmd}" )
-}
-
-# rc_jailfs_kill_service
-#	If ${name}_jailfs_kill is enabled, write 1 to jail.kill using /bin/dd
-#	so close-to-commit errors are detected.
-rc_jailfs_kill_service()
-{
-	local _jdir
-
-	[ -n "$_jailfs_kill" ] && checkyesno _jailfs_kill || return 0
-	rc_jailfs_valid_name "${name}" || return 0
-	_jdir="/var/run/jailfs/services/${name}"
-	[ -d "${_jdir}" ] && [ ! -L "${_jdir}" ] || return 0
-	[ -w "${_jdir}/jail.kill" ] || return 0
-	if ! printf '1\n' | /bin/dd of="${_jdir}/jail.kill" status=none 2>/dev/null; then
-		warn "${name}: unable to write ${_jdir}/jail.kill."
-		return 1
-	fi
-	return 0
+	# The main process may have died and left others behind.
+	rc_svc_exit || return 1
+	/sbin/svc -w -x -R 0 init "${svc_label:-${name}}" "$@"
 }
 
 run_rc_command()
 {
-	local _jailfs _jailfs_kill _use_jailfs _jailfs_stop_only
+	local _svc _svc_only _script
 
 	_return=0
 	rc_arg=$1
 	if [ -z "$name" ]; then
 		err 3 'run_rc_command: $name is not set.'
 	fi
+
+	# A daemon started from a login session would belong to the session,
+	# so have svcd(8) run the script in the root namespace.
+	#
+	case "$rc_arg" in
+	*start)
+		if [ -z "$rc_session$_rc_svc_start" ] && rc_outside_root &&
+		    [ "$(id -u)" = 0 ]; then
+			_script=$_file
+			case "$_script" in
+			/*) ;;
+			*) _script="$(pwd)/$_script" ;;
+			esac
+			exec /sbin/svc rc "$_script" $_rc_script_args
+		fi
+		;;
+	esac
 
 	# Don't repeat the first argument when passing additional command-
 	# line arguments to the command subroutines.
@@ -890,12 +875,22 @@ run_rc_command()
 	    _nice=\$${name}_nice	_user=\$${name}_user \
 	    _group=\$${name}_group	_groups=\$${name}_groups \
 	    _env=\$${name}_env 		_prepend=\$${name}_prepend \
-	    _jailfs=\$${name}_jailfs	_jailfs_kill=\$${name}_jailfs_kill
+	    _svc=\$${name}_svc
 
 	if [ -n "$_user" ]; then	# unset $_user if running as that user
 		if [ "$_user" = "$(id -un)" ]; then
 			unset _user
 		fi
+	fi
+
+					# svc(8) runs the script again for a
+					# custom start_cmd, all checks are done
+					#
+	if [ -n "$_rc_svc_start" ]; then
+		[ "$_rc_svc_start" = "$name" ] || return 0
+		unset _rc_svc_start
+		eval $start_cmd $rc_extra_args
+		exit $?
 	fi
 
 					# if ${rcvar} is set, and $1 is not
@@ -936,16 +931,17 @@ run_rc_command()
 
 			if [ -n "$_cmd" ]; then
 				debug "run_rc_command: evaluating ${_cmd}()."
-				if [ "$rc_arg" = "start" ] &&
-				    [ -n "$_jailfs" ] && checkyesno _jailfs; then
-					rc_jailfs_run_start "${_cmd} ${rc_extra_args}"
+				if [ "$rc_arg" = "start" ] && rc_use_svc; then
+					rc_svc_start /usr/bin/env \
+					    _rc_svc_start="$name" "$_file" \
+					    $_rc_script_args
 				else
 					eval $_cmd $rc_extra_args
 				fi
 				_return=$?
 				check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
 				if [ "$rc_arg" = "stop" ]; then
-					if ! rc_jailfs_kill_service; then
+					if ! rc_svc_exit; then
 						_return=1
 						check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
 					fi
@@ -1073,15 +1069,9 @@ $command $rc_flags $command_args"
 					# if the cmd failed and force
 					# isn't set, exit
 					#
-			_use_jailfs=NO
-			if [ -n "$_jailfs" ]; then
-				checkyesno _jailfs && _use_jailfs=YES
-			elif [ -n "$rc_jailfs_enable" ]; then
-				checkyesno rc_jailfs_enable && _use_jailfs=YES
-			fi
 			debug "run_rc_command: _doit: $_doit"
-			if [ "$_use_jailfs" = "YES" ]; then
-				rc_jailfs_run_start "$_doit"
+			if rc_use_svc; then
+				rc_svc_start /bin/sh -c "$_doit"
 			else
 				eval $_doit
 			fi
@@ -1096,12 +1086,10 @@ $command $rc_flags $command_args"
 			;;
 
 		stop)
-			_jailfs_stop_only=NO
+			_svc_only=
 			if [ -z "$rc_pid" ]; then
-				if [ -n "$_jailfs_kill" ] && checkyesno _jailfs_kill &&
-				    rc_jailfs_valid_name "${name}" &&
-				    rc_jailfs_is_populated "/var/run/jailfs/services/${name}"; then
-					_jailfs_stop_only=YES
+				if rc_svc_running; then
+					_svc_only=YES
 				else
 					if [ -n "$pidfile" ]; then
 						echo \
@@ -1126,8 +1114,8 @@ $command $rc_flags $command_args"
 					# send the signal to stop
 					#
 			echo "Stopping ${name}."
-			if [ "$_jailfs_stop_only" = "YES" ]; then
-				rc_jailfs_kill_service
+			if [ -n "$_svc_only" ]; then
+				rc_svc_exit
 				_return=$?
 				check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
 			else
@@ -1146,7 +1134,7 @@ $command $rc_flags $command_args"
 					# and run postcmd.
 				sleep 0.1
 				wait_for_pids $rc_pid
-				if ! rc_jailfs_kill_service; then
+				if ! rc_svc_exit; then
 					_return=1
 					check_early_term $rc_arg $_return "$rc_force" || return $(($?-1))
 				fi
@@ -1346,7 +1334,8 @@ run_rc_script()
 
 	unset	name command command_args command_interpreter \
 		extra_commands pidfile procname \
-		rcvar required_dirs required_files required_vars
+		rcvar required_dirs required_files required_vars \
+		rc_session svc_label
 	eval unset ${_arg}_cmd ${_arg}_precmd ${_arg}_postcmd
 
 	case "$_file" in

@@ -16,6 +16,8 @@ pidprefix="/var/run/moused"
 pidfile="${pidprefix}.pid"
 pidarg=
 load_rc_config $name
+: ${moused_svc:=$rc_svc_enable}
+svc_label="${name}${2:+.$2}"
 
 # Set the pid file and variable name. The second argument, if it exists, is
 # expected to be the mouse device.

@@ -17,6 +17,7 @@ load_rc_config $name
 load_rc_config network
 
 ifn="$2"
+svc_label="${name}${ifn:+.$ifn}"
 if [ -z "$ifn" ]; then
 	rcvar=`set_rcvar`  # running in master mode
 else

@@ -110,7 +110,7 @@ expect_eq "service demon namespace" "$(ns_of "${sup}")" "${NS}/services"
 svc=$(cat "${NS}/services/service.sdone/jail.pids")
 expect_eq "service namespace" "$(ns_of "${svc}")" "${NS}/services/service.sdone"
 expect_eq "environment" "$(grep -vE '^(PWD|OLDPWD|SHLVL|_)=' "${work}/fwd.env" | tr '\n' ' ')" \
-    "HOME=/ PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin "
+    "HOME=/ PATH=/sbin:/bin:/usr/sbin:/usr/bin "
 expect_eq "working directory" "$(cat "${work}/fwd.pwd")" "/"
 expect_eq "umask" "$(cat "${work}/fwd.umask")" "0022"
 expect_eq "no inherited descriptors" "$(cat "${work}/fwd.fds")" ""

@@ -24,6 +24,11 @@ in any other namespace,
 passes the command to
 .Nm ,
 which runs it and returns the output and the exit code.
+The same happens if root starts or restarts a service with
+.Xr service 8
+or by running its
+.Xr rc.d 8
+script.
 .Pp
 The command runs with the environment, resource limits, and working directory
 .Pq Pa /
@@ -70,4 +75,6 @@ Errors are reported to
 .Xr jailfs 5 ,
 .Xr ttys 5 ,
 .Xr init 8 ,
+.Xr rc.subr 8 ,
+.Xr service 8 ,
 .Xr svc 8

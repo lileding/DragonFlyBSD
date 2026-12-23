@@ -34,7 +34,7 @@
 .\" ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 .\" POSSIBILITY OF SUCH DAMAGE.
 .\"
-.Dd December 4, 2026
+.Dd December 23, 2026
 .Dt RC.SUBR 8
 .Os
 .Sh NAME
@@ -581,6 +581,42 @@ This is a generic version of
 .Va ${name}_env
 or
 .Va ${name}_nice .
+.It Sy ${name}_svc
+If set to
+.Dq Li YES ,
+.Xr svc 8
+starts the service.
+The start command and everything it leaves behind is terminated when the
+service is stopped.
+Defaults to
+.Sy rc_svc_enable
+from
+.Xr rc.conf 5 ,
+or to
+.Dq Li NO
+if
+.Sy start_cmd
+is set.
+.Pp
+If both are set, the script is run a second time to execute
+.Sy start_cmd ,
+so
+.Sy start_cmd
+does not see variables changed by
+.Sy start_precmd .
+.It Sy svc_label
+Label for
+.Xr svc 8
+instead of
+.Sy name .
+Required if the script handles several instances of a service, such as one for
+each network interface.
+.It Sy rc_session
+If root starts a service from a login session,
+.Xr svcd 8
+runs the script, without the terminal and the environment of the caller.
+If this is set, the script always runs directly, for example because it asks
+for a passphrase.
 .It Ar argument Ns Sy _cmd
 Shell commands which override the default method for
 .Ar argument .
@@ -821,7 +857,9 @@ file resides in
 .El
 .Sh SEE ALSO
 .Xr rc.conf 5 ,
-.Xr rc 8
+.Xr rc 8 ,
+.Xr svc 8 ,
+.Xr svcd 8
 .Sh HISTORY
 .Nm
 appeared in
