@@ -1277,8 +1277,12 @@ static int i915_drm_resume(struct drm_device *dev)
 	disable_rpm_wakeref_asserts(&dev_priv->runtime_pm);
 
 	ret = i915_pcode_init(dev_priv);
-	if (ret)
+	if (ret) {
+#ifdef __DragonFly__ /* Balance the wakeref bias on failed dGPU resume. */
+		enable_rpm_wakeref_asserts(&dev_priv->runtime_pm);
+#endif
 		return ret;
+	}
 
 	sanitize_gpu(dev_priv);
 
