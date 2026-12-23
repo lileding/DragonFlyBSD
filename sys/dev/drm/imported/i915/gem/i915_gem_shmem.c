@@ -483,7 +483,7 @@ static int
 shmem_pwrite(struct drm_i915_gem_object *obj,
 	     const struct drm_i915_gem_pwrite *arg)
 {
-#ifndef __DragonFly__ /* Use the VM write path in native/i915/i915_gem_dfly.c. */
+#ifndef __DragonFly__ /* Native VM copy has its own local variables. */
 	char __user *user_data = u64_to_user_ptr(arg->data_ptr);
 #ifdef __linux__
 	struct file *file = obj->base.filp;
@@ -499,6 +499,7 @@ shmem_pwrite(struct drm_i915_gem_object *obj,
 
 	/* Caller already validated user args */
 	GEM_BUG_ON(!access_ok(user_data, arg->size));
+#endif
 
 	if (!i915_gem_object_has_struct_page(obj))
 		return i915_gem_object_pwrite_phys(obj, arg);
@@ -518,6 +519,7 @@ shmem_pwrite(struct drm_i915_gem_object *obj,
 	if (obj->mm.madv != I915_MADV_WILLNEED)
 		return -EFAULT;
 
+#ifndef __DragonFly__ /* Only the initial page copy is platform-specific. */
 #ifdef __linux__
 	if (size > MAX_RW_COUNT)
 		return -EFBIG;
