@@ -469,12 +469,15 @@ drm_event_ready(struct knote *kn, long hint)
 	struct drm_file *priv = (void *)kn->kn_hook;
 
 	if (READ_ONCE(priv->minor->dev->unplugged))
-		kn->kn_flags |= EV_EOF;
+		kn->kn_flags |= EV_EOF | EV_HUP;
 	/* DRM descriptors are always write-ready, independent of queued events. */
 	if (kn->kn_filter == EVFILT_WRITE) {
 		kn->kn_data = READ_ONCE(priv->event_space);
 		return 1;
 	}
+	/* A queued event must not wake a hangup-only poll. */
+	if (kn->kn_sfflags & NOTE_HUPONLY)
+		return (kn->kn_flags & EV_HUP) != 0;
 	kn->kn_data = READ_ONCE(priv->event_bytes);
 	return kn->kn_data || (kn->kn_flags & EV_EOF);
 }

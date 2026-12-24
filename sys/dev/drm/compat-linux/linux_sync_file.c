@@ -55,6 +55,10 @@ syncfile_ready(struct knote *kn, long hint)
 {
 	struct dragonfly_sync_file *sf = (void *)kn->kn_hook;
 
+	/* A completed fence is readable, but never a hangup. */
+	if (kn->kn_sfflags & NOTE_HUPONLY)
+		return 0;
+
 	/* KNOTE may run with the fence lock held. */
 	kn->kn_data = test_bit(DMA_FENCE_FLAG_SIGNALED_BIT,
 	    &sf->base.fence->flags) ? 1 : 0;
