@@ -38,6 +38,9 @@
 #include <drm/drm_gem_ttm_helper.h>
 #include <drm/ttm/ttm_tt.h>
 #include <drm/drm_syncobj.h>
+#ifdef __DragonFly__
+#include <drm/drm_utils.h>
+#endif
 
 #include "amdgpu.h"
 #include "amdgpu_display.h"
@@ -766,6 +769,12 @@ int amdgpu_gem_mmap_ioctl(struct drm_device *dev, void *data,
  */
 unsigned long amdgpu_gem_timeout(uint64_t timeout_ns)
 {
+#ifdef __DragonFly__
+	/* Preserve infinite waits and round future deadlines past the next tick. */
+	if ((int64_t)timeout_ns < 0)
+		return MAX_SCHEDULE_TIMEOUT;
+	return drm_timeout_abs_to_jiffies(timeout_ns);
+#else
 	unsigned long timeout_jiffies;
 	ktime_t timeout;
 
@@ -783,6 +792,7 @@ unsigned long amdgpu_gem_timeout(uint64_t timeout_ns)
 		return MAX_SCHEDULE_TIMEOUT - 1;
 
 	return timeout_jiffies;
+#endif
 }
 
 int amdgpu_gem_wait_idle_ioctl(struct drm_device *dev, void *data,
