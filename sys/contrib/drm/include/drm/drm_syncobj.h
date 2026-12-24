@@ -61,10 +61,14 @@ struct drm_syncobj {
 	 * @lock: Protects &cb_list and &ev_fd_list, and write-locks &fence.
 	 */
 	spinlock_t lock;
+#ifdef __DragonFly__
+	ino_t inum;
+#else
 	/**
 	 * @file: A file backing for this syncobj.
 	 */
 	struct file *file;
+#endif
 };
 
 void drm_syncobj_free(struct kref *kref);
