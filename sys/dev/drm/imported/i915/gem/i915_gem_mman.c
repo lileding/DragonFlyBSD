@@ -241,7 +241,11 @@ static unsigned int tile_row_pages(const struct drm_i915_gem_object *obj)
  */
 int i915_gem_mmap_gtt_version(void)
 {
+#ifdef __DragonFly__ /* The native pager requires the exact MMAP_OFFSET. */
+	return 4;
+#else
 	return 5;
+#endif
 }
 
 static inline struct i915_gtt_view
