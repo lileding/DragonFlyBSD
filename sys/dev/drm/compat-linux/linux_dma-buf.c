@@ -38,6 +38,7 @@
 #include <uapi/linux/dma-buf.h>
 #include <sys/event.h>
 #include <sys/taskqueue.h>
+#include <drm/drm_anon.h>
 
 struct fileops dmabuf_fileops;
 
@@ -149,16 +150,7 @@ dmabuf_stat(struct file *fp, struct stat *sb, struct ucred *cred)
 	struct dma_buf *dmabuf = fp->private_data;
 
 	KASSERT(fp->f_type == DTYPE_DMABUF, ("fp is not DMABUF"));
-	memset(sb, 0, sizeof(*sb));
-	sb->st_ino = dmabuf->inum;
-	sb->st_mode = S_IRUSR | S_IWUSR;
-	sb->st_uid = fp->f_cred->cr_uid;
-	sb->st_gid = fp->f_cred->cr_gid;
-	sb->st_size = dmabuf->size;
-	sb->st_blksize = PAGE_SIZE;
-	sb->st_blocks = howmany(dmabuf->size, DEV_BSIZE);
-
-	return (0);
+	return drm_anon_stat(fp, sb, dmabuf->inum, dmabuf->size);
 }
 
 static int
@@ -271,7 +263,6 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 {
 	struct dma_buf *dmabuf;
 	struct file *fp;
-	globaldata_t gd;
 
 	falloc(curthread->td_lwp, &fp, NULL);
 	if (fp == NULL)
@@ -287,11 +278,7 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 	dmabuf->ops = exp_info->ops;
 	dmabuf->size = exp_info->size;
 	dmabuf->file = fp;
-	/* Share the anonymous inode space with pipes and sockets. */
-	crit_enter();
-	gd = mycpu;
-	dmabuf->inum = gd->gd_anoninum++ * ncpus + gd->gd_cpuid + 2;
-	crit_exit();
+	dmabuf->inum = drm_anon_inum();
 	INIT_LIST_HEAD(&dmabuf->attachments);
 
 	return dmabuf;

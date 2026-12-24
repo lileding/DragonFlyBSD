@@ -21,12 +21,14 @@
 #include <linux/slab.h>
 #include <linux/sync_file.h>
 #include <sys/event.h>
+#include <drm/drm_anon.h>
 
 struct dragonfly_sync_file {
 	struct sync_file base;
 	struct dma_fence_cb cb;
 	struct klist kq;
 	unsigned long flags;
+	ino_t inum;
 };
 
 static void
@@ -80,9 +82,9 @@ syncfile_kqfilter(struct file *fp, struct knote *kn)
 static int
 syncfile_stat(struct file *fp, struct stat *st, struct ucred *cred)
 {
-	memset(st, 0, sizeof(*st));
-	st->st_mode = S_IFIFO;
-	return 0;
+	struct dragonfly_sync_file *sf = fp->f_data;
+
+	return drm_anon_stat(fp, st, sf->inum, 0);
 }
 
 static int
@@ -148,9 +150,11 @@ sync_file_create(struct dma_fence *fence)
 		return NULL;
 	sf = kmalloc(sizeof(*sf), M_DRM, M_WAITOK | M_ZERO);
 	sf->base.file = fp;
+	sf->inum = drm_anon_inum();
 	sf->base.fence = dma_fence_get(fence);
 	SLIST_INIT(&sf->kq);
 	fp->f_data = sf;
+	fp->f_flag = FREAD;
 	fp->f_ops = &syncfileops;
 	return &sf->base;
 }

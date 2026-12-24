@@ -210,6 +210,7 @@
 #include <drm/drm_syncobj.h>
 #ifdef __DragonFly__ /* Collect multiple waits in a fence array. */
 #include <linux/dma-fence-array.h>
+#include <drm/drm_anon.h>
 #endif
 #include <drm/drm_utils.h>
 
@@ -581,6 +582,9 @@ int drm_syncobj_create(struct drm_syncobj **out_syncobj, uint32_t flags,
 		return -ENOMEM;
 
 	kref_init(&syncobj->refcount);
+#ifdef __DragonFly__
+	syncobj->inum = drm_anon_inum();
+#endif
 	INIT_LIST_HEAD(&syncobj->cb_list);
 	INIT_LIST_HEAD(&syncobj->ev_fd_list);
 	mtx_init(&syncobj->lock, IPL_NONE);

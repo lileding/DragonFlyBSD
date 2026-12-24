@@ -8,6 +8,7 @@
 #include <linux/export.h>
 #include <linux/file.h>
 
+#include <drm/drm_anon.h>
 #include <drm/drm_file.h>
 #include <drm/drm_syncobj.h>
 
@@ -26,12 +27,20 @@ drm_syncobj_file_close(struct file *fp)
 	return 0;
 }
 
+static int
+drm_syncobj_file_stat(struct file *fp, struct stat *st, struct ucred *cred)
+{
+	struct drm_syncobj *syncobj = fp->private_data;
+
+	return drm_anon_stat(fp, st, syncobj->inum, 0);
+}
+
 static struct fileops drm_syncobj_file_fops = {
 	.fo_read = badfo_readwrite,
 	.fo_write = badfo_readwrite,
 	.fo_ioctl = badfo_ioctl,
 	.fo_kqfilter = badfo_kqfilter,
-	.fo_stat = badfo_stat,
+	.fo_stat = drm_syncobj_file_stat,
 	.fo_close = drm_syncobj_file_close,
 	.fo_shutdown = badfo_shutdown,
 	.fo_seek = badfo_seek,
@@ -55,6 +64,7 @@ drm_syncobj_get_fd(struct drm_syncobj *syncobj, int *p_fd)
 
 	drm_syncobj_get(syncobj);
 	fp->private_data = syncobj;
+	fp->f_flag = FREAD;
 	fp->f_ops = &drm_syncobj_file_fops;
 	fd_install(fd, fp);
 	*p_fd = fd;
