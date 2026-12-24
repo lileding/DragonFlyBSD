@@ -17,9 +17,21 @@
 #include "gem/i915_gem_object.h"
 #include "gem/i915_gem_region.h"
 
-static struct vm_object *
-i915_mmap_reference(struct drm_i915_gem_object *obj, vm_memattr_t attr)
+static int
+i915_mmap_reference(struct drm_i915_gem_object *obj, vm_memattr_t attr,
+    vm_object_t *vmp)
 {
+	int ret;
+
+	ret = i915_gem_object_lock_interruptible(obj, NULL);
+	if (ret)
+		return ret;
+	/* Direct VM mappings bypass the GEM page check on fault. */
+	if (obj->mm.madv == __I915_MADV_PURGED) {
+		i915_gem_object_unlock(obj);
+		return -EFAULT;
+	}
+
 	/*
 	 * iHD keeps a WB mapping of its AVC constant buffer while requesting
 	 * a WC view.  Reuse WB only where CPU writes are coherent with the
@@ -28,8 +40,11 @@ i915_mmap_reference(struct drm_i915_gem_object *obj, vm_memattr_t attr)
 	if (attr == VM_MEMATTR_WRITE_COMBINING && !obj->pat_set_by_user &&
 	    (obj->cache_coherent & I915_BO_CACHE_COHERENT_FOR_WRITE) &&
 	    HAS_LLC(to_i915(obj->base.dev)) && i915_gem_object_is_shmem(obj))
-		return i915_vm_reference_coherent_wc(obj->base.uao);
-	return i915_vm_reference(obj->base.uao, attr);
+		*vmp = i915_vm_reference_coherent_wc(obj->base.uao);
+	else
+		*vmp = i915_vm_reference(obj->base.uao, attr);
+	i915_gem_object_unlock(obj);
+	return *vmp ? 0 : -EBUSY;
 }
 
 int
@@ -44,10 +59,10 @@ i915_dfly_mmap_ioctl_map(struct drm_i915_gem_object *obj,
 
 	if (i915_gem_object_is_readonly(obj))
 		return -EACCES;
-	vm = i915_mmap_reference(obj, (args->flags & I915_MMAP_WC) ?
-	    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_DEFAULT);
-	if (!vm)
-		return -EBUSY;
+	ret = i915_mmap_reference(obj, (args->flags & I915_MMAP_WC) ?
+	    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_DEFAULT, &vm);
+	if (ret)
+		return ret;
 	/* Keep the address hint and alignment used by DragonFly's i915. */
 	addr = round_page((vm_offset_t)curthread->td_proc->p_vmspace->vm_taddr +
 	    maxtsiz + maxdsiz);
@@ -121,7 +136,7 @@ i915_gem_mmap(struct file *filp, vm_prot_t accessprot,
 		default:
 			goto out;
 		}
-		vm = i915_mmap_reference(obj, attr);
+		i915_mmap_reference(obj, attr, &vm);
 	}
 out:
 	i915_gem_object_put(obj);
