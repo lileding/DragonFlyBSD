@@ -525,10 +525,18 @@ int drm_syncobj_find_fence(struct drm_file *file_private,
 	} while (1);
 
 	__set_current_state(TASK_RUNNING);
+#ifdef __DragonFly__
+	/* A submission can race a timeout or signal until we unlink the wait. */
+	drm_syncobj_remove_wait(syncobj, &wait);
+	if (ret)
+		dma_fence_put(wait.fence);
+	*fence = ret ? NULL : wait.fence;
+#else
 	*fence = wait.fence;
 
 	if (wait.node.next)
 		drm_syncobj_remove_wait(syncobj, &wait);
+#endif
 
 out:
 	drm_syncobj_put(syncobj);
@@ -798,8 +806,13 @@ static int drm_syncobj_import_sync_file_fence(struct drm_file *file_private,
 	if (point) {
 		struct dma_fence_chain *chain = dma_fence_chain_alloc();
 
-		if (!chain)
+		if (!chain) {
+#ifdef __DragonFly__
+			dma_fence_put(fence);
+			drm_syncobj_put(syncobj);
+#endif
 			return -ENOMEM;
+		}
 
 		drm_syncobj_add_point(syncobj, chain, fence, point);
 	} else {
