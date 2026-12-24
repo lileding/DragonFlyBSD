@@ -121,9 +121,9 @@ gfpflags_allow_blocking(const gfp_t flags)
 }
 
 /*
- * Allocate multiple contiguous pages. The DragonFly code can only do
- * multiple allocations via the free page reserve.  Linux does not appear
- * to restrict the address space, so neither do we.
+ * Keep single pages such as i915 page tables out of the low DMA
+ * reserve unless the caller requests GFP_DMA32.  Only higher orders
+ * need a physically contiguous run.
  */
 static inline struct vm_page *
 alloc_pages(gfp_t gfp_mask, unsigned int order)
@@ -131,6 +131,9 @@ alloc_pages(gfp_t gfp_mask, unsigned int order)
 	size_t bytes = PAGE_SIZE << order;
 	struct vm_page *pgs;
 	unsigned long i;
+
+	if (order == 0)
+		return alloc_page(gfp_mask);
 
 	pgs = vm_page_alloc_contig(0LLU, ~0LLU, bytes, bytes, bytes,
 				   VM_MEMATTR_DEFAULT);
