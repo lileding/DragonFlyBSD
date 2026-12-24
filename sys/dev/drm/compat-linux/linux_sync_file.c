@@ -19,7 +19,9 @@
 #include <linux/fs.h>
 #include <linux/file.h>
 #include <linux/slab.h>
+#include <linux/dma-fence-chain.h>
 #include <linux/sync_file.h>
+#include <uapi/linux/sync_file.h>
 #include <sys/event.h>
 #include <drm/drm_anon.h>
 
@@ -79,6 +81,81 @@ syncfile_kqfilter(struct file *fp, struct knote *kn)
 	return 0;
 }
 
+static void
+syncfile_fence_info(struct dma_fence *fence, struct sync_fence_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	rcu_read_lock();
+	strlcpy(info->obj_name, dma_fence_timeline_name(fence),
+	    sizeof(info->obj_name));
+	strlcpy(info->driver_name, dma_fence_driver_name(fence),
+	    sizeof(info->driver_name));
+	rcu_read_unlock();
+	info->status = dma_fence_get_status(fence);
+	if (info->status)
+		info->timestamp_ns = ktime_to_ns(dma_fence_timestamp(fence));
+}
+
+static int
+syncfile_ioctl(struct file *fp, u_long com, caddr_t data,
+    struct ucred *cred, struct sysmsg *msg)
+{
+	struct dragonfly_sync_file *sf = fp->f_data;
+	struct sync_file_info *info = (void *)data;
+	struct dma_fence *head = sf->base.fence, *chain, *fence, *base;
+	struct sync_fence_info entry, *out;
+	struct dma_fence_array *array;
+	uint64_t count = 0;
+	unsigned int i;
+
+	if (com != SYNC_IOC_FILE_INFO)
+		return ENOTTY;
+	if (info->flags || info->pad)
+		return EINVAL;
+
+	/* Check capacity before writing any entries to userspace. */
+	dma_fence_chain_for_each(chain, head) {
+		array = to_dma_fence_array(dma_fence_chain_contained(chain));
+		count += array ? array->num_fences : 1;
+	}
+	if (count > UINT32_MAX)
+		return EOVERFLOW;
+	if (!info->num_fences) {
+		info->status = dma_fence_get_status(head);
+	} else {
+		if (info->num_fences < count)
+			return EINVAL;
+		out = (void *)(uintptr_t)info->sync_fence_info;
+		info->status = 1;
+		/* Completed links may have dropped out since the count. */
+		count = 0;
+		dma_fence_chain_for_each(chain, head) {
+			base = dma_fence_chain_contained(chain);
+			dma_fence_array_for_each(fence, i, base) {
+				if (count == info->num_fences) {
+					dma_fence_put(chain);
+					return EINVAL;
+				}
+				syncfile_fence_info(fence, &entry);
+				if (info->status > 0)
+					info->status = entry.status;
+				if (copyout(&entry, &out[count], sizeof(entry))) {
+					dma_fence_put(chain);
+					return EFAULT;
+				}
+				++count;
+			}
+		}
+	}
+	info->num_fences = count;
+	rcu_read_lock();
+	ksnprintf(info->name, sizeof(info->name), "%s-%s%ju-%jd",
+	    dma_fence_driver_name(head), dma_fence_timeline_name(head),
+	    (uintmax_t)head->context, (intmax_t)head->seqno);
+	rcu_read_unlock();
+	return 0;
+}
+
 static int
 syncfile_stat(struct file *fp, struct stat *st, struct ucred *cred)
 {
@@ -113,7 +190,7 @@ syncfile_close(struct file *fp)
 static struct fileops syncfileops = {
 	.fo_read	= badfo_readwrite,
 	.fo_write	= badfo_readwrite,
-	.fo_ioctl	= badfo_ioctl,
+	.fo_ioctl	= syncfile_ioctl,
 	.fo_kqfilter	= syncfile_kqfilter,
 	.fo_stat	= syncfile_stat,
 	.fo_close	= syncfile_close,
