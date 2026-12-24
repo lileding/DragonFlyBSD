@@ -314,6 +314,9 @@ static void amdgpu_dma_buf_unmap(struct dma_buf_attachment *attach,
 	}
 }
 
+#endif /* notyet */
+
+#if defined(notyet) || defined(__DragonFly__)
 /**
  * amdgpu_dma_buf_begin_cpu_access - &dma_buf_ops.begin_cpu_access implementation
  * @dma_buf: Shared DMA buffer
@@ -355,6 +358,9 @@ static int amdgpu_dma_buf_begin_cpu_access(struct dma_buf *dma_buf,
 	return ret;
 }
 
+#endif
+
+#ifdef notyet
 static int amdgpu_dma_buf_vmap(struct dma_buf *dma_buf, struct iosys_map *map)
 {
 	struct drm_gem_object *obj = dma_buf->priv;
@@ -397,8 +403,10 @@ const struct dma_buf_ops amdgpu_dmabuf_ops = {
 	.unmap_dma_buf = amdgpu_dma_buf_unmap,
 #endif
 	.release = drm_gem_dmabuf_release,
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__)
 	.begin_cpu_access = amdgpu_dma_buf_begin_cpu_access,
+#endif
+#ifdef notyet
 	.mmap = drm_gem_dmabuf_mmap,
 	.vmap = amdgpu_dma_buf_vmap,
 	.vunmap = amdgpu_dma_buf_vunmap,
