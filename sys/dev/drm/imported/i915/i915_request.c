@@ -326,7 +326,12 @@ static enum hrtimer_restart __rq_watchdog_expired(struct hrtimer *hrtimer)
 static void
 __rq_watchdog_expired(void *arg)
 {
+#ifdef __DragonFly__
+	/* Retirement drains the callout before dropping the timeline ref. */
+	struct i915_request *rq = i915_request_get(arg);
+#else
 	struct i915_request *rq = (struct i915_request *)arg;
+#endif
 	struct intel_gt *gt = rq->engine->gt;
 
 	if (!i915_request_completed(rq)) {
@@ -358,7 +363,9 @@ static void __rq_arm_watchdog(struct i915_request *rq)
 	if (!ce->watchdog.timeout_us)
 		return;
 
+#ifndef __DragonFly__
 	i915_request_get(rq);
+#endif
 
 #ifdef __linux__
 	hrtimer_start_range_ns(&wdg->timer,
@@ -377,8 +384,13 @@ static void __rq_cancel_watchdog(struct i915_request *rq)
 {
 	struct i915_request_watchdog *wdg = &rq->watchdog;
 
+#ifdef __DragonFly__
+	/* callout_stop() can return zero even when it prevented expiry. */
+	callout_terminate(&wdg->timer.timer_callout);
+#else
 	if (hrtimer_try_to_cancel(&wdg->timer) > 0)
 		i915_request_put(rq);
+#endif
 }
 
 #if IS_ENABLED(CONFIG_DRM_I915_CAPTURE_ERROR)
