@@ -67,6 +67,7 @@ struct dma_buf {
 	size_t size;
 	struct file *file;
 	struct list_head attachments;
+	ino_t inum;
 };
 
 struct dma_buf_attachment {

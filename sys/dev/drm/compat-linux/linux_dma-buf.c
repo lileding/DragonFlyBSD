@@ -36,6 +36,9 @@
 #include <linux/poll.h>
 #include <linux/mm.h>
 #include <uapi/linux/dma-buf.h>
+#include <sys/event.h>
+#include <sys/taskqueue.h>
+#include <drm/drm_anon.h>
 #include <drm/drm_file.h>
 
 struct fileops dmabuf_fileops;
@@ -43,15 +46,10 @@ struct fileops dmabuf_fileops;
 static int
 dmabuf_stat(struct file *fp, struct stat *sb, struct ucred *cred)
 {
-STUB();
-	KASSERT(fp->f_type == DTYPE_DMABUF, ("fp is not DMABUF"));
 	struct dma_buf *dmabuf = fp->private_data;
 
-	memset(sb, 0, sizeof(*sb));
-	sb->st_size = dmabuf->size;
-	sb->st_mode = S_IFIFO;	/* XXX */
-
-	return (0);
+	KASSERT(fp->f_type == DTYPE_DMABUF, ("fp is not DMABUF"));
+	return drm_anon_stat(fp, sb, dmabuf->inum, dmabuf->size);
 }
 
 static int
@@ -179,6 +177,7 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 	dmabuf->ops = exp_info->ops;
 	dmabuf->size = exp_info->size;
 	dmabuf->file = fp;
+	dmabuf->inum = drm_anon_inum();
 	INIT_LIST_HEAD(&dmabuf->attachments);
 
 	return dmabuf;
