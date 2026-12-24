@@ -63,56 +63,116 @@ ww_mutex_init(struct ww_mutex *ww, struct ww_class *ww_class)
 {
 	lockinit(&ww->base, ww_class->name, 0, LK_CANRECURSE);
 	ww->ctx = NULL;
-	ww->stamp = 0;
+	spin_init(&ww->interlock, ww_class->name);
+	TAILQ_INIT(&ww->waiters);
 }
 
 void
 ww_mutex_destroy(struct ww_mutex *ww)
 {
+	KKASSERT(TAILQ_EMPTY(&ww->waiters));
+	spin_uninit(&ww->interlock);
 	lockuninit(&ww->base);
 }
 
+struct ww_waiter {
+	TAILQ_ENTRY(ww_waiter) link;
+	int start;
+};
+
 /*
- * Wait-die: a younger transaction backs off when it already holds a
- * different lock. Publish the stamp before a contender can decide to sleep.
- * An owner in transition is treated as older, forcing a safe retry.
+ * lockmgr wakes exclusive waiters to compete with new arrivals.  Queue
+ * first acquisitions (including retries after backoff).  Allow short
+ * bursts of reuse in the same tick to avoid a context switch on every
+ * unlock, then reserve the next acquisition for the head of the queue.
+ * The interlock protects both the queue and the owner's context.
  */
+static bool
+ww_handoff(struct ww_mutex *ww)
+{
+	struct ww_waiter *first = TAILQ_FIRST(&ww->waiters);
+
+	return first && first->start != ticks;
+}
+
+/*
+ * Called with the interlock held.
+ */
+static bool
+ww_trylock(struct ww_mutex *ww, struct ww_acquire_ctx *ctx)
+{
+	if (!lockmgr_try(&ww->base, LK_EXCLUSIVE))
+		return false;
+	if (ctx) {
+		ww->ctx = ctx;
+		ctx->acquired++;
+	}
+	return true;
+}
+
+bool
+ww_mutex_trylock_ctx(struct ww_mutex *ww, struct ww_acquire_ctx *ctx)
+{
+	bool locked;
+
+	spin_lock(&ww->interlock);
+	locked = !ww_handoff(ww) && !lockowned(&ww->base) &&
+	    ww_trylock(ww, ctx);
+	spin_unlock(&ww->interlock);
+	return locked;
+}
+
 static int
 __wwlock(struct ww_mutex *ww, struct ww_acquire_ctx *ctx, bool slow, bool intr)
 {
-	int flags = LK_EXCLUSIVE | (intr ? LK_PCATCH : 0);
-	int error;
+	struct ww_waiter waiter;
+	int flags = intr ? PCATCH : 0;
+	int error = 0;
 
 	if (ctx && lockowned(&ww->base))
 		return -EALREADY;
 	if (slow && ctx && ctx->acquired)
 		return -EDEADLK;
+
+	spin_lock(&ww->interlock);
 	if (!ctx || !ctx->acquired) {
-		error = lockmgr(&ww->base, flags);
-		if (error)
-			return -EINTR;
-	} else {
-		for (;;) {
-			tsleep_interlock(ww, intr ? PCATCH : 0);
-			error = lockmgr(&ww->base, flags | LK_NOWAIT);
-			if (!error)
+		if ((!ww_handoff(ww) || lockowned(&ww->base)) &&
+		    ww_trylock(ww, ctx))
+			goto out;
+		waiter.start = ticks;
+		TAILQ_INSERT_TAIL(&ww->waiters, &waiter, link);
+		do {
+			if (ssleep(&waiter, &ww->interlock, flags,
+			    ww->base.lk_wmesg, 0)) {
+				error = -EINTR;
 				break;
-			if (error != EBUSY)
-				return -EINTR;
-			if (ctx->stamp >= atomic_load_acq_long(&ww->stamp))
-				return -EDEADLK;
-			error = tsleep(ww, PINTERLOCKED | (intr ? PCATCH : 0),
-			    ctx->ww_class->name, 0);
-			if (error && intr)
-				return -EINTR;
+			}
+		} while (TAILQ_FIRST(&ww->waiters) != &waiter ||
+		    !ww_trylock(ww, ctx));
+		TAILQ_REMOVE(&ww->waiters, &waiter, link);
+		if (error && !lockinuse(&ww->base) &&
+		    !TAILQ_EMPTY(&ww->waiters))
+			wakeup(TAILQ_FIRST(&ww->waiters));
+	} else {
+		/*
+		 * Wait-die.  A transaction holding other locks must
+		 * recheck the owner's age after every change of owner.
+		 */
+		while (ww_handoff(ww) || !ww_trylock(ww, ctx)) {
+			if (!ww->ctx || ctx->stamp >= ww->ctx->stamp) {
+				error = -EDEADLK;
+				break;
+			}
+			if (ssleep(ww, &ww->interlock, flags,
+			    ctx->ww_class->name, 0)) {
+				error = -EINTR;
+				break;
+			}
 		}
 	}
-	if (ctx) {
-		ww->ctx = ctx;
-		atomic_store_rel_long(&ww->stamp, ctx->stamp);
-		ctx->acquired++;
-	}
-	return 0;
+out:
+	spin_unlock(&ww->interlock);
+	return error;
 }
 
 int
@@ -145,13 +205,22 @@ ww_mutex_unlock(struct ww_mutex *ww)
 {
 	struct ww_acquire_ctx *ctx;
 
+	spin_lock(&ww->interlock);
+	/* A nested, contextless acquisition still belongs to the outer ctx. */
+	if (!lockmgr_oneexcl(&ww->base)) {
+		lockmgr(&ww->base, LK_RELEASE);
+		spin_unlock(&ww->interlock);
+		return;
+	}
 	ctx = ww->ctx;
 	if (ctx) {
 		KKASSERT(ctx->acquired > 0);
 		--ctx->acquired;
 		ww->ctx = NULL;
-		atomic_store_rel_long(&ww->stamp, 0);
 	}
 	lockmgr(&ww->base, LK_RELEASE);
+	if (!TAILQ_EMPTY(&ww->waiters))
+		wakeup(TAILQ_FIRST(&ww->waiters));
+	spin_unlock(&ww->interlock);
 	wakeup(ww);
 }
