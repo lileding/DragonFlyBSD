@@ -54,8 +54,6 @@ typedef struct rcu_pcpu {
 	struct rcu_queue pending;
 	struct rcu_queue waiting;
 	unsigned long state;
-	unsigned int last_enqueue;
-	unsigned int batch_ticks;
 	uint64_t submitted;
 	uint64_t completed;
 	int	running;
@@ -195,9 +193,9 @@ rcu_barrier(void)
 }
 
 /*
- * Only the owning CPU touches the queues, in a critical section. Freeze a
- * batch before requesting a grace period. Its youngest entry must also have
- * aged for a second. Later arrivals cannot extend this batch's wait.
+ * Only the owning CPU touches the queues, in a critical section.  Freeze
+ * the batch before requesting a grace period.  Later arrivals, including
+ * callbacks requeued below, must wait for their own grace period.
  */
 static void
 rcu_timer(void *arg)
@@ -208,15 +206,16 @@ rcu_timer(void *arg)
 	crit_enter();
 	if (STAILQ_EMPTY(&rcu->waiting) && !STAILQ_EMPTY(&rcu->pending)) {
 		STAILQ_CONCAT(&rcu->waiting, &rcu->pending);
-		rcu->batch_ticks = rcu->last_enqueue;
 		rcu->state = get_state_synchronize_rcu();
 	}
-	if (!STAILQ_EMPTY(&rcu->waiting) && rcu_poll_grace(rcu->state) &&
-	    (unsigned int)ticks - rcu->batch_ticks >= hz) {
+	if (!STAILQ_EMPTY(&rcu->waiting) && rcu_poll_grace(rcu->state)) {
 		while ((head = STAILQ_FIRST(&rcu->waiting)) != NULL) {
 			/* The callback can free or requeue this very head. */
 			STAILQ_REMOVE_HEAD(&rcu->waiting, entry);
+			/* running stays set, so no other timer can drain this batch. */
+			crit_exit();
 			head->func(head);
+			crit_enter();
 			cpu_sfence();
 			WRITE_ONCE(rcu->completed, rcu->completed + 1);
 		}
@@ -242,7 +241,6 @@ call_rcu(struct rcu_head *head, void (*func)(struct rcu_head *))
 	rcu = &rcupcpu[mycpuid];
 	head->func = func;
 	STAILQ_INSERT_TAIL(&rcu->pending, head, entry);
-	rcu->last_enqueue = ticks;
 	cpu_sfence();
 	WRITE_ONCE(rcu->submitted, rcu->submitted + 1);
 	if (!rcu->running) {
