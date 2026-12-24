@@ -35,6 +35,7 @@
 #include <linux/seq_file.h>
 #include <linux/poll.h>
 #include <linux/mm.h>
+#include <uapi/linux/dma-buf.h>
 
 struct fileops dmabuf_fileops;
 
@@ -75,8 +76,47 @@ static int
 dmabuf_ioctl(struct file *fp, u_long com, caddr_t data,
 	    struct ucred *cred, struct sysmsg *msgv)
 {
-	kprintf("dmabuf_ioctl: com=%lu\n", com);
-	return (EBADF);
+	struct dma_buf *buf = fp->private_data;
+	enum dma_data_direction dir;
+	uint64_t flags;
+	long ret = 0;
+
+	if (com != DMA_BUF_IOCTL_SYNC)
+		return ENOTTY;
+	flags = ((struct dma_buf_sync *)data)->flags;
+	if (flags & ~DMA_BUF_SYNC_VALID_FLAGS_MASK)
+		return EINVAL;
+
+	switch (flags & DMA_BUF_SYNC_RW) {
+	case DMA_BUF_SYNC_READ:
+		dir = DMA_FROM_DEVICE;
+		break;
+	case DMA_BUF_SYNC_WRITE:
+		dir = DMA_TO_DEVICE;
+		break;
+	case DMA_BUF_SYNC_RW:
+		dir = DMA_BIDIRECTIONAL;
+		break;
+	default:
+		return EINVAL;
+	}
+
+	if (flags & DMA_BUF_SYNC_END) {
+		if (buf->ops->end_cpu_access)
+			ret = buf->ops->end_cpu_access(buf, dir);
+	} else {
+		if (buf->ops->begin_cpu_access)
+			ret = buf->ops->begin_cpu_access(buf, dir);
+		/* Exporters may handle cache maintenance only. */
+		if (!ret && buf->resv) {
+			ret = dma_resv_wait_timeout(buf->resv,
+			    dma_resv_usage_rw(dir != DMA_FROM_DEVICE),
+			    true, MAX_SCHEDULE_TIMEOUT);
+			if (ret >= 0)
+				return ret ? 0 : ETIMEDOUT;
+		}
+	}
+	return ret == -ERESTARTSYS ? ERESTART : -ret;
 }
 
 static int
@@ -130,6 +170,7 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 
 	dmabuf = kmalloc(sizeof(struct dma_buf), M_DRM, M_WAITOK);
 	fp->f_type = DTYPE_DMABUF;
+	fp->f_flag = FFLAGS(exp_info->flags & O_ACCMODE);
 	fp->f_ops = &dmabuf_fileops;
 	fp->private_data = dmabuf;
 	dmabuf->resv = exp_info->resv;
