@@ -99,83 +99,45 @@ clear_and_wake_up_bit(int bit, unsigned long *word)
 #define wake_up_interruptible(eq)	wake_up(eq)
 #define wake_up_interruptible_all(eq)	wake_up_all(eq)
 
-void __wait_event_prefix(wait_queue_head_t *wq, int flags);
+int linux_wait_event_sleep(int flags, long timeout);
 void prepare_to_wait(wait_queue_head_t *q, wait_queue_entry_t *wait, int state);
 void finish_wait(wait_queue_head_t *q, wait_queue_entry_t *wait);
 
 /*
- * wait_event_interruptible_timeout:
- * - The process is put to sleep until the condition evaluates to true.
- * - The condition is checked each time the waitqueue wq is woken up.
- * - wake_up has to be called after changing any variable that could change
- * the result of the wait condition.
- *
- * returns:
- *   - 0 if the timeout elapsed
- *   - the remaining jiffies if the condition evaluated to true before
- *   the timeout elapsed.
- *   - remaining jiffies are always at least 1
- *   - -ERESTARTSYS if interrupted by a signal (when PCATCH is set in flags)
-*/
-#define __wait_event_common(wq, condition, timeout_jiffies, flags,	\
-			    locked)					\
+ * A wakeup removes the entry even if another waiter on the same queue
+ * was the one whose condition became true.  Requeue before each check
+ * and charge all retries to the original timeout.
+ */
+#define __wait_event_common(wq, condition, timeout, flags)		\
 ({									\
-	int start_jiffies, elapsed_jiffies, remaining_jiffies, ret;	\
-	bool timeout_expired = false;					\
-	bool interrupted = false;					\
-	long retval;							\
-	int __wait_state;							\
-	DEFINE_WAIT(tmp_wq);						\
+	DEFINE_WAIT(__wait);						\
+	const int __state = ((flags) & PCATCH) ? TASK_INTERRUPTIBLE :	\
+	    TASK_UNINTERRUPTIBLE;					\
+	long __left = (timeout);					\
+	int __error = 0;						\
 									\
-	start_jiffies = ticks;						\
-	__wait_state = (flags & PCATCH) ? TASK_INTERRUPTIBLE : TASK_UNINTERRUPTIBLE; \
-	prepare_to_wait(&wq, &tmp_wq, __wait_state);				\
+	for (;;) {							\
+		u64 __start = get_jiffies_64();				\
 									\
-	while (1) {							\
-		__wait_event_prefix(&wq, flags);			\
-									\
-		if (condition)						\
-			break;						\
-									\
-		tsleep_interlock(current, flags);			\
-									\
-		if ((timeout_jiffies) != 0) {				\
-			ret = tsleep(current, PINTERLOCKED|flags, "lwe", timeout_jiffies);	\
-		} else {						\
-			ret = tsleep(current, PINTERLOCKED|flags, "lwe", hz);\
-			if (ret == EWOULDBLOCK) {			\
-				/*kprintf("F");*/			\
-				/*print_backtrace(-1);*/		\
-				ret = 0;				\
-			}						\
-		}							\
-									\
-		if (ret == EINTR || ret == ERESTART) {			\
-			interrupted = true;				\
+		prepare_to_wait(&(wq), &__wait, __state);		\
+		if (condition) {					\
+			if (!__left)					\
+				__left = 1;				\
 			break;						\
 		}							\
-		if (ret == EWOULDBLOCK) {				\
-			timeout_expired = true;				\
+		if (!__left)						\
+			break;						\
+		if (__error == EINTR || __error == ERESTART) {		\
+			__left = -ERESTARTSYS;				\
 			break;						\
 		}							\
+		__error = linux_wait_event_sleep(flags, __left);	\
+		if (__left != MAX_SCHEDULE_TIMEOUT)			\
+			__left -= min_t(u64, __left,			\
+			    get_jiffies_64() - __start);		\
 	}								\
-									\
-	elapsed_jiffies = ticks - start_jiffies;			\
-	remaining_jiffies = timeout_jiffies - elapsed_jiffies;		\
-	if (remaining_jiffies <= 0)					\
-		remaining_jiffies = 1;					\
-									\
-	if (timeout_expired)						\
-		retval = 0;						\
-	else if (interrupted)						\
-		retval = -ERESTARTSYS;					\
-	else if (timeout_jiffies > 0)					\
-		retval = remaining_jiffies;				\
-	else								\
-		retval = 1;						\
-									\
-	finish_wait(&wq, &tmp_wq);					\
-	retval;								\
+	finish_wait(&(wq), &__wait);					\
+	__left;								\
 })
 
 /* Register the sleeper before dropping the condition's protecting lock. */
@@ -183,52 +145,55 @@ void finish_wait(wait_queue_head_t *q, wait_queue_entry_t *wait);
 	DEFINE_WAIT(__wait);					\
 	while (!(condition)) {					\
 		prepare_to_wait(&(wq), &__wait, TASK_UNINTERRUPTIBLE); \
-		tsleep_interlock(current, 0);			\
 		spin_unlock_irq(&(lk));				\
-		tsleep(current, PINTERLOCKED, "drmvbl", 0);	\
+		linux_wait_event_sleep(0, MAX_SCHEDULE_TIMEOUT);	\
 		spin_lock_irq(&(lk));				\
 	}							\
 	finish_wait(&(wq), &__wait);				\
 } while (0)
 
 #define wait_event(wq, condition)					\
-		__wait_event_common(wq, condition, 0, 0, false)
+		__wait_event_common(wq, condition, MAX_SCHEDULE_TIMEOUT, 0)
 
 #define wait_event_timeout(wq, condition, timeout)			\
-		__wait_event_common(wq, condition, timeout, 0, false)
-
-#define wait_event_killable(wq, condition)				\
-({									\
-	long retval;							\
-									\
-	retval = __wait_event_common(wq, condition, 0, PCATCH, false);	\
-	if (retval != -ERESTARTSYS)					\
-		retval = 0;						\
-	retval;								\
-})
+		__wait_event_common(wq, condition, timeout, 0)
 
 #define wait_event_interruptible(wq, condition)				\
 ({									\
-	long retval;							\
+	long __res = __wait_event_common(wq, condition,			\
+	    MAX_SCHEDULE_TIMEOUT, PCATCH);				\
 									\
-	retval = __wait_event_common(wq, condition, 0, PCATCH, false);	\
-	if (retval != -ERESTARTSYS)					\
-		retval = 0;						\
-	retval;								\
+	__res < 0 ? __res : 0;						\
 })
 
+#define wait_event_killable(wq, condition)				\
+		wait_event_interruptible(wq, condition)
+
+/* The caller holds the queue lock on entry, during checks and on return. */
 #define wait_event_interruptible_locked(wq, condition)			\
 ({									\
-	long retval;							\
+	DEFINE_WAIT(__wait);						\
+	int __error = 0;						\
 									\
-	retval = __wait_event_common(wq, condition, 0, PCATCH, true);	\
-	if (retval != -ERESTARTSYS)					\
-		retval = 0;						\
-	retval;								\
+	while (!(condition)) {						\
+		if (__error == EINTR || __error == ERESTART) {		\
+			__error = -ERESTARTSYS;				\
+			break;						\
+		}							\
+		if (list_empty(&__wait.entry))				\
+			__add_wait_queue(&(wq), &__wait);		\
+		set_current_state(TASK_INTERRUPTIBLE);			\
+		spin_unlock(&(wq).lock);				\
+		__error = linux_wait_event_sleep(PCATCH, MAX_SCHEDULE_TIMEOUT); \
+		spin_lock(&(wq).lock);					\
+	}								\
+	set_current_state(TASK_RUNNING);					\
+	list_del_init(&__wait.entry);					\
+	__error == -ERESTARTSYS ? __error : 0;				\
 })
 
 #define wait_event_interruptible_timeout(wq, condition, timeout)	\
-		__wait_event_common(wq, condition, timeout, PCATCH, false)
+		__wait_event_common(wq, condition, timeout, PCATCH)
 
 static inline int
 waitqueue_active(wait_queue_head_t *q)

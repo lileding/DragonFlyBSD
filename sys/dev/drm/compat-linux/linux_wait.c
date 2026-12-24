@@ -71,16 +71,19 @@ __wake_up_core(wait_queue_head_t *q, int num_to_wake_up)
 	}
 }
 
-void
-__wait_event_prefix(wait_queue_head_t *wq, int flags)
+/* Serialize the final state check and sleep with wake_up_process(). */
+int
+linux_wait_event_sleep(int flags, long timeout)
 {
-	lockmgr(&wq->lock, LK_EXCLUSIVE);
-	if (flags & PCATCH) {
-		set_current_state(TASK_INTERRUPTIBLE);
-	} else {
-		set_current_state(TASK_UNINTERRUPTIBLE);
-	}
-	lockmgr(&wq->lock, LK_RELEASE);
+	struct task_struct *task = current;
+	int error = 0;
+
+	spin_lock(&task->kt_spin);
+	if (task->state != TASK_RUNNING)
+		error = ssleep(task, &task->kt_spin, flags, "lwe",
+		    linux_timeout_slice(timeout));
+	spin_unlock(&task->kt_spin);
+	return error;
 }
 
 void
