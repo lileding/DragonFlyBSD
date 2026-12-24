@@ -39,6 +39,7 @@
 #include <sys/event.h>
 #include <sys/taskqueue.h>
 #include <drm/drm_anon.h>
+#include <drm/drm_file.h>
 
 struct fileops dmabuf_fileops;
 
@@ -216,7 +217,7 @@ dmabuf_ioctl(struct file *fp, u_long com, caddr_t data,
 				return ret ? 0 : ETIMEDOUT;
 		}
 	}
-	return ret == -ERESTARTSYS ? ERESTART : -ret;
+	return drm_errno_native(ret);
 }
 
 static int

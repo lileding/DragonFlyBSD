@@ -304,12 +304,12 @@ void drm_file_update_pid(struct drm_file *priv)
 		WRITE_ONCE(priv->pid, curproc->p_pid);
 }
 
-/* Translate Linux internal -ERESTARTSYS to DragonFly ERESTART for devfs. */
-static int
+/* ERESTARTSYS leaves the restart decision to the signal disposition. */
+int
 drm_errno_native(int ret)
 {
 	if (ret == -ERESTARTSYS || ret == ERESTARTSYS)
-		return ERESTART;
+		return iscaught(curthread->td_lwp) == EINTR ? EINTR : ERESTART;
 	return ret < 0 ? -ret : ret;
 }
 
