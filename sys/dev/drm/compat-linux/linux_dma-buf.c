@@ -36,8 +36,112 @@
 #include <linux/poll.h>
 #include <linux/mm.h>
 #include <uapi/linux/dma-buf.h>
+#include <sys/event.h>
+#include <sys/taskqueue.h>
 
 struct fileops dmabuf_fileops;
+
+/* Each knote follows one conflicting fence at a time. */
+struct dmabuf_poll {
+	struct klist kq;
+	struct dma_fence *fence;
+	struct dma_fence_cb cb;
+	struct task task;
+	struct taskqueue *tq;
+};
+
+static void
+dmabuf_notify(void *arg, int pending)
+{
+	struct dmabuf_poll *p = arg;
+
+	KNOTE(&p->kq, 0);
+}
+
+static void
+dmabuf_signal(struct dma_fence *fence, struct dma_fence_cb *cb)
+{
+	struct dmabuf_poll *p = container_of(cb, struct dmabuf_poll, cb);
+
+	/* The filter may acquire fence locks. Run it outside the callback. */
+	taskqueue_enqueue(p->tq, &p->task);
+}
+
+static void
+dmabuf_disarm(struct dmabuf_poll *p)
+{
+	if (p->fence) {
+		dma_fence_remove_callback(p->fence, &p->cb);
+		dma_fence_put(p->fence);
+		p->fence = NULL;
+	}
+}
+
+static void
+dmabuf_detach(struct knote *kn)
+{
+	struct dmabuf_poll *p = (void *)kn->kn_hook;
+
+	knote_remove(&p->kq, kn);
+	dmabuf_disarm(p);
+	taskqueue_drain(p->tq, &p->task);
+	kfree(p);
+}
+
+static int
+dmabuf_ready(struct knote *kn, long hint)
+{
+	struct dmabuf_poll *p = (void *)kn->kn_hook;
+	struct dma_buf *buf = kn->kn_fp->private_data;
+	struct dma_resv_iter cursor;
+	struct dma_fence *fence;
+
+	if (kn->kn_sfflags & NOTE_HUPONLY) {
+		dmabuf_disarm(p);
+		return 0;
+	}
+
+	/* Recheck the reservation on every poll, including cached knotes. */
+	dma_resv_iter_begin(&cursor, buf->resv,
+	    dma_resv_usage_rw(kn->kn_filter == EVFILT_WRITE));
+	dma_resv_for_each_fence_unlocked(&cursor, fence) {
+		if (fence == p->fence)
+			break;
+		dmabuf_disarm(p);
+		/* If completion raced registration, continue to the next fence. */
+		if (!dma_fence_add_callback(fence, &p->cb, dmabuf_signal)) {
+			p->fence = dma_fence_get(fence);
+			break;
+		}
+	}
+	if (!fence)
+		dmabuf_disarm(p);
+	kn->kn_data = fence == NULL;
+	dma_resv_iter_end(&cursor);
+	return kn->kn_data;
+}
+
+static int
+dmabuf_kqfilter(struct file *fp, struct knote *kn)
+{
+	static struct filterops ops = {
+		FILTEROP_ISFD | FILTEROP_MPSAFE, NULL, dmabuf_detach, dmabuf_ready
+	};
+	struct dma_buf *buf = fp->private_data;
+	struct dmabuf_poll *p;
+
+	if (!buf->resv || (kn->kn_filter != EVFILT_READ &&
+	    kn->kn_filter != EVFILT_WRITE))
+		return EOPNOTSUPP;
+	p = kmalloc(sizeof(*p), M_DRM, M_WAITOK | M_ZERO);
+	p->tq = taskqueue_thread[mycpuid];
+	TASK_INIT(&p->task, 0, dmabuf_notify, p);
+	SLIST_INIT(&p->kq);
+	kn->kn_fop = &ops;
+	kn->kn_hook = (caddr_t)p;
+	knote_insert(&p->kq, kn);
+	return 0;
+}
 
 static int
 dmabuf_stat(struct file *fp, struct stat *sb, struct ucred *cred)
@@ -156,7 +260,7 @@ struct fileops dmabuf_fileops = {
 	.fo_read	= badfo_readwrite,
 	.fo_write	= badfo_readwrite,
 	.fo_ioctl	= dmabuf_ioctl,
-	.fo_kqfilter	= badfo_kqfilter,
+	.fo_kqfilter	= dmabuf_kqfilter,
 	.fo_stat	= dmabuf_stat,
 	.fo_close	= dmabuf_close,
 	.fo_seek	= dmabuf_seek,
