@@ -301,7 +301,17 @@ static void *i915_gem_object_map_page(struct drm_i915_gem_object *obj,
 		 * So if the page is beyond the 32b boundary, make an explicit
 		 * vmap.
 		 */
-#ifdef notyet
+#ifdef __DragonFly__
+		/* Private objects can have WB pages without a backing VM object. */
+		if (n_pages == 1) {
+			page = sg_page(obj->mm.pages->sgl);
+			if (!(page->flags & PG_FICTITIOUS) &&
+			    page->pat_mode == VM_MEMATTR_DEFAULT &&
+			    (!obj->base.uao ||
+			     obj->base.uao->memattr == VM_MEMATTR_DEFAULT))
+				return page_address(page);
+		}
+#elif defined(notyet)
 		if (n_pages == 1 && !PageHighMem(sg_page(obj->mm.pages->sgl)))
 			return page_address(sg_page(obj->mm.pages->sgl));
 #endif
