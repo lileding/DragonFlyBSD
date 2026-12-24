@@ -44,6 +44,8 @@
 
 #include <sys/errno.h>
 #include <sys/types.h>
+#include <sys/queue.h>
+#include <sys/spinlock.h>
 #include <machine/atomic.h>
 
 struct ww_class {
@@ -72,8 +74,8 @@ ww_ctx_assert_held(struct ww_acquire_ctx *ctx)
 struct ww_mutex {
 	struct lock		base;
 	struct ww_acquire_ctx	*ctx;
-	u_long			stamp;
-	int			unused01;
+	struct spinlock		interlock;
+	TAILQ_HEAD(, ww_waiter)	waiters;
 };
 
 #define DEFINE_WW_CLASS(classname)	\
@@ -105,19 +107,8 @@ ww_mutex_is_locked(struct ww_mutex *ww)
 	return (lockstatus(&ww->base, NULL) != 0);
 }
 
-static inline bool
-ww_mutex_trylock_ctx(struct ww_mutex *ww, struct ww_acquire_ctx *ctx)
-{
-	if (lockowned(&ww->base) ||
-	    lockmgr(&ww->base, LK_EXCLUSIVE | LK_NOWAIT))
-		return false;
-	if (ctx) {
-		ww->ctx = ctx;
-		atomic_store_rel_long(&ww->stamp, ctx->stamp);
-		ctx->acquired++;
-	}
-	return true;
-}
+extern bool ww_mutex_trylock_ctx(struct ww_mutex *ww,
+			struct ww_acquire_ctx *ctx);
 
 #define __ww_trylock(ww, ctx, ...) ww_mutex_trylock_ctx((ww), (ctx))
 #define ww_mutex_trylock(...) __ww_trylock(__VA_ARGS__, NULL, NULL)
