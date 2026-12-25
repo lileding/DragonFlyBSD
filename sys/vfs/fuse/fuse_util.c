@@ -72,168 +72,94 @@ fuse_forget_node(struct fuse_mount *fmp, uint64_t ino, uint64_t nlookup,
 	ffi->nlookup = nlookup;
 
 	error = fuse_ipc_tx_noreply(fip);
-	if (error)
-		return error;
-	fuse_ipc_put(fip);
-
-	return 0;
+	return error;
 }
 
-/*
- * Ignore FUSE_COMPAT_XXX which seem to exist for backward compatibility
- * for ancient versions of FUSE protocol.
- */
-int
-fuse_audit_length(struct fuse_in_header *ihd, struct fuse_out_header *ohd)
+/* Includes the reply header. Zero denotes an unsupported operation. */
+size_t
+fuse_reply_maxlen(const struct fuse_in_header *ihd)
 {
-	size_t len = ohd->len - sizeof(struct fuse_out_header);
-	bool res;
+	const size_t hdr = sizeof(struct fuse_out_header);
+	const struct fuse_getxattr_in *xattr;
 
 	switch (ihd->opcode) {
 	case FUSE_LOOKUP:
-		res = (len == sizeof(struct fuse_entry_out));
-		break;
-	case FUSE_FORGET:
-		res = true;
-		break;
-	case FUSE_GETATTR:
-		res = (len == sizeof(struct fuse_attr_out));
-		break;
-	case FUSE_SETATTR:
-		res = (len == sizeof(struct fuse_attr_out));
-		break;
-	case FUSE_READLINK:
-		res = (len <= PAGE_SIZE);
-		break;
 	case FUSE_SYMLINK:
-		res = (len == sizeof(struct fuse_entry_out));
-		break;
 	case FUSE_MKNOD:
-		res = (len == sizeof(struct fuse_entry_out));
-		break;
 	case FUSE_MKDIR:
-		res = (len == sizeof(struct fuse_entry_out));
-		break;
-	case FUSE_UNLINK:
-		res = (len == 0);
-		break;
-	case FUSE_RMDIR:
-		res = (len == 0);
-		break;
-	case FUSE_RENAME:
-		res = (len == 0);
-		break;
 	case FUSE_LINK:
-		res = (len == sizeof(struct fuse_entry_out));
-		break;
+		return (hdr + sizeof(struct fuse_entry_out));
+	case FUSE_GETATTR:
+	case FUSE_SETATTR:
+		return (hdr + sizeof(struct fuse_attr_out));
+	case FUSE_READLINK:
+		return (hdr + PAGE_SIZE);
 	case FUSE_OPEN:
-		res = (len == sizeof(struct fuse_open_out));
-		break;
-	case FUSE_READ:
-		res = (len <= ((struct fuse_read_in*)(ihd + 1))->size);
-		break;
-	case FUSE_WRITE:
-		res = (len == sizeof(struct fuse_write_out));
-		break;
-	case FUSE_STATFS:
-		res = (len == sizeof(struct fuse_statfs_out));
-		break;
-	case FUSE_RELEASE:
-		res = (len == 0);
-		break;
-	case FUSE_FSYNC:
-		res = (len == 0);
-		break;
-	case FUSE_SETXATTR:
-		res = (len == 0);
-		break;
-	case FUSE_GETXATTR:
-		res = true;
-		break;
-	case FUSE_LISTXATTR:
-		res = true;
-		break;
-	case FUSE_REMOVEXATTR:
-		res = (len == 0);
-		break;
-	case FUSE_FLUSH:
-		res = (len == 0);
-		break;
-	case FUSE_INIT:
-		res = (len == sizeof(struct fuse_init_out));
-		break;
 	case FUSE_OPENDIR:
-		res = (len == sizeof(struct fuse_open_out));
-		break;
+		return (hdr + sizeof(struct fuse_open_out));
+	case FUSE_READ:
 	case FUSE_READDIR:
-		res = (len <= ((struct fuse_read_in*)(ihd + 1))->size);
-		break;
-	case FUSE_RELEASEDIR:
-		res = (len == 0);
-		break;
-	case FUSE_FSYNCDIR:
-		res = (len == 0);
-		break;
-	case FUSE_GETLK:
-		res = false;
-		break;
-	case FUSE_SETLK:
-		res = false;
-		break;
-	case FUSE_SETLKW:
-		res = false;
-		break;
-	case FUSE_ACCESS:
-		res = (len == 0);
-		break;
+		if (ihd->len < sizeof(*ihd) + sizeof(struct fuse_read_in))
+			return (0);
+		return (hdr + ((const struct fuse_read_in *)(ihd + 1))->size);
+	case FUSE_WRITE:
+		return (hdr + sizeof(struct fuse_write_out));
+	case FUSE_STATFS:
+		return (hdr + sizeof(struct fuse_statfs_out));
+	case FUSE_GETXATTR:
+	case FUSE_LISTXATTR:
+		if (ihd->len < sizeof(*ihd) + sizeof(*xattr))
+			return (0);
+		xattr = (const struct fuse_getxattr_in *)(ihd + 1);
+		return (hdr + (xattr->size ? xattr->size :
+		    sizeof(struct fuse_getxattr_out)));
+	case FUSE_INIT:
+		return (hdr + sizeof(struct fuse_init_out));
 	case FUSE_CREATE:
-		res = (len == sizeof(struct fuse_entry_out) +
+		return (hdr + sizeof(struct fuse_entry_out) +
 		    sizeof(struct fuse_open_out));
-		break;
-	case FUSE_INTERRUPT:
-		res = false;
-		break;
-	case FUSE_BMAP:
-		res = false;
-		break;
+	case FUSE_UNLINK:
+	case FUSE_RMDIR:
+	case FUSE_RENAME:
+	case FUSE_RELEASE:
+	case FUSE_FSYNC:
+	case FUSE_SETXATTR:
+	case FUSE_REMOVEXATTR:
+	case FUSE_FLUSH:
+	case FUSE_RELEASEDIR:
+	case FUSE_FSYNCDIR:
+	case FUSE_ACCESS:
 	case FUSE_DESTROY:
-		res = (len == 0);
-		break;
-	case FUSE_IOCTL:
-		res = false;
-		break;
-	case FUSE_POLL:
-		res = false;
-		break;
-	case FUSE_NOTIFY_REPLY:
-		res = false;
-		break;
-	case FUSE_BATCH_FORGET:
-		res = false;
-		break;
-	case FUSE_FALLOCATE:
-		res = false;
-		break;
-	case FUSE_READDIRPLUS:
-		res = false;
-		break;
-	case FUSE_RENAME2:
-		res = false;
-		break;
-	case FUSE_LSEEK:
-		res = false;
-		break;
-	case FUSE_COPY_FILE_RANGE:
-		res = false;
-		break;
+		return (hdr);
 	default:
-		fuse_panic("Invalid opcode %d", ihd->opcode);
-		break;
+		return (0);
 	}
+}
 
-	if (!res)
-		return -1;
-	return 0;
+int
+fuse_audit_length(struct fuse_in_header *ihd, struct fuse_out_header *ohd)
+{
+	size_t maxlen;
+
+	if (ohd->len < sizeof(*ohd))
+		return (-1);
+	if (ihd->opcode == FUSE_FORGET)
+		return (0);
+	maxlen = fuse_reply_maxlen(ihd);
+	switch (ihd->opcode) {
+	case FUSE_READLINK:
+	case FUSE_READ:
+	case FUSE_READDIR:
+		return (ohd->len <= maxlen ? 0 : -1);
+	case FUSE_GETXATTR:
+	case FUSE_LISTXATTR:
+		if (maxlen && ((const struct fuse_getxattr_in *)(ihd + 1))->size)
+			return (ohd->len <= maxlen ? 0 : -1);
+		/* A size query returns exactly one fuse_getxattr_out. */
+		/* FALLTHROUGH */
+	default:
+		return (ohd->len == maxlen ? 0 : -1);
+	}
 }
 
 const char*

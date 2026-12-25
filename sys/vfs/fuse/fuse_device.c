@@ -32,7 +32,7 @@
 #include <sys/devfs.h>
 #include <sys/uio.h>
 
-static int fuse_cdevpriv_close(struct fuse_mount*);
+static void fuse_cdevpriv_close(struct fuse_mount*);
 static struct cdev *fuse_dev;
 
 static void
@@ -40,8 +40,8 @@ fuse_cdevpriv_dtor(void *data)
 {
 	struct fuse_mount *fmp = data;
 
-	if (!fuse_cdevpriv_close(fmp))
-		fuse_mount_free(fmp);
+	fuse_cdevpriv_close(fmp);
+	fuse_mount_free(fmp);
 }
 
 static int
@@ -50,10 +50,8 @@ fuse_device_open(struct dev_open_args *ap)
 	struct fuse_mount *fmp;
 	struct file *fp = ap->a_fpp ? *ap->a_fpp : NULL;
 
-	fmp = kmalloc(sizeof(*fmp), M_TEMP, M_WAITOK | M_ZERO);
+	fmp = fuse_mount_alloc(&fuse_dev_transport_ops, NULL);
 	KKASSERT(fmp);
-
-	refcount_init(&fmp->refcnt, 1);
 	devfs_set_cdevpriv(fp, fmp, fuse_cdevpriv_dtor);
 	fuse_dbg("open %s\n", ap->a_head.a_dev->si_name);
 
@@ -78,42 +76,51 @@ fuse_device_close(struct dev_close_args *ap)
 	return 0;
 }
 
-static int
+static void
 fuse_cdevpriv_close(struct fuse_mount *fmp)
 {
-	if (!fmp->devvp) {
-		fuse_print("/dev/%s not associated with FUSE mount\n",
-		    fuse_dev->si_name);
-		return ENODEV;
-	}
-
 	mtx_lock(&fmp->mnt_lock);
-	if (fuse_mount_kill(fmp) == -1)
-		KNOTE(&fmp->kq.ki_note, 0);
-	KKASSERT(fmp->devvp);
+	if (fmp->devvp != NULL) {
+		if (fuse_mount_kill(fmp) == -1)
+			KNOTE(&fmp->kq.ki_note, 0);
+	}
 	mtx_unlock(&fmp->mnt_lock);
-
-	return 0;
 }
 
-/* Call with ->ipc_lock held. */
 static void
-fuse_device_clear(struct fuse_mount *fmp)
+fuse_dev_transport_kill(struct fuse_mount *fmp)
 {
 	struct fuse_ipc *fip;
 
-	while ((fip = TAILQ_FIRST(&fmp->request_head))) {
-		TAILQ_REMOVE(&fmp->request_head, fip, request_entry);
-		if (atomic_swap_int(&fip->sent, 1) == -1)
-			wakeup(fip);
-	}
+	/* Each sender removes its own request on disconnect or timeout. */
+	mtx_lock(&fmp->ipc_lock);
+	TAILQ_FOREACH(fip, &fmp->request_head, request_entry)
+		wakeup(fip);
+	TAILQ_FOREACH(fip, &fmp->reply_head, reply_entry)
+		wakeup(fip);
+	wakeup(fmp);
+	mtx_unlock(&fmp->ipc_lock);
+	KNOTE(&fmp->kq.ki_note, 0);
+}
 
-	while ((fip = TAILQ_FIRST(&fmp->reply_head))) {
-		TAILQ_REMOVE(&fmp->reply_head, fip, reply_entry);
-		if (fuse_ipc_test_and_set_replied(fip))
-			wakeup(fip);
+static void
+fuse_dev_transport_destroy(struct fuse_mount *fmp)
+{
+	if (fmp->devvp != NULL) {
+		vn_lock(fmp->devvp, LK_EXCLUSIVE | LK_RETRY);
+		VOP_CLOSE(fmp->devvp, FREAD | FWRITE, NULL);
+		vn_unlock(fmp->devvp);
+		vrele(fmp->devvp);
+		fmp->devvp = NULL;
 	}
 }
+
+const struct fuse_transport_ops fuse_dev_transport_ops = {
+	.tx = fuse_dev_ipc_tx,
+	.tx_noreply = fuse_dev_ipc_tx_noreply,
+	.kill = fuse_dev_transport_kill,
+	.destroy = fuse_dev_transport_destroy,
+};
 
 static int
 fuse_device_read(struct dev_read_args *ap)
@@ -127,24 +134,20 @@ fuse_device_read(struct dev_read_args *ap)
 	if (error)
 		return error;
 
-	if (fuse_test_dead(fmp))
-		return ENOTCONN;
-
 	mtx_lock(&fmp->ipc_lock);
-	while (!(fip = TAILQ_FIRST(&fmp->request_head))) {
+	while (!fuse_test_dead(fmp) && TAILQ_EMPTY(&fmp->request_head)) {
 		error = mtxsleep(fmp, &fmp->ipc_lock, PCATCH, "ftxc", 0);
-		if (fuse_test_dead(fmp)) {
-			fuse_device_clear(fmp);
-			mtx_unlock(&fmp->ipc_lock);
-			fuse_dbg("error=%d dead\n", error);
-			return ENOTCONN;
-		}
-		if (error) {
-			mtx_unlock(&fmp->ipc_lock);
-			fuse_dbg("error=%d\n", error);
-			return error;
-		}
+		if (error)
+			break;
 	}
+	if (error || fuse_test_dead(fmp)) {
+		mtx_unlock(&fmp->ipc_lock);
+		return error ? error : ENOTCONN;
+	}
+	fip = TAILQ_FIRST(&fmp->request_head);
+	/* The sender may time out while uiomove sleeps. */
+	refcount_acquire(&fip->refcnt);
+	fip->dequeued = true;
 	TAILQ_REMOVE(&fmp->request_head, fip, request_entry);
 	mtx_unlock(&fmp->ipc_lock);
 
@@ -155,8 +158,13 @@ fuse_device_read(struct dev_read_args *ap)
 	else
 		error = uiomove(fuse_in(fip), fuse_in_size(fip), uio);
 
-	if (atomic_swap_int(&fip->sent, 1) == -1)
+	if (fip->noreply) {
+		mtx_lock(&fmp->ipc_lock);
+		fuse_ipc_set_replied(fip);
 		wakeup(fip);
+		mtx_unlock(&fmp->ipc_lock);
+	}
+	fuse_ipc_put(fip);
 
 	return error;
 }
@@ -189,14 +197,13 @@ fuse_device_write(struct dev_write_args *ap)
 
 	mtx_lock(&fmp->ipc_lock);
 	TAILQ_FOREACH(fip, &fmp->reply_head, reply_entry) {
-		if (fip->unique == ohd->unique) {
+		if (fip->dequeued && fip->unique == ohd->unique) {
 			TAILQ_REMOVE(&fmp->reply_head, fip, reply_entry);
 			break;
 		}
 	}
-	mtx_unlock(&fmp->ipc_lock);
-
 	if (!fip) {
+		mtx_unlock(&fmp->ipc_lock);
 		fuse_dbg("unique=%ju not found\n", ohd->unique);
 		fuse_buf_free(&fb);
 		return ENOMSG;
@@ -206,18 +213,17 @@ fuse_device_write(struct dev_write_args *ap)
 	ihd = fuse_in(fip);
 
 	/* Non zero ohd->error is not /dev/fuse write error. */
-	if (ohd->error == -ENOSYS) {
-		fuse_set_nosys(fmp, ihd->opcode);
-		fuse_dbgipc(fip, ohd->error, "ENOSYS");
-	} else if (!ohd->error && fuse_audit_length(ihd, ohd)) {
+	if (ohd->len != fb.len ||
+	    (!ohd->error && fuse_audit_length(ihd, ohd))) {
 		error = EPROTO;
 		fuse_dbgipc(fip, error, "audit");
 	} else
-		fuse_dbgipc(fip, 0, "");
+		fuse_dbgipc(fip, ohd->error, "");
 
 	/* Complete the IPC regardless of above result. */
-	if (fuse_ipc_test_and_set_replied(fip))
-		wakeup(fip);
+	fuse_ipc_set_replied(fip);
+	wakeup(fip);
+	mtx_unlock(&fmp->ipc_lock);
 
 	return error;
 }
