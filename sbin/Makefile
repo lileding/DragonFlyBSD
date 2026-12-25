@@ -52,6 +52,7 @@ SUBDIR=	adjkerntz \
 	mount_dirfs \
 	mount_ext2fs \
 	mount_fuse \
+	mount_virtiofs \
 	mount_hammer \
 	mount_hammer2 \
 	mount_hpfs \
