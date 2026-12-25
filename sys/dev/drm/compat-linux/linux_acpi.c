@@ -333,6 +333,9 @@ EXPORT_SYMBOL(unregister_acpi_notifier);
 int
 acpi_target_system_state(void)
 {
-	return 0;
+	devclass_t dc = devclass_find("acpi");
+	struct acpi_softc *sc = dc ? devclass_get_softc(dc, 0) : NULL;
+
+	return sc ? sc->acpi_sstate : ACPI_STATE_S0;
 }
 EXPORT_SYMBOL(acpi_target_system_state);

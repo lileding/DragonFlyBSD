@@ -2,6 +2,7 @@
 /* DragonFly vgapci attachment for amdgpu_drv.c across AMD GPU generations. */
 #include <drm/drm_fourcc.h>
 #include <drm/drm_phys.h>
+#include <linux/acpi.h>
 #include <linux/backlight.h>
 #include "atombios_encoders.h"
 
@@ -415,11 +416,53 @@ amdgpu_vgapci_shutdown(device_t dev)
 	return 0;
 }
 
+static int
+amdgpu_vgapci_resume(device_t dev)
+{
+	struct amdgpu_vgapci_softc *sc = device_get_softc(dev);
+	struct drm_device *ddev = sc->drm.sc_drm;
+	struct amdgpu_device *adev = drm_to_adev(ddev);
+	int error;
+
+	if (!pci_device_is_present(adev->pdev))
+		adev->no_hw_access = true;
+	error = amdgpu_device_resume(ddev, true);
+	adev->in_s3 = false;
+	amdgpu_device_complete(ddev);
+	return (-error);
+}
+
+static int
+amdgpu_vgapci_suspend(device_t dev)
+{
+	struct amdgpu_vgapci_softc *sc = device_get_softc(dev);
+	struct drm_device *ddev = sc->drm.sc_drm;
+	struct amdgpu_device *adev = drm_to_adev(ddev);
+	int error, recovery;
+
+	error = amdgpu_device_prepare(ddev);
+	if (error != 0) {
+		amdgpu_device_complete(ddev);
+		return (-error);
+	}
+	adev->in_s3 = acpi_target_system_state() == ACPI_STATE_S3;
+	error = amdgpu_device_suspend(ddev, true);
+	if (error != 0) {
+		/* The bus only resumes children that suspended successfully. */
+		recovery = amdgpu_vgapci_resume(dev);
+		if (recovery)
+			device_printf(dev, "suspend rollback failed (%d)\n", recovery);
+	}
+	return (-error);
+}
+
 static device_method_t amdgpu_vgapci_methods[] = {
 	DEVMETHOD(device_probe, amdgpu_vgapci_probe),
 	DEVMETHOD(device_attach, amdgpu_vgapci_attach),
 	DEVMETHOD(device_detach, amdgpu_vgapci_detach),
 	DEVMETHOD(device_shutdown, amdgpu_vgapci_shutdown),
+	DEVMETHOD(device_suspend, amdgpu_vgapci_suspend),
+	DEVMETHOD(device_resume, amdgpu_vgapci_resume),
 	DEVMETHOD_END
 };
 

@@ -55,6 +55,7 @@ struct acpi_buffer {
 
 #define ACPI_ALLOCATE_BUFFER	((acpi_size)-1)
 
+#define ACPI_STATE_S3		3
 #define ACPI_TYPE_INTEGER	0x01
 #define ACPI_TYPE_STRING	0x02
 #define ACPI_TYPE_BUFFER	0x03
