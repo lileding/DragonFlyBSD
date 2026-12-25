@@ -63,11 +63,8 @@
 #define __GFP_DMA32	0x10000u	/* XXX: MUST NOT collide with the M_XXX definitions */
 #define GFP_DMA32	__GFP_DMA32
 
-static inline void __free_page(struct vm_page *page)
+static inline void linux_page_unmap(struct vm_page *page)
 {
-	if (page == NULL)
-		return;
-
 	/*
 	 * TTM maps its pages without entering them into a VM object.  Once
 	 * such a page has been mapped in two places (e.g., fork, a second
@@ -83,6 +80,13 @@ static inline void __free_page(struct vm_page *page)
 		vm_page_protect(page, VM_PROT_NONE);
 		vm_page_wakeup(page);
 	}
+}
+
+static inline void __free_page(struct vm_page *page)
+{
+	if (page == NULL)
+		return;
+	linux_page_unmap(page);
 	vm_page_free_contig(page, PAGE_SIZE);
 }
 
@@ -135,8 +139,9 @@ alloc_pages(gfp_t gfp_mask, unsigned int order)
 	if (order == 0)
 		return alloc_page(gfp_mask);
 
-	pgs = vm_page_alloc_contig(0LLU, ~0LLU, bytes, bytes, bytes,
-				   VM_MEMATTR_DEFAULT);
+	pgs = vm_page_alloc_contig(0, (gfp_mask & GFP_DMA32) ?
+	    BUS_SPACE_MAXADDR_32BIT : BUS_SPACE_MAXADDR, bytes, bytes, bytes,
+	    VM_MEMATTR_DEFAULT);
 	if (pgs != NULL && (gfp_mask & __GFP_ZERO)) {
 		for (i = 0; i < (1UL << order); i++)
 			pmap_zero_page(VM_PAGE_TO_PHYS(&pgs[i]));
@@ -153,6 +158,10 @@ __free_pages(struct vm_page *pgs, unsigned int order)
 {
 	size_t bytes = PAGE_SIZE << order;
 
+	if (!pgs)
+		return;
+	for (unsigned long i = 0; i < (1UL << order); ++i)
+		linux_page_unmap(&pgs[i]);
 	vm_page_free_contig(pgs, bytes);
 }
 
