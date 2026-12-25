@@ -634,7 +634,11 @@ size_t amdgpu_device_aper_access(struct amdgpu_device *adev, loff_t pos,
 	if (!adev->mman.aper_base_kaddr)
 		return 0;
 
+#ifdef __DragonFly__ /* Fall back to MMIO beyond the permanent mapping. */
+	last = min(pos + size, AMDGPU_DFLY_APER_SIZE(adev));
+#else
 	last = min(pos + size, adev->gmc.visible_vram_size);
+#endif
 	if (last > pos) {
 		addr = adev->mman.aper_base_kaddr + pos;
 		count = last - pos;

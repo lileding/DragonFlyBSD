@@ -649,6 +649,10 @@ static int amdgpu_ttm_io_mem_reserve(struct ttm_device *bdev,
 		mem->bus.offset = mem->start << PAGE_SHIFT;
 
 		if (adev->mman.aper_base_kaddr &&
+#ifdef __DragonFly__ /* Only the low aperture is permanently mapped. */
+		    mem->bus.offset < AMDGPU_DFLY_APER_SIZE(adev) &&
+		    mem->size <= AMDGPU_DFLY_APER_SIZE(adev) - mem->bus.offset &&
+#endif
 		    mem->placement & TTM_PL_FLAG_CONTIGUOUS)
 			mem->bus.addr = (u8 *)adev->mman.aper_base_kaddr +
 					mem->bus.offset;
@@ -2055,8 +2059,13 @@ int amdgpu_ttm_init(struct amdgpu_device *adev)
 			"No need to ioremap when real vram size is 0\n");
 	else
 #endif
+#ifdef __DragonFly__ /* Avoid reserving the entire ReBAR in kernel VA. */
+		adev->mman.aper_base_kaddr = ioremap_wc(adev->gmc.aper_base,
+				AMDGPU_DFLY_APER_SIZE(adev));
+#else
 		adev->mman.aper_base_kaddr = ioremap_wc(adev->gmc.aper_base,
 				adev->gmc.visible_vram_size);
+#endif
 #endif
 #ifdef __OpenBSD__
 	flags = BUS_SPACE_MAP_LINEAR;

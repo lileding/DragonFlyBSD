@@ -48,6 +48,14 @@ amdgpu_set_work_func(struct work_struct *work, void (*fn)(void *))
 
 #define OPTIMIZER_HIDE_VAR(x) __asm__ volatile("" : "+r" (x))
 
+/*
+ * Keep the conventional 256 MiB BAR window mapped for firmware and small
+ * BOs. TTM maps the rest of a large ReBAR on demand, without reducing
+ * the VRAM available for CPU-visible placements.
+ */
+#define AMDGPU_DFLY_APER_SIZE(adev) \
+	min_t(u64, (adev)->gmc.visible_vram_size, 256ULL << 20)
+
 struct cdev_pager_ops;
 extern const struct cdev_pager_ops amdgpu_gem_vm_ops;
 
