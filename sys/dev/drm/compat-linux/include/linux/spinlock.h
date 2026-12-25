@@ -114,7 +114,8 @@ drm_spin_init_ipl(spinlock_t *lock, int ipl)
 /* Subclasses are lockdep annotations; the lock operation is identical. */
 #define spin_lock_nested(l, subclass)	spin_lock(l)
 
-#define spin_is_locked(x)	spin_held(x)
+#define spin_is_locked(l) _Generic((l), struct spinlock *: spin_held, \
+			    spinlock_t *: lockinuse)(l)
 
 #define assert_spin_locked(x)	KKASSERT(lockinuse(x))
 

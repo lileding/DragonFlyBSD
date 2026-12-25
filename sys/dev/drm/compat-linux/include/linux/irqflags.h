@@ -57,14 +57,15 @@ irqs_disabled(void)
 
 #define local_irq_save(flags)	\
 ({				\
-	flags = read_rflags();	\
+	(flags) = read_rflags();	\
 	local_irq_disable();	\
 })
 
 static inline void
 local_irq_restore(unsigned long flags)
 {
-	write_rflags(flags);
+	/* crit_exit() restores the nesting level without changing RFLAGS. */
+	(void)flags;
 	local_irq_enable();
 }
 
