@@ -1209,6 +1209,11 @@ static int i915_drm_suspend_late(struct drm_device *dev, bool hibernation)
 	ret = vlv_suspend_complete(dev_priv);
 	if (ret) {
 		drm_err(&dev_priv->drm, "Suspend complete failed: %d\n", ret);
+#ifdef __DragonFly__
+		/* PCI is still enabled. Undo the GT suspend before display resume. */
+		for_each_gt(gt, dev_priv, i)
+			intel_gt_resume_early(gt);
+#endif
 		intel_display_power_resume_early(display);
 
 		goto out;
