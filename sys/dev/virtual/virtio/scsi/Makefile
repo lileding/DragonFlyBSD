@@ -23,8 +23,12 @@
 # SUCH DAMAGE.
 #
 
+MFILES= kern/bus_if.m kern/device_if.m
+MFILES+= dev/virtual/virtio/virtio/virtio_if.m
+
 KMOD=	virtio_scsi
 SRCS=	virtio_scsi.c
+SRCS+=	virtio_if.h
 SRCS+=	bus_if.h device_if.h opt_cam.h
 
 .include <bsd.kmod.mk>
