@@ -6,6 +6,9 @@
 #include <linux/shmem_fs.h>
 
 #include <linux/gpu_buddy.h>
+#ifdef __DragonFly__
+#include <drm/drm_cache.h>
+#endif
 #include <drm/drm_print.h>
 #include <drm/ttm/ttm_placement.h>
 #include <drm/ttm/ttm_tt.h>
@@ -116,6 +119,11 @@ static int i915_ttm_err_to_gem(int err)
 static enum ttm_caching
 i915_ttm_select_tt_caching(const struct drm_i915_gem_object *obj)
 {
+#ifdef __DragonFly__
+	/* System pages share a large DMAP mapping even for migratable BOs. */
+	if (!drm_arch_can_wc_memory())
+		return ttm_cached;
+#endif
 	/*
 	 * Objects only allowed in system get cached cpu-mappings, or when
 	 * evicting lmem-only buffers to system for swapping. Other objects get
