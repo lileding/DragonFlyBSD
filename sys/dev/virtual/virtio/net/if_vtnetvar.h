@@ -49,21 +49,40 @@ struct vtnet_statistics {
 	uint64_t	tx_task_rescheduled;
 };
 
-struct irqmap {
-	int irq;
-	driver_intr_t *handler;
+#define VTNET_MAX_QUEUE_PAIRS	32
+#define VTNET_MAX_HOST_PAIRS	256
+
+struct vtnet_queue {
+	struct vtnet_softc	*sc;
+	struct virtqueue	*rx_vq;
+	struct virtqueue	*tx_vq;
+	struct lwkt_serialize	rx_slz;
+	struct lwkt_serialize	tx_slz;
+	struct ifaltq_subque	*ifsq;
+	struct ifsubq_watchdog	tx_watchdog;
+	struct task		intr_task;
+	int			tx_size;
+	int			txhdrcount;
+	struct vtnet_tx_header	*txhdrarea;
+	SLIST_HEAD(, vtnet_tx_header) txhdr_free;
+	uint64_t		rx_packets;
+	uint64_t		tx_packets;
 };
 
 struct vtnet_softc {
 	device_t		vtnet_dev;
+	struct sysctl_ctx_list	vtnet_sysctl_ctx;
 	struct ifnet		*vtnet_ifp;
 	struct lwkt_serialize	vtnet_slz;
-	struct lwkt_serialize	vtnet_rx_slz;
-	struct lwkt_serialize	vtnet_tx_slz;
-	struct lwkt_serialize	*serializes[3];
+	struct lwkt_serialize	*serializes[1 + 2 * VTNET_MAX_QUEUE_PAIRS];
+	struct vtnet_queue	*vtnet_queues;
+	int			vtnet_max_vq_pairs;
+	int			vtnet_req_vq_pairs;
+	int			vtnet_act_vq_pairs;
 
+	volatile u_int		vtnet_link;
+	bool			vtnet_ready;
 	uint32_t		vtnet_flags;
-#define VTNET_FLAG_LINK		0x0001
 #define VTNET_FLAG_SUSPENDED	0x0002
 #define VTNET_FLAG_MAC		0x0004
 #define VTNET_FLAG_CTRL_VQ	0x0008
@@ -75,32 +94,16 @@ struct vtnet_softc {
 #define VTNET_FLAG_LRO_NOMRG	0x0200
 #define VTNET_FLAG_INDIRECT	0x0400
 
-	struct virtqueue	*vtnet_rx_vq;
-	struct virtqueue	*vtnet_tx_vq;
 	struct virtqueue	*vtnet_ctrl_vq;
-
-	/* controlq, rx, tx and config_change */
-	int			vtnet_cpus[4];
-	int			vtnet_nintr;
-
-	struct irqmap		vtnet_irqmap[2];
-	struct lwkt_serialize	*vtnet_intr_slz[3];
-
-	int			vtnet_txhdrcount;
-	struct vtnet_tx_header	*vtnet_txhdrarea;
-	SLIST_HEAD(, vtnet_tx_header)
-				vtnet_txhdr_free;
 	struct vtnet_mac_filter *vtnet_macfilter;
 
 	int			vtnet_hdr_size;
-	int			vtnet_tx_size;
 	int			vtnet_tx_nsegs;
 	int			vtnet_rx_process_limit;
 	int			vtnet_rx_nsegs;
 	int			vtnet_rx_mbuf_size;
 	int			vtnet_rx_mbuf_count;
 	int			vtnet_if_flags;
-	struct ifsubq_watchdog	vtnet_tx_watchdog;
 	uint64_t		vtnet_features;
 
 	struct vtnet_statistics	vtnet_stats;
