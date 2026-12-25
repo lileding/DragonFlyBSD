@@ -49,7 +49,7 @@ i915_probe_early(struct drm_i915_private *i915)
 	return display;
 }
 
-static struct lwkt_token i915_token = LWKT_TOKEN_INITIALIZER(i915_token);
+static DEFINE_MUTEX(i915_init_lock);
 static bool i915_initialized;
 
 bool
@@ -94,12 +94,12 @@ i915_attach(device_t dev)
 
 	if (!id)
 		return ENXIO;
-	lwkt_gettoken(&i915_token);
+	mutex_lock(&i915_init_lock);
 	if (!i915_initialized) {
 		error = i915_init();
 		i915_initialized = error == 0;
 	}
-	lwkt_reltoken(&i915_token);
+	mutex_unlock(&i915_init_lock);
 	if (error)
 		return -error;
 
