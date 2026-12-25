@@ -56,7 +56,14 @@ static const guid_t amd_xcc_dsm_guid = GUID_INIT(0x8267f5d5, 0xa556, 0x44f2,
 
 #define AMD_XCC_MAX_HID 24
 
+#ifdef __DragonFly__
+/* Shared by all adapters, including cleanup before the first ACPI probe. */
+DEFINE_XARRAY_FLAGS(numa_info_xa, 0);
+DRM_LIST_HEAD(amdgpu_acpi_dev_list);
+#else
 struct xarray numa_info_xa;
+struct list_head amdgpu_acpi_dev_list;
+#endif
 
 /* Encapsulates the XCD acpi object information */
 struct amdgpu_acpi_xcc_info {
@@ -77,8 +84,6 @@ struct amdgpu_acpi_dev_info {
 	uint64_t tmr_base;
 	uint64_t tmr_size;
 };
-
-struct list_head amdgpu_acpi_dev_list;
 
 struct amdgpu_atif_notification_cfg {
 	bool enabled;
@@ -1114,8 +1119,10 @@ static int amdgpu_acpi_enumerate_xcc(void)
 	int ret, id;
 	u32 sbdf;
 
+#ifndef __DragonFly__
 	INIT_LIST_HEAD(&amdgpu_acpi_dev_list);
 	xa_init(&numa_info_xa);
+#endif
 
 #ifdef notyet
 	for (id = 0; id < AMD_XCC_MAX_HID; id++) {
@@ -1504,13 +1511,11 @@ void amdgpu_acpi_detect_device(struct pci_dev *pdev)
 	struct amdgpu_atif *atif = &amdgpu_acpi_priv.atif;
 	struct amdgpu_atcs *atcs = &amdgpu_acpi_priv.atcs;
 
-	if (pdev != NULL) {
-		if (!atif->handle)
-			amdgpu_atif_pci_probe_handle(pdev);
-		if (!atcs->handle)
-			amdgpu_atcs_pci_probe_handle(pdev);
-	}
-	amdgpu_acpi_detect_finish();
+	/* A later adapter may supply a missing method. Keep live ATIF state. */
+	if (pdev && !atcs->handle)
+		amdgpu_atcs_pci_probe_handle(pdev);
+	if (pdev && !atif->handle && amdgpu_atif_pci_probe_handle(pdev))
+		amdgpu_acpi_detect_finish();
 }
 
 void amdgpu_acpi_detect(void)
@@ -1526,6 +1531,10 @@ void amdgpu_acpi_release(void)
 	struct amdgpu_numa_info *numa_info;
 	unsigned long index;
 
+#ifdef __DragonFly__
+	/* The last adapter has gone. Reprobe the methods on the next attach. */
+	memset(&amdgpu_acpi_priv, 0, sizeof(amdgpu_acpi_priv));
+#endif
 	xa_for_each(&numa_info_xa, index, numa_info) {
 		kfree(numa_info);
 		xa_erase(&numa_info_xa, index);

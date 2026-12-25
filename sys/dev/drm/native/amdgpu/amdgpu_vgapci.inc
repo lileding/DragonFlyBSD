@@ -312,7 +312,9 @@ amdgpu_vgapci_attach(device_t dev)
 
 	pci_set_master(pdev);
 	amdgpu_init_debug_options(adev);
+	mutex_lock(&amdgpu_globals_lock);
 	amdgpu_acpi_detect_device(pdev);
+	mutex_unlock(&amdgpu_globals_lock);
 	error = amdgpu_driver_load_kms(adev, flags);
 	if (error)
 		goto put;
