@@ -84,6 +84,7 @@ struct task_struct {
 	volatile long     state;
 	struct mm_struct *mm;	/* mirror copy in p->p_linux_mm */
 	int               prio;
+	unsigned int      fpu_depth;	/* kernel FPU nesting on this thread */
 
 	/* kthread-specific data */
 	unsigned long     kt_flags;
