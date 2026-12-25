@@ -45,15 +45,15 @@
 #include <sys/systm.h>
 
 static inline int
-__ffs(int mask)
+__ffs(unsigned long mask)
 {
-	return (ffs(mask) - 1);
+	return (ffsl(mask) - 1);
 }
 
 static inline int
-__fls(int mask)
+__fls(unsigned long mask)
 {
-	return (fls(mask) - 1);
+	return (flsl(mask) - 1);
 }
 
 static inline int
@@ -93,148 +93,64 @@ static inline int get_count_order(unsigned int count)
 }
 
 static inline unsigned long
-find_first_bit(const unsigned long *addr, unsigned long size)
+linux_find_next_bit(const unsigned long *addr, unsigned long size,
+    unsigned long offset, unsigned long invert)
 {
-	long mask;
-	int bit;
+	unsigned long bit, word;
 
-	for (bit = 0; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (*addr == 0)
-			continue;
-		return (bit + __ffsl(*addr));
+	if (offset >= size)
+		return size;
+	bit = offset - offset % BITS_PER_LONG;
+	word = (addr[BIT_WORD(bit)] ^ invert) & (~0UL << (offset % BITS_PER_LONG));
+	for (;;) {
+		if (word) {
+			bit += __ffs(word);
+			return bit < size ? bit : size;
+		}
+		if (size - bit <= BITS_PER_LONG)
+			return size;
+		bit += BITS_PER_LONG;
+		word = addr[BIT_WORD(bit)] ^ invert;
 	}
-	if (size) {
-		mask = (*addr) & linux_low_bits_mask(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
-}
-
-static inline unsigned long
-find_first_zero_bit(const unsigned long *addr, unsigned long size)
-{
-	long mask;
-	int bit;
-
-	for (bit = 0; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (~(*addr) == 0)
-			continue;
-		return (bit + __ffsl(~(*addr)));
-	}
-	if (size) {
-		mask = ~(*addr) & linux_low_bits_mask(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
-}
-
-static inline unsigned long
-find_last_bit(unsigned long *addr, unsigned long size)
-{
-	long mask;
-	int offs;
-	int bit;
-	int pos;
-
-	pos = size / BITS_PER_LONG;
-	offs = size % BITS_PER_LONG;
-	bit = BITS_PER_LONG * pos;
-	addr += pos;
-	if (offs) {
-		mask = (*addr) & linux_low_bits_mask(offs);
-		if (mask)
-			return (bit + __flsl(mask));
-	}
-	while (--pos) {
-		addr--;
-		bit -= BITS_PER_LONG;
-		if (*addr)
-			return (bit + __flsl(mask));
-	}
-	return (size);
 }
 
 static inline unsigned long
 find_next_bit(const unsigned long *addr, unsigned long size, unsigned long offset)
 {
-	long mask;
-	int offs;
-	int bit;
-	int pos;
-
-	if (offset >= size)
-		return (size);
-	pos = offset / BITS_PER_LONG;
-	offs = offset % BITS_PER_LONG;
-	bit = BITS_PER_LONG * pos;
-	addr += pos;
-	if (offs) {
-		mask = (*addr) & ~linux_low_bits_mask(offs);
-		if (mask)
-			return (bit + __ffsl(mask));
-		bit += BITS_PER_LONG;
-		addr++;
-	}
-	for (size -= bit; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (*addr == 0)
-			continue;
-		return (bit + __ffsl(*addr));
-	}
-	if (size) {
-		mask = (*addr) & linux_low_bits_mask(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
+	return linux_find_next_bit(addr, size, offset, 0);
 }
 
 static inline unsigned long
 find_next_zero_bit(const unsigned long *addr, unsigned long size,
     unsigned long offset)
 {
-	long mask;
-	int offs;
-	int bit;
-	int pos;
+	return linux_find_next_bit(addr, size, offset, ~0UL);
+}
 
-	if (offset >= size)
-		return (size);
-	pos = offset / BITS_PER_LONG;
-	offs = offset % BITS_PER_LONG;
-	bit = BITS_PER_LONG * pos;
-	addr += pos;
-	if (offs) {
-		mask = ~(*addr) & ~linux_low_bits_mask(offs);
-		if (mask)
-			return (bit + __ffsl(mask));
-		bit += BITS_PER_LONG;
-		addr++;
-	}
-	for (size -= bit; size >= BITS_PER_LONG;
-	    size -= BITS_PER_LONG, bit += BITS_PER_LONG, addr++) {
-		if (~(*addr) == 0)
-			continue;
-		return (bit + __ffsl(~(*addr)));
-	}
-	if (size) {
-		mask = ~(*addr) & linux_low_bits_mask(size);
-		if (mask)
-			bit += __ffsl(mask);
-		else
-			bit += size;
-	}
-	return (bit);
+static inline unsigned long
+find_first_bit(const unsigned long *addr, unsigned long size)
+{
+	return find_next_bit(addr, size, 0);
+}
+
+static inline unsigned long
+find_first_zero_bit(const unsigned long *addr, unsigned long size)
+{
+	return find_next_zero_bit(addr, size, 0);
+}
+
+static inline unsigned long
+find_last_bit(const unsigned long *addr, unsigned long size)
+{
+	unsigned long pos, word;
+
+	if (!size)
+		return 0;
+	pos = BIT_WORD(size - 1);
+	word = addr[pos] & (~0UL >> ((-size) % BITS_PER_LONG));
+	while (!word && pos)
+		word = addr[--pos];
+	return word ? pos * BITS_PER_LONG + __fls(word) : size;
 }
 
 static inline void
