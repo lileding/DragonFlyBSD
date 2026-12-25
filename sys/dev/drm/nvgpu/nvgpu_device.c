@@ -135,7 +135,7 @@ static u_int nvgpu_driver_refs;
 
 DRIVER_MODULE(nvgpu, vgapci, nvgpu_device_pci_driver,
     nvgpu_device_devclass, NULL, NULL);
-MODULE_DEPEND(nvgpu, drm, 4, 4, 4);
+MODULE_DEPEND(nvgpu, drm, 6, 6, 6);
 
 /* Acquire one device lifetime reference and start shared state if needed. */
 static int

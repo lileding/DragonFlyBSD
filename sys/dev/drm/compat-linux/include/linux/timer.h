@@ -36,11 +36,14 @@
 #include <linux/stringify.h>
 
 #include <sys/callout.h>
+#include <sys/lock.h>
 
 /* Imported OpenBSD DRM uses struct timeout for tick-based timers. */
 #define timer_list timeout
 struct timeout {
 	struct callout	timer_callout;
+	struct lock	timer_lock;
+	bool		draining;
 	union {
 		void (*function)(unsigned long);
 		void (*timer_fn)(struct timeout *);
@@ -74,6 +77,8 @@ drm_linux_timer_fn(void *arg)
 static inline void
 timeout_set(struct timeout *timer, void (*fn)(void *), void *arg)
 {
+	lockinit(&timer->timer_lock, "drmtimer", 0, 0);
+	timer->draining = false;
 	timer->callout_fn = fn;
 	timer->callout_arg = arg;
 	callout_init_mp(&timer->timer_callout);
@@ -100,38 +105,29 @@ do {									\
 	timeout_set((timer), _timer_fn, (timer));			\
 } while (0)
 
-#define	mod_timer(timer, exp)						\
-do {									\
-	(timer)->expires = (exp);					\
-	callout_reset(&(timer)->timer_callout, (exp) - jiffies,		\
-	    (timer)->callout_fn, (timer)->callout_arg);			\
-} while (0)
+int drm_timer_reset(struct timeout *, unsigned long, int);
+int drm_timer_delete(struct timeout *, bool, bool);
+bool timeout_pending(const struct timeout *);
+
+static inline void
+mod_timer(struct timer_list *timer, unsigned long expires)
+{
+	unsigned long now = jiffies;
+	unsigned long delay = time_after(expires, now) ? expires - now : 1;
+
+	drm_timer_reset(timer, expires, delay > INT_MAX ? INT_MAX : delay);
+}
 
 #define mod_timer_pinned(timer, exp)	mod_timer(timer, exp)
+#define add_timer(timer)		mod_timer((timer), (timer)->expires)
 
-#define	add_timer(timer)						\
-	callout_reset(&(timer)->timer_callout,				\
-	    (timer)->expires - jiffies, (timer)->callout_fn,		\
-	    (timer)->callout_arg)
-
-static inline int
-del_timer(struct timer_list *timer)
-{
-	return callout_stop(&(timer)->timer_callout);
-}
-
-static inline int
-del_timer_sync(struct timer_list *timer)
-{
-	return callout_drain(&(timer)->timer_callout) == 0;
-}
-
-#define timer_delete(t)	del_timer(t)
-#define timer_delete_sync(t)	callout_drain(&(t)->timer_callout)
-
-#define del_singleshot_timer_sync(timer)	del_timer_sync(timer)
-
-#define	timer_pending(timer)	callout_pending(__DECONST(struct callout *, &(timer)->timer_callout))
+#define del_timer(t)		drm_timer_delete((t), false, false)
+#define del_timer_sync(t)	drm_timer_delete((t), true, false)
+#define timer_delete(t)		del_timer(t)
+#define timer_delete_sync(t)	del_timer_sync(t)
+#define timer_shutdown_sync(t)	drm_timer_delete((t), true, true)
+#define del_singleshot_timer_sync(t)	del_timer_sync(t)
+#define timer_pending(t)	timeout_pending(t)
 
 static inline unsigned long
 round_jiffies(unsigned long j)
@@ -151,7 +147,7 @@ round_jiffies_up_relative(unsigned long j)
 	return roundup(j, hz);
 }
 
-#define destroy_timer_on_stack(timer)
+#define destroy_timer_on_stack(timer)	timer_shutdown_sync(timer)
 
 #define TIMER_IRQSAFE	0x00200000
 
@@ -167,21 +163,12 @@ timer_setup(struct timer_list *timer,
 	timeout_set(timer, drm_linux_timer_fn, timer);
 }
 
-
-#define timer_shutdown_sync(t)	timer_delete_sync(t)
-
-
 static inline int
 timeout_add(struct timeout *timer, int to_ticks)
 {
-	int was_pending = callout_pending(&timer->timer_callout);
-
 	if (to_ticks <= 0)
 		to_ticks = 1;
-	timer->to_time = jiffies + to_ticks;
-	callout_reset(&timer->timer_callout, to_ticks,
-	    timer->callout_fn, timer->callout_arg);
-	return !was_pending;
+	return drm_timer_reset(timer, jiffies + to_ticks, to_ticks);
 }
 
 static inline int
@@ -209,26 +196,13 @@ timeout_add_nsec(struct timeout *timer, uint64_t nsecs)
 static inline int
 timeout_del(struct timeout *timer)
 {
-	int ret = callout_stop(&timer->timer_callout);
-
-	if (ret)
-		timer->to_time = 0;
-	return ret;
+	return drm_timer_delete(timer, false, false);
 }
 
 static inline int
 timeout_del_barrier(struct timeout *timer)
 {
-	int ret = callout_drain(&timer->timer_callout);
-
-	timer->to_time = 0;
-	return ret;
-}
-
-static inline bool
-timeout_pending(const struct timeout *timer)
-{
-	return callout_pending(__DECONST(struct callout *, &timer->timer_callout));
+	return drm_timer_delete(timer, true, false);
 }
 
 #endif /* _LINUX_TIMER_H_ */
