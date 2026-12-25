@@ -453,6 +453,7 @@ vfs_mountroot_try(const char *mountfrom)
 		/* do our best to set rootdev (really just for UFS) */
 		if (strcmp(vfsname, "hammer") != 0 &&
 		    strcmp(vfsname, "hammer2") != 0 &&
+		    strcmp(vfsname, "virtiofs") != 0 &&
 		    (devname[0] != 0) && setrootbyname(devname)) {
 			kprintf("setrootbyname failed\n");
 		}
