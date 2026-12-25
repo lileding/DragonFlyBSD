@@ -26,6 +26,7 @@
 
 #include <linux/wait.h>
 #include <linux/wait_bit.h>
+#include <linux/jiffies.h>
 #include <linux/sched.h>
 
 DECLARE_WAIT_QUEUE_HEAD(linux_var_waitq);
@@ -110,7 +111,7 @@ finish_wait(wait_queue_head_t *q, wait_queue_entry_t *wait)
 void
 wake_up_bit(void *addr, int bit)
 {
-	wakeup_one(addr);
+	wakeup(addr);
 }
 
 /* Wait for a bit to be cleared or a timeout to expire */
@@ -118,7 +119,7 @@ int
 wait_on_bit_timeout(unsigned long *word, int bit, unsigned mode,
 		    unsigned long timeout)
 {
-	unsigned int start = ticks;
+	unsigned long start = jiffies;
 	int flags = (mode & TASK_INTERRUPTIBLE) ? PCATCH : 0;
 	int error, timo;
 
@@ -126,10 +127,10 @@ wait_on_bit_timeout(unsigned long *word, int bit, unsigned mode,
 		if (timeout == MAX_SCHEDULE_TIMEOUT) {
 			timo = 0;
 		} else {
-			unsigned int elapsed = (unsigned int)ticks - start;
+			unsigned long elapsed = jiffies - start;
 
 			if (elapsed >= timeout)
-				return 1;
+				return -EAGAIN;
 			timo = min_t(unsigned long, timeout - elapsed, INT_MAX);
 		}
 		/* Pair the recheck with clear_and_wake_up_bit(). */
@@ -138,7 +139,7 @@ wait_on_bit_timeout(unsigned long *word, int bit, unsigned mode,
 			break;
 		error = tsleep(word, flags | PINTERLOCKED, "lwobt", timo);
 		if (error && error != EWOULDBLOCK)
-			return 1;
+			return -EINTR;
 	}
 	return 0;
 }
