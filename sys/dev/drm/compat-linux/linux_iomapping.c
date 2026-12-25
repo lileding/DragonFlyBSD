@@ -49,7 +49,6 @@ __ioremap_common(unsigned long phys_addr, unsigned long size, int cache_mode)
 		return NULL;
 
 	imp = kmalloc(sizeof(struct iomap), M_DRM, M_WAITOK);
-	imp->paddr = trunc_page(phys_addr);
 	imp->npages = atop(round_page(offset + size));
 	imp->pmap_addr = pmap_mapdev_attr(phys_addr, size, cache_mode);
 	lockmgr(&iomap_lock, LK_EXCLUSIVE);
@@ -62,8 +61,6 @@ __ioremap_common(unsigned long phys_addr, unsigned long size, int cache_mode)
 void iounmap(void __iomem *ptr)
 {
 	struct iomap *imp;
-	int indx;
-	vm_paddr_t paddr_end;
 
 	lockmgr(&iomap_lock, LK_EXCLUSIVE);
 	SLIST_FOREACH(imp, &iomap_list, im_iomaps) {
@@ -79,22 +76,7 @@ void iounmap(void __iomem *ptr)
 		return;
 	}
 
-	paddr_end = imp->paddr + (imp->npages * PAGE_SIZE) - 1;
-	/* Is this address space range backed by regular memory ? */
-	for (indx = 0; phys_avail[indx].phys_end != 0; ++indx) {
-		vm_paddr_t range_start = phys_avail[indx].phys_beg;
-		vm_paddr_t size = phys_avail[indx].phys_end -
-				  phys_avail[indx].phys_beg;
-		vm_paddr_t range_end = range_start + size - 1;
-
-		if ((imp->paddr >= range_start) && (paddr_end <= range_end)) {
-			/* Yes, change page caching attributes */
-			pmap_change_attr(imp->paddr, imp->npages, PAT_WRITE_BACK);
-			break;
-		}
-
-	}
-
+	/* pmap_mapdev_attr() changed only this KVA mapping. */
 	pmap_unmapdev(trunc_page((vm_offset_t)imp->pmap_addr),
 	    imp->npages * PAGE_SIZE);
 	kfree(imp);
@@ -113,5 +95,5 @@ arch_io_reserve_memtype_wc(resource_size_t start, resource_size_t size)
 	mrdesc.mr_flags = MDF_WRITECOMBINE;
 	act = MEMRANGE_SET_UPDATE;
 	strlcpy(mrdesc.mr_owner, "drm", sizeof(mrdesc.mr_owner));
-	return mem_range_attr_set(&mrdesc, &act);
+	return -mem_range_attr_set(&mrdesc, &act);
 }

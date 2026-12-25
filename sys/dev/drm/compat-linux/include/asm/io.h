@@ -102,7 +102,6 @@ writeq(u64 value, volatile void __iomem *addr)
 /* ioremap function family: map bus addresses into CPU space */
 
 struct iomap {
-	vm_paddr_t paddr;
 	vm_size_t npages;
 	void *pmap_addr;
 	SLIST_ENTRY(iomap) im_iomaps;
