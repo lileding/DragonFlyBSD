@@ -3090,6 +3090,9 @@ dev/virtual/virtio/virtio/virtio_bus_if.m optional virtio
 dev/virtual/virtio/virtio/virtio_if.m optional virtio
 dev/virtual/virtio/pci/virtio_pci_if.m optional virtio pci
 dev/virtual/virtio/virtio/virtqueue.c	optional virtio
+dev/virtual/virtio/fs/virtio_fs.c		optional virtio_fs virtio fuse
+dev/virtual/virtio/fs/virtiofs_abi.c		optional virtio_fs virtio fuse
+dev/virtual/virtio/fs/virtiofs_vfsops.c		optional virtio_fs virtio fuse
 
 #
 # VMware support

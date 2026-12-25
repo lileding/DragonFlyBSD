@@ -79,6 +79,9 @@ A pseudo-device to allow the VM to release memory back to the hypervisor is
 provided by the
 .Xr virtio_balloon 4
 device driver.
+.It Nm File system
+.Xr virtio_fs 4
+mounts an export identified by a host-supplied tag.
 .El
 .Sh LOADER TUNABLES
 Tunables can be set at the
@@ -98,6 +101,7 @@ The default value is 0 (use MSI-X interrupts if available).
 .Xr virtio_balloon 4 ,
 .Xr virtio_blk 4 ,
 .\".Xr virtio_console 4 ,
+.Xr virtio_fs 4 ,
 .Xr virtio_mmio 4 ,
 .Xr virtio_random 4 ,
 .Xr virtio_scsi 4 ,
