@@ -199,9 +199,6 @@ amdgpu_vgapci_attach_backlight(struct drm_device *dev,
 	if (bd == NULL || connector->backlight_device != NULL)
 		return;
 
-	dev->registered = false;
-	connector->registration_state = DRM_CONNECTOR_UNREGISTERED;
-
 	prop = drm_property_create_range(dev, 0, "Backlight", 0,
 	    bd->props.max_brightness);
 	if (prop != NULL) {
@@ -210,9 +207,6 @@ amdgpu_vgapci_attach_backlight(struct drm_device *dev,
 		drm_object_attach_property(&connector->base, prop,
 		    bd->props.brightness);
 	}
-
-	connector->registration_state = DRM_CONNECTOR_REGISTERED;
-	dev->registered = true;
 }
 
 static void
@@ -226,16 +220,21 @@ amdgpu_vgapci_init_backlight(struct amdgpu_device *adev)
 	drm_for_each_connector_iter(connector, &conn_iter) {
 		struct backlight_device *bd = NULL;
 
-		if (connector->registration_state != DRM_CONNECTOR_REGISTERED)
+		if (connector->registration_state != DRM_CONNECTOR_INITIALIZING)
 			continue;
 
 		if (adev->dc_enabled) {
-			struct amdgpu_dm_connector *aconnector =
-			    to_amdgpu_dm_connector(connector);
+			struct amdgpu_dm_connector *aconnector;
 
+			if (connector->connector_type != DRM_MODE_CONNECTOR_eDP &&
+			    connector->connector_type != DRM_MODE_CONNECTOR_LVDS)
+				continue;
+			aconnector = to_amdgpu_dm_connector(connector);
 			if (aconnector->bl_idx >= 0 &&
-			    aconnector->bl_idx < AMDGPU_DM_MAX_NUM_EDP)
+			    aconnector->bl_idx < AMDGPU_DM_MAX_NUM_EDP) {
+				amdgpu_dm_register_backlight_device(aconnector);
 				bd = adev->dm.backlight_dev[aconnector->bl_idx];
+			}
 		} else {
 			struct drm_encoder *encoder;
 
@@ -335,6 +334,10 @@ amdgpu_vgapci_attach(device_t dev)
 	sc->vram_end = vram_end;
 	sc->vram_fictitious = true;
 
+	/* Finish the connector properties before publishing the DRM minors. */
+	if (adev->mode_info.mode_config_initialized)
+		amdgpu_vgapci_init_backlight(adev);
+
 retry_init:
 	error = drm_dev_register(&adev->ddev, flags);
 	if (error == -EAGAIN && ++retry <= 3) {
@@ -358,8 +361,6 @@ retry_init:
 	if (adev->mode_info.mode_config_initialized &&
 	    !list_empty(&adev->ddev.mode_config.connector_list)) {
 		const struct drm_format_info *format;
-
-		amdgpu_vgapci_init_backlight(adev);
 
 		if (adev->gmc.real_vram_size <= (32 * 1024 * 1024))
 			format = drm_format_info(DRM_FORMAT_C8);

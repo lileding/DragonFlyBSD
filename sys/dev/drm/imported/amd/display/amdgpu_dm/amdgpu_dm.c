@@ -5253,7 +5253,10 @@ static const struct backlight_ops amdgpu_dm_backlight_ops = {
 	.update_status	= amdgpu_dm_backlight_update_status,
 };
 
-static void
+#ifndef __DragonFly__
+static
+#endif
+void
 amdgpu_dm_register_backlight_device(struct amdgpu_dm_connector *aconnector)
 {
 	struct drm_device *drm = aconnector->base.dev;
@@ -7789,7 +7792,9 @@ amdgpu_dm_connector_late_register(struct drm_connector *connector)
 			return r;
 	}
 
+#ifndef __DragonFly__ /* vgapci prepares the Backlight property before registration. */
 	amdgpu_dm_register_backlight_device(amdgpu_dm_connector);
+#endif
 
 	if ((connector->connector_type == DRM_MODE_CONNECTOR_DisplayPort) ||
 	    (connector->connector_type == DRM_MODE_CONNECTOR_eDP)) {
