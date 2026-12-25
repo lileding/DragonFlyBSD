@@ -57,7 +57,7 @@ struct delayed_work {
 	struct lock		dw_lock;
 	struct workqueue_struct	*wq;
 	bool			pending;	/* an arm is logically outstanding */
-	int			expires;	/* absolute deadline of that arm */
+	unsigned long		expires;	/* absolute deadline of that arm */
 };
 
 static inline struct delayed_work *

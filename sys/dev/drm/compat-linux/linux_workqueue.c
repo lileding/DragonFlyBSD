@@ -32,6 +32,7 @@
 #include <sys/refcount.h>
 #include <linux/slab.h>
 #include <linux/workqueue.h>
+#include <linux/jiffies.h>
 #include <linux/irq_work.h>
 #include <asm/current.h>
 
@@ -396,7 +397,14 @@ cancel_item(struct work_struct *work, struct delayed_work *dw, bool sync)
 		lockmgr(&dw->dw_lock, LK_EXCLUSIVE);
 		canceled = dw->pending;
 		dw->pending = false;
-		callout_cancel(&dw->timer);
+		if (sync) {
+			/* Drop the callout allocation before the owner can free dw.
+			 * Reinitialization is lazy and permits subsequent requeue. */
+			callout_terminate(&dw->timer);
+			callout_init_lk(&dw->timer, &dw->dw_lock);
+		} else {
+			callout_cancel(&dw->timer);
+		}
 	}
 	spin_lock(&work_lock);
 	c = lookup(work->last);
@@ -444,11 +452,12 @@ static void
 delayed_expire(void *arg)
 {
 	struct delayed_work *dw = arg;
+	unsigned long now = jiffies;
 
 	if (!dw->pending)
 		return;
-	if ((int)((u_int)ticks - (u_int)dw->expires) < 0) {
-		callout_reset(&dw->timer, (int)((u_int)dw->expires - (u_int)ticks),
+	if (time_before(now, dw->expires)) {
+		callout_reset(&dw->timer, (int)(dw->expires - now),
 		    delayed_expire, dw);
 		return;
 	}
@@ -475,7 +484,7 @@ queue_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw,
 			accepted = enqueue(wq, &dw->work, &next);
 		} else {
 			dw->wq = wq;
-			dw->expires = (int)((u_int)ticks + (u_int)delay);
+			dw->expires = jiffies + delay;
 			dw->pending = true;
 			accepted = true;
 		}
@@ -531,7 +540,7 @@ mod_delayed_work(struct workqueue_struct *wq, struct delayed_work *dw,
 			accepted = enqueue(wq, work, &other);
 		} else {
 			dw->wq = wq;
-			dw->expires = (int)((u_int)ticks + (u_int)delay);
+			dw->expires = jiffies + delay;
 			dw->pending = true;
 			accepted = true;
 		}
@@ -657,7 +666,8 @@ init_workqueues(void *arg)
 	system_wq = alloc_workqueue("system_wq", 0, 0);
 	system_highpri_wq = alloc_workqueue("system_highpri_wq", WQ_HIGHPRI, 0);
 	system_long_wq = alloc_workqueue("system_long_wq", 0, 0);
-	system_unbound_wq = alloc_ordered_workqueue("system_unbound_wq", 0);
+	system_unbound_wq = alloc_workqueue("system_unbound_wq", WQ_UNBOUND,
+	    WQ_UNBOUND_MAX_ACTIVE);
 	system_power_efficient_wq = alloc_workqueue("system_power_efficient_wq", 0, 0);
 
 	return 0;
