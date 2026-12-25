@@ -100,6 +100,15 @@ void drm_sched_fence_free(struct drm_sched_fence *fence)
 	}
 }
 
+static void drm_sched_fence_free_rcu(struct rcu_head *rcu)
+{
+	struct drm_sched_fence *fence;
+
+	fence = container_of(rcu, struct drm_sched_fence, scheduled.rcu);
+	lockuninit(&fence->lock);
+	kfree(fence);
+}
+
 /**
  * drm_sched_fence_release_scheduled - callback that fence can be freed
  *
@@ -112,8 +121,7 @@ static void drm_sched_fence_release_scheduled(struct dma_fence *f)
 	struct drm_sched_fence *fence = to_drm_sched_fence(f);
 
 	dma_fence_put(fence->parent);
-	lockuninit(&fence->lock);
-	kfree_rcu(fence, scheduled.rcu);
+	call_rcu(&fence->scheduled.rcu, drm_sched_fence_free_rcu);
 }
 
 /**
