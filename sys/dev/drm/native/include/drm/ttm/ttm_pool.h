@@ -31,6 +31,17 @@
 #include <linux/spinlock.h>
 #include <drm/ttm/ttm_caching.h>
 
+/* DragonFly pmap takes a PAT mode, not pgprot_t page-table bits. */
+static inline vm_memattr_t
+ttm_dma_memattr(enum ttm_caching caching)
+{
+	if (caching == ttm_cached)
+		return VM_MEMATTR_WRITE_BACK;
+	if (caching == ttm_write_combined)
+		return VM_MEMATTR_WRITE_COMBINING;
+	return VM_MEMATTR_UNCACHEABLE;
+}
+
 struct device;
 struct seq_file;
 struct ttm_backup_flags;

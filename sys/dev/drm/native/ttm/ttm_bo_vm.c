@@ -155,8 +155,13 @@ retry:
 		goto retry;
 	}
 	{
-		vm_memattr_t memattr = ttm_io_prot(bo, bo->resource,
-		    VM_MEMATTR_WRITE_BACK);
+		struct ttm_resource *res = bo->resource;
+		struct ttm_resource_manager *man;
+		vm_memattr_t memattr;
+
+		man = ttm_manager_type(bo->bdev, res->mem_type);
+		memattr = ttm_dma_memattr(man->use_tt ? bo->ttm->caching :
+		    res->bus.caching);
 
 		if (m->pat_mode != memattr)
 			pmap_page_set_memattr(m, memattr);

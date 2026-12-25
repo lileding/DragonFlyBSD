@@ -150,9 +150,7 @@ ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 			}
 		}
 		if (tt->caching != ttm_cached)
-			pmap_page_set_memattr(page,
-			    tt->caching == ttm_write_combined ?
-			    VM_MEMATTR_WRITE_COMBINING : VM_MEMATTR_UNCACHEABLE);
+			pmap_page_set_memattr(page, ttm_dma_memattr(tt->caching));
 		tt->pages[i] = page;
 		if (tt->dma_address)
 			tt->dma_address[i] = addr;
