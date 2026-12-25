@@ -38,7 +38,9 @@
 /* The caller owns the handle until kthread_stop(), even on early exit. */
 struct linux_kthread {
 	struct task_struct task;
-	struct completion exited;
+	/* Protected by task.kt_spin, including the exit/park handoff. */
+	unsigned int parkers;
+	bool exited;
 };
 
 static void
@@ -49,8 +51,11 @@ linux_ktfn_wrapper(void *arg)
 
 	task->kt_exitvalue = task->kt_fn(task->kt_fndata);
 	curthread->td_linux_task = NULL;
+	spin_lock(&task->kt_spin);
 	task->dfly_td = NULL;
-	complete(&kt->exited);
+	kt->exited = true;
+	wakeup(kt);
+	spin_unlock(&task->kt_spin);
 	/* Returning lets lwkt_exit() reap the underlying thread. */
 }
 
@@ -78,7 +83,6 @@ kthread_run(int (*lfn)(void *), void *data, const char *namefmt, ...)
 		return ERR_PTR(-ENOMEM);
 	}
 
-	init_completion(&kt->exited);
 	task->dfly_td = td;
 	td->td_linux_task = task;
 
@@ -96,6 +100,7 @@ kthread_run(int (*lfn)(void *), void *data, const char *namefmt, ...)
 
 #define KTHREAD_SHOULD_STOP 1
 #define KTHREAD_SHOULD_PARK 2
+#define KTHREAD_IS_PARKED 4
 
 bool
 kthread_should_stop(void)
@@ -109,11 +114,18 @@ kthread_stop(struct task_struct *ts)
 	struct linux_kthread *kt = container_of(ts, struct linux_kthread, task);
 	int ret;
 
+	spin_lock(&ts->kt_spin);
 	set_bit(KTHREAD_SHOULD_STOP, &ts->kt_flags);
-	kthread_unpark(ts);
-	wait_for_completion(&kt->exited);
+	clear_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags);
+	wakeup(kt);
+	spin_unlock(&ts->kt_spin);
+	wake_up_process(ts);
+
+	spin_lock(&ts->kt_spin);
+	while (!kt->exited || kt->parkers)
+		ssleep(kt, &ts->kt_spin, 0, "ktstop", 0);
 	ret = ts->kt_exitvalue;
-	lockuninit(&kt->exited.wait.lock);
+	spin_unlock(&ts->kt_spin);
 	kfree(kt);
 	return ret;
 }
@@ -121,17 +133,45 @@ kthread_stop(struct task_struct *ts)
 int
 kthread_park(struct task_struct *ts)
 {
-	set_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags);
-	wake_up_process(ts);
+	struct linux_kthread *kt = container_of(ts, struct linux_kthread, task);
+	int ret;
 
-	return ts->kt_exitvalue;
+	spin_lock(&ts->kt_spin);
+	if (kt->exited || test_bit(KTHREAD_SHOULD_STOP, &ts->kt_flags)) {
+		spin_unlock(&ts->kt_spin);
+		return -ENOSYS;
+	}
+	/* Reassert the request even if the last unpark has not run yet. */
+	set_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags);
+	if (ts == curthread->td_linux_task ||
+	    test_bit(KTHREAD_IS_PARKED, &ts->kt_flags)) {
+		spin_unlock(&ts->kt_spin);
+		return 0;
+	}
+	++kt->parkers;
+	spin_unlock(&ts->kt_spin);
+	wake_up_process(ts);
+	spin_lock(&ts->kt_spin);
+	while (!kt->exited && test_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags) &&
+	    !test_bit(KTHREAD_IS_PARKED, &ts->kt_flags))
+		ssleep(kt, &ts->kt_spin, 0, "ktpark", 0);
+	ret = kt->exited || test_bit(KTHREAD_SHOULD_STOP, &ts->kt_flags) ?
+	    -ENOSYS : 0;
+	if (--kt->parkers == 0)
+		wakeup(kt);
+	spin_unlock(&ts->kt_spin);
+	return ret;
 }
 
 void
 kthread_unpark(struct task_struct *ts)
 {
+	struct linux_kthread *kt = container_of(ts, struct linux_kthread, task);
+
+	spin_lock(&ts->kt_spin);
 	clear_bit(KTHREAD_SHOULD_PARK, &ts->kt_flags);
-	wake_up_process(ts);
+	wakeup(kt);
+	spin_unlock(&ts->kt_spin);
 }
 
 bool
@@ -143,15 +183,20 @@ kthread_should_park(void)
 void
 kthread_parkme(void)
 {
-	for (;;) {
-		set_current_state(TASK_UNINTERRUPTIBLE);
-		if (!kthread_should_park() || kthread_should_stop())
-			break;
-		schedule();
-	}
-	__set_current_state(TASK_RUNNING);
-}
+	struct task_struct *ts = current;
+	struct linux_kthread *kt = container_of(ts, struct linux_kthread, task);
 
+	spin_lock(&ts->kt_spin);
+	while (kthread_should_park() && !kthread_should_stop()) {
+		ts->state = TASK_UNINTERRUPTIBLE;
+		set_bit(KTHREAD_IS_PARKED, &ts->kt_flags);
+		wakeup(kt);
+		ssleep(kt, &ts->kt_spin, 0, "parkme", 0);
+	}
+	clear_bit(KTHREAD_IS_PARKED, &ts->kt_flags);
+	ts->state = TASK_RUNNING;
+	spin_unlock(&ts->kt_spin);
+}
 
 struct kthread_worker *
 kthread_run_worker(unsigned int flags, const char *fmt, ...)
