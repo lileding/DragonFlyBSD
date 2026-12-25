@@ -57,7 +57,7 @@ KCFLAGS += ${SYSFS_${.TARGET:T}}
 # of patching dozens of files individually.
 KCFLAGS += -Wno-redundant-decls -Wno-format
 KCFLAGS += -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable
-KCFLAGS += -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Wno-missing-prototypes
+KCFLAGS += -Wno-unused-but-set-variable -Wno-missing-prototypes
 
 # DML runs inside DC_FP_START/END. Trap frames guarantee only 8-byte
 # alignment, so SSE spills must not assume a 16-byte stack boundary.

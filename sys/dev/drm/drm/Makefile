@@ -174,7 +174,7 @@ KCFLAGS += ${ALLOC_${.TARGET:T}}
 # of patching dozens of files individually.
 KCFLAGS += -Wno-redundant-decls -Wno-format
 KCFLAGS += -Wno-unused-function -Wno-unused-variable -Wno-unused-const-variable
-KCFLAGS += -Wno-unused-but-set-variable -Wno-maybe-uninitialized -Wno-missing-prototypes
+KCFLAGS += -Wno-unused-but-set-variable -Wno-missing-prototypes
 OBS_CURPROC_drm_framebuffer.o += -include ${DRM_ROOT}/compat-openbsd/include/drm/drm_obs_curproc.h
 KCFLAGS += ${OBS_CURPROC_${.TARGET:T}}
 

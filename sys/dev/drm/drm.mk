@@ -7,3 +7,6 @@ KCFLAGS += -I${DRM_ROOT}/compat-linux/include
 KCFLAGS += -I${DRM_ROOT}/imported/include
 KCFLAGS += -I${DRM_ROOT}/imported/include/drm
 KCFLAGS += -I${DRM_ROOT}/imported/include/uapi
+
+# Keep uninitialized-value diagnostics enabled for native and compat code.
+KCFLAGS += ${.IMPSRC:M*/imported/*:C/.+/-Wno-maybe-uninitialized/}
