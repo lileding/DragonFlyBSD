@@ -95,7 +95,6 @@ backlight_device_register(const char *name, void *parent, void *data,
     const struct backlight_ops *ops, const struct backlight_properties *props)
 {
 	struct backlight_device *bd;
-	bool attach_sysctl = false;
 
 	if (ops == NULL || props == NULL)
 		return ERR_PTR(-EINVAL);
@@ -114,12 +113,9 @@ backlight_device_register(const char *name, void *parent, void *data,
 	SLIST_INSERT_HEAD(&backlight_device_list, bd, next);
 	if (primary_backlight == NULL) {
 		primary_backlight = bd;
-		attach_sysctl = true;
+		backlight_sysctl_attach(bd);
 	}
 	lockmgr(&backlight_lock, LK_RELEASE);
-
-	if (attach_sysctl)
-		backlight_sysctl_attach(bd);
 
 	return bd;
 }
@@ -128,25 +124,21 @@ EXPORT_SYMBOL(backlight_device_register);
 void
 backlight_device_unregister(struct backlight_device *bd)
 {
-	struct backlight_device *next_primary = NULL;
-
 	if (IS_ERR_OR_NULL(bd))
 		return;
 
-	backlight_sysctl_detach(bd);
-	cancel_work_sync(&bd->update_work);
-
+	/* Keep the replacement alive until both sysctls have moved. */
 	lockmgr(&backlight_lock, LK_EXCLUSIVE);
 	SLIST_REMOVE(&backlight_device_list, bd, backlight_device, next);
 	if (primary_backlight == bd) {
+		backlight_sysctl_detach(bd);
 		primary_backlight = SLIST_FIRST(&backlight_device_list);
-		next_primary = primary_backlight;
+		if (primary_backlight != NULL)
+			backlight_sysctl_attach(primary_backlight);
 	}
 	lockmgr(&backlight_lock, LK_RELEASE);
 
-	if (next_primary != NULL)
-		backlight_sysctl_attach(next_primary);
-
+	cancel_work_sync(&bd->update_work);
 	kfree(bd);
 }
 EXPORT_SYMBOL(backlight_device_unregister);
