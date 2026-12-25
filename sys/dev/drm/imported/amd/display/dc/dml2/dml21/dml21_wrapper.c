@@ -299,11 +299,17 @@ bool dml21_validate(const struct dc *in_dc, struct dc_state *context, struct dml
 {
 	bool out = false;
 
+#ifdef __DragonFly__ /* Mapping and watermark helpers also use floating point. */
+	DC_FP_START();
+#endif
 	/* Use dml21_check_mode_support for DC_VALIDATE_MODE_ONLY and DC_VALIDATE_MODE_AND_STATE_INDEX path */
 	if (validate_mode != DC_VALIDATE_MODE_AND_PROGRAMMING)
 		out = dml21_check_mode_support(in_dc, context, dml_ctx);
 	else
 		out = dml21_mode_check_and_programming(in_dc, context, dml_ctx);
+#ifdef __DragonFly__ /* Balance the outer scope across helper returns. */
+	DC_FP_END();
+#endif
 
 	return out;
 }
@@ -323,6 +329,9 @@ void dml21_prepare_mcache_programming(struct dc *in_dc, struct dc_state *context
 		return;
 	}
 
+#ifdef __DragonFly__ /* Cover both pipe lookups and mcache programming. */
+	DC_FP_START();
+#endif
 	memset(&l->build_mcache_programming_params, 0, sizeof(struct dml2_build_mcache_programming_in_out));
 	l->build_mcache_programming_params.dml2_instance = dml_ctx->v21.dml_init.dml2_instance;
 
@@ -416,6 +425,9 @@ void dml21_prepare_mcache_programming(struct dc *in_dc, struct dc_state *context
 			dml_phantom_prog_idx++;
 		}
 	}
+#ifdef __DragonFly__ /* End the mcache programming scope. */
+	DC_FP_END();
+#endif
 }
 
 void dml21_copy(struct dml2_context *dst_dml_ctx,

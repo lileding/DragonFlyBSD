@@ -9,7 +9,7 @@ AMD_UPSTREAM_SRCS = ${AMD_SRCS:Ndisplay/amdgpu_dm/dc_fpu.c}
 AMD_FPU_SRCS != awk '$$1 == "file" && \
     ($$2 ~ /^dev\/pci\/drm\/amd\/display\/dc\/(dml|dml2)\// || \
      $$2 == "dev/pci/drm/amd/display/dc/soc_and_ip_translator/dcn401/dcn401_soc_and_ip_translator.c") && \
-    $$2 !~ /\/dml21_wrapper\.c$$/ && \
+    $$2 !~ /\/(dml21_wrapper|dml2_dc_resource_mgmt)\.c$$/ && \
     $$3 == "amdgpu" && NF == 5 && $$4 == "&" && $$5 == "bios" \
     { sub(/^dev\/pci\/drm\/amd\//, "", $$2); print $$2 }' \
     ${.CURDIR}/../imported/files.drm
