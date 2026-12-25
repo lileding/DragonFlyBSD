@@ -24,7 +24,8 @@
 #
 
 KMOD=	virtio_blk
+MFILES=	kern/bus_if.m kern/device_if.m dev/virtual/virtio/virtio/virtio_if.m
 SRCS=	virtio_blk.c
-SRCS+=	bus_if.h device_if.h 
+SRCS+=	bus_if.h device_if.h virtio_if.h
 
 .include <bsd.kmod.mk>
