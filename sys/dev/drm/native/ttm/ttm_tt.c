@@ -245,7 +245,15 @@ int ttm_tt_swapin(struct ttm_tt *ttm)
 long ttm_tt_backup(struct ttm_device *bdev, struct ttm_tt *tt,
 		   const struct ttm_backup_flags flags)
 {
-	int ret = ttm_tt_swapout(bdev, tt, GFP_KERNEL);
+	int ret;
+
+	if (flags.purge) {
+		if (!ttm_tt_is_populated(tt) || (tt->page_flags & TTM_TT_FLAG_EXTERNAL))
+			return -EINVAL;
+		ttm_tt_unpopulate(bdev, tt);
+		return tt->num_pages;
+	}
+	ret = ttm_tt_swapout(bdev, tt, GFP_KERNEL);
 
 	if (ret > 0)
 		tt->page_flags |= TTM_TT_FLAG_BACKED_UP;
@@ -278,8 +286,9 @@ int ttm_tt_swapout(struct ttm_device *bdev, struct ttm_tt *ttm,
 		ret = ttm_backup_backup_page(obj, ttm->pages[i], false, i,
 		    gfp_flags, gfp_flags);
 		if (ret < 0) {
-			if (obj != ttm->backup)
-				ttm_backup_fini(obj);
+			/* Never retain a partially populated backup on failure. */
+			ttm->backup = NULL;
+			ttm_backup_fini(obj);
 			return ret;
 		}
 	}

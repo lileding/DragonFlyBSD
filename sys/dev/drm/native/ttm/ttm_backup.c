@@ -51,10 +51,27 @@ ttm_backup_backup_page(vm_object_t obj, struct vm_page *src, bool writeback,
 		return -EINVAL;
 	VM_OBJECT_LOCK(obj);
 	vm_object_pip_add(obj, 1);
-	page = vm_page_grab(obj, idx, VM_ALLOC_NORMAL | VM_ALLOC_RETRY);
+	if (gfpflags_allow_blocking(alloc_gfp)) {
+		page = vm_page_grab(obj, idx, VM_ALLOC_NORMAL | VM_ALLOC_RETRY);
+	} else {
+		int busy;
+
+		/* Even without VM_ALLOC_RETRY, vm_page_grab() can sleep. */
+		page = vm_page_lookup_busy_try(obj, idx, TRUE, &busy);
+		if (busy)
+			page = NULL;
+		else if (!page)
+			page = vm_page_alloc(obj, idx, VM_ALLOC_NORMAL | VM_ALLOC_NULL_OK);
+	}
+	if (!page) {
+		vm_object_pip_wakeup(obj);
+		VM_OBJECT_UNLOCK(obj);
+		return -ENOMEM;
+	}
 	pmap_copy_page(VM_PAGE_TO_PHYS(src), VM_PAGE_TO_PHYS(page));
 	page->valid = VM_PAGE_BITS_ALL;
 	vm_page_dirty(page);
+	vm_page_deactivate(page);
 	vm_page_wakeup(page);
 	vm_object_pip_wakeup(obj);
 	VM_OBJECT_UNLOCK(obj);
