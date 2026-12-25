@@ -82,6 +82,10 @@ device driver.
 .It Nm File system
 .Xr virtio_fs 4
 mounts an export identified by a host-supplied tag.
+.It Nm VM sockets
+.Xr virtio_vsock 4
+provides guest-to-host streams for
+.Xr vsock 4 .
 .El
 .Sh LOADER TUNABLES
 Tunables can be set at the
@@ -105,6 +109,7 @@ The default value is 0 (use MSI-X interrupts if available).
 .Xr virtio_mmio 4 ,
 .Xr virtio_random 4 ,
 .Xr virtio_scsi 4 ,
+.Xr virtio_vsock 4 ,
 .Xr vtnet 4
 .Sh HISTORY
 Support for VirtIO first appeared in

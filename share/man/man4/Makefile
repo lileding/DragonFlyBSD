@@ -390,6 +390,7 @@ MAN=	aac.4 \
 	virtio_mmio.4 \
 	virtio_random.4 \
 	virtio_scsi.4 \
+	virtio_vsock.4 \
 	vkbd.4 \
 	vlan.4 \
 	vmbus.4 \
