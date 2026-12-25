@@ -1453,9 +1453,8 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 	int i;
 
 	drm_sched_wqueue_stop(sched);
-#ifdef __DragonFly__ /* Drain and destroy the native callout before freeing queues. */
+#ifdef __DragonFly__ /* Drain the native callout before freeing queues. */
 	cancel_delayed_work_sync(&sched->work_tdr);
-	destroy_delayed_work_on_stack(&sched->work_tdr);
 #endif
 
 	for (i = DRM_SCHED_PRIORITY_KERNEL; i < sched->num_rqs; i++) {
@@ -1503,6 +1502,9 @@ void drm_sched_fini(struct drm_gpu_scheduler *sched)
 
 	if (sched->own_submit_wq)
 		destroy_workqueue(sched->submit_wq);
+#ifdef __DragonFly__ /* Delayed-work state remains valid through job teardown. */
+	destroy_delayed_work_on_stack(&sched->work_tdr);
+#endif
 	sched->ready = false;
 	kfree(sched->sched_rq);
 	sched->sched_rq = NULL;
