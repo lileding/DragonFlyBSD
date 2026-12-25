@@ -132,8 +132,6 @@ ttm_pool_alloc(struct ttm_pool *pool, struct ttm_tt *tt,
 			if (!dma->vaddr)
 				goto error;
 			page = virt_to_page(dma->vaddr);
-			if (flags & __GFP_ZERO)
-				memset(dma->vaddr, 0, PAGE_SIZE);
 			addr = dma->addr;
 		} else {
 			page = alloc_page(flags);

@@ -32,45 +32,22 @@ void *
 dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle,
     gfp_t flag)
 {
-#if 1
-	vm_paddr_t high;
 	size_t align;
+	int flags;
 	void *mem;
 
-#if 0 /* XXX swildner */
-	if (dev->dma_mask)
-		high = *dev->dma_mask;
-	else
-#endif
-		high = BUS_SPACE_MAXADDR_32BIT;
-	align = PAGE_SIZE << get_order(size);
-	mem = (void *)kmem_alloc_contig(size, 0, high, align);
+	*dma_handle = 0;
+	if (size == 0 || size > BUS_SPACE_MAXADDR_32BIT)
+		return NULL;
+
+	/* Coherent mappings must be aligned to the allocation order. */
+	align = (size_t)PAGE_SIZE << get_order(size);
+	flags = gfpflags_allow_blocking(flag) ? M_WAITOK : M_NOWAIT;
+	mem = contigmalloc(size, M_DEVBUF, flags | M_ZERO, 0,
+	    BUS_SPACE_MAXADDR_32BIT, align, 0);
 	if (mem)
 		*dma_handle = vtophys(mem);
-	else
-		*dma_handle = 0;
-	return (mem);
-#endif
-
-#if 0
-	size_t align = PAGE_SIZE << get_order(size);
-	int error;
-	drm_dma_handle_t *dmah;
-
-	dmah = kmalloc(sizeof(drm_dma_handle_t), M_DRM, M_ZERO | M_NOWAIT);
-	if (dmah == NULL)
-		return NULL;
-
-	error = bus_dmamem_coherent_any(
-		bus_get_dma_tag(dev->dev->bsddev),
-		align, size, BUS_DMA_WAITOK | BUS_DMA_ZERO | BUS_DMA_NOCACHE,
-		&dmah->tag, &dmah->map, &dmah->vaddr);
-	if (error != 0) {
-		kfree(dmah);
-		return NULL;
-	}
-	return dmah;
-#endif
+	return mem;
 }
 
 void
@@ -78,7 +55,6 @@ dma_free_coherent(struct device *dev, size_t size, void *cpu_addr,
     dma_addr_t dma_handle)
 {
 
-	/* kmem_alloc_contig() uses contigmalloc_map() with M_DEVBUF. */
 	if (cpu_addr)
 		contigfree(cpu_addr, size, M_DEVBUF);
 }
