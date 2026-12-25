@@ -31,10 +31,17 @@ drm_vblank_timer_function(struct hrtimer *timer)
 		return HRTIMER_NORESTART;
 	}
 	now = ktime_get();
-	ret_overrun = now > vtimer->expires ? (now - vtimer->expires) / interval + 1 : 1;
+	/* A queued tick may predate a disable/enable and its new expiry. */
+	ret_overrun = now < vtimer->expires ? 0 :
+	    (now - vtimer->expires) / interval + 1;
 	vtimer->expires += ret_overrun * interval;
-	timer->timeout_us = max_t(s64, 500, (vtimer->expires - now) / 1000);
+	lwkt_gettoken(&timer->timer_token);
+	if (!timer->rearm)
+		timer->timeout_us = max_t(s64, 500, (vtimer->expires - now) / 1000);
+	lwkt_reltoken(&timer->timer_token);
 	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
+	if (!ret_overrun)
+		return HRTIMER_RESTART;
 	if (ret_overrun > 1)
 		drm_dbg_vbl(dev, "vblank timer overrun\n");
 
@@ -64,10 +71,8 @@ drm_crtc_vblank_start_timer(struct drm_crtc *crtc)
 	spin_lock_irqsave(&vtimer->interval_lock, flags);
 	vtimer->interval = ns_to_ktime(vblank->framedur_ns);
 	vtimer->expires = ktime_get() + vtimer->interval;
+	drm_hrtimer_ensure_running(&vtimer->timer, vtimer->interval);
 	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
-
-	if (!hrtimer_active(&vtimer->timer))
-		hrtimer_start(&vtimer->timer, vtimer->interval, HRTIMER_MODE_REL);
 
 	return 0;
 }
