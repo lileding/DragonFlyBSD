@@ -256,6 +256,7 @@ struct fileops dmabuf_fileops = {
 	.fo_kqfilter	= dmabuf_kqfilter,
 	.fo_stat	= dmabuf_stat,
 	.fo_close	= dmabuf_close,
+	.fo_shutdown	= badfo_shutdown,
 	.fo_seek	= dmabuf_seek,
 };
 
@@ -264,12 +265,13 @@ dma_buf_export(const struct dma_buf_export_info *exp_info)
 {
 	struct dma_buf *dmabuf;
 	struct file *fp;
+	int error;
 
-	falloc(curthread->td_lwp, &fp, NULL);
-	if (fp == NULL)
-		return ERR_PTR(-ENFILE);
+	error = falloc(curthread->td_lwp, &fp, NULL);
+	if (error)
+		return ERR_PTR(-error);
 
-	dmabuf = kmalloc(sizeof(struct dma_buf), M_DRM, M_WAITOK);
+	dmabuf = kmalloc(sizeof(*dmabuf), M_DRM, M_WAITOK | M_ZERO);
 	fp->f_type = DTYPE_DMABUF;
 	fp->f_flag = FFLAGS(exp_info->flags & O_ACCMODE);
 	fp->f_ops = &dmabuf_fileops;
