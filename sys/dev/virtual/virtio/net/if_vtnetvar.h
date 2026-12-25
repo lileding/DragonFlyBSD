@@ -215,7 +215,6 @@ struct vtnet_mac_filter {
 #define VTNET_MRG_RX_SEGS	1
 #define VTNET_MIN_RX_SEGS	2
 #define VTNET_MAX_RX_SEGS	34
-#define VTNET_MIN_TX_SEGS	4
 #define VTNET_MAX_TX_SEGS	64
 
 #if 0	/* Copied from FreeBSD's net/if.h at some time, but not usable. */

@@ -239,7 +239,7 @@ static driver_t vtnet_driver = {
 
 static devclass_t vtnet_devclass;
 
-DRIVER_MODULE(vtnet, virtio_pci, vtnet_driver, vtnet_devclass, NULL, NULL);
+VIRTIO_DRIVER_MODULE(vtnet, vtnet_driver, vtnet_devclass, NULL, NULL);
 MODULE_VERSION(vtnet, 1);
 MODULE_DEPEND(vtnet, virtio, 1, 1, 1);
 
@@ -293,12 +293,13 @@ vtnet_attach(device_t dev)
 		sc->vtnet_flags |= VTNET_FLAG_MAC;
 	}
 
-	if (virtio_with_feature(dev, VIRTIO_NET_F_MRG_RXBUF)) {
+	if (virtio_with_feature(dev, VIRTIO_NET_F_MRG_RXBUF))
 		sc->vtnet_flags |= VTNET_FLAG_MRG_RXBUFS;
+	if (virtio_bus_is_modern(dev) ||
+	    (sc->vtnet_flags & VTNET_FLAG_MRG_RXBUFS))
 		sc->vtnet_hdr_size = sizeof(struct virtio_net_hdr_mrg_rxbuf);
-	} else {
+	else
 		sc->vtnet_hdr_size = sizeof(struct virtio_net_hdr);
-	}
 
 	sc->vtnet_rx_mbuf_size = MCLBYTES;
 	sc->vtnet_rx_mbuf_count = VTNET_NEEDED_RX_MBUFS(sc);
@@ -310,8 +311,7 @@ vtnet_attach(device_t dev)
 			sc->vtnet_flags |= VTNET_FLAG_CTRL_RX;
 		if (virtio_with_feature(dev, VIRTIO_NET_F_CTRL_VLAN))
 			sc->vtnet_flags |= VTNET_FLAG_VLAN_FILTER;
-		if (virtio_with_feature(dev, VIRTIO_NET_F_CTRL_MAC_ADDR) &&
-		    virtio_with_feature(dev, VIRTIO_NET_F_CTRL_RX))
+		if (virtio_with_feature(dev, VIRTIO_NET_F_CTRL_MAC_ADDR))
 			sc->vtnet_flags |= VTNET_FLAG_CTRL_MAC;
 	}
 
@@ -608,11 +608,15 @@ vtnet_alloc_virtqueues(struct vtnet_softc *sc)
 	} else
 		sc->vtnet_rx_nsegs = VTNET_MRG_RX_SEGS;
 
+	/* Reserve a header and enough clusters for a defragmented frame. */
 	if (virtio_with_feature(dev, VIRTIO_NET_F_HOST_TSO4) ||
 	    virtio_with_feature(dev, VIRTIO_NET_F_HOST_TSO6))
 		sc->vtnet_tx_nsegs = VTNET_MAX_TX_SEGS;
+	else if (sc->vtnet_flags & VTNET_FLAG_MRG_RXBUFS)
+		sc->vtnet_tx_nsegs = 1 + howmany(VTNET_MAX_MTU +
+		    sizeof(struct ether_vlan_header), MCLBYTES);
 	else
-		sc->vtnet_tx_nsegs = VTNET_MIN_TX_SEGS;
+		sc->vtnet_tx_nsegs = 1 + howmany(MJUM9BYTES, MCLBYTES);
 
 	VQ_ALLOC_INFO_INIT(&vq_info[0], sc->vtnet_rx_nsegs,
 	    vtnet_rx_vq_intr, sc, &sc->vtnet_rx_vq,
@@ -663,6 +667,10 @@ vtnet_setup_interface(struct vtnet_softc *sc)
 
 	sc->vtnet_rx_process_limit = virtqueue_size(sc->vtnet_rx_vq);
 	sc->vtnet_tx_size = virtqueue_size(sc->vtnet_tx_vq);
+	sc->vtnet_tx_nsegs = MIN(sc->vtnet_tx_nsegs,
+	    virtqueue_max_segments(sc->vtnet_tx_vq));
+	if (sc->vtnet_tx_nsegs < 2)
+		return (ENXIO);
 	if (sc->vtnet_flags & VTNET_FLAG_INDIRECT)
 		sc->vtnet_txhdrcount = sc->vtnet_tx_size;
 	else
@@ -760,14 +768,17 @@ vtnet_set_hwaddr(struct vtnet_softc *sc)
 
 	dev = sc->vtnet_dev;
 
-	if ((sc->vtnet_flags & VTNET_FLAG_CTRL_MAC) &&
-	    (sc->vtnet_flags & VTNET_FLAG_CTRL_RX)) {
+	if (sc->vtnet_flags & VTNET_FLAG_CTRL_MAC) {
 		if (vtnet_ctrl_mac_cmd(sc, sc->vtnet_hwaddr) != 0)
 			device_printf(dev, "unable to set MAC address\n");
-	} else if (sc->vtnet_flags & VTNET_FLAG_MAC) {
+	} else if (!virtio_bus_is_modern(dev) &&
+	    (sc->vtnet_flags & VTNET_FLAG_MAC)) {
 		virtio_write_device_config(dev,
 		    offsetof(struct virtio_net_config, mac),
-		    sc->vtnet_hwaddr, ETHER_ADDR_LEN);
+		    sc->vtnet_hwaddr, sizeof(uint32_t));
+		virtio_write_device_config(dev,
+		    offsetof(struct virtio_net_config, mac) + sizeof(uint32_t),
+		    sc->vtnet_hwaddr + sizeof(uint32_t), sizeof(uint16_t));
 	}
 }
 
@@ -793,7 +804,10 @@ vtnet_get_hwaddr(struct vtnet_softc *sc)
 
 	virtio_read_device_config(dev,
 	    offsetof(struct virtio_net_config, mac),
-	    sc->vtnet_hwaddr, ETHER_ADDR_LEN);
+	    sc->vtnet_hwaddr, sizeof(uint32_t));
+	virtio_read_device_config(dev,
+	    offsetof(struct virtio_net_config, mac) + sizeof(uint32_t),
+	    sc->vtnet_hwaddr + sizeof(uint32_t), sizeof(uint16_t));
 }
 
 static int
@@ -1021,6 +1035,10 @@ vtnet_change_mtu(struct vtnet_softc *sc, int new_mtu)
 	int new_frame_size, clsize;
 
 	ifp = sc->vtnet_ifp;
+
+	if (new_mtu + sizeof(struct ether_vlan_header) >
+	    (sc->vtnet_tx_nsegs - 1) * MCLBYTES)
+		return (EINVAL);
 
 	if ((sc->vtnet_flags & VTNET_FLAG_MRG_RXBUFS) == 0) {
 		new_frame_size = sizeof(struct vtnet_rx_header) +
@@ -1340,7 +1358,7 @@ vtnet_enqueue_rxbuf(struct vtnet_softc *sc, struct mbuf *m)
 	mdata = mtod(m, uint8_t *);
 	offset = 0;
 
-	if ((sc->vtnet_flags & VTNET_FLAG_MRG_RXBUFS) == 0) {
+	if (sc->vtnet_hdr_size == sizeof(struct virtio_net_hdr)) {
 		rxhdr = (struct vtnet_rx_header *) mdata;
 		hdr = &rxhdr->vrh_hdr;
 		offset += sizeof(struct vtnet_rx_header);
@@ -1596,12 +1614,11 @@ vtnet_rxeof(struct vtnet_softc *sc, int count, int *rx_npktsp)
 
 		if ((sc->vtnet_flags & VTNET_FLAG_MRG_RXBUFS) == 0) {
 			nbufs = 1;
-			adjsz = sizeof(struct vtnet_rx_header);
-			/*
-			 * Account for our pad between the header and
-			 * the actual start of the frame.
-			 */
-			len += VTNET_RX_HEADER_PAD;
+			adjsz = sc->vtnet_hdr_size;
+			if (adjsz == sizeof(struct virtio_net_hdr)) {
+				adjsz += VTNET_RX_HEADER_PAD;
+				len += VTNET_RX_HEADER_PAD;
+			}
 		} else {
 			mhdr = mtod(m, struct virtio_net_hdr_mrg_rxbuf *);
 			nbufs = mhdr->num_buffers;
@@ -1669,7 +1686,7 @@ vtnet_rxeof(struct vtnet_softc *sc, int count, int *rx_npktsp)
 	}
 
 	if (deq > 0)
-		virtqueue_notify(vq);
+		virtqueue_notify(sc->vtnet_rx_vq);
 
 	if (rx_npktsp != NULL)
 		*rx_npktsp = rx_npkts;
