@@ -4,7 +4,7 @@
 #include <vm/vm.h>
 #include <vm/vm_page.h>
 
-vm_page_t vm_phys_fictitious_to_vm_page(vm_paddr_t);
+vm_page_t vm_phys_fictitious_to_vm_page(vm_paddr_t, bool);
 int vm_phys_fictitious_reg_range(vm_paddr_t, vm_paddr_t, vm_memattr_t);
 void vm_phys_fictitious_unreg_range(vm_paddr_t, vm_paddr_t);
 

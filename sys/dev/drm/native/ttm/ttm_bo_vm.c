@@ -79,7 +79,7 @@ ttm_bo_mappable(struct ttm_buffer_object *bo)
 }
 
 static vm_page_t
-ttm_bo_page(struct ttm_buffer_object *bo, unsigned long i)
+ttm_bo_page(struct ttm_buffer_object *bo, unsigned long i, bool create)
 {
 	unsigned long pfn;
 
@@ -93,7 +93,7 @@ ttm_bo_page(struct ttm_buffer_object *bo, unsigned long i)
 		pfn = bo->bdev->funcs->io_mem_pfn(bo, i);
 	else
 		pfn = atop(bo->resource->bus.offset) + i;
-	return pfn ? vm_phys_fictitious_to_vm_page(IDX_TO_OFF(pfn)) : NULL;
+	return pfn ? vm_phys_fictitious_to_vm_page(IDX_TO_OFF(pfn), create) : NULL;
 }
 
 int
@@ -146,7 +146,7 @@ retry:
 		goto unlock;
 	if (!bo->resource->bus.is_iomem && ttm_bo_populate(bo, &ctx))
 		goto unlock;
-	m = ttm_bo_page(bo, OFF_TO_IDX(offset));
+	m = ttm_bo_page(bo, OFF_TO_IDX(offset), true);
 	if (!m)
 		goto unlock;
 	if (vm_page_busy_try(m, FALSE)) {
@@ -234,7 +234,7 @@ ttm_bo_release_mmap(struct ttm_buffer_object *bo)
 		 */
 		if (bo->resource) {
 			for (unsigned long i = 0; i < npages; i++) {
-				vm_page_t m = ttm_bo_page(bo, i);
+				vm_page_t m = ttm_bo_page(bo, i, false);
 
 				if (!m)
 					continue;
@@ -249,7 +249,7 @@ ttm_bo_release_mmap(struct ttm_buffer_object *bo)
 	if (!bo->resource)
 		return;
 	for (unsigned long i = 0; i < npages; i++) {
-		vm_page_t m = ttm_bo_page(bo, i);
+		vm_page_t m = ttm_bo_page(bo, i, false);
 
 		if (!m || !(pmap_mapped_sync(m) & (PG_MAPPED | PG_WRITEABLE)))
 			continue;
