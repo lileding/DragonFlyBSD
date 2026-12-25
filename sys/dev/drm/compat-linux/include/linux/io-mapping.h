@@ -46,27 +46,28 @@ io_mapping_map_wc(struct io_mapping *mapping,
 		  unsigned long offset,
 		  unsigned long size)
 {
-	BUG_ON(offset >= mapping->size);
-
-	return ioremap_wc(mapping->base + offset, size);
+	if (!mapping->vaddr || offset >= mapping->size ||
+	    size > mapping->size - offset)
+		return NULL;
+	return (char *)mapping->vaddr + offset;
 }
 
 static inline void *
 io_mapping_map_atomic_wc(struct io_mapping *mapping, unsigned long offset)
 {
-	return ioremap_wc(mapping->base + offset, PAGE_SIZE);
+	return io_mapping_map_wc(mapping, offset, PAGE_SIZE);
 }
 
 static inline void
 io_mapping_unmap(void *vaddr)
 {
-	iounmap(vaddr);
+	/* The entire aperture belongs to io_mapping_fini(). */
 }
 
 static inline void
 io_mapping_unmap_atomic(void *vaddr)
 {
-	iounmap(vaddr);
+	/* The entire aperture belongs to io_mapping_fini(). */
 }
 
 static inline struct io_mapping *
@@ -88,6 +89,7 @@ static inline void
 io_mapping_fini(struct io_mapping *mapping)
 {
 	iounmap(mapping->vaddr);
+	mapping->vaddr = NULL;
 }
 
 
