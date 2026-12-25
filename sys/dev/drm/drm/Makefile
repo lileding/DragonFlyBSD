@@ -34,6 +34,7 @@ SRCS = ${DRM_UPSTREAM_SRCS:T} \
 	linux_fence-array.c \
 	linux_fence-chain.c \
 	linux_fence.c \
+	linux_timer.c \
 	linux_hrtimer.c \
 	linux_i2c.c \
 	linux_iomapping.c \

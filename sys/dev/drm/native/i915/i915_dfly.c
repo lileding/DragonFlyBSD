@@ -180,7 +180,7 @@ static device_method_t i915_methods[] = {
 static driver_t i915_driver = { "drm", i915_methods, sizeof(struct drm_softc) };
 static devclass_t i915_devclass;
 DRIVER_MODULE(i915, vgapci, i915_driver, i915_devclass, NULL, NULL);
-MODULE_DEPEND(i915, drm, 4, 4, 4);
+MODULE_DEPEND(i915, drm, 6, 6, 6);
 MODULE_DEPEND(i915, agp, 1, 1, 1);
 
 int
