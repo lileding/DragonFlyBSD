@@ -8,6 +8,7 @@
 #include <linux/slab.h>
 
 #include <drm/drm_device.h>
+#include <drm/drm_drv.h>
 #include <drm/drm_gem.h>
 #include <drm/drm_prime.h>
 
@@ -16,8 +17,15 @@ drm_gem_prime_mmap(struct file *filp, vm_prot_t prot, vm_ooffset_t off,
     vm_size_t size)
 {
 	struct dma_buf *buf = filp->private_data;
+	struct drm_gem_object *obj = buf->priv;
+	vm_object_t mapping;
+	int idx;
 
-	return drm_gem_object_mmap(buf->priv, prot, off, size);
+	if (!drm_dev_enter(obj->dev, &idx))
+		return NULL;
+	mapping = drm_gem_object_mmap(obj, prot, off, size);
+	drm_dev_exit(idx);
+	return mapping;
 }
 
 struct sg_table *
