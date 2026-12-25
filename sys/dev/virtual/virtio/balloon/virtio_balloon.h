@@ -71,7 +71,7 @@
 /* Feature bits. */
 #define VIRTIO_BALLOON_F_MUST_TELL_HOST	0x1 /* Tell before reclaiming pages */
 #define VIRTIO_BALLOON_F_STATS_VQ	0x2 /* Memory stats virtqueue */
-#define VIRTIO_BALLOON_F_DEFLATE_ON_OOM 0x3 /* Deflate on Out Of Memory */
+#define VIRTIO_BALLOON_F_DEFLATE_ON_OOM 0x4 /* Deflate on Out Of Memory */
 
 /* Size of a PFN in the balloon interface. */
 #define VIRTIO_BALLOON_PFN_SHIFT 12
@@ -95,20 +95,6 @@ struct virtio_balloon_config {
 #define VTBALLOON_S_HTLB_PGALLOC 8	/* Hugetlb page allocations */
 #define VTBALLOON_S_HTLB_PGFAIL	 9	/* Hugetlb page allocation failures */
 #define VTBALLOON_S_NR		10
-
-#define VTBALLOON_S_NAMES_WITH_PREFIX(VTBALLOON_S_NAMES_prefix) { \
-	VTBALLOON_S_NAMES_prefix "swap-in", \
-	VTBALLOON_S_NAMES_prefix "swap-out", \
-	VTBALLOON_S_NAMES_prefix "major-faults", \
-	VTBALLOON_S_NAMES_prefix "minor-faults", \
-	VTBALLOON_S_NAMES_prefix "free-memory", \
-	VTBALLOON_S_NAMES_prefix "total-memory", \
-	VTBALLOON_S_NAMES_prefix "available-memory", \
-	VTBALLOON_S_NAMES_prefix "disk-file-caches", \
-	VTBALLOON_S_NAMES_prefix "hugetlb-allocations", \
-	VTBALLOON_S_NAMES_prefix "hugetlb-failures" \
-}
-#define VTBALLOON_S_NAMES VTBALLOON_S_NAMES_WITH_PREFIX("")
 
 /*
  * Memory statistics structure.
