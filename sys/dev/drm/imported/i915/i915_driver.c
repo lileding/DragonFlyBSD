@@ -1149,11 +1149,7 @@ static int i915_drm_suspend(struct drm_device *dev)
 		intel_display_driver_disable_user_access(display);
 	}
 
-#ifdef __DragonFly__ /* Save PCI state on the parent of the DRM child. */
-	pci_save_state(device_get_parent(pdev->dev.bsddev));
-#else
 	pci_save_state(pdev);
-#endif
 
 	intel_display_driver_suspend(display);
 
@@ -1213,6 +1209,11 @@ static int i915_drm_suspend_late(struct drm_device *dev, bool hibernation)
 	ret = vlv_suspend_complete(dev_priv);
 	if (ret) {
 		drm_err(&dev_priv->drm, "Suspend complete failed: %d\n", ret);
+#ifdef __DragonFly__
+		/* PCI is still enabled. Undo the GT suspend before display resume. */
+		for_each_gt(gt, dev_priv, i)
+			intel_gt_resume_early(gt);
+#endif
 		intel_display_power_resume_early(display);
 
 		goto out;

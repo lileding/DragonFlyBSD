@@ -293,6 +293,15 @@ pci_set_power_state(struct pci_dev *pdev, pci_power_t state)
 
 #define DEVICE_COUNT_RESOURCE	6
 
+/* vgapci owns the PCI ivars for its DRM child. Bridges own their own. */
+static inline device_t
+drm_pci_cfg_dev(device_t dev)
+{
+	if (dev && !device_get_ivars(dev))
+		dev = device_get_parent(dev);
+	return dev && device_get_ivars(dev) ? dev : NULL;
+}
+
 static inline struct resource_list_entry *
 drm_pci_rle(device_t dev, int bar)
 {
@@ -301,15 +310,10 @@ drm_pci_rle(device_t dev, int bar)
 
 	if ((unsigned int)bar >= DEVICE_COUNT_RESOURCE)
 		return NULL;
-	dinfo = device_get_ivars(dev);
-
-	/* Some child devices don't have registered resources, they
-	 * are only present in the parent */
-	if (dinfo == NULL)
-		dev = device_get_parent(dev);
-	dinfo = device_get_ivars(dev);
-	if (dinfo == NULL)
+	dev = drm_pci_cfg_dev(dev);
+	if (!dev)
 		return NULL;
+	dinfo = device_get_ivars(dev);
 
 	rle = resource_list_find(&dinfo->resources, SYS_RES_MEMORY, PCIR_BAR(bar));
 	if (rle == NULL) {
@@ -688,10 +692,28 @@ int pci_wait_for_pending_transaction(struct pci_dev *);
 
 #include <linux/pci-dma-compat.h>
 
+static inline int
+linux_pci_save_state(struct pci_dev *pdev)
+{
+	device_t dev = drm_pci_cfg_dev(pdev->dev.bsddev);
+
+	if (!dev)
+		return -ENODEV;
+	pci_save_state(dev);
+	return 0;
+}
+
+#define pci_save_state(x) _Generic((x),			\
+	struct pci_dev *: linux_pci_save_state,		\
+	default: pci_save_state)(x)
+
 static inline void
 linux_pci_restore_state(struct pci_dev *pdev)
 {
-	(pci_restore_state)(pdev->dev.bsddev);
+	device_t dev = drm_pci_cfg_dev(pdev->dev.bsddev);
+
+	if (dev)
+		pci_restore_state(dev);
 }
 
 #define pci_restore_state(x) _Generic((x),		\
