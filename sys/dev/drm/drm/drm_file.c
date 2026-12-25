@@ -371,6 +371,7 @@ drm_close_native(struct dev_close_args *ap)
 	struct drm_file *priv;
 	struct drm_minor *minor;
 	struct drm_device *dev;
+	int idx;
 
 	if (!ap->a_fp)
 		return 0;
@@ -389,8 +390,10 @@ drm_close_native(struct dev_close_args *ap)
 	list_del(&priv->lhead);
 	mutex_unlock(&dev->filelist_mutex);
 	drm_file_free(priv);
-	if (atomic_dec_and_test(&dev->open_count) && !dev->unplugged)
+	if (atomic_dec_and_test(&dev->open_count) && drm_dev_enter(dev, &idx)) {
 		drm_client_dev_restore(dev, false);
+		drm_dev_exit(idx);
+	}
 	if (dev->dev->bsddev)
 		device_unbusy(dev->dev->bsddev);
 	mutex_unlock(&drm_global_mutex);

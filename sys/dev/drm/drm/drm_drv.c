@@ -531,10 +531,15 @@ EXPORT_SYMBOL(drm_dev_exit);
 static void drm_dev_synchronize_unplug(struct drm_device *dev)
 {
 	struct drm_file *priv;
-	unsigned int idx = dev->primary->index;
+	unsigned int idx;
 
 	spin_lock(&drm_access_lock);
 	dev->unplugged = true;
+	if (!dev->primary) {
+		spin_unlock(&drm_access_lock);
+		return;
+	}
+	idx = dev->primary->index;
 	while (drm_active[idx]) {
 		tsleep_interlock(&drm_active[idx], 0);
 		spin_unlock(&drm_access_lock);
@@ -631,6 +636,8 @@ int drm_dev_wedged_event(struct drm_device *dev, unsigned long method,
 	const char *recovery = NULL;
 	unsigned int len, opt;
 
+	if (!dev->primary)
+		return -ENODEV;
 	len = scnprintf(event_string, sizeof(event_string), "%s", "WEDGED=");
 
 	for_each_set_bit(opt, &method, BITS_PER_TYPE(method)) {
