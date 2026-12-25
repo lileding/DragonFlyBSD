@@ -74,10 +74,13 @@ __get_free_page(gfp_t flags)
 #define kvzalloc(size, flags)	kmalloc(size, M_DRM, (flags) | M_ZERO)
 
 #undef kfree
-#define kfree(ptr)	do {			\
-	if (ptr != NULL)			\
-		_kfree((void *)ptr, M_DRM);	\
-} while (0)
+static inline void
+drm_kfree(const volatile void *ptr, struct malloc_type *type)
+{
+	if (ptr != NULL && ptr != ZERO_SIZE_PTR)
+		_kfree(__DEQUALIFY(void *, ptr), type);
+}
+#define kfree(ptr)	drm_kfree((ptr), M_DRM)
 
 static inline void
 free_page(unsigned long addr)
