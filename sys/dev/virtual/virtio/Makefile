@@ -23,6 +23,6 @@
 # SUCH DAMAGE.
 #
 
-SUBDIR= virtio pci balloon block console fs net random scsi mmio
+SUBDIR= virtio pci balloon block console fs net random scsi mmio vsock
 
 .include <bsd.subdir.mk>
