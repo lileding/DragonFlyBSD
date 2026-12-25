@@ -20,6 +20,7 @@
 #include "i915_gem_evict.h"
 #include "i915_gem_gtt.h"
 #include "i915_gem_ioctls.h"
+#include "i915_gem_lmem.h"
 #include "i915_gem_object.h"
 #include "i915_gem_mman.h"
 #include "i915_mm.h"
@@ -1203,6 +1204,11 @@ __assign_mmap_offset(struct drm_i915_gem_object *obj,
 
 	if (i915_gem_object_never_mmap(obj))
 		return -ENODEV;
+
+#ifdef __DragonFly__
+	if (mmap_type == I915_MMAP_TYPE_FIXED && i915_dfly_mmap_needs_lmem(obj))
+		return -EOPNOTSUPP;
+#endif
 
 	if (obj->ops->mmap_offset)  {
 		if (mmap_type != I915_MMAP_TYPE_FIXED)

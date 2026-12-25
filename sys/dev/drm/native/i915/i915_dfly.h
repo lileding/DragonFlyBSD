@@ -73,6 +73,7 @@ int i915_drm_suspend(struct drm_device *dev);
 int i915_drm_suspend_late(struct drm_device *dev, bool hibernation);
 int i915_drm_resume(struct drm_device *dev);
 void i915_drm_complete(struct drm_device *dev);
+bool i915_dfly_mmap_needs_lmem(struct drm_i915_gem_object *obj);
 int i915_dfly_mmap_ioctl_map(struct drm_i915_gem_object *obj,
 			     struct drm_i915_gem_mmap *args,
 			     vm_size_t size, vm_offset_t *addrp);

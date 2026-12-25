@@ -13,9 +13,23 @@
 #include "i915_drv.h"
 #include "gt/shmem_utils.h"
 #include "i915_vm.h"
+#include "gem/i915_gem_lmem.h"
 #include "gem/i915_gem_mman.h"
 #include "gem/i915_gem_object.h"
 #include "gem/i915_gem_region.h"
+
+/* The native pager cannot follow migration into a local-memory BAR. */
+bool
+i915_dfly_mmap_needs_lmem(struct drm_i915_gem_object *obj)
+{
+	if (i915_gem_object_is_lmem(obj))
+		return true;
+	for (unsigned int i = 0; i < obj->mm.n_placements; ++i) {
+		if (intel_memory_type_is_local(obj->mm.placements[i]->type))
+			return true;
+	}
+	return false;
+}
 
 static int
 i915_mmap_reference(struct drm_i915_gem_object *obj, vm_memattr_t attr,
@@ -117,6 +131,8 @@ i915_gem_mmap(struct file *filp, vm_prot_t accessprot,
 	if ((accessprot & VM_PROT_WRITE) && i915_gem_object_is_readonly(obj))
 		goto out;
 	if (!mmo && obj->ops->mmap_ops) {
+		if (i915_dfly_mmap_needs_lmem(obj))
+			goto out;
 		vm = cdev_pager_allocate(&obj->base, OBJT_MGTDEVICE,
 		    (struct cdev_pager_ops *)obj->ops->mmap_ops, size, accessprot,
 		    0, curthread->td_ucred);
