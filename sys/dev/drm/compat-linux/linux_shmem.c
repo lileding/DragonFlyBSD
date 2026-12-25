@@ -98,8 +98,11 @@ int
 pagecache_write_begin(struct vm_object *obj, struct address_space *mapping,
     loff_t pos, unsigned len, unsigned flags, struct vm_page **pagep, void **fsdata)
 {
-	*pagep = shmem_read_mapping_page(obj, OFF_TO_IDX(pos));
+	struct vm_page *page = shmem_read_mapping_page(obj, OFF_TO_IDX(pos));
 
+	if (IS_ERR(page))
+		return PTR_ERR(page);
+	*pagep = page;
 	return 0;
 }
 
