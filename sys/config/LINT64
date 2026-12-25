@@ -2124,6 +2124,7 @@ device		virtio_blk	# VirtIO Block device
 device		virtio_random	# VirtIO Entropy device
 device		virtio_scsi	# VirtIO SCSI device
 device		virtio_fs	# VirtIO file system (requires FUSE)
+options		VSOCK		# VM stream sockets and local loopback
 device		vtnet		# VirtIO Ethernet device
 
 # VMware support

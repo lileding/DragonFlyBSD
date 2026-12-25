@@ -397,6 +397,7 @@ MAN=	aac.4 \
 	vn.4 \
 	vpo.4 \
 	vr.4 \
+	vsock.4 \
 	vtnet.4 \
 	watchdog.4 \
 	wb.4 \

@@ -1,0 +1,121 @@
+.\"-
+.\" Copyright (c) 2026 The DragonFly Project
+.\"
+.\" Redistribution and use in source and binary forms, with or without
+.\" modification, are permitted provided that the following conditions
+.\" are met:
+.\" 1. Redistributions of source code must retain the above copyright
+.\"    notice, this list of conditions and the following disclaimer.
+.\" 2. Redistributions in binary form must reproduce the above copyright
+.\"    notice, this list of conditions and the following disclaimer in the
+.\"    documentation and/or other materials provided with the distribution.
+.\"
+.\" THIS SOFTWARE IS PROVIDED BY THE AUTHOR AND CONTRIBUTORS ``AS IS'' AND
+.\" ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+.\" IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+.\" ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+.\" FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+.\" DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+.\" OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+.\" HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+.\" LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+.\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+.\" SUCH DAMAGE.
+.\"
+.Dd December 26, 2026
+.Dt VSOCK 4
+.Os
+.Sh NAME
+.Nm vsock
+.Nd stream sockets for communication between a guest and its host
+.Sh SYNOPSIS
+.Cd "options VSOCK"
+.In sys/types.h
+.In sys/socket.h
+.In sys/vsock.h
+.Ft int
+.Fn socket AF_VSOCK SOCK_STREAM 0
+.Sh DESCRIPTION
+The
+.Dv AF_VSOCK
+domain provides reliable byte streams addressed by a context identifier
+.Pq CID
+and a port.
+A guest can use the local loopback path without a virtual device.
+Communication with the host requires
+.Xr virtio_vsock 4 .
+.Pp
+Initialize a
+.Vt struct sockaddr_vm
+to zero, set
+.Va svm_len
+to the size of the structure, and set
+.Va svm_family
+to
+.Dv AF_VSOCK .
+The 32-bit fields
+.Va svm_cid
+and
+.Va svm_port
+use host byte order.
+The following constants are defined in
+.In sys/vsock.h .
+.Bl -tag -width VMADDR_CID_LOCAL
+.It Dv VMADDR_CID_ANY
+Bind to any local CID.
+.It Dv VMADDR_CID_LOCAL
+Connect to a service in the same guest.
+.It Dv VMADDR_CID_HOST
+Connect to the host.
+.It Dv VMADDR_PORT_ANY
+Request an ephemeral port when binding.
+.El
+.Pp
+Binding a port below 1024 requires privilege.
+Use
+.Xr getsockname 2
+to obtain the port assigned by the kernel.
+.Sh SOCKET OPTIONS
+The following options are available at level
+.Dv SOL_VSOCK
+with
+.Xr getsockopt 2
+and
+.Xr setsockopt 2 .
+.Bl -tag -width indent
+.It Dv SO_VM_SOCKETS_BUFFER_SIZE
+Set the socket buffer size in bytes, subject to the configured bounds.
+The argument is a
+.Vt uint64_t .
+The default is 64 KiB.
+.It Dv SO_VM_SOCKETS_BUFFER_MIN_SIZE , SO_VM_SOCKETS_BUFFER_MAX_SIZE
+Adjust the lower and upper bounds using a
+.Vt uint64_t .
+The defaults are 4 KiB and 256 KiB.
+.It Dv SO_VM_SOCKETS_CONNECT_TIMEOUT
+Set the connection timeout using a
+.Vt struct timeval .
+The default is two seconds.
+.El
+.Sh FILES
+.Bl -tag -width /dev/vsock
+.It Pa /dev/vsock
+The
+.Dv IOCTL_VM_SOCKETS_GET_LOCAL_CID
+ioctl returns the guest CID in a
+.Vt uint32_t .
+The same value is available through
+.Va net.vsock.local_cid .
+Without an active transport the value is
+.Dv VMADDR_CID_ANY .
+.El
+.Sh SEE ALSO
+.Xr bind 2 ,
+.Xr connect 2 ,
+.Xr listen 2 ,
+.Xr socket 2 ,
+.Xr virtio_vsock 4
+.Sh CAVEATS
+The socket domain remains registered until shutdown once
+.Pa vsock.ko
+has been loaded.
