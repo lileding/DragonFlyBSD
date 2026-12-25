@@ -597,8 +597,10 @@ int dma_resv_get_fences(struct dma_resv *obj, enum dma_resv_usage usage,
 			nfences = kmalloc(count * sizeof(void *),
 						 GFP_KERNEL);
 			if (nfences != NULL && *fences != NULL) {
+#ifndef __DragonFly__ /* A restart dropped every reference. The old array may be smaller. */
 				memcpy(nfences, *fences,
 				    (count - 1) *  sizeof(void *));
+#endif
 				kfree(*fences);
 			}
 			new_fences = nfences;
