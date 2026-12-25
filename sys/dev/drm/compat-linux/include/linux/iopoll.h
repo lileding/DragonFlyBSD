@@ -72,7 +72,7 @@
 	if ((_to) != 0) {								\
 		__end.tv_sec = (_to) / USEC_PER_SEC;				\
 		__end.tv_usec = (_to) % USEC_PER_SEC;				\
-		microtime(&__now);						\
+		microuptime(&__now);						\
 		timevaladd(&__end, &__now);					\
 	}									\
 										\
@@ -83,7 +83,7 @@
 		if (_cond)							\
 			break;							\
 		if ((_to) != 0) {							\
-			microtime(&__now);					\
+			microuptime(&__now);					\
 			if (timevalcmp(&__now, &__end, >))			\
 				break;						\
 		}								\
@@ -102,7 +102,7 @@
 	if ((_to) != 0) {								\
 		__end.tv_sec = (_to) / USEC_PER_SEC;				\
 		__end.tv_usec = (_to) % USEC_PER_SEC;				\
-		microtime(&__now);						\
+		microuptime(&__now);						\
 		timevaladd(&__end, &__now);					\
 	}									\
 										\
@@ -113,7 +113,7 @@
 		if (_cond)							\
 			break;							\
 		if ((_to) != 0) {							\
-			microtime(&__now);					\
+			microuptime(&__now);					\
 			if (timevalcmp(&__now, &__end, >))			\
 				break;						\
 		}								\
