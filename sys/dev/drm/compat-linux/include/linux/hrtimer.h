@@ -54,6 +54,7 @@ struct hrtimer {
 	u64			timeout_us;
 	bool			active;
 	bool			running;
+	bool			rearm;
 	bool			cancel;
 	bool			is_rel;
 	enum hrtimer_restart	(*function)(struct hrtimer *);
@@ -75,6 +76,7 @@ hrtimer_setup(struct hrtimer *timer,
 extern void hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 				   u64 range_ns, const enum hrtimer_mode mode);
 
+void drm_hrtimer_ensure_running(struct hrtimer *, ktime_t);
 extern int hrtimer_cancel(struct hrtimer *timer);
 extern int hrtimer_try_to_cancel(struct hrtimer *timer);
 

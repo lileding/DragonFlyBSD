@@ -60,15 +60,17 @@ __hrtimer_task(void *arg, int pending)
 	lwkt_gettoken(&timer->timer_token);
 	timer->running = false;
 	timer->active = false;
-	if (!timer->cancel && restart == HRTIMER_RESTART) {
-		KKASSERT(timer->is_rel);
+	if (!timer->cancel && (timer->rearm || restart == HRTIMER_RESTART)) {
 		timer->active = true;
 		systimer_init_oneshot(&timer->st, __hrtimer_function,
 		    timer, timer->timeout_us);
 	}
 done:
+	timer->rearm = false;
 	lwkt_reltoken(&timer->timer_token);
 }
+
+static int hrtimer_try_cancel_locked(struct hrtimer *timer);
 
 void hrtimer_init(struct hrtimer *timer, clockid_t clock_id,
 			   enum hrtimer_mode mode)
@@ -85,35 +87,52 @@ void hrtimer_init(struct hrtimer *timer, clockid_t clock_id,
 	lwkt_token_init(&timer->timer_token, "timer token");
 }
 
+/*
+ * A vblank callback may already have decided to stop.  Request another
+ * tick under the same token that commits its restart decision, without
+ * waiting for a callback which may need the caller's vblank lock.
+ */
+void
+drm_hrtimer_ensure_running(struct hrtimer *timer, ktime_t interval)
+{
+	lwkt_gettoken(&timer->timer_token);
+	if (timer->running) {
+		timer->rearm = true;
+		timer->is_rel = true;
+		timer->timeout_us = max_t(s64, 500, interval / 1000);
+	} else if (!timer->active) {
+		hrtimer_start(timer, interval, HRTIMER_MODE_REL);
+	}
+	lwkt_reltoken(&timer->timer_token);
+}
+
 void
 hrtimer_start_range_ns(struct hrtimer *timer, ktime_t tim,
 		       u64 range_ns, const enum hrtimer_mode mode)
 {
-	if (mode == HRTIMER_MODE_ABS) {
-		struct timespec ts;
-		ktime_t curtime;
+	s64 delay = tim;
 
-		timer->is_rel = false;
-		nanouptime(&ts);
-		curtime = ts.tv_sec * 1000000000 + ts.tv_nsec;
-		if (curtime > tim)
-			timer->timeout_us = 500;
-		else
-			timer->timeout_us = (tim - curtime) / 1000;
-	} else {
-		timer->timeout_us = tim / 1000;
-		timer->is_rel = true;
+	if (mode == HRTIMER_MODE_ABS) {
+		ktime_t now = ktime_get();
+
+		delay = tim > now ? tim - now : 0;
 	}
-	/* Prevent arbitrarily short timeouts from being scheduled. */
-	timer->timeout_us = max(500, timer->timeout_us);
+	delay = max_t(s64, 500, delay / 1000);
 
 	lwkt_gettoken(&timer->timer_token);
-
-	timer->cancel = false;
-	timer->running = false;
-	timer->active = true;
-	systimer_init_oneshot(&timer->st, __hrtimer_function, timer,
-	    timer->timeout_us);
+	timer->is_rel = mode == HRTIMER_MODE_REL;
+	timer->timeout_us = delay;
+	if (timer->running ||
+	    (timer->active && hrtimer_try_cancel_locked(timer) < 0)) {
+		/* The callback owns the old timer. Let it schedule this arm. */
+		timer->rearm = true;
+	} else {
+		timer->rearm = false;
+		timer->running = false;
+		timer->active = true;
+		systimer_init_oneshot(&timer->st, __hrtimer_function, timer,
+		    timer->timeout_us);
+	}
 
 	lwkt_reltoken(&timer->timer_token);
 }
@@ -185,6 +204,7 @@ hrtimer_cancel(struct hrtimer *timer)
 		taskqueue_drain(tq, &timer->task);
 		lwkt_gettoken(&timer->timer_token);
 	}
+	timer->cancel = false;
 	lwkt_reltoken(&timer->timer_token);
 	return active;
 }
