@@ -795,6 +795,14 @@ bool radeon_boot_test_post_card(struct radeon_device *rdev)
  */
 int radeon_dummy_page_init(struct radeon_device *rdev)
 {
+#ifdef __DragonFly__
+	if (rdev->dummy_page.kva)
+		return 0;
+	rdev->dummy_page.kva = dma_alloc_coherent(rdev->dev, PAGE_SIZE,
+	    &rdev->dummy_page.addr, GFP_KERNEL);
+	if (!rdev->dummy_page.kva)
+		return -ENOMEM;
+#else
 	if (rdev->dummy_page.dmah)
 		return 0;
 	rdev->dummy_page.dmah = drm_dmamem_alloc(rdev->dmat, PAGE_SIZE, PAGE_SIZE, 1,
@@ -802,6 +810,7 @@ int radeon_dummy_page_init(struct radeon_device *rdev)
 	if (!rdev->dummy_page.dmah)
 		return -ENOMEM;
 	rdev->dummy_page.addr = (bus_addr_t)rdev->dummy_page.dmah->map->dm_segs[0].ds_addr;
+#endif
 	rdev->dummy_page.entry = radeon_gart_get_page_entry(rdev->dummy_page.addr,
 							    RADEON_GART_PAGE_DUMMY);
 	return 0;
@@ -816,11 +825,19 @@ int radeon_dummy_page_init(struct radeon_device *rdev)
  */
 void radeon_dummy_page_fini(struct radeon_device *rdev)
 {
+#ifdef __DragonFly__
+	if (!rdev->dummy_page.kva)
+		return;
+	dma_free_coherent(rdev->dev, PAGE_SIZE, rdev->dummy_page.kva,
+	    rdev->dummy_page.addr);
+	rdev->dummy_page.kva = NULL;
+#else
 	if (rdev->dummy_page.dmah == NULL)
 		return;
 
 	drm_dmamem_free(rdev->dmat, rdev->dummy_page.dmah);
 	rdev->dummy_page.dmah = NULL;
+#endif
 	rdev->dummy_page.addr = 0;
 }
 

@@ -51,12 +51,16 @@
 #include "radeon.h"
 #include "radeon_ttm.h"
 
+#ifdef __DragonFly__
+#include <machine/framebuffer.h>
+#else
 #ifdef __amd64__
 #include "efifb.h"
 #endif
 
 #if NEFIFB > 0
 #include <machine/efifbvar.h>
+#endif
 #endif
 
 static void radeon_ttm_debugfs_init(struct radeon_device *rdev);
@@ -699,8 +703,19 @@ int radeon_ttm_init(struct radeon_device *rdev)
 	int r;
 	unsigned long stolen_size = 0;
 
+#ifdef __DragonFly__ /* Keep the firmware scanout alive until KMS takes over. */
+	const struct fb_info *fb = &efi_fb_info;
+	u64 bytes = (u64)fb->stride * fb->height;
+	u64 offset = fb->paddr - rdev->fb_aper_offset;
+	u64 limit = min_t(u64, rdev->fb_aper_size, rdev->mc.real_vram_size);
+
+	if (fb->is_vga_boot_display && bytes && offset < limit &&
+	    bytes <= limit - offset)
+		stolen_size = offset + bytes;
+#else
 #if NEFIFB > 0
 	stolen_size = efifb_stolen();
+#endif
 #endif
 	if (stolen_size == 0)
 		stolen_size = 256 * 1024;
@@ -723,9 +738,11 @@ int radeon_ttm_init(struct radeon_device *rdev)
 		DRM_ERROR("failed initializing buffer object driver(%d).\n", r);
 		return r;
 	}
+#ifndef __DragonFly__ /* Native TTM uses PCI resources. */
 	rdev->mman.bdev.iot = rdev->iot;
 	rdev->mman.bdev.memt = rdev->memt;
 	rdev->mman.bdev.dmat = rdev->dmat;
+#endif
 	rdev->mman.initialized = true;
 
 	r = radeon_ttm_init_vram(rdev);
