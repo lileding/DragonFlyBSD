@@ -36,7 +36,7 @@
 #include "radeon.h"
 #include "radeon_reg.h"
 
-#if defined(__amd64__) || defined(__i386__)
+#if !defined(__DragonFly__) && (defined(__amd64__) || defined(__i386__))
 #include <dev/isa/isareg.h>
 #include <dev/isa/isavar.h>
 #endif
@@ -55,7 +55,7 @@
  * copy of the igp rom at the start of vram if a discrete card is
  * present.
  */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 static bool igp_read_bios_from_vram(struct radeon_device *rdev)
 {
 	uint8_t __iomem *bios;
@@ -120,7 +120,7 @@ static bool igp_read_bios_from_vram(struct radeon_device *rdev)
 }
 #endif
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 static bool radeon_read_bios(struct radeon_device *rdev)
 {
 	uint8_t __iomem *bios, val1, val2;
@@ -189,6 +189,7 @@ static bool radeon_read_bios(struct radeon_device *rdev)
 
 #endif
 
+#ifndef __DragonFly__ /* vga_pci_map_bios already maps the boot display shadow ROM. */
 #ifdef __linux__
 static bool radeon_read_platform_bios(struct radeon_device *rdev)
 {
@@ -267,6 +268,7 @@ static bool radeon_read_platform_bios(struct radeon_device *rdev)
 }
 #endif
 
+#endif
 #ifdef CONFIG_ACPI
 /* ATRM is used to get the BIOS on the discrete cards in
  * dual-gpu systems.
@@ -829,8 +831,10 @@ bool radeon_get_bios(struct radeon_device *rdev)
 		r = radeon_read_bios(rdev);
 	if (!r)
 		r = radeon_read_disabled_bios(rdev);
+#ifndef __DragonFly__
 	if (!r)
 		r = radeon_read_platform_bios(rdev);
+#endif
 	if (!r || rdev->bios == NULL) {
 		DRM_ERROR("Unable to locate a BIOS ROM\n");
 		rdev->bios = NULL;
