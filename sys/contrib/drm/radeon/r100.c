@@ -3246,6 +3246,11 @@ void r100_bandwidth_update(struct radeon_device *rdev)
 	if (!rdev->mode_info.mode_config_initialized)
 		return;
 
+#ifdef __DragonFly__
+	/* A ROM-less board may have no readable PLLs. Keep its watermarks. */
+	if (!rdev->pm.sclk.full || !rdev->pm.mclk.full)
+		return;
+#endif
 	radeon_update_display_priority(rdev);
 
 	if (rdev->mode_info.crtcs[0]->base.enabled) {
