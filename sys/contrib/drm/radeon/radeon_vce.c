@@ -108,21 +108,33 @@ int radeon_vce_init(struct radeon_device *rdev)
 		return -EINVAL;
 #else
 	if (c[2] != '.') {
+#ifdef __DragonFly__
+		dev_err(rdev->dev, "%s bad start value\n", __func__);
+#else
 		printf("%s %s bad start value\n", rdev->self.dv_xname, __func__);
+#endif
 		return -EINVAL;
 	}
 	start = (10 * (c[0] - '0')) + (c[1] - '0');
 	c += 3;
 
 	if (c[1] != '.') {
+#ifdef __DragonFly__
+		dev_err(rdev->dev, "%s bad mid value\n", __func__);
+#else
 		printf("%s %s bad mid value\n", rdev->self.dv_xname, __func__);
+#endif
 		return -EINVAL;
 	}
 	mid = c[0] - '0';
 	c += 2;
 
 	if (c[1] != ']') {
+#ifdef __DragonFly__
+		dev_err(rdev->dev, "%s bad end value\n", __func__);
+#else
 		printf("%s %s bad end value\n", rdev->self.dv_xname, __func__);
+#endif
 		return -EINVAL;
 	}
 	end = c[0] - '0';
@@ -145,7 +157,11 @@ int radeon_vce_init(struct radeon_device *rdev)
 		return -EINVAL;
 #else
 	if (c[2] != ']') {
+#ifdef __DragonFly__
+		dev_err(rdev->dev, "%s bad fb_version value\n", __func__);
+#else
 		printf("%s %s bad fb_version value\n", rdev->self.dv_xname, __func__);
+#endif
 		return -EINVAL;
 	}
 	rdev->vce.fb_version = (10 * (c[0] - '0')) + (c[1] - '0');

@@ -648,7 +648,9 @@ void radeon_gtt_location(struct radeon_device *rdev, struct radeon_mc *mc)
  */
 bool radeon_device_is_virtual(void)
 {
-#ifdef CONFIG_X86
+#ifdef __DragonFly__
+	return cpu_feature2 & CPUID2_VMM;
+#elif defined(CONFIG_X86)
 	return (cpu_ecxfeature & CPUIDECX_HV);
 #else
 	return false;
