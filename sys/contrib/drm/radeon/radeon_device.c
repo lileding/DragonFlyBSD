@@ -1770,6 +1770,9 @@ int radeon_resume_kms(struct drm_device *dev, bool resume, bool notify_clients)
 		pci_restore_state(pdev);
 		if (pci_enable_device(pdev))
 			return -1;
+#ifdef __DragonFly__
+		pci_set_master(pdev);
+#endif
 	}
 	/* resume AGP if in use */
 	radeon_agp_resume(rdev);

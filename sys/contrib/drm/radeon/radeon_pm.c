@@ -1676,8 +1676,10 @@ static void radeon_pm_fini_old(struct radeon_device *rdev)
 
 		cancel_delayed_work_sync(&rdev->pm.dynpm_idle_work);
 
+#ifndef __DragonFly__ /* No Linux sysfs attributes. */
 		device_remove_file(rdev->dev, &dev_attr_power_profile);
 		device_remove_file(rdev->dev, &dev_attr_power_method);
+#endif
 	}
 
 	radeon_hwmon_fini(rdev);
@@ -1691,11 +1693,13 @@ static void radeon_pm_fini_dpm(struct radeon_device *rdev)
 		radeon_dpm_disable(rdev);
 		mutex_unlock(&rdev->pm.mutex);
 
+#ifndef __DragonFly__ /* No Linux sysfs attributes. */
 		device_remove_file(rdev->dev, &dev_attr_power_dpm_state);
 		device_remove_file(rdev->dev, &dev_attr_power_dpm_force_performance_level);
 		/* XXX backwards compat */
 		device_remove_file(rdev->dev, &dev_attr_power_profile);
 		device_remove_file(rdev->dev, &dev_attr_power_method);
+#endif
 	}
 	radeon_dpm_fini(rdev);
 

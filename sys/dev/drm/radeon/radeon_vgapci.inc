@@ -13,6 +13,7 @@ TUNABLE_INT("drm.radeon.runtime_pm", &radeon_runtime_pm);
 struct radeon_vgapci_softc {
 	struct drm_softc drm;
 	struct resource *vram, *mmio, *doorbell, *io;
+	bool suspended;
 };
 
 static const struct pci_device_id *
@@ -201,10 +202,41 @@ radeon_vgapci_detach(device_t dev)
 	return EBUSY;
 }
 
+static int
+radeon_vgapci_suspend(device_t dev)
+{
+	struct radeon_vgapci_softc *sc = device_get_softc(dev);
+	int error;
+
+	if (sc->suspended)
+		return 0;
+	error = radeon_suspend_kms(sc->drm.sc_drm, true, true, false);
+	if (!error)
+		sc->suspended = true;
+	return -error;
+}
+
+static int
+radeon_vgapci_resume(device_t dev)
+{
+	struct radeon_vgapci_softc *sc = device_get_softc(dev);
+	int error;
+
+	if (!sc->suspended)
+		return 0;
+	error = radeon_resume_kms(sc->drm.sc_drm, true, true);
+	if (!error)
+		sc->suspended = false;
+	return -error;
+}
+
 static device_method_t radeon_vgapci_methods[] = {
 	DEVMETHOD(device_probe, radeon_vgapci_probe),
 	DEVMETHOD(device_attach, radeon_vgapci_attach),
 	DEVMETHOD(device_detach, radeon_vgapci_detach),
+	DEVMETHOD(device_shutdown, radeon_vgapci_suspend),
+	DEVMETHOD(device_suspend, radeon_vgapci_suspend),
+	DEVMETHOD(device_resume, radeon_vgapci_resume),
 	DEVMETHOD_END
 };
 
