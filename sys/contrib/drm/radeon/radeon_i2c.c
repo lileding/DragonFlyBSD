@@ -34,8 +34,10 @@
 #include "radeon.h"
 #include "atom.h"
 
+#ifndef __DragonFly__
 #include <dev/i2c/i2cvar.h>
 #include <dev/i2c/i2c_bitbang.h>
+#endif
 
 bool radeon_ddc_probe(struct radeon_connector *radeon_connector, bool use_aux)
 {
@@ -1050,7 +1052,7 @@ struct radeon_i2c_chan *radeon_i2c_create(struct drm_device *dev,
 		snprintf(i2c->adapter.name, sizeof(i2c->adapter.name),
 			 "Radeon i2c bit bus %s", name);
 		i2c->adapter.algo_data = &i2c->bit;
-#ifdef notyet
+#if defined(notyet) || defined(__DragonFly__) /* Linux bit-bang adapter. */
 		i2c->bit.pre_xfer = pre_xfer;
 		i2c->bit.post_xfer = post_xfer;
 		i2c->bit.setsda = set_data;

@@ -171,22 +171,31 @@ static int radeon_fbdev_fb_release(struct fb_info *info, int user)
 	return 0;
 }
 
+#endif
+
+#if defined(__linux__) || defined(__DragonFly__)
 static void radeon_fbdev_fb_destroy(struct fb_info *info)
 {
 	struct drm_fb_helper *fb_helper = info->par;
 	struct drm_framebuffer *fb = fb_helper->fb;
 	struct drm_gem_object *gobj = drm_gem_fb_get_obj(fb, 0);
 
+#ifdef __DragonFly__ /* Called by framebuffer_release during helper teardown. */
+	fb_helper->fb = NULL;
+#else
 	drm_fb_helper_fini(fb_helper);
+#endif
 
 	drm_framebuffer_unregister_private(fb);
 	drm_framebuffer_cleanup(fb);
 	kfree(fb);
 	radeon_fbdev_destroy_pinned_object(gobj);
 
+#ifndef __DragonFly__
 	drm_client_release(&fb_helper->client);
 	drm_fb_helper_unprepare(fb_helper);
 	kfree(fb_helper);
+#endif
 }
 #endif /* __linux__ */
 
@@ -213,16 +222,30 @@ int radeon_fbdev_driver_fbdev_probe(struct drm_fb_helper *fb_helper,
 	const struct drm_format_info *format_info;
 	struct drm_mode_fb_cmd2 mode_cmd = { };
 	struct fb_info *info = fb_helper->info;
+#ifndef __DragonFly__
 	struct rasops_info *ri = &rdev->ro;
+#endif
 	struct drm_gem_object *gobj;
 	struct radeon_bo *rbo;
 	struct drm_framebuffer *fb;
 	int ret;
+#ifndef __DragonFly__
 	unsigned long tmp;
+#endif
 
 	mode_cmd.width = sizes->surface_width;
 	mode_cmd.height = sizes->surface_height;
 
+#ifdef __DragonFly__
+	/*
+	 * The legacy primary plane advertises only 32-bit formats.  Select
+	 * RGB565 here for small cards.  syscons has no indexed C8 renderer.
+	 */
+	if (ASIC_IS_RN50(rdev) || rdev->mc.real_vram_size <= 32 * SZ_1M) {
+		sizes->surface_bpp = 16;
+		sizes->surface_depth = 16;
+	}
+#endif
 	/* avivo can't scanout real 24bpp */
 	if ((sizes->surface_bpp == 24) && ASIC_IS_AVIVO(rdev))
 		sizes->surface_bpp = 32;
@@ -254,6 +277,14 @@ int radeon_fbdev_driver_fbdev_probe(struct drm_fb_helper *fb_helper,
 	fb_helper->funcs = &radeon_fbdev_fb_helper_funcs;
 	fb_helper->fb = fb;
 
+#ifdef __DragonFly__ /* Publish the pinned scanout to syscons. */
+	drm_fb_helper_fill_info(info, fb_helper, sizes);
+	info->fbops = radeon_fbdev_fb_ops;
+	to_linux_fb_info(info)->fb_destroy = radeon_fbdev_fb_destroy;
+	info->vaddr = (vm_offset_t)rbo->kptr;
+	info->device = rdev->dev->bsddev;
+	memset_io(rbo->kptr, 0, radeon_bo_size(rbo));
+#else
 	info->fbops = &radeon_fbdev_fb_ops;
 
 	/* radeon resume is fragile and needs a vt switch to help it along */
@@ -302,6 +333,7 @@ int radeon_fbdev_driver_fbdev_probe(struct drm_fb_helper *fb_helper,
 		break;
 	}
 
+#endif
 	return 0;
 
 err_kfree:
@@ -316,7 +348,11 @@ bool radeon_fbdev_robj_is_fb(struct radeon_device *rdev, struct radeon_bo *robj)
 	struct drm_fb_helper *fb_helper = rdev_to_drm(rdev)->fb_helper;
 	struct drm_gem_object *gobj;
 
+#ifdef __DragonFly__
+	if (!fb_helper || !fb_helper->fb)
+#else
 	if (!fb_helper)
+#endif
 		return false;
 
 	gobj = drm_gem_fb_get_obj(fb_helper->fb, 0);
