@@ -338,7 +338,7 @@ void radeon_scratch_free(struct radeon_device *rdev, uint32_t reg)
 static int radeon_doorbell_init(struct radeon_device *rdev)
 {
 	/* doorbell bar mapping */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	rdev->doorbell.base = pci_resource_start(rdev->pdev, 2);
 	rdev->doorbell.size = pci_resource_len(rdev->pdev, 2);
 #endif
@@ -347,7 +347,7 @@ static int radeon_doorbell_init(struct radeon_device *rdev)
 	if (rdev->doorbell.num_doorbells == 0)
 		return -EINVAL;
 
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	rdev->doorbell.ptr = ioremap(rdev->doorbell.base, rdev->doorbell.num_doorbells * sizeof(u32));
 	if (rdev->doorbell.ptr == NULL) {
 		return -ENOMEM;
@@ -370,7 +370,7 @@ static int radeon_doorbell_init(struct radeon_device *rdev)
  */
 static void radeon_doorbell_fini(struct radeon_device *rdev)
 {
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	iounmap(rdev->doorbell.ptr);
 #else
 	if (rdev->doorbell.size > 0)
@@ -1334,7 +1334,9 @@ int radeon_device_init(struct radeon_device *rdev,
 	DRM_INFO("initializing kernel modesetting (%s 0x%04X:0x%04X 0x%04X:0x%04X 0x%02X).\n",
 		 radeon_family_name[rdev->family], pdev->vendor, pdev->device,
 		 pdev->subsystem_vendor, pdev->subsystem_device, pdev->revision);
+#ifndef __DragonFly__
 	printf("%s: %s\n", rdev->self.dv_xname, radeon_family_name[rdev->family]);
+#endif
 
 	/* mutex initialization are all done here so we
 	 * can recall function without having locking issues */
@@ -1372,7 +1374,12 @@ int radeon_device_init(struct radeon_device *rdev,
 		rdev->flags &= ~RADEON_IS_AGP;
 	}
 
+#ifdef __DragonFly__
+	/* Use the ASIC's PCI/PCIe GART even on an AGP host bridge. */
+	if (rdev->flags & RADEON_IS_AGP) {
+#else
 	if (rdev->flags & RADEON_IS_AGP && radeon_agpmode == -1) {
+#endif
 		radeon_agp_disable(rdev);
 	}
 
@@ -1446,8 +1453,16 @@ int radeon_device_init(struct radeon_device *rdev,
 #endif
 
 	/* doorbell bar mapping */
+#ifdef __DragonFly__
+	if (rdev->family >= CHIP_BONAIRE) {
+		r = radeon_doorbell_init(rdev);
+		if (r)
+			return r;
+	}
+#else
 	if (rdev->family >= CHIP_BONAIRE)
 		radeon_doorbell_init(rdev);
+#endif
 
 	/* io port mapping */
 #ifdef __linux__
@@ -1477,8 +1492,10 @@ int radeon_device_init(struct radeon_device *rdev,
 		vga_switcheroo_register_client(rdev->pdev,
 					       &radeon_switcheroo_ops, runtime);
 #endif
+#ifndef __DragonFly__ /* No switcheroo power domains. */
 	if (runtime)
 		vga_switcheroo_init_domain_pm_ops(rdev->dev, &rdev->vga_pm_domain);
+#endif
 
 	r = radeon_init(rdev);
 	if (r)
@@ -1543,8 +1560,21 @@ failed:
 	/* balance pm_runtime_get_sync() in radeon_driver_unload_kms() */
 	if (radeon_is_px(ddev))
 		pm_runtime_put_noidle(ddev->dev);
+#ifdef __DragonFly__
+	/* Before BO setup, there may be no BIOS or usable register state. */
+	if (rdev->mman.initialized) {
+		radeon_device_fini(rdev);
+	} else {
+		radeon_atombios_fini(rdev);
+		kfree(rdev->bios);
+		vga_client_unregister(rdev->pdev);
+		if (rdev->family >= CHIP_BONAIRE)
+			radeon_doorbell_fini(rdev);
+	}
+#else
 	if (runtime)
 		vga_switcheroo_fini_domain_pm_ops(rdev->dev);
+#endif
 	return r;
 }
 
@@ -1564,11 +1594,14 @@ void radeon_device_fini(struct radeon_device *rdev)
 	radeon_bo_evict_vram(rdev);
 	radeon_audio_component_fini(rdev);
 	radeon_fini(rdev);
+#ifndef __DragonFly__
 	if (!pci_is_thunderbolt_attached(rdev->pdev))
 		vga_switcheroo_unregister_client(rdev->pdev);
 	if (rdev->flags & RADEON_IS_PX)
 		vga_switcheroo_fini_domain_pm_ops(rdev->dev);
+#endif
 	vga_client_unregister(rdev->pdev);
+#ifndef __DragonFly__ /* vgapci owns the register mappings. */
 #ifdef __linux__
 	if (rdev->rio_mem)
 		pci_iounmap(rdev->pdev, rdev->rio_mem);
@@ -1582,6 +1615,7 @@ void radeon_device_fini(struct radeon_device *rdev)
 	if (rdev->rmmio_size > 0)
 		bus_space_unmap(rdev->memt, rdev->rmmio_bsh, rdev->rmmio_size);
 	rdev->rmmio_size = 0;
+#endif
 #endif
 	rdev->rmmio = NULL;
 	if (rdev->family >= CHIP_BONAIRE)
