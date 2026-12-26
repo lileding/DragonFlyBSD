@@ -81,7 +81,7 @@ static const struct vm_operations_struct radeon_gem_vm_ops = {
 	.close = ttm_bo_vm_close,
 	.access = ttm_bo_vm_access
 };
-#else /* !__linux__ */
+#elif !defined(__DragonFly__) /* Native cdev pager in radeon_vm_dfly.c. */
 int
 radeon_gem_fault(struct uvm_faultinfo *ufi, vaddr_t vaddr, vm_page_t *pps,
     int npages, int centeridx, vm_fault_t fault_type,
@@ -202,7 +202,7 @@ retry:
 		return r;
 	}
 	*obj = &robj->tbo.base;
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 	robj->pid = task_pid_nr(current);
 #else
 	robj->pid = curproc->p_p->ps_pid;
@@ -361,7 +361,11 @@ radeon_gem_object_mmap(struct drm_gem_object *obj,
 	if (radeon_ttm_tt_has_userptr(rdev, bo->tbo.ttm))
 		return -EPERM;
 
+#ifdef __DragonFly__ /* drm_gem_mmap installs the cdev pager after this check. */
+	return 0;
+#else
 	return drm_gem_ttm_mmap(obj, accessprot, off, size);
+#endif
 }
 #endif
 
