@@ -28,7 +28,7 @@
 .\" OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd January 17, 2026
+.Dd December 26, 2026
 .Dt RADEON 4
 .Os
 .Sh NAME
@@ -37,8 +37,25 @@
 .Sh DESCRIPTION
 The
 .Nm
-driver provides support for the AMD Radeon graphics chips.
-Please refer the
+driver provides kernel modesetting and direct rendering for ATI and AMD
+Radeon devices from R100 through Southern Islands and Sea Islands.
+For newer GPUs, see
+.Xr amdgpu 4 .
+.Pp
+On x86-64 the module is built by default.
+To load it manually, run
+.Bd -literal -offset indent
+kldload radeon
+.Ed
+.Pp
+Install the firmware for the board in the
+.Pa radeon
+subdirectory of a directory listed in
+.Va hw.firmware_path
+before loading the driver.
+Missing firmware can prevent initialization or disable acceleration.
+.Pp
+See the
 .Sx Loader Tunables
 section in
 .Xr syscons 4
@@ -50,6 +67,14 @@ Tunables can be set at the
 prompt before booting the kernel or stored in
 .Xr loader.conf 5 .
 .Bl -tag -width "xxxxxx"
+.It Va drm.radeon.modeset
+Set to 0 to prevent the driver from attaching.
+.It Va drm.radeon.si_support
+Set to 0 to skip Southern Islands devices.
+The default is 1.
+.It Va drm.radeon.cik_support
+Set to 0 to skip Sea Islands devices.
+The default is 1.
 .It Va drm.radeon.no_wb
 Disables AGP writeback for scratch registers.
 .It Va drm.radeon.dynclks
@@ -118,12 +143,24 @@ tunable to
 will force-enable native backlight control via the
 sysctl variables in this case.
 .Sh SEE ALSO
+.Xr amdgpu 4 ,
 .Xr drm 4 ,
-.Xr syscons 4
+.Xr syscons 4 ,
+.Xr kldload 8
 .Sh HISTORY
 The
 .Nm
 driver was first available for Linux.
+.Sh CAVEATS
+Once the driver has attached, reboot to unload it.
+The system console and shared buffers can retain references to the device.
+.Pp
+AGP boards use the on-chip PCI or PCI Express graphics address
+remapping table.
+Sharing buffers via PRIME is limited to the same device.
+Map the imported GEM handle through the DRM device.
+Direct mappings of DMA-BUF file descriptors and user pointer buffers
+are unavailable.
 .Sh BUGS
 Enabling
 .Va drm.radeon.fastfb
