@@ -82,12 +82,14 @@
 #include <drm/drm_suballoc.h>
 #include <drm/drm_drv.h>
 
+#ifndef __DragonFly__ /* DragonFly uses the DRM fbdev client. */
 #include <dev/wscons/wsconsio.h>
 #include <dev/wscons/wsdisplayvar.h>
 #include <dev/rasops/rasops.h>
 
 #include <dev/pci/pcivar.h>
 
+#endif
 #ifdef __sparc64__
 #include <machine/fbvar.h>
 #endif
@@ -264,7 +266,11 @@ bool radeon_get_bios(struct radeon_device *rdev);
  */
 struct radeon_dummy_page {
 	uint64_t	entry;
+#ifdef __DragonFly__
+	void		*kva;
+#else
 	struct drm_dmamem	*dmah;
+#endif
 	dma_addr_t	addr;
 };
 int radeon_dummy_page_init(struct radeon_device *rdev);
@@ -2309,7 +2315,9 @@ typedef uint32_t (*radeon_rreg_t)(struct radeon_device*, uint32_t);
 typedef void (*radeon_wreg_t)(struct radeon_device*, uint32_t, uint32_t);
 
 struct radeon_device {
+#ifndef __DragonFly__
 	struct device			self;
+#endif
 	struct device			*dev;
 	struct drm_device		ddev;
 	struct pci_dev			*pdev;
@@ -2319,6 +2327,10 @@ struct radeon_device {
 	struct radeon_agp_head		*agp;
 	struct rwlock			exclusive_lock;
 
+#ifdef __DragonFly__ /* newbus owns the PCI resources. */
+	bus_space_tag_t			iot;
+	bool				dma_limited;
+#else
 	pci_chipset_tag_t		pc;
 	pcitag_t			pa_tag;
 	pci_intr_handle_t		intrh;
@@ -2345,6 +2357,7 @@ struct radeon_device {
 	bus_space_handle_t		memh;
 #endif
 
+#endif
 	unsigned long			fb_aper_offset;
 	unsigned long			fb_aper_size;
 
