@@ -1007,16 +1007,27 @@ static signed long radeon_fence_default_wait(struct dma_fence *f, bool intr,
 	struct radeon_device *rdev = fence->rdev;
 	struct radeon_wait_cb cb;
 
+#ifdef __DragonFly__
+	struct linux_waiter waiter = { 0 };
+
+	cb.task = &waiter;
+#else
 	cb.task = curproc;
+#endif
 
 	if (dma_fence_add_callback(f, &cb.base, radeon_fence_wait_cb))
 		return t;
 
 	while (t > 0) {
+#ifdef __DragonFly__
+		linux_waiter_set(&waiter, intr ? TASK_INTERRUPTIBLE :
+				 TASK_UNINTERRUPTIBLE);
+#else
 		if (intr)
 			set_current_state(TASK_INTERRUPTIBLE);
 		else
 			set_current_state(TASK_UNINTERRUPTIBLE);
+#endif
 
 		/*
 		 * radeon_test_signaled must be called after
@@ -1030,13 +1041,19 @@ static signed long radeon_fence_default_wait(struct dma_fence *f, bool intr,
 			break;
 		}
 
+#ifdef __DragonFly__
+		t = linux_waiter_timeout(&waiter, t);
+#else
 		t = schedule_timeout(t);
+#endif
 
 		if (t > 0 && intr && signal_pending(current))
 			t = -ERESTARTSYS;
 	}
 
+#ifndef __DragonFly__
 	__set_current_state(TASK_RUNNING);
+#endif
 	dma_fence_remove_callback(f, &cb.base);
 
 	return t;
