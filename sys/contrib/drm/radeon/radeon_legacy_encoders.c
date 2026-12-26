@@ -36,6 +36,9 @@
 #include <acpi/video.h>
 
 #include "radeon.h"
+#ifdef __DragonFly__
+#include <drm/drm_backlight.h>
+#endif
 #include "radeon_asic.h"
 #include "radeon_legacy_encoders.h"
 #include "atom.h"
@@ -455,6 +458,9 @@ void radeon_legacy_backlight_init(struct radeon_encoder *radeon_encoder,
 
 	DRM_INFO("radeon legacy LVDS backlight initialized\n");
 	rdev->mode_info.bl_encoder = radeon_encoder;
+#ifdef __DragonFly__ /* Publish the native brightness control before registration. */
+	drm_attach_backlight_property(drm_connector, bd);
+#endif
 
 	return;
 
