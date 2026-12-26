@@ -7108,7 +7108,11 @@ static void si_pcie_gen3_enable(struct radeon_device *rdev)
 		DRM_INFO("enabling PCIE gen 2 link speeds, disable with radeon.pcie_gen2=0\n");
 	}
 
+#ifdef __DragonFly__ /* pci_is_pcie takes a newbus device. */
+	if (!pci_is_pcie(root->dev.bsddev) || !pci_is_pcie(rdev->pdev->dev.bsddev))
+#else
 	if (!pci_is_pcie(root) || !pci_is_pcie(rdev->pdev))
+#endif
 		return;
 
 	if (speed_cap == PCIE_SPEED_8_0GT) {
