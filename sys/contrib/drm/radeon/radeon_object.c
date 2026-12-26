@@ -63,7 +63,11 @@ static void radeon_ttm_bo_destroy(struct ttm_buffer_object *tbo)
 	if (bo->tbo.base.import_attach)
 		drm_prime_gem_destroy(&bo->tbo.base, bo->tbo.sg);
 	drm_gem_object_release(&bo->tbo.base);
+#ifdef __DragonFly__
+	kfree(bo);
+#else
 	pool_put(&rdev_to_drm(bo->rdev)->objpl, bo);
+#endif
 }
 
 bool radeon_ttm_bo_is_radeon_bo(struct ttm_buffer_object *bo)
@@ -147,7 +151,11 @@ int radeon_bo_create(struct radeon_device *rdev,
 	}
 	*bo_ptr = NULL;
 
+#ifdef __DragonFly__
+	bo = kzalloc(sizeof(*bo), GFP_KERNEL);
+#else
 	bo = pool_get(&rdev_to_drm(rdev)->objpl, PR_WAITOK | PR_ZERO);
+#endif
 	if (bo == NULL)
 		return -ENOMEM;
 	drm_gem_private_object_init(rdev_to_drm(rdev), &bo->tbo.base, size);
@@ -385,6 +393,7 @@ void radeon_bo_force_delete(struct radeon_device *rdev)
 
 int radeon_bo_init(struct radeon_device *rdev)
 {
+#ifndef __DragonFly__ /* Register the visible aperture with the native pager at attach. */
 	paddr_t start, end;
 
 #ifdef __linux__
@@ -409,6 +418,7 @@ int radeon_bo_init(struct radeon_device *rdev)
 	end = start + atop(rdev->mc.aper_size);
 	uvm_page_physload(start, end, start, end, PHYSLOAD_DEVICE);
 
+#endif
 	DRM_INFO("Detected VRAM RAM=%lluM, BAR=%lluM\n",
 		rdev->mc.mc_vram_size >> 20,
 		(unsigned long long)rdev->mc.aper_size >> 20);
@@ -420,11 +430,13 @@ int radeon_bo_init(struct radeon_device *rdev)
 void radeon_bo_fini(struct radeon_device *rdev)
 {
 	radeon_ttm_fini(rdev);
+#ifndef __DragonFly__
 #ifdef __linux__
 	arch_phys_wc_del(rdev->mc.vram_mtrr);
 	arch_io_free_memtype_wc(rdev->mc.aper_base, rdev->mc.aper_size);
 #else
 	drm_mtrr_del(0, rdev->mc.aper_base, rdev->mc.aper_size, DRM_MTRR_WC);
+#endif
 #endif
 }
 

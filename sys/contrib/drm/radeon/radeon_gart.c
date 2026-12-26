@@ -29,7 +29,9 @@
 #include <linux/pci.h>
 #include <linux/vmalloc.h>
 
+#ifndef __DragonFly__
 #include <uvm/uvm_glue.h>
+#endif
 
 #include <drm/radeon_drm.h>
 #ifdef CONFIG_X86
@@ -70,7 +72,7 @@
  * gart table to be in system memory.
  * Returns 0 for success, -ENOMEM for failure.
  */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 int radeon_gart_table_ram_alloc(struct radeon_device *rdev)
 {
 	void *ptr;
@@ -124,7 +126,7 @@ int radeon_gart_table_ram_alloc(struct radeon_device *rdev)
  * (r1xx-r3xx, non-pcie r4xx, rs400).  These asics require the
  * gart table to be in system memory.
  */
-#ifdef __linux__
+#if defined(__linux__) || defined(__DragonFly__)
 void radeon_gart_table_ram_free(struct radeon_device *rdev)
 {
 	if (!rdev->gart.ptr)
@@ -345,7 +347,11 @@ int radeon_gart_bind(struct radeon_device *rdev, unsigned int offset,
 
 	for (i = 0; i < pages; i++, p++) {
 		rdev->gart.pages[p] = pagelist ? pagelist[i] :
+#ifdef __DragonFly__
+			virt_to_page(rdev->dummy_page.kva);
+#else
 			uvm_atopg(rdev->dummy_page.addr);
+#endif
 		page_base = dma_addr[i];
 		for (j = 0; j < (PAGE_SIZE / RADEON_GPU_PAGE_SIZE); j++, t++) {
 			page_entry = radeon_gart_get_page_entry(page_base, flags);
