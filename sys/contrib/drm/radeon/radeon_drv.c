@@ -637,8 +637,10 @@ static void __exit radeon_module_exit(void)
 }
 #endif /* notyet */
 
+#ifndef __DragonFly__ /* Registered by DRIVER_MODULE. */
 module_init(radeon_module_init);
 module_exit(radeon_module_exit);
+#endif
 
 MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);
@@ -651,6 +653,9 @@ static inline bool radeon_has_atpx(void) { return false; }
 #endif
 
 #include <drm/drm_fb_helper.h>
+#ifdef __DragonFly__
+#include "radeon_vgapci.inc"
+#else
 #include "vga.h"
 
 #if NVGA > 0
@@ -1395,3 +1400,4 @@ radeondrm_burner_cb(void *arg1)
 
 	drm_fb_helper_blank(rdev->burner_fblank, helper->info);
 }
+#endif /* __DragonFly__ */
