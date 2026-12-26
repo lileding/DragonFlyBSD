@@ -50,7 +50,11 @@
  * radeon_irq_process is a macro that points to the per-asic
  * irq handler callback.
  */
+#ifdef __DragonFly__ /* request_irq uses the Linux handler signature. */
+static irqreturn_t radeon_driver_irq_handler_kms(int irq, void *arg)
+#else
 irqreturn_t radeon_driver_irq_handler_kms(void *arg)
+#endif
 {
 	struct drm_device *dev = (struct drm_device *) arg;
 	struct radeon_device *rdev = dev->dev_private;
@@ -357,6 +361,12 @@ int radeon_irq_kms_init(struct radeon_device *rdev)
 	r = radeon_irq_install(rdev, rdev->pdev->irq);
 	if (r) {
 		rdev->irq.installed = false;
+#ifdef __DragonFly__
+		if (rdev->msi_enabled) {
+			pci_disable_msi(rdev->pdev);
+			rdev->msi_enabled = 0;
+		}
+#endif
 		flush_delayed_work(&rdev->hotplug_work);
 		return r;
 	}
@@ -379,7 +389,13 @@ void radeon_irq_kms_fini(struct radeon_device *rdev)
 		rdev->irq.installed = false;
 		if (rdev->msi_enabled)
 			pci_disable_msi(rdev->pdev);
+#ifdef __DragonFly__ /* Drain callbacks before releasing the device. */
+		cancel_delayed_work_sync(&rdev->hotplug_work);
+		cancel_work_sync(&rdev->dp_work);
+		cancel_work_sync(&rdev->audio_work);
+#else
 		flush_delayed_work(&rdev->hotplug_work);
+#endif
 	}
 }
 
