@@ -333,11 +333,11 @@ struct thread {
     int		td_fairq_count;		/* fairq */
     struct globaldata *td_migrate_gd;	/* target gd for thread migration */
     struct fdcache    td_fdcache[NFDCACHE];
+    void	*td_unused04;		/* for future use */
 
     /*
-     * Linux and FreeBSD compat fields
+     * FreeBSD compat fields
      */
-    void	*td_linux_task;		/* drm/linux support */
     struct sleepqueue_wchan *td_sqwc;	/* freebsd sleepq*() API */
     sbintime_t	td_sqtimo;		/* freebsd sleepq*() API */
     int		td_sqqueue;		/* freebsd sleepq*() API */
@@ -474,9 +474,6 @@ struct thread {
 #define IN_CRITICAL_SECT(td)	((td)->td_critcount)
 
 #ifdef _KERNEL
-
-extern void (*linux_task_drop_callback)(struct thread *);
-extern void (*linux_proc_drop_callback)(struct proc *);
 
 /*
  * Global tokens
