@@ -36,6 +36,9 @@
 
 #define in_atomic()	(curthread->td_flags & TDF_NOFAULT)
 
-#define in_task() (curthread->td_pri >= TDPRI_SOFT_NORM)
+/* Systimers and interrupt threads can run with zero interrupt nesting. */
+#define in_task()	(mycpu->gd_intr_nesting_level == 0 && \
+			 mycpu->gd_syst_nest == 0 && \
+			 (curthread->td_flags & TDF_INTTHREAD) == 0)
 
 #endif	/* _LINUX_PREEMPT_H_ */
