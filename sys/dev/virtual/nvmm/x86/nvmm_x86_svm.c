@@ -28,6 +28,11 @@
 
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
+#ifdef __DragonFly__
+#include "vmm_interrupt.h"
+#include "vmm_startup.h"
+static void nvmm_svm_vcpu_reset_intr(struct nvmm_cpu *);
+#endif
 #include "nvmm_x86_internal.h"
 
 void svm_vmrun(paddr_t, uint64_t *, void *);
@@ -976,10 +981,16 @@ svm_excp_has_error(uint8_t vector)
 	}
 }
 
+#ifdef __DragonFly__
+static int
+svm_vcpu_inject(struct nvmm_cpu *vcpu, const struct nvmm_vcpu_event *event)
+{
+#else
 static int
 svm_vcpu_inject(struct nvmm_cpu *vcpu)
 {
 	struct nvmm_comm_page *comm = vcpu->comm;
+#endif
 	struct svm_cpudata *cpudata = vcpu->cpudata;
 	struct vmcb *vmcb = cpudata->vmcb;
 	u_int evtype;
@@ -987,9 +998,15 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 	uint64_t error;
 	int type = 0, has_error = 0;
 
+#ifdef __DragonFly__
+	evtype = event->type;
+	vector = event->vector;
+	error = event->u.excp.error;
+#else
 	evtype = comm->event.type;
 	vector = comm->event.vector;
 	error = comm->event.u.excp.error;
+#endif
 	__insn_barrier();
 
 	switch (evtype) {
@@ -1034,6 +1051,13 @@ svm_vcpu_inject(struct nvmm_cpu *vcpu)
 static void
 svm_inject_ud(struct nvmm_cpu *vcpu)
 {
+#ifdef __DragonFly__
+	const struct nvmm_vcpu_event event = {
+		.type = NVMM_VCPU_EVENT_EXCP,
+		.vector = 6,
+	};
+	int ret __diagused = svm_vcpu_inject(vcpu, &event);
+#else
 	struct nvmm_comm_page *comm = vcpu->comm;
 	int ret __diagused;
 
@@ -1042,12 +1066,20 @@ svm_inject_ud(struct nvmm_cpu *vcpu)
 	comm->event.u.excp.error = 0;
 
 	ret = svm_vcpu_inject(vcpu);
+#endif
 	OS_ASSERT(ret == 0);
 }
 
 static void
 svm_inject_gp(struct nvmm_cpu *vcpu)
 {
+#ifdef __DragonFly__
+	const struct nvmm_vcpu_event event = {
+		.type = NVMM_VCPU_EVENT_EXCP,
+		.vector = 13,
+	};
+	int ret __diagused = svm_vcpu_inject(vcpu, &event);
+#else
 	struct nvmm_comm_page *comm = vcpu->comm;
 	int ret __diagused;
 
@@ -1056,6 +1088,7 @@ svm_inject_gp(struct nvmm_cpu *vcpu)
 	comm->event.u.excp.error = 0;
 
 	ret = svm_vcpu_inject(vcpu);
+#endif
 	OS_ASSERT(ret == 0);
 }
 
@@ -1065,8 +1098,18 @@ svm_vcpu_event_commit(struct nvmm_cpu *vcpu)
 	if (__predict_true(!vcpu->comm->event_commit)) {
 		return 0;
 	}
+#ifdef __DragonFly__
+	/* A hardware reinjection owns this entry.  Keep the request queued. */
+	if (vcpu->machine != NULL &&
+	    ((struct svm_cpudata *)vcpu->cpudata)->evt_pending)
+		return 0;
+#endif
 	vcpu->comm->event_commit = false;
+#ifdef __DragonFly__
+	return svm_vcpu_inject(vcpu, &vcpu->comm->event);
+#else
 	return svm_vcpu_inject(vcpu);
+#endif
 }
 
 static inline void
@@ -1664,6 +1707,26 @@ svm_exit_rdmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.rdmsr.msr = (cpudata->gprs[NVMM_X64_GPR_RCX] & 0xFFFFFFFF);
 	exit->u.rdmsr.npc = cpudata->vmcb->ctrl.nrip;
 
+#ifdef __DragonFly__
+	if (vcpu->machine != NULL) {
+		uint64_t val = 0;
+		int err = mach->irqchip->vcpu_msr(vcpu, false,
+		    exit->u.rdmsr.msr, &val);
+		if (err == 0) {
+			cpudata->vmcb->state.rax = val & 0xFFFFFFFF;
+			cpudata->gprs[NVMM_X64_GPR_RDX] = val >> 32;
+			svm_inkernel_advance(cpudata->vmcb);
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+		if (err != ENOENT) {
+			svm_inject_gp(vcpu);
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+	}
+#endif
+
 	if (svm_inkernel_handle_msr(mach, vcpu, exit)) {
 		exit->reason = NVMM_VCPU_EXIT_NONE;
 		return;
@@ -1686,6 +1749,24 @@ svm_exit_wrmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.wrmsr.msr = (cpudata->gprs[NVMM_X64_GPR_RCX] & 0xFFFFFFFF);
 	exit->u.wrmsr.val = (rdx << 32) | (rax & 0xFFFFFFFF);
 	exit->u.wrmsr.npc = cpudata->vmcb->ctrl.nrip;
+
+#ifdef __DragonFly__
+	if (vcpu->machine != NULL) {
+		uint64_t val = exit->u.wrmsr.val;
+		int err = mach->irqchip->vcpu_msr(vcpu, true,
+		    exit->u.wrmsr.msr, &val);
+		if (err == 0) {
+			svm_inkernel_advance(cpudata->vmcb);
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+		if (err != ENOENT) {
+			svm_inject_gp(vcpu);
+			exit->reason = NVMM_VCPU_EXIT_NONE;
+			return;
+		}
+	}
+#endif
 
 	if (svm_inkernel_handle_msr(mach, vcpu, exit)) {
 		exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -1966,6 +2047,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	struct vmcb *vmcb = cpudata->vmcb;
 	uint64_t machgen;
 	void *hgdt;
+#ifdef __DragonFly__
+	bool host_intr = false;
+#endif
 	int hcpu;
 	int error = 0;
 
@@ -2041,12 +2125,16 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 
+		if (mach->irqchip != NULL)
+			atomic_swap_int(&vcpu->running_cpu, hcpu);
+
 		/*
 		 * Don't try to inject an event until we are absolutely
 		 * sure that the vmrun will be executed, otherwise we
 		 * might overwrite/miss an event.
 		 */
 		if (__predict_false(svm_vcpu_event_commit(vcpu) != 0)) {
+			atomic_store_rel_int(&vcpu->running_cpu, -1);
 			/* No hTLB flush ack, because it's not executed. */
 			svm_stgi();
 			exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -2055,11 +2143,30 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 #endif
 
+#ifdef __DragonFly__
+		if (mach->irqchip != NULL)
+			mach->irqchip->vcpu_enter(vcpu);
+#endif
 		svm_vcpu_guest_fpu_enter(vcpu);
+#ifdef __DragonFly__
+		if (vcpu->machine != NULL) {
+			host_intr = (read_rflags() & RFLAGS_IF) != 0;
+			cpu_enable_intr();
+		}
+#endif
 		svm_vmrun(cpudata->vmcb_pa, cpudata->gprs, hgdt);
+#ifdef __DragonFly__
+		if (mach->irqchip != NULL)
+			cpu_disable_intr();
+		atomic_store_rel_int(&vcpu->running_cpu, -1);
+#endif
 		svm_htlb_flush_ack(cpudata, machgen);
 		svm_vcpu_guest_fpu_leave(vcpu);
 		svm_stgi();
+#ifdef __DragonFly__
+		if (mach->irqchip != NULL && host_intr)
+			cpu_enable_intr();
+#endif
 
 		svm_vmcb_cache_default(vmcb);
 
@@ -2069,6 +2176,10 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			vcpu->hcpu_last = hcpu;
 		}
 		svm_exit_evt(cpudata, vmcb);
+#ifdef __DragonFly__
+		if (mach->irqchip != NULL)
+			vmm_vcpu_event_result(vcpu, cpudata->evt_pending);
+#endif
 
 		switch (vmcb->ctrl.exitcode) {
 		case VMCB_EXITCODE_CR4_WRITE:
@@ -2079,6 +2190,14 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			exit->reason = NVMM_VCPU_EXIT_NONE;
 			break;
 		case VMCB_EXITCODE_VINTR:
+#ifdef __DragonFly__
+			/* Only native NVMM shares VINTR with the TPR trap. */
+			if (vcpu->machine != NULL) {
+				svm_event_waitexit_disable(vcpu, false);
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				break;
+			}
+#endif
 			if (cpudata->int_window_exit) {
 				svm_event_waitexit_disable(vcpu, false);
 				exit->reason = NVMM_VCPU_EXIT_INT_READY;
@@ -2093,6 +2212,12 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCB_EXITCODE_IRET:
 			svm_event_waitexit_disable(vcpu, true);
 			exit->reason = NVMM_VCPU_EXIT_NMI_READY;
+#ifdef __DragonFly__
+			if (mach->irqchip != NULL &&
+			    mach->irqchip->vcpu_exit(vcpu,
+			    VMCB_EXITCODE_IRET, 0, 0))
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+#endif
 			break;
 		case VMCB_EXITCODE_INVD:
 			svm_inkernel_advance(vmcb);
@@ -2292,6 +2417,14 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 	uint64_t flags;
 
 	flags = comm->state_wanted;
+#ifdef __DragonFly__
+	/* The in-kernel IRQchip owns pending events and interrupt windows. */
+	if (vcpu->machine != NULL && (flags & NVMM_X64_STATE_INTR)) {
+		comm->state.intr.evt_pending = cpudata->evt_pending;
+		comm->state.intr.int_window_exiting = cpudata->int_window_exit;
+		comm->state.intr.nmi_window_exiting = cpudata->nmi_window_exit;
+	}
+#endif
 
 	if (svm_state_gtlb_flush(vmcb, state, flags)) {
 		cpudata->gtlb_want_flush = true;
@@ -2858,6 +2991,14 @@ svm_vcpu_create(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	if (error)
 		goto error;
 
+#ifdef __DragonFly__
+	if (mach->irqchip != NULL) {
+		error = mach->irqchip->vcpu_create(vcpu);
+		if (error != 0)
+			goto error;
+	}
+#endif
+
 	/* Init the VCPU info. */
 	svm_vcpu_init(mach, vcpu);
 
@@ -2884,6 +3025,11 @@ static void
 svm_vcpu_destroy(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
 	struct svm_cpudata *cpudata = vcpu->cpudata;
+
+#ifdef __DragonFly__
+	if (mach->irqchip != NULL)
+		mach->irqchip->vcpu_destroy(vcpu);
+#endif
 
 	svm_asid_free(vcpu);
 
@@ -3295,7 +3441,50 @@ svm_capability(struct nvmm_capability *cap)
 	cap->arch.conf_cpuid_maxops = SVM_NCPUIDS;
 }
 
+#ifdef __DragonFly__
+static int
+nvmm_svm_vcpu_inject_intr(struct nvmm_cpu *vcpu, uint8_t vector)
+{
+	struct svm_cpudata *cpudata = vcpu->cpudata;
+	const struct nvmm_vcpu_event event = {
+		.type = NVMM_VCPU_EVENT_INTR,
+		.vector = vector,
+	};
+
+	if (cpudata->evt_pending || vcpu->comm->event_commit)
+		return EBUSY;
+	return svm_vcpu_inject(vcpu, &event);
+}
+
+static bool
+nvmm_svm_vcpu_interrupt_allowed(struct nvmm_cpu *vcpu)
+{
+	struct svm_cpudata *cpudata = vcpu->cpudata;
+	struct vmcb *vmcb = cpudata->vmcb;
+
+	return (vmcb->state.rflags & RFLAGS_IF) != 0 &&
+	    (vmcb->ctrl.intr & VMCB_CTRL_INTR_SHADOW) == 0;
+}
+
+static void
+vmm_svm_vcpu_request_interrupt_window(struct nvmm_cpu *vcpu)
+{
+	svm_event_waitexit_enable(vcpu, false);
+}
+
+static const struct vmm_softirq_arch vmm_svm_softirq_arch = {
+	.nmi_window_exitcode = VMCB_EXITCODE_IRET,
+	.inject_interrupt = nvmm_svm_vcpu_inject_intr,
+	.interrupt_allowed = nvmm_svm_vcpu_interrupt_allowed,
+	.request_interrupt_window = vmm_svm_vcpu_request_interrupt_window,
+};
+#endif
+
 const struct nvmm_impl nvmm_x86_svm = {
+#ifdef __DragonFly__
+	.softirq_arch = &vmm_svm_softirq_arch,
+	.vcpu_reset_intr = nvmm_svm_vcpu_reset_intr,
+#endif
 	.name = "x86-svm",
 	.ident = svm_ident,
 	.init = svm_init,
@@ -3316,3 +3505,18 @@ const struct nvmm_impl nvmm_x86_svm = {
 	.vcpu_getstate = svm_vcpu_getstate,
 	.vcpu_run = svm_vcpu_run
 };
+
+#ifdef __DragonFly__
+static void
+nvmm_svm_vcpu_reset_intr(struct nvmm_cpu *vcpu)
+{
+	struct svm_cpudata *cpudata = vcpu->cpudata;
+
+	cpudata->evt_pending = false;
+	cpudata->vmcb->ctrl.eventinj = 0;
+	cpudata->vmcb->ctrl.intr &= ~VMCB_CTRL_INTR_SHADOW;
+	cpudata->vmcb->ctrl.v &= ~VMCB_CTRL_V_TPR;
+	svm_event_waitexit_disable(vcpu, false);
+	svm_event_waitexit_disable(vcpu, true);
+}
+#endif
