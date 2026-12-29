@@ -1,11 +1,15 @@
-all: /tmp/calc-vm irqchip
+TESTS= irqchip level
+
+all: /tmp/calc-vm ${TESTS}
 
 /tmp/calc-vm: calc-vm.c
 	cc -g -std=c99 -Wall -Wextra -o ${.TARGET} ${.ALLSRC} -lnvmm
 
-irqchip: irqchip.c
+.for test in ${TESTS}
+${test}: ${test}.c
 	cc -g -std=c99 -Wall -Wextra -Werror -I../../lib/libnvmm -I../../sys \
-	    -o $@ irqchip.c ${LIBNVMM:U-lnvmm}
+	    -pthread -o $@ ${.ALLSRC} ${LIBNVMM:U-lnvmm}
+.endfor
 
 clean:
-	rm -f /tmp/calc-vm irqchip
+	rm -f /tmp/calc-vm ${TESTS}
