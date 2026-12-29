@@ -27,310 +27,101 @@
  * SUCH DAMAGE.
  */
 
-#include <sys/cdefs.h>
-#include "opt_bhyve_snapshot.h"
-
+/* Adapted from FreeBSD sys/amd64/vmm/io/vioapic.c. */
 #include <sys/param.h>
-#include <sys/queue.h>
-#include <sys/lock.h>
-#include <sys/mutex.h>
+#include <sys/errno.h>
 #include <sys/systm.h>
-#include <sys/kernel.h>
-#include <sys/malloc.h>
+#include <machine_base/apic/apicreg.h>
 
-#include <x86/apicreg.h>
-#include <machine/vmm.h>
-#include <machine/vmm_snapshot.h>
+#include "vmm_ioapic.h"
 
-#include <dev/vmm/vmm_ktr.h>
-#include <dev/vmm/vmm_vm.h>
-
-#include "vmm_lapic.h"
-#include "vlapic.h"
-#include "vioapic.h"
-
-#define	IOREGSEL	0x00
-#define	IOWIN		0x10
-
-#define	REDIR_ENTRIES	32
-#define	RTBL_RO_BITS	((uint64_t)(IOART_REM_IRR | IOART_DELIVS))
-
-struct vmm_ioapic {
-	struct vm	*vm;
-	struct mtx	mtx;
-	uint32_t	id;
-	uint32_t	ioregsel;
-	struct {
-		uint64_t reg;
-		int	 acnt;	/* sum of pin asserts (+1) and deasserts (-1) */
-	} rtbl[REDIR_ENTRIES];
-};
-
-#define	VMM_IOAPIC_LOCK(vioapic)		mtx_lock_spin(&((vioapic)->mtx))
-#define	VMM_IOAPIC_UNLOCK(vioapic)		mtx_unlock_spin(&((vioapic)->mtx))
-#define	VMM_IOAPIC_LOCKED(vioapic)		mtx_owned(&((vioapic)->mtx))
-
-static MALLOC_DEFINE(M_VIOAPIC, "vioapic", "bhyve virtual ioapic");
-
-#define	VMM_IOAPIC_CTR1(vioapic, fmt, a1)					\
-	VM_CTR1((vioapic)->vm, fmt, a1)
-
-#define	VMM_IOAPIC_CTR2(vioapic, fmt, a1, a2)				\
-	VM_CTR2((vioapic)->vm, fmt, a1, a2)
-
-#define	VMM_IOAPIC_CTR3(vioapic, fmt, a1, a2, a3)				\
-	VM_CTR3((vioapic)->vm, fmt, a1, a2, a3)
-
-#define	VMM_IOAPIC_CTR4(vioapic, fmt, a1, a2, a3, a4)			\
-	VM_CTR4((vioapic)->vm, fmt, a1, a2, a3, a4)
-
-#ifdef KTR
-static const char *
-pinstate_str(bool asserted)
-{
-
-	if (asserted)
-		return ("asserted");
-	else
-		return ("deasserted");
-}
-#endif
+#define RTBL_RO_BITS		((uint64_t)(IOART_REM_IRR | IOART_DELIVS))
 
 static void
-vmm_ioapic_send_intr(struct vmm_ioapic *vioapic, int pin)
+vmm_ioapic_send_intr(struct vmm_ioapic *ioapic, int pin)
 {
-	int vector, delmode;
-	uint32_t low, high, dest;
-	bool level, phys;
+	uint64_t entry = ioapic->rtbl[pin].reg;
 
-	KASSERT(pin >= 0 && pin < REDIR_ENTRIES,
-	    ("vmm_ioapic_set_pinstate: invalid pin number %d", pin));
-
-	KASSERT(VMM_IOAPIC_LOCKED(vioapic),
-	    ("vmm_ioapic_set_pinstate: vioapic is not locked"));
-
-	low = vioapic->rtbl[pin].reg;
-	high = vioapic->rtbl[pin].reg >> 32;
-
-	if ((low & IOART_INTMASK) == IOART_INTMSET) {
-		VMM_IOAPIC_CTR1(vioapic, "ioapic pin%d: masked", pin);
+	if (entry & (IOART_INTMASK | IOART_REM_IRR))
 		return;
+	/* The existing LAPIC backends accept fixed device vectors only. */
+	if ((entry & IOART_DELMOD) != IOART_DELFIXED ||
+	    (entry & IOART_INTVEC) < 32)
+		return;
+	if (ioapic->deliver(ioapic, pin, entry) && (entry & IOART_TRGRLVL)) {
+		/* The guest can reroute the pin before acknowledging this IRQ. */
+		ioapic->rtbl[pin].remote_vector = entry & IOART_INTVEC;
+		ioapic->rtbl[pin].reg |= IOART_REM_IRR;
+		__atomic_store_n(&ioapic->pending_eoi,
+		    ioapic->pending_eoi | (1U << pin), __ATOMIC_RELEASE);
 	}
-
-	phys = ((low & IOART_DESTMOD) == IOART_DESTPHY);
-	delmode = low & IOART_DELMOD;
-	level = low & IOART_TRGRLVL ? true : false;
-	if (level) {
-		if ((low & IOART_REM_IRR) != 0) {
-			VMM_IOAPIC_CTR1(vioapic, "ioapic pin%d: irr pending",
-			    pin);
-			return;
-		}
-		vioapic->rtbl[pin].reg |= IOART_REM_IRR;
-	}
-
-	vector = low & IOART_INTVEC;
-	dest = high >> APIC_ID_SHIFT;
-	/*
-	 * Ideally we'd just call lapic_intr_msi() here with the
-	 * constructed MSI instead of interpreting it for ourselves.
-	 * But until/unless we support emulated IOMMUs with interrupt
-	 * remapping, interpretation is simple. We just need to mask
-	 * in the Extended Destination ID bits for the 15-bit
-	 * enlightenment (http://david.woodhou.se/ExtDestId.pdf)
-	 */
-	dest |= ((high & APIC_EXT_ID_MASK) >> APIC_EXT_ID_SHIFT) << 8;
-	vlapic_deliver_intr(vioapic->vm, level, dest, phys, delmode, vector);
-}
-
-static void
-vmm_ioapic_set_pinstate(struct vmm_ioapic *vioapic, int pin, bool newstate)
-{
-	int oldcnt, newcnt;
-	bool needintr;
-
-	KASSERT(pin >= 0 && pin < REDIR_ENTRIES,
-	    ("vmm_ioapic_set_pinstate: invalid pin number %d", pin));
-
-	KASSERT(VMM_IOAPIC_LOCKED(vioapic),
-	    ("vmm_ioapic_set_pinstate: vioapic is not locked"));
-
-	oldcnt = vioapic->rtbl[pin].acnt;
-	if (newstate)
-		vioapic->rtbl[pin].acnt++;
-	else
-		vioapic->rtbl[pin].acnt--;
-	newcnt = vioapic->rtbl[pin].acnt;
-
-	if (newcnt < 0) {
-		VMM_IOAPIC_CTR2(vioapic, "ioapic pin%d: bad acnt %d",
-		    pin, newcnt);
-	}
-
-	needintr = false;
-	if (oldcnt == 0 && newcnt == 1) {
-		needintr = true;
-		VMM_IOAPIC_CTR1(vioapic, "ioapic pin%d: asserted", pin);
-	} else if (oldcnt == 1 && newcnt == 0) {
-		VMM_IOAPIC_CTR1(vioapic, "ioapic pin%d: deasserted", pin);
-	} else {
-		VMM_IOAPIC_CTR3(vioapic, "ioapic pin%d: %s, ignored, acnt %d",
-		    pin, pinstate_str(newstate), newcnt);
-	}
-
-	if (needintr)
-		vmm_ioapic_send_intr(vioapic, pin);
-}
-
-enum irqstate {
-	IRQSTATE_ASSERT,
-	IRQSTATE_DEASSERT,
-	IRQSTATE_PULSE
-};
-
-static int
-vmm_ioapic_set_irqstate(struct vm *vm, int irq, enum irqstate irqstate)
-{
-	struct vmm_ioapic *vioapic;
-
-	if (irq < 0 || irq >= REDIR_ENTRIES)
-		return (EINVAL);
-
-	vioapic = vm_ioapic(vm);
-
-	VMM_IOAPIC_LOCK(vioapic);
-	switch (irqstate) {
-	case IRQSTATE_ASSERT:
-		vmm_ioapic_set_pinstate(vioapic, irq, true);
-		break;
-	case IRQSTATE_DEASSERT:
-		vmm_ioapic_set_pinstate(vioapic, irq, false);
-		break;
-	case IRQSTATE_PULSE:
-		vmm_ioapic_set_pinstate(vioapic, irq, true);
-		vmm_ioapic_set_pinstate(vioapic, irq, false);
-		break;
-	default:
-		panic("vmm_ioapic_set_irqstate: invalid irqstate %d", irqstate);
-	}
-	VMM_IOAPIC_UNLOCK(vioapic);
-
-	return (0);
 }
 
 int
-vmm_ioapic_assert_irq(struct vm *vm, int irq)
+vmm_ioapic_set_irq(struct vmm_ioapic *ioapic, uint32_t pin, bool level)
 {
+	if (pin >= VMM_IOAPIC_PINS)
+		return EINVAL;
 
-	return (vmm_ioapic_set_irqstate(vm, irq, IRQSTATE_ASSERT));
-}
-
-int
-vmm_ioapic_deassert_irq(struct vm *vm, int irq)
-{
-
-	return (vmm_ioapic_set_irqstate(vm, irq, IRQSTATE_DEASSERT));
-}
-
-int
-vmm_ioapic_pulse_irq(struct vm *vm, int irq)
-{
-
-	return (vmm_ioapic_set_irqstate(vm, irq, IRQSTATE_PULSE));
-}
-
-/*
- * Reset the vlapic's trigger-mode register to reflect the ioapic pin
- * configuration.
- */
-static void
-vmm_ioapic_update_tmr(struct vcpu *vcpu, void *arg)
-{
-	struct vmm_ioapic *vioapic;
-	struct vlapic *vlapic;
-	uint32_t low, high, dest;
-	int delmode, pin, vector;
-	bool level, phys;
-
-	vlapic = vm_lapic(vcpu);
-	vioapic = vm_ioapic(vcpu_vm(vcpu));
-
-	VMM_IOAPIC_LOCK(vioapic);
-	/*
-	 * Reset all vectors to be edge-triggered.
-	 */
-	vlapic_reset_tmr(vlapic);
-	for (pin = 0; pin < REDIR_ENTRIES; pin++) {
-		low = vioapic->rtbl[pin].reg;
-		high = vioapic->rtbl[pin].reg >> 32;
-
-		level = low & IOART_TRGRLVL ? true : false;
-		if (!level)
-			continue;
-
-		/*
-		 * For a level-triggered 'pin' let the vlapic figure out if
-		 * an assertion on this 'pin' would result in an interrupt
-		 * being delivered to it. If yes, then it will modify the
-		 * TMR bit associated with this vector to level-triggered.
-		 */
-		phys = ((low & IOART_DESTMOD) == IOART_DESTPHY);
-		delmode = low & IOART_DELMOD;
-		vector = low & IOART_INTVEC;
-		dest = high >> APIC_ID_SHIFT;
-		vlapic_set_tmr_level(vlapic, dest, phys, delmode, vector);
+	/* NVMM supplies the aggregate level, not paired source counts. */
+	if (ioapic->rtbl[pin].asserted != level) {
+		ioapic->rtbl[pin].asserted = level;
+		if (level)
+			vmm_ioapic_send_intr(ioapic, pin);
 	}
-	VMM_IOAPIC_UNLOCK(vioapic);
+	return 0;
 }
 
 static uint32_t
-vmm_ioapic_read(struct vmm_ioapic *vioapic, struct vcpu *vcpu, uint32_t addr)
+vmm_ioapic_read(struct vmm_ioapic *ioapic)
 {
 	int regnum, pin, rshift;
 
-	regnum = addr & 0xff;
+	regnum = ioapic->ioregsel;
 	switch (regnum) {
 	case IOAPIC_ID:
-		return (vioapic->id);
-		break;
+		return (ioapic->id);
 	case IOAPIC_VER:
-		return (((REDIR_ENTRIES - 1) << MAXREDIRSHIFT) | 0x11);
-		break;
+		return (((VMM_IOAPIC_PINS - 1) << MAXREDIRSHIFT) | 0x11);
 	case IOAPIC_ARB:
-		return (vioapic->id);
-		break;
+		return (ioapic->id);
 	default:
 		break;
 	}
 
 	/* redirection table entries */
 	if (regnum >= IOAPIC_REDTBL &&
-	    regnum < IOAPIC_REDTBL + REDIR_ENTRIES * 2) {
+	    regnum < IOAPIC_REDTBL + VMM_IOAPIC_PINS * 2) {
 		pin = (regnum - IOAPIC_REDTBL) / 2;
 		if ((regnum - IOAPIC_REDTBL) % 2)
 			rshift = 32;
 		else
 			rshift = 0;
 
-		return (vioapic->rtbl[pin].reg >> rshift);
+		return (ioapic->rtbl[pin].reg >> rshift);
 	}
 
 	return (0);
 }
 
 static void
-vmm_ioapic_write(struct vmm_ioapic *vioapic, struct vcpu *vcpu, uint32_t addr,
-    uint32_t data)
+vmm_ioapic_clear_irr(struct vmm_ioapic *ioapic, unsigned int pin)
+{
+	ioapic->rtbl[pin].reg &= ~IOART_REM_IRR;
+	__atomic_store_n(&ioapic->pending_eoi,
+	    ioapic->pending_eoi & ~(1U << pin), __ATOMIC_RELEASE);
+}
+
+static void
+vmm_ioapic_write(struct vmm_ioapic *ioapic, uint32_t data)
 {
 	uint64_t data64, mask64;
-	uint64_t last, changed;
 	int regnum, pin, lshift;
-	cpuset_t allvcpus;
 
-	regnum = addr & 0xff;
+	regnum = ioapic->ioregsel;
 	switch (regnum) {
 	case IOAPIC_ID:
-		vioapic->id = data & APIC_ID_MASK;
+		ioapic->id = data & 0x0f000000U;
 		break;
 	case IOAPIC_VER:
 	case IOAPIC_ARB:
@@ -342,19 +133,17 @@ vmm_ioapic_write(struct vmm_ioapic *vioapic, struct vcpu *vcpu, uint32_t addr,
 
 	/* redirection table entries */
 	if (regnum >= IOAPIC_REDTBL &&
-	    regnum < IOAPIC_REDTBL + REDIR_ENTRIES * 2) {
+	    regnum < IOAPIC_REDTBL + VMM_IOAPIC_PINS * 2) {
 		pin = (regnum - IOAPIC_REDTBL) / 2;
 		if ((regnum - IOAPIC_REDTBL) % 2)
 			lshift = 32;
 		else
 			lshift = 0;
 
-		last = vioapic->rtbl[pin].reg;
-
 		data64 = (uint64_t)data << lshift;
 		mask64 = (uint64_t)0xffffffff << lshift;
-		vioapic->rtbl[pin].reg &= ~mask64 | RTBL_RO_BITS;
-		vioapic->rtbl[pin].reg |= data64 & ~RTBL_RO_BITS;
+		ioapic->rtbl[pin].reg &= ~mask64 | RTBL_RO_BITS;
+		ioapic->rtbl[pin].reg |= data64 & ~RTBL_RO_BITS;
 
 		/*
 		 * Switching from level to edge triggering will clear the IRR
@@ -362,187 +151,66 @@ vmm_ioapic_write(struct vmm_ioapic *vioapic, struct vcpu *vcpu, uint32_t addr,
 		 * interrupt when the IO-APIC doesn't support targeted EOI (see
 		 * _ioapic_eoi_source).
 		 */
-		if ((vioapic->rtbl[pin].reg & IOART_TRGRMOD) == IOART_TRGREDG &&
-		    (vioapic->rtbl[pin].reg & IOART_REM_IRR) != 0)
-			vioapic->rtbl[pin].reg &= ~IOART_REM_IRR;
+		if ((ioapic->rtbl[pin].reg & IOART_TRGRMOD) == IOART_TRGREDG)
+			vmm_ioapic_clear_irr(ioapic, pin);
 
-		VMM_IOAPIC_CTR2(vioapic, "ioapic pin%d: redir table entry %#lx",
-		    pin, vioapic->rtbl[pin].reg);
-
-		/*
-		 * Only level-triggered pins contribute to the TMR. If fields
-		 * other than mask or polarity changed and the pin was or is
-		 * level-triggered, rendezvous all the vcpus to update their
-		 * vlapic trigger-mode registers.
-		 */
-		changed = last ^ vioapic->rtbl[pin].reg;
-		if ((changed & ~(IOART_INTMASK | IOART_INTPOL)) != 0 &&
-		    ((last | vioapic->rtbl[pin].reg) & IOART_TRGRLVL) != 0) {
-			VMM_IOAPIC_CTR1(vioapic, "ioapic pin%d: recalculate "
-			    "vlapic trigger-mode register", pin);
-			VMM_IOAPIC_UNLOCK(vioapic);
-			allvcpus = vm_active_cpus(vioapic->vm);
-			(void)vm_smp_rendezvous(vcpu, allvcpus,
-			    vmm_ioapic_update_tmr, NULL);
-			VMM_IOAPIC_LOCK(vioapic);
-		}
-
-		/*
-		 * Generate an interrupt if the following conditions are met:
-		 * - pin trigger mode is level
-		 * - pin level is asserted
-		 */
-		if ((vioapic->rtbl[pin].reg & IOART_TRGRMOD) == IOART_TRGRLVL &&
-		    (vioapic->rtbl[pin].acnt > 0)) {
-			VMM_IOAPIC_CTR2(vioapic, "ioapic pin%d: asserted at rtbl "
-			    "write, acnt %d", pin, vioapic->rtbl[pin].acnt);
-			vmm_ioapic_send_intr(vioapic, pin);
-		}
+		/* Only an asserted level can fire on a table write. */
+		if ((ioapic->rtbl[pin].reg & IOART_TRGRLVL) != 0 &&
+		    ioapic->rtbl[pin].asserted)
+			vmm_ioapic_send_intr(ioapic, pin);
 	}
 }
 
-static int
-vmm_ioapic_mmio_rw(struct vmm_ioapic *vioapic, struct vcpu *vcpu, uint64_t gpa,
-    uint64_t *data, int size, bool doread)
+int
+vmm_ioapic_mmio(struct vmm_ioapic *ioapic, uint64_t gpa, bool write,
+    uint32_t *value)
 {
-	uint64_t offset;
-
-	offset = gpa - VMM_IOAPIC_BASE;
-
-	/*
-	 * The IOAPIC specification allows 32-bit wide accesses to the
-	 * IOREGSEL (offset 0) and IOWIN (offset 16) registers.
-	 */
-	if (size != 4 || (offset != IOREGSEL && offset != IOWIN)) {
-		if (doread)
-			*data = 0;
-		return (0);
-	}
-
-	VMM_IOAPIC_LOCK(vioapic);
-	if (offset == IOREGSEL) {
-		if (doread)
-			*data = vioapic->ioregsel;
+	switch (gpa) {
+	case DEFAULT_IO_APIC_BASE:
+		if (write)
+			ioapic->ioregsel = *value & 0xff;
 		else
-			vioapic->ioregsel = *data;
-	} else {
-		if (doread) {
-			*data = vmm_ioapic_read(vioapic, vcpu,
-			    vioapic->ioregsel);
-		} else {
-			vmm_ioapic_write(vioapic, vcpu, vioapic->ioregsel,
-			    *data);
-		}
+			*value = ioapic->ioregsel;
+		break;
+	case DEFAULT_IO_APIC_BASE + IOAPIC_WINDOW:
+		if (write)
+			vmm_ioapic_write(ioapic, *value);
+		else
+			*value = vmm_ioapic_read(ioapic);
+		break;
+	default:
+		return ENOENT;
 	}
-	VMM_IOAPIC_UNLOCK(vioapic);
-
-	return (0);
-}
-
-int
-vmm_ioapic_mmio_read(struct vcpu *vcpu, uint64_t gpa, uint64_t *rval,
-    int size, void *arg)
-{
-	int error;
-	struct vmm_ioapic *vioapic;
-
-	vioapic = vm_ioapic(vcpu_vm(vcpu));
-	error = vmm_ioapic_mmio_rw(vioapic, vcpu, gpa, rval, size, true);
-	return (error);
-}
-
-int
-vmm_ioapic_mmio_write(struct vcpu *vcpu, uint64_t gpa, uint64_t wval,
-    int size, void *arg)
-{
-	int error;
-	struct vmm_ioapic *vioapic;
-
-	vioapic = vm_ioapic(vcpu_vm(vcpu));
-	error = vmm_ioapic_mmio_rw(vioapic, vcpu, gpa, &wval, size, false);
-	return (error);
+	return 0;
 }
 
 void
-vmm_ioapic_process_eoi(struct vm *vm, int vector)
+vmm_ioapic_eoi(struct vmm_ioapic *ioapic, uint8_t vector)
 {
-	struct vmm_ioapic *vioapic;
+	uint32_t pins;
+	unsigned int pin;
+
+	/* Do not revisit pins reasserted during this EOI. */
+	for (pins = ioapic->pending_eoi; pins; pins &= pins - 1) {
+		pin = __builtin_ctz(pins);
+		if (ioapic->rtbl[pin].remote_vector != vector)
+			continue;
+		vmm_ioapic_clear_irr(ioapic, pin);
+		if (ioapic->rtbl[pin].asserted)
+			vmm_ioapic_send_intr(ioapic, pin);
+	}
+}
+
+void
+vmm_ioapic_reset(struct vmm_ioapic *ioapic)
+{
 	int pin;
 
-	KASSERT(vector >= 0 && vector < 256,
-	    ("vmm_ioapic_process_eoi: invalid vector %d", vector));
-
-	vioapic = vm_ioapic(vm);
-	VMM_IOAPIC_CTR1(vioapic, "ioapic processing eoi for vector %d", vector);
-
-	/*
-	 * XXX keep track of the pins associated with this vector instead
-	 * of iterating on every single pin each time.
-	 */
-	VMM_IOAPIC_LOCK(vioapic);
-	for (pin = 0; pin < REDIR_ENTRIES; pin++) {
-		if ((vioapic->rtbl[pin].reg & IOART_REM_IRR) == 0)
-			continue;
-		if ((vioapic->rtbl[pin].reg & IOART_INTVEC) != vector)
-			continue;
-		vioapic->rtbl[pin].reg &= ~IOART_REM_IRR;
-		if (vioapic->rtbl[pin].acnt > 0) {
-			VMM_IOAPIC_CTR2(vioapic, "ioapic pin%d: asserted at eoi, "
-			    "acnt %d", pin, vioapic->rtbl[pin].acnt);
-			vmm_ioapic_send_intr(vioapic, pin);
-		}
+	ioapic->pending_eoi = 0;
+	ioapic->id = 1U << 24;
+	ioapic->ioregsel = 0;
+	for (pin = 0; pin < VMM_IOAPIC_PINS; pin++) {
+		ioapic->rtbl[pin].reg = IOART_INTMSET;
+		ioapic->rtbl[pin].asserted = false;
 	}
-	VMM_IOAPIC_UNLOCK(vioapic);
 }
-
-struct vmm_ioapic *
-vmm_ioapic_init(struct vm *vm)
-{
-	int i;
-	struct vmm_ioapic *vioapic;
-
-	vioapic = malloc(sizeof(struct vmm_ioapic), M_VIOAPIC, M_WAITOK | M_ZERO);
-
-	vioapic->vm = vm;
-	mtx_init(&vioapic->mtx, "vioapic lock", NULL, MTX_SPIN);
-
-	/* Initialize all redirection entries to mask all interrupts */
-	for (i = 0; i < REDIR_ENTRIES; i++)
-		vioapic->rtbl[i].reg = 0x0001000000010000UL;
-
-	return (vioapic);
-}
-
-void
-vmm_ioapic_cleanup(struct vmm_ioapic *vioapic)
-{
-
-	mtx_destroy(&vioapic->mtx);
-	free(vioapic, M_VIOAPIC);
-}
-
-int
-vmm_ioapic_pincount(struct vm *vm)
-{
-
-	return (REDIR_ENTRIES);
-}
-
-#ifdef BHYVE_SNAPSHOT
-int
-vmm_ioapic_snapshot(struct vmm_ioapic *vioapic, struct vm_snapshot_meta *meta)
-{
-	int ret;
-	int i;
-
-	SNAPSHOT_VAR_OR_LEAVE(vioapic->ioregsel, meta, ret, done);
-
-	for (i = 0; i < nitems(vioapic->rtbl); i++) {
-		SNAPSHOT_VAR_OR_LEAVE(vioapic->rtbl[i].reg, meta, ret, done);
-		SNAPSHOT_VAR_OR_LEAVE(vioapic->rtbl[i].acnt, meta, ret, done);
-	}
-
-done:
-	return (ret);
-}
-#endif
