@@ -97,6 +97,7 @@ static u_long pie_base_hint(struct proc *p);
 
 static int elf_legacy_coredump = 0;
 static int __elfN(fallback_brand) = -1;
+static int __elfN(brand_note_mandatory) = 0;
 static int elf_pie_base_mmap = 0;
 #if defined(__x86_64__)
 SYSCTL_NODE(_kern, OID_AUTO, elf64, CTLFLAG_RW, 0, "");
@@ -105,6 +106,10 @@ SYSCTL_INT(_debug, OID_AUTO, elf64_legacy_coredump, CTLFLAG_RW,
 SYSCTL_INT(_kern_elf64, OID_AUTO, fallback_brand, CTLFLAG_RW,
     &elf64_fallback_brand, 0, "ELF64 brand of last resort");
 TUNABLE_INT("kern.elf64.fallback_brand", &elf64_fallback_brand);
+SYSCTL_INT(_kern_elf64, OID_AUTO, brand_note_mandatory, CTLFLAG_RW,
+    &elf64_brand_note_mandatory, 0,
+    "Require ABI note to match native ELF64 brand");
+TUNABLE_INT("kern.elf64.brand_note_mandatory", &elf64_brand_note_mandatory);
 SYSCTL_INT(_kern_elf64, OID_AUTO, pie_base_mmap, CTLFLAG_RW,
     &elf_pie_base_mmap, 0,
     "choose a base address for PIE as if it is mapped with mmap()");
@@ -116,6 +121,10 @@ SYSCTL_INT(_debug, OID_AUTO, elf32_legacy_coredump, CTLFLAG_RW,
 SYSCTL_INT(_kern_elf32, OID_AUTO, fallback_brand, CTLFLAG_RW,
     &elf32_fallback_brand, 0, "ELF32 brand of last resort");
 TUNABLE_INT("kern.elf32.fallback_brand", &elf32_fallback_brand);
+SYSCTL_INT(_kern_elf32, OID_AUTO, brand_note_mandatory, CTLFLAG_RW,
+    &elf32_brand_note_mandatory, 0,
+    "Require ABI note to match native ELF32 brand");
+TUNABLE_INT("kern.elf32.brand_note_mandatory", &elf32_brand_note_mandatory);
 SYSCTL_INT(_kern_elf32, OID_AUTO, pie_base_mmap, CTLFLAG_RW,
     &elf_pie_base_mmap, 0,
     "choose a base address for PIE as if it is mapped with mmap()");
@@ -564,7 +573,8 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 	for (i = 0;  i < MAX_BRANDS;  i++) {
 		bi = elf_brand_list[i];
 
-                if (bi == NULL || bi->flags & BI_BRAND_NOTE_MANDATORY)
+                if (bi == NULL || (bi->flags & BI_BRAND_NOTE_MANDATORY) != 0 ||
+		    (__elfN(brand_note_mandatory) != 0 && bi->brand_note != NULL))
 			continue;
 		if (hdr->e_machine == bi->machine &&
 		    (hdr->e_ident[EI_OSABI] == bi->brand ||
@@ -578,7 +588,10 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 		for (i = 0;  i < MAX_BRANDS;  i++) {
 			bi = elf_brand_list[i];
 
-                        if (bi == NULL || bi->flags & BI_BRAND_NOTE_MANDATORY)
+                        if (bi == NULL ||
+			    (bi->flags & BI_BRAND_NOTE_MANDATORY) != 0 ||
+			    (__elfN(brand_note_mandatory) != 0 &&
+			    bi->brand_note != NULL))
 				continue;
 			if (hdr->e_machine == bi->machine &&
 			    strcmp(interp, bi->interp_path) == 0)
@@ -590,7 +603,8 @@ __elfN(get_brandinfo)(struct image_params *imgp, const char *interp,
 	for (i = 0; i < MAX_BRANDS; i++) {
 		bi = elf_brand_list[i];
 
-		if (bi == NULL || bi->flags & BI_BRAND_NOTE_MANDATORY)
+		if (bi == NULL || (bi->flags & BI_BRAND_NOTE_MANDATORY) != 0 ||
+		    (__elfN(brand_note_mandatory) != 0 && bi->brand_note != NULL))
 			continue;
 		if (hdr->e_machine == bi->machine &&
 		    __elfN(fallback_brand) == bi->brand)
@@ -677,11 +691,9 @@ __CONCAT(exec_,__elfN(imgact))(struct image_params *imgp)
 	
 	brand_info = __elfN(get_brandinfo)(imgp, interp, &osrel);
 	if (brand_info == NULL) {
-		uprintf("ELF binary type \"%u\" not known.\n",
-		    hdr->e_ident[EI_OSABI]);
 		if (interp != NULL)
 			kfree(interp, M_TEMP);
-		return (ENOEXEC);
+		return (-1);
 	}
 	if (hdr->e_type == ET_DYN) {
 		if ((brand_info->flags & BI_CAN_EXEC_DYN) == 0) {
