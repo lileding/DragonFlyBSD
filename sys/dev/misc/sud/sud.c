@@ -41,6 +41,8 @@
 struct sud_lwp {
 	LIST_ENTRY(sud_lwp)		link;
 	struct lwp			*lwp;
+	int				has_tcfg;
+	uint64_t			host_stack;
 	struct sud_thread_config	tcfg;
 };
 
@@ -262,7 +264,7 @@ sud_dispatch_trampoline(struct trapframe *frame, uint64_t handler_rip,
 
 static int
 sud_try_dispatch(struct trapframe *frame, struct thread *td, struct proc *p,
-    int *found_out, int *has_thread_out)
+    int *found_out, int *has_lwp_out)
 {
 	struct sud_proc *sp;
 	struct sud_lwp *sl;
@@ -273,6 +275,8 @@ sud_try_dispatch(struct trapframe *frame, struct thread *td, struct proc *p,
 	int found = 0;
 	int has_proc_cfg = 0;
 	int has_thread_cfg = 0;
+	int has_lwp = 0;
+	uint64_t lwp_stack = 0;
 	int dispatch = 0;
 
 	lockmgr(&sud_lock, LK_SHARED);
@@ -282,8 +286,12 @@ sud_try_dispatch(struct trapframe *frame, struct thread *td, struct proc *p,
 		if (sp->nlwps > 0) {
 			sl = sud_lwp_find_locked(sp, td->td_lwp);
 			if (sl != NULL) {
-				u.tcfg = sl->tcfg;
-				has_thread_cfg = 1;
+				has_lwp = 1;
+				lwp_stack = sl->host_stack;
+				if (sl->has_tcfg) {
+					u.tcfg = sl->tcfg;
+					has_thread_cfg = 1;
+				}
 			}
 		}
 		if (!has_thread_cfg && sp->has_proc_cfg) {
@@ -294,7 +302,7 @@ sud_try_dispatch(struct trapframe *frame, struct thread *td, struct proc *p,
 	lockmgr(&sud_lock, LK_RELEASE);
 
 	*found_out = found;
-	*has_thread_out = has_thread_cfg;
+	*has_lwp_out = has_lwp;
 
 	if (has_thread_cfg) {
 		uint64_t rip = (uint64_t)frame->tf_rip;
@@ -338,6 +346,15 @@ sud_try_dispatch(struct trapframe *frame, struct thread *td, struct proc *p,
 
 		dispatch = sud_check_ranges(rip, u.cfg.ranges,
 		    u.cfg.nranges, excl);
+		if (u.cfg.flags & SUD_FLAG_PER_LWP_STACK) {
+			if (dispatch) {
+				uint64_t host_rsp = (lwp_stack != 0) ?
+				    lwp_stack : u.cfg.fallback_stack;
+				return (sud_dispatch_trampoline(frame,
+				    u.cfg.handler_rip, host_rsp, 0, 0, 0));
+			}
+			return (0);
+		}
 		if (dispatch && (u.cfg.flags & SUD_FLAG_CHECK_GS_SELECTOR)) {
 			uintptr_t gsbase = sud_get_gsbase(td);
 			if (gsbase != 0) {
@@ -377,11 +394,11 @@ sud_dispatch_syscall(struct sysmsg *sysmsg, const void *argp __unused)
 	struct proc *p = td->td_proc;
 	struct trapframe *frame = sysmsg->sysmsg_frame;
 	int found = 0;
-	int has_thread_cfg = 0;
+	int has_lwp = 0;
 	int error;
 	u_int i;
 
-	error = sud_try_dispatch(frame, td, p, &found, &has_thread_cfg);
+	error = sud_try_dispatch(frame, td, p, &found, &has_lwp);
 	if (error != 0)
 		return (error);
 
@@ -410,7 +427,7 @@ sud_dispatch_syscall(struct sysmsg *sysmsg, const void *argp __unused)
 	if (code >= (u_int)SYS_MAXSYSCALL)
 		return (ENOSYS);
 
-	if (has_thread_cfg && code == SYS_extexit &&
+	if (has_lwp && code == SYS_extexit &&
 	    (((int)*(const register_t *)real_argp) & EXTEXIT_LWP)) {
 		sud_remove_lwp(p, td->td_lwp);
 	}
@@ -577,9 +594,11 @@ sud_set_thread(struct proc *p, struct lwp *lp,
 
 	sl = sud_lwp_find_locked(sp, lp);
 	if (sl != NULL) {
+		sl->has_tcfg = 1;
 		sl->tcfg = *tcfg;
 	} else {
 		new_sl->lwp = lp;
+		new_sl->has_tcfg = 1;
 		new_sl->tcfg = *tcfg;
 		LIST_INSERT_HEAD(&sp->lwps, new_sl, link);
 		sp->nlwps++;
@@ -597,7 +616,96 @@ sud_set_thread(struct proc *p, struct lwp *lp,
 static int
 sud_clear_thread(struct proc *p, struct lwp *lp)
 {
-	return (sud_remove_lwp(p, lp));
+	struct sud_proc *sp;
+	struct sud_proc *dead_sp = NULL;
+	struct sud_lwp *sl = NULL;
+	struct sud_lwp *dead_sl = NULL;
+
+	lockmgr(&sud_lock, LK_EXCLUSIVE);
+	sp = sud_find_locked(p);
+	if (sp != NULL && sp->nlwps > 0)
+		sl = sud_lwp_find_locked(sp, lp);
+	if (sp == NULL || sl == NULL || !sl->has_tcfg) {
+		lockmgr(&sud_lock, LK_RELEASE);
+		return (ENOENT);
+	}
+	sl->has_tcfg = 0;
+	if (sl->host_stack == 0) {
+		LIST_REMOVE(sl, link);
+		sp->nlwps--;
+		dead_sl = sl;
+		if (!sp->has_proc_cfg && sp->nlwps == 0) {
+			if (p->p_sysent == &sud_sysvec)
+				__atomic_store_n(&p->p_sysent,
+				    sp->orig_sysent, __ATOMIC_RELEASE);
+			LIST_REMOVE(sp, link);
+			sud_active_procs--;
+			dead_sp = sp;
+		}
+	}
+	lockmgr(&sud_lock, LK_RELEASE);
+
+	if (dead_sl != NULL)
+		kfree(dead_sl, M_SUD);
+	if (dead_sp != NULL)
+		kfree(dead_sp, M_SUD);
+	return (0);
+}
+
+static int
+sud_set_stack(struct proc *p, struct lwp *lp, uint64_t stack_top)
+{
+	struct sud_proc *sp;
+	struct sud_proc *dead_sp = NULL;
+	struct sud_lwp *sl, *new_sl;
+	struct sud_lwp *dead_sl = NULL;
+
+	new_sl = kmalloc(sizeof(*new_sl), M_SUD, M_WAITOK | M_ZERO);
+
+	lockmgr(&sud_lock, LK_EXCLUSIVE);
+	sp = sud_find_locked(p);
+	if (sp == NULL) {
+		lockmgr(&sud_lock, LK_RELEASE);
+		kfree(new_sl, M_SUD);
+		return (ENOENT);
+	}
+	sl = sud_lwp_find_locked(sp, lp);
+	if (stack_top == 0) {
+		if (sl != NULL) {
+			sl->host_stack = 0;
+			if (!sl->has_tcfg) {
+				LIST_REMOVE(sl, link);
+				sp->nlwps--;
+				dead_sl = sl;
+				if (!sp->has_proc_cfg && sp->nlwps == 0) {
+					if (p->p_sysent == &sud_sysvec)
+						__atomic_store_n(&p->p_sysent,
+						    sp->orig_sysent,
+						    __ATOMIC_RELEASE);
+					LIST_REMOVE(sp, link);
+					sud_active_procs--;
+					dead_sp = sp;
+				}
+			}
+		}
+	} else if (sl != NULL) {
+		sl->host_stack = stack_top;
+	} else {
+		new_sl->lwp = lp;
+		new_sl->host_stack = stack_top;
+		LIST_INSERT_HEAD(&sp->lwps, new_sl, link);
+		sp->nlwps++;
+		new_sl = NULL;
+	}
+	lockmgr(&sud_lock, LK_RELEASE);
+
+	if (new_sl != NULL)
+		kfree(new_sl, M_SUD);
+	if (dead_sl != NULL)
+		kfree(dead_sl, M_SUD);
+	if (dead_sp != NULL)
+		kfree(dead_sp, M_SUD);
+	return (0);
 }
 
 static void
@@ -617,6 +725,13 @@ sud_at_fork(struct proc *parent, struct proc *child, int flags __unused)
 			csp->nlwps = 0;
 			LIST_INIT(&csp->lwps);
 			csp->cfg = psp->cfg;
+			if ((psp->cfg.flags & SUD_FLAG_PER_LWP_STACK) &&
+			    psp->nlwps > 0) {
+				struct sud_lwp *sl = sud_lwp_find_locked(psp,
+				    curthread->td_lwp);
+				if (sl != NULL && sl->host_stack != 0)
+					csp->cfg.fallback_stack = sl->host_stack;
+			}
 			LIST_INSERT_HEAD(&sud_proc_list, csp, link);
 			sud_active_procs++;
 			__atomic_store_n(&child->p_sysent, &sud_sysvec,
@@ -687,6 +802,9 @@ sud_ioctl(struct dev_ioctl_args *ap)
 		    (const struct sud_thread_config *)ap->a_data));
 	case SUD_IOC_CLEAR_THREAD:
 		return (sud_clear_thread(p, curthread->td_lwp));
+	case SUD_IOC_SET_STACK:
+		return (sud_set_stack(p, curthread->td_lwp,
+		    *(const uint64_t *)ap->a_data));
 	default:
 		return (ENOTTY);
 	}

@@ -11,12 +11,13 @@
 #include <sys/types.h>
 #include <sys/ioccom.h>
 
-#define SUD_VERSION		2
+#define SUD_VERSION		3
 #define SUD_MAX_RANGES		16
 
 #define SUD_FLAG_CHECK_GS_SELECTOR	(1U << 0)
 #define SUD_FLAG_INHERIT_FORK		(1U << 1)
 #define SUD_FLAG_EXCLUDE_RANGES		(1U << 2)
+#define SUD_FLAG_PER_LWP_STACK		(1U << 3)
 
 struct sud_range {
 	uint64_t start;		/* inclusive guest RIP start */
@@ -88,5 +89,6 @@ struct sud_thread_config {
 
 #define SUD_IOC_SET_THREAD		_IOW('S', 4, struct sud_thread_config)
 #define SUD_IOC_CLEAR_THREAD		_IO('S', 5)
+#define SUD_IOC_SET_STACK		_IOW('S', 6, uint64_t)
 
 #endif /* !_SYS_SUD_H_ */
