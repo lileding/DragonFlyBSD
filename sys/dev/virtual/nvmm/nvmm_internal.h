@@ -50,6 +50,9 @@
 
 struct nvmm_owner {
 	pid_t pid;
+#ifdef __DragonFly__
+	volatile u_int refs;
+#endif
 };
 
 struct nvmm_cpu {

@@ -39,6 +39,9 @@
 #include "nvmm_internal.h"
 #ifdef __DragonFly__
 #include "vmm_internal.h"
+#include "vmm_notify.h"
+#include <sys/refcount.h>
+#include <sys/file.h>
 #endif
 
 MALLOC_DEFINE(M_NVMM, "nvmm", "NVMM data");
@@ -294,6 +297,27 @@ os_time(void)
 #include <sys/fcntl.h>
 #include <sys/module.h>
 
+#ifdef __DragonFly__
+/* A notify descriptor can outlive the original /dev/nvmm file. */
+static struct lwkt_token owner_token = LWKT_TOKEN_INITIALIZER(nvmm);
+static unsigned int owners;
+static bool draining;
+
+void
+vmm_owner_drop(struct nvmm_owner *owner)
+{
+	if (owner != &nvmm_root_owner) {
+		if (!refcount_release(&owner->refs))
+			return;
+		os_mem_free(owner, sizeof(*owner));
+	}
+	lwkt_gettoken(&owner_token);
+	KKASSERT(owners != 0);
+	--owners;
+	lwkt_reltoken(&owner_token);
+}
+#endif
+
 static d_open_t dfbsd_nvmm_open;
 static d_ioctl_t dfbsd_nvmm_ioctl;
 static d_priv_dtor_t dfbsd_nvmm_dtor;
@@ -324,18 +348,34 @@ dfbsd_nvmm_open(struct dev_open_args *ap)
 	if (fp == NULL)
 		return ENOENT;
 
+#ifdef __DragonFly__
+	lwkt_gettoken(&owner_token);
+	if (draining) {
+		lwkt_reltoken(&owner_token);
+		return ENXIO;
+	}
+	++owners;
+	lwkt_reltoken(&owner_token);
+#endif
 	if (OFLAGS(flags) & O_WRONLY) {
 		/* Opened by the nvmmctl(8) utility. */
 		owner = &nvmm_root_owner;
 	} else {
 		owner = os_mem_alloc(sizeof(*owner));
 		owner->pid = curthread->td_proc->p_pid;
+#ifdef __DragonFly__
+		refcount_init(&owner->refs, 1);
+#endif
 	}
 
 	error = devfs_set_cdevpriv(fp, owner, dfbsd_nvmm_dtor);
 	if (error) {
+#ifdef __DragonFly__
+		vmm_owner_drop(owner);
+#else
 		if (owner != &nvmm_root_owner)
 			os_mem_free(owner, sizeof(*owner));
+#endif
 		return error;
 	}
 
@@ -349,9 +389,13 @@ dfbsd_nvmm_dtor(void *arg)
 
 	OS_ASSERT(owner != NULL);
 	nvmm_kill_machines(owner);
+#ifdef __DragonFly__
+	vmm_owner_drop(owner);
+#else
 	if (owner != &nvmm_root_owner) {
 		os_mem_free(owner, sizeof(*owner));
 	}
+#endif
 }
 
 static int
@@ -365,6 +409,11 @@ dfbsd_nvmm_ioctl(struct dev_ioctl_args *ap)
 	devfs_get_cdevpriv(fp, (void **)&owner);
 	OS_ASSERT(owner != NULL);
 
+#ifdef __DragonFly__
+	if (cmd == NVMM_IOC_CTL &&
+	    ((struct nvmm_ioc_ctl *)data)->op == NVMM_CTL_NOTIFY_CREATE)
+		return vmm_notify_create(owner, fp->f_data, data);
+#endif
 	return nvmm_ioctl(owner, cmd, data);
 }
 
@@ -416,6 +465,9 @@ nvmm_modevent(module_t mod __unused, int type, void *data __unused)
 			return error;
 		}
 
+#ifdef __DragonFly__
+		draining = false;
+#endif
 		dev = make_dev(&nvmm_ops, 0, UID_ROOT, GID_NVMM, 0640, "nvmm");
 		if (dev == NULL) {
 			os_printf("nvmm: unable to create device\n");
@@ -427,7 +479,23 @@ nvmm_modevent(module_t mod __unused, int type, void *data __unused)
 		if (nvmm_impl == NULL)
 			return 0;
 
+#ifdef __DragonFly__
+		lwkt_gettoken(&owner_token);
+		if (owners != 0) {
+			lwkt_reltoken(&owner_token);
+			return EBUSY;
+		}
+		draining = true;
+		lwkt_reltoken(&owner_token);
+#endif
 		error = nvmm_detach();
+#ifdef __DragonFly__
+		if (error) {
+			lwkt_gettoken(&owner_token);
+			draining = false;
+			lwkt_reltoken(&owner_token);
+		}
+#endif
 		if (error == 0 && dev != NULL) {
 			destroy_dev(dev);
 			dev = NULL;

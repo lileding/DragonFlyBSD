@@ -170,6 +170,16 @@ struct nvmm_ctl_signal_msi {
 	uint32_t data;
 	uint64_t address;
 };
+
+/*
+ * Nonblocking, close-on-exec notification counter. A read consumes the
+ * counter before copying it out, even if the copy fails with EFAULT.
+ */
+#define NVMM_CTL_NOTIFY_CREATE		0x102
+
+struct nvmm_ctl_notify {
+	int32_t fd;		/* output */
+};
 #endif
 
 #endif /* _NVMM_IOCTL_H_ */
