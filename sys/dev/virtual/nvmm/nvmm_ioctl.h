@@ -154,4 +154,22 @@ struct nvmm_ioc_ctl {
 #define NVMM_IOC_HVA_UNMAP		_IOW ('N', 14, struct nvmm_ioc_hva_unmap)
 #define NVMM_IOC_CTL			_IOW ('N', 20, struct nvmm_ioc_ctl)
 
+#ifdef __DragonFly__
+/* PC input lines (before ISA overrides) and full MSI messages. */
+#define NVMM_CTL_IRQ_LINE		0x100
+#define NVMM_CTL_SIGNAL_MSI		0x101
+
+struct nvmm_ctl_irq_line {
+	nvmm_machid_t machid;
+	uint32_t irq;
+	uint32_t level;
+};
+
+struct nvmm_ctl_signal_msi {
+	nvmm_machid_t machid;
+	uint32_t data;
+	uint64_t address;
+};
+#endif
+
 #endif /* _NVMM_IOCTL_H_ */

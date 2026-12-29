@@ -125,6 +125,13 @@ struct nvmm_x86_event {
 };
 #define nvmm_vcpu_event		nvmm_x86_event
 
+#ifdef __DragonFly__
+/* Both operations take NULL.  Create before vCPUs; reset while stopped. */
+#define NVMM_CAP_ARCH_MACH_CONF_IRQCHIP	(1ULL << 63)
+#define NVMM_MACH_CONF_IRQCHIP		0x100
+#define NVMM_MACH_CONF_IRQCHIP_RESET	0x101
+#endif
+
 struct nvmm_cap_md {
 	uint64_t mach_conf_support;
 

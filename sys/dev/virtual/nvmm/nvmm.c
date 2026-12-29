@@ -29,6 +29,9 @@
 #include "nvmm.h"
 #include "nvmm_internal.h"
 #include "nvmm_ioctl.h"
+#ifdef __DragonFly__
+#include "vmm_internal.h"
+#endif
 
 static struct nvmm_machine machines[NVMM_MAX_MACHINES];
 volatile unsigned int nvmm_nmachines __cacheline_aligned;
@@ -134,6 +137,10 @@ nvmm_vcpu_alloc(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
 		return EBUSY;
 	}
 
+#ifdef __DragonFly__
+	if (mach->irqchip != NULL)
+		vmm_vcpu_init(mach, vcpu);
+#endif
 	vcpu->present = true;
 	vcpu->comm = NULL;
 	vcpu->hcpu_last = -1;
@@ -145,6 +152,9 @@ static void
 nvmm_vcpu_free(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 {
 	OS_ASSERT_MTX_OWNED(&vcpu->lock);
+#ifdef __DragonFly__
+	vcpu->machine = NULL;
+#endif
 	vcpu->present = false;
 	if (vcpu->comm != NULL) {
 		os_vmobj_unmap(os_kernel_map, (vaddr_t)vcpu->comm,
@@ -197,6 +207,9 @@ nvmm_capability(struct nvmm_owner *owner, struct nvmm_ioc_capability *args)
 	args->cap.max_ram = NVMM_MAX_RAM;
 
 	(*nvmm_impl->capability)(&args->cap);
+#ifdef __DragonFly__
+	args->cap.arch.mach_conf_support |= NVMM_CAP_ARCH_MACH_CONF_IRQCHIP;
+#endif
 
 	return 0;
 }
@@ -272,6 +285,11 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 		os_atomic_dec_uint(&mach->ncpus);
 	}
 
+#ifdef __DragonFly__
+	if (mach->irqchip != NULL)
+		vmm_machine_destroy_irqchip(mach);
+#endif
+
 	/* Free the machine vmspace. */
 	os_vmspace_destroy(mach->vm);
 	mach->vm = NULL;
@@ -321,6 +339,19 @@ nvmm_machine_configure(struct nvmm_owner *owner,
 	void *data;
 	int error;
 
+#ifdef __DragonFly__
+	if (args->op == NVMM_MACH_CONF_IRQCHIP ||
+	    args->op == NVMM_MACH_CONF_IRQCHIP_RESET) {
+		if (args->conf != NULL || owner == &nvmm_root_owner)
+			return EINVAL;
+		error = nvmm_machine_get(owner, args->machid, &mach, true);
+		if (error)
+			return error;
+		error = vmm_machine_configure_irqchip(mach, args->op);
+		nvmm_machine_put(mach);
+		return error;
+	}
+#endif
 	op = NVMM_MACH_CONF_MD(args->op);
 	if (__predict_false(op >= nvmm_impl->mach_conf_max)) {
 		return EINVAL;
@@ -538,11 +569,28 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 	while (1) {
 		/* Run the VCPU. */
-		ret = (*nvmm_impl->vcpu_run)(mach, vcpu, exit);
+#ifdef __DragonFly__
+		if (mach->irqchip != NULL) {
+			ret = vmm_vcpu_run_irqchip(vcpu, exit);
+			if (ret == EINTR || ret == ERESTART || ret == EWOULDBLOCK)
+				return 0;
+		} else
+#endif
+			ret = (*nvmm_impl->vcpu_run)(mach, vcpu, exit);
 		if (__predict_false(ret != 0)) {
 			return ret;
 		}
 
+#ifdef __DragonFly__
+		if (mach->irqchip != NULL && vcpu->halted && !os_return_needed())
+			continue;
+		if (mach->irqchip != NULL && vmm_irqchip_handles(exit)) {
+			ret = vmm_vcpu_irqchip_io(vcpu, exit);
+			if (ret)
+				return ret;
+			goto handled;
+		}
+#endif
 		/* Process nested page faults. */
 		if (__predict_true(exit->reason != NVMM_VCPU_EXIT_MEMORY)) {
 			break;
@@ -554,6 +602,9 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 
+#ifdef __DragonFly__
+handled:
+#endif
 		/* Got a signal? Or pending resched? Leave. */
 		if (__predict_false(os_return_needed())) {
 			exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -811,6 +862,12 @@ nvmm_gpa_map(struct nvmm_owner *owner, struct nvmm_ioc_gpa_map *args)
 		goto out;
 	}
 
+#ifdef __DragonFly__
+	if (mach->irqchip != NULL && vmm_irqchip_reserved(false, gpa, gpa_end)) {
+		error = EBUSY;
+		goto out;
+	}
+#endif
 	if (gpa < mach->gpa_begin || gpa >= mach->gpa_end) {
 		error = EINVAL;
 		goto out;
@@ -864,6 +921,12 @@ nvmm_gpa_unmap(struct nvmm_owner *owner, struct nvmm_ioc_gpa_unmap *args)
 		error = EINVAL;
 		goto out;
 	}
+#ifdef __DragonFly__
+	if (mach->irqchip != NULL && vmm_irqchip_reserved(false, gpa, gpa_end)) {
+		error = EBUSY;
+		goto out;
+	}
+#endif
 	if (gpa < mach->gpa_begin || gpa >= mach->gpa_end) {
 		error = EINVAL;
 		goto out;
@@ -923,10 +986,51 @@ nvmm_ctl_mach_info(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 	return 0;
 }
 
+#ifdef __DragonFly__
+static int
+nvmm_ctl_device(struct nvmm_owner *owner, const struct nvmm_ioc_ctl *args,
+    size_t size)
+{
+	union {
+		nvmm_machid_t machid;
+		struct nvmm_ctl_irq_line line;
+		struct nvmm_ctl_signal_msi msi;
+	} req;
+	struct nvmm_machine *mach;
+	int error;
+
+	if (owner == &nvmm_root_owner || args->size != size)
+		return EINVAL;
+	error = os_copy_from_user(args->data, &req, size);
+	if (error)
+		return error;
+	error = nvmm_machine_get(owner, req.machid, &mach, false);
+	if (error)
+		return error;
+	if (args->op == NVMM_CTL_IRQ_LINE)
+		error = vmm_machine_pc_irq(mach, req.line.irq, req.line.level);
+	else if ((req.msi.address >> 20) != 0xfee)
+		error = EINVAL;
+	else
+		error = vmm_machine_send_msi(mach, req.msi.address,
+		    req.msi.data);
+	nvmm_machine_put(mach);
+	return error;
+}
+#endif
+
 static int
 nvmm_ctl(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 {
 	switch (args->op) {
+#ifdef __DragonFly__
+	case NVMM_CTL_IRQ_LINE:
+		return nvmm_ctl_device(owner, args,
+		    sizeof(struct nvmm_ctl_irq_line));
+	case NVMM_CTL_SIGNAL_MSI:
+		return nvmm_ctl_device(owner, args,
+		    sizeof(struct nvmm_ctl_signal_msi));
+#endif
 	case NVMM_CTL_MACH_INFO:
 		return nvmm_ctl_mach_info(owner, args);
 	default:
@@ -968,6 +1072,9 @@ nvmm_init(void)
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
 		machines[i].machid = i;
 		os_rwl_init(&machines[i].lock);
+#ifdef __DragonFly__
+		lwkt_token_init(&machines[i].token, "nvmmio");
+#endif
 		for (n = 0; n < NVMM_MAX_VCPUS; n++) {
 			machines[i].cpus[n].present = false;
 			machines[i].cpus[n].cpuid = n;
@@ -984,6 +1091,9 @@ nvmm_fini(void)
 	size_t i, n;
 
 	for (i = 0; i < NVMM_MAX_MACHINES; i++) {
+#ifdef __DragonFly__
+		lwkt_token_uninit(&machines[i].token);
+#endif
 		os_rwl_destroy(&machines[i].lock);
 		for (n = 0; n < NVMM_MAX_VCPUS; n++) {
 			os_mtx_destroy(&machines[i].cpus[n].lock);
