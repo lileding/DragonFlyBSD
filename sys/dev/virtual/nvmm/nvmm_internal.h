@@ -66,6 +66,20 @@ struct nvmm_cpu {
 
 	/* Implementation-specific. */
 	void *cpudata;
+
+#ifdef __DragonFly__
+	struct nvmm_machine *machine;
+	volatile int running_cpu;
+	volatile int wake_pending;
+#ifdef __x86_64__
+	volatile u_int init_pending;
+	volatile u_int sipi_pending;
+	volatile u_int sipi_vector;
+	bool wait_sipi;
+	bool halted;
+	struct vmm_lapic *lapic;
+#endif
+#endif
 };
 
 struct nvmm_hmapping {
@@ -99,9 +113,24 @@ struct nvmm_machine {
 
 	/* Implementation-specific */
 	void *machdata;
+
+#ifdef __DragonFly__
+	struct lwkt_token token;
+#ifdef __x86_64__
+	struct vmm_pic *pic;
+	const struct vmm_interrupt_ops *irqchip;
+	struct vmm_lapic_machine *lapic;
+#endif
+#endif
 };
 
 struct nvmm_impl {
+#ifdef __DragonFly__
+#ifdef __x86_64__
+	const struct vmm_softirq_arch *softirq_arch;
+	void (*vcpu_reset_intr)(struct nvmm_cpu *);
+#endif
+#endif
 	const char *name;
 	bool (*ident)(void);
 	int (*init)(void);

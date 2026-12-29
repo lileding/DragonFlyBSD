@@ -4,6 +4,8 @@ SRCS=	nvmm.c nvmm_dragonfly.c
 .if ${MACHINE_ARCH} == "x86_64"
 .PATH:	${.CURDIR}/x86
 SRCS+=	nvmm_x86.c
+SRCS+=	vmm_vcpu.c
+SRCS+=	vmm_startup.c
 SRCS+=	nvmm_x86_svm.c nvmm_x86_svmfunc.S
 SRCS+=	nvmm_x86_vmx.c nvmm_x86_vmxfunc.S
 
