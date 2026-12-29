@@ -3076,6 +3076,7 @@ dev/virtual/nvmm/x86/vmm_startup.c		optional nvmm
 dev/virtual/nvmm/x86/vmm_emul.c		optional nvmm
 dev/virtual/nvmm/x86/vmm_pic.c		optional nvmm
 dev/virtual/nvmm/x86/vmm_ioapic.c		optional nvmm
+dev/virtual/nvmm/x86/vmm_lapic.c		optional nvmm
 
 #
 # virtio support
