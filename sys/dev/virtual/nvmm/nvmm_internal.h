@@ -54,6 +54,7 @@ struct nvmm_owner {
 	volatile u_int refs;
 	os_rwl_t lock;
 	LIST_HEAD(, vmm_binding) bindings;
+	LIST_HEAD(, vmm_notify) irqfds;
 #endif
 };
 

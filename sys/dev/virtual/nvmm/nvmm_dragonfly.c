@@ -310,6 +310,7 @@ vmm_owner_drop(struct nvmm_owner *owner)
 		if (!refcount_release(&owner->refs))
 			return;
 		KKASSERT(LIST_EMPTY(&owner->bindings));
+		KKASSERT(LIST_EMPTY(&owner->irqfds));
 		os_rwl_destroy(&owner->lock);
 		os_mem_free(owner, sizeof(*owner));
 	}
@@ -369,6 +370,7 @@ dfbsd_nvmm_open(struct dev_open_args *ap)
 		refcount_init(&owner->refs, 1);
 		os_rwl_init(&owner->lock);
 		LIST_INIT(&owner->bindings);
+		LIST_INIT(&owner->irqfds);
 #endif
 	}
 

@@ -20,6 +20,7 @@
 #include <sys/vnode.h>
 
 #include <machine/atomic.h>
+#include <machine/msi_machdep.h>
 
 #include <sys/refcount.h>
 #include <sys/spinlock2.h>
@@ -33,6 +34,12 @@ struct vmm_notify {
 	struct lwkt_token token;
 	struct kqinfo read_kq;
 	uint64_t count;
+
+	/* The owner lock pins this route through each MSI delivery. */
+	LIST_ENTRY(vmm_notify) irq_link;
+	struct nvmm_machine *machine;
+	uint64_t address;
+	uint32_t data;
 };
 
 static d_priv_dtor_t vmm_notify_destroy;
@@ -127,10 +134,12 @@ vmm_notify_fo_read(struct file *fp, struct uio *uio, struct ucred *cred,
 	error = devfs_get_cdevpriv(fp, (void **)&notify);
 	if (error)
 		return error;
+	os_rwl_rlock(&notify->owner->lock);
 	lwkt_gettoken(&notify->token);
 	value = notify->count;
 	notify->count = 0;
 	lwkt_reltoken(&notify->token);
+	os_rwl_unlock(&notify->owner->lock);
 	if (value == 0)
 		return EAGAIN;
 	return uiomove((caddr_t)&value, sizeof(value), uio);
@@ -176,7 +185,13 @@ vmm_notify_fo_write(struct file *fp, struct uio *uio, struct ucred *cred,
 	error = devfs_get_cdevpriv(fp, (void **)&notify);
 	if (error != 0)
 		return error;
-	error = vmm_notify_add(notify, value);
+	os_rwl_rlock(&notify->owner->lock);
+	if (notify->machine != NULL)
+		error = vmm_machine_send_msi(notify->machine, notify->address,
+		    notify->data);
+	else
+		error = vmm_notify_add(notify, value);
+	os_rwl_unlock(&notify->owner->lock);
 	/* kern_pwritev treats EAGAIN after a partial write as success. */
 	if (error)
 		uio->uio_resid = sizeof(value);
@@ -320,15 +335,65 @@ vmm_notify_conflicts(struct nvmm_machine *mach)
 	return false;
 }
 
+static void
+vmm_irq_unbind(struct vmm_notify *notify)
+{
+	LIST_REMOVE(notify, irq_link);
+	notify->machine = NULL;
+}
+
+static int
+vmm_irq_bind(struct nvmm_machine *mach, struct vmm_notify *notify,
+    const struct nvmm_ctl_irq *irq)
+{
+	struct vmm_binding *binding;
+	int error;
+
+	if (mach->irqchip == NULL)
+		return ENOTSUP;
+	if (notify->machine != NULL && notify->machine != mach)
+		return EBUSY;
+	/* xAPIC destination bits, logical mode and fixed edge delivery. */
+	if ((irq->address & ~(__BITS(19,12) | __BIT(2))) != MSI_X86_ADDR_BASE ||
+	    (irq->data & ~(MSI_X86_DATA_INTVEC | APIC_LEVEL_ASSERT)) != 0 ||
+	    (irq->data & MSI_X86_DATA_INTVEC) < 32)
+		return EINVAL;
+	if (notify->machine == NULL) {
+		LIST_FOREACH(binding, &notify->owner->bindings, link) {
+			if (binding->notify == notify)
+				return EBUSY;
+		}
+		/* The owner writer excludes counter readers and producers. */
+		if (notify->count != 0) {
+			error = vmm_machine_send_msi(mach, irq->address, irq->data);
+			if (error)
+				return error;
+			lwkt_gettoken(&notify->token);
+			notify->count = 0;
+			lwkt_reltoken(&notify->token);
+		}
+		notify->machine = mach;
+		LIST_INSERT_HEAD(&notify->owner->irqfds, notify, irq_link);
+	}
+	notify->address = irq->address;
+	notify->data = irq->data;
+	return 0;
+}
+
 void
 vmm_notify_clear(struct nvmm_machine *mach)
 {
 	struct nvmm_owner *owner = mach->owner;
 	struct vmm_binding *binding, *next;
+	struct vmm_notify *notify, *tmp;
 
 	if (owner == &nvmm_root_owner)
 		return;
 	os_rwl_wlock(&owner->lock);
+	LIST_FOREACH_MUTABLE(notify, &owner->irqfds, irq_link, tmp) {
+		if (notify->machine == mach)
+			vmm_irq_unbind(notify);
+	}
 	LIST_FOREACH_MUTABLE(binding, &owner->bindings, link, next) {
 		if (binding->machine == mach)
 			vmm_notify_remove(binding);
@@ -346,6 +411,8 @@ vmm_notify_bind(struct nvmm_machine *mach, struct vmm_notify *notify,
 	bool data = (req->flags & NVMM_IOEVENT_DATAMATCH) != 0;
 	uint32_t width = req->width;
 
+	if (notify->machine != NULL)
+		return EBUSY;
 	if (req->flags & ~(NVMM_IOEVENT_PIO | NVMM_IOEVENT_DATAMATCH))
 		return EINVAL;
 	if (width != 0 && width != 1 && width != 2 && width != 4 && width != 8)
@@ -462,13 +529,22 @@ vmm_notify_ioevent(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 
 int
 vmm_notify_ctl(struct nvmm_machine *mach, int op,
-    const struct nvmm_ctl_ioevent *req)
+    const union vmm_notify_request *req)
 {
 	struct vmm_notify *notify;
 	struct file *fp;
 	int error = EBADF;
 
-	fp = holdfp(curthread, req->fd, -1);
+	if (op == NVMM_CTL_IRQ_LINE)
+		return vmm_machine_pc_irq(mach, req->line.irq, req->line.level);
+	if (op == NVMM_CTL_SIGNAL_MSI) {
+		if ((req->msi.address >> 20) != 0xfee)
+			return EINVAL;
+		return vmm_machine_send_msi(mach, req->msi.address,
+		    req->msi.data);
+	}
+
+	fp = holdfp(curthread, req->io.fd, -1);
 	if (fp == NULL)
 		return EBADF;
 	if (fp->f_ops != &vmm_notify_fileops)
@@ -481,10 +557,25 @@ vmm_notify_ctl(struct nvmm_machine *mach, int op,
 		goto out;
 	}
 	os_rwl_wlock(&notify->owner->lock);
-	if (op == NVMM_CTL_IOEVENT_BIND)
-		error = vmm_notify_bind(mach, notify, req);
-	else
-		error = vmm_notify_unbind(mach, notify, req);
+	switch (op) {
+	case NVMM_CTL_IRQ_BIND:
+		error = vmm_irq_bind(mach, notify, &req->irq);
+		break;
+	case NVMM_CTL_IRQ_UNBIND:
+		if (notify->machine == mach)
+			vmm_irq_unbind(notify);
+		else
+			error = ENOENT;
+		break;
+	case NVMM_CTL_IOEVENT_BIND:
+		error = vmm_notify_bind(mach, notify, &req->io);
+		break;
+	case NVMM_CTL_IOEVENT_UNBIND:
+		error = vmm_notify_unbind(mach, notify, &req->io);
+		break;
+	default:
+		error = EINVAL;
+	}
 	os_rwl_unlock(&notify->owner->lock);
 out:
 	fdrop(fp);
@@ -499,6 +590,8 @@ vmm_notify_destroy(void *arg)
 	struct vmm_binding *binding, *next;
 
 	os_rwl_wlock(&owner->lock);
+	if (notify->machine != NULL)
+		vmm_irq_unbind(notify);
 	LIST_FOREACH_MUTABLE(binding, &owner->bindings, link, next) {
 		if (binding->notify == notify)
 			vmm_notify_remove(binding);

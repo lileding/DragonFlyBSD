@@ -209,7 +209,8 @@ nvmm_capability(struct nvmm_owner *owner, struct nvmm_ioc_capability *args)
 
 	(*nvmm_impl->capability)(&args->cap);
 #ifdef __DragonFly__
-	args->cap.arch.mach_conf_support |= NVMM_CAP_ARCH_MACH_CONF_IRQCHIP;
+	args->cap.arch.mach_conf_support |= NVMM_CAP_ARCH_MACH_CONF_IRQCHIP |
+	    NVMM_CAP_ARCH_MACH_CONF_IRQFD;
 #endif
 
 	return 0;
@@ -1005,12 +1006,7 @@ static int
 nvmm_ctl_device(struct nvmm_owner *owner, const struct nvmm_ioc_ctl *args,
     size_t size)
 {
-	union {
-		nvmm_machid_t machid;
-		struct nvmm_ctl_irq_line line;
-		struct nvmm_ctl_signal_msi msi;
-		struct nvmm_ctl_ioevent io;
-	} req;
+	union vmm_notify_request req;
 	struct nvmm_machine *mach;
 	int error;
 
@@ -1022,15 +1018,7 @@ nvmm_ctl_device(struct nvmm_owner *owner, const struct nvmm_ioc_ctl *args,
 	error = nvmm_machine_get(owner, req.machid, &mach, false);
 	if (error)
 		return error;
-	if (args->op == NVMM_CTL_IOEVENT_BIND || args->op == NVMM_CTL_IOEVENT_UNBIND)
-		error = vmm_notify_ctl(mach, args->op, &req.io);
-	else if (args->op == NVMM_CTL_IRQ_LINE)
-		error = vmm_machine_pc_irq(mach, req.line.irq, req.line.level);
-	else if ((req.msi.address >> 20) != 0xfee)
-		error = EINVAL;
-	else
-		error = vmm_machine_send_msi(mach, req.msi.address,
-		    req.msi.data);
+	error = vmm_notify_ctl(mach, args->op, &req);
 	nvmm_machine_put(mach);
 	return error;
 }
@@ -1051,6 +1039,10 @@ nvmm_ctl(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 	case NVMM_CTL_IOEVENT_UNBIND:
 		return nvmm_ctl_device(owner, args,
 		    sizeof(struct nvmm_ctl_ioevent));
+	case NVMM_CTL_IRQ_BIND:
+	case NVMM_CTL_IRQ_UNBIND:
+		return nvmm_ctl_device(owner, args,
+		    sizeof(struct nvmm_ctl_irq));
 #endif
 	case NVMM_CTL_MACH_INFO:
 		return nvmm_ctl_mach_info(owner, args);

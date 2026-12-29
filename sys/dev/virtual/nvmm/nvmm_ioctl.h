@@ -201,6 +201,21 @@ struct nvmm_ctl_ioevent {
 #define NVMM_IO_WIDTH_16		2
 #define NVMM_IO_WIDTH_32		4
 #define NVMM_IO_WIDTH_64		8
+
+/*
+ * While bound, each write signals one fixed, edge-triggered MSI instead
+ * of counting. Bind replays a nonzero count once. Rebind replaces the
+ * route atomically. Unbind drains writes before restoring counter mode.
+ */
+#define NVMM_CTL_IRQ_BIND		0x105
+#define NVMM_CTL_IRQ_UNBIND		0x106
+
+struct nvmm_ctl_irq {
+	nvmm_machid_t machid;
+	int32_t fd;
+	uint64_t address;	/* MSI address; ignored on unbind */
+	uint32_t data;		/* MSI data; ignored on unbind */
+};
 #endif
 
 #endif /* _NVMM_IOCTL_H_ */

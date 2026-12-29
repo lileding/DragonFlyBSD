@@ -126,6 +126,8 @@ struct nvmm_x86_event {
 #define nvmm_vcpu_event		nvmm_x86_event
 
 #ifdef __DragonFly__
+/* NVMM_CTL_IRQ_BIND and NVMM_CTL_IRQ_UNBIND are available. */
+#define NVMM_CAP_ARCH_MACH_CONF_IRQFD	(1ULL << 62)
 /* Both operations take NULL.  Create before vCPUs; reset while stopped. */
 #define NVMM_CAP_ARCH_MACH_CONF_IRQCHIP	(1ULL << 63)
 #define NVMM_MACH_CONF_IRQCHIP		0x100
