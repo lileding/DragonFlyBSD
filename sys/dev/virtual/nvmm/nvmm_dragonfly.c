@@ -298,6 +298,9 @@ static d_priv_dtor_t dfbsd_nvmm_dtor;
 static struct dev_ops nvmm_ops = {
 	{ "nvmm", 0, D_MPSAFE },
 	.d_open = dfbsd_nvmm_open,
+#ifdef __DragonFly__
+	.d_close = nullclose,
+#endif
 	.d_ioctl = dfbsd_nvmm_ioctl,
 };
 
