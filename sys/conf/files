@@ -3073,6 +3073,7 @@ dev/virtual/nvmm/x86/nvmm_x86_vmx.c	optional nvmm
 dev/virtual/nvmm/x86/nvmm_x86_vmxfunc.S	optional nvmm
 dev/virtual/nvmm/vmm_vcpu.c		optional nvmm
 dev/virtual/nvmm/x86/vmm_startup.c		optional nvmm
+dev/virtual/nvmm/x86/vmm_emul.c		optional nvmm
 
 #
 # virtio support

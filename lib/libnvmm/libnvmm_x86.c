@@ -26,6 +26,7 @@
  * SUCH DAMAGE.
  */
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -36,6 +37,7 @@
 
 #undef MIN
 #define MIN(X, Y)		(((X) < (Y)) ? (X) : (Y))
+#endif
 #undef __cacheline_aligned
 #define __cacheline_aligned	__attribute__((__aligned__(64)))
 
@@ -45,6 +47,7 @@ typedef enum {
 	EMUL_FAULTED
 } emul_status_t;
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 /* -------------------------------------------------------------------------- */
 
 /*
@@ -112,6 +115,7 @@ nvmm_vcpu_dump(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
 #define CR4_SMAP	__BIT(21)
 #define EFER_LMA	__BIT(10)
 #define EFER_NXE	__BIT(11)
+#endif
 
 /*
  * x86 RFLAGS bits in use.
@@ -125,11 +129,13 @@ nvmm_vcpu_dump(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
 #define RFLAGS_OF	__BIT(11)
 #define RFLAGS_AC	__BIT(18)
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 /*
  * x86 page size.
  */
 #define PAGE_SIZE	0x1000
 #define PAGE_MASK	(PAGE_SIZE - 1)
+#endif
 
 /*
  * x86 PTE/PDE bits.
@@ -175,12 +181,27 @@ typedef struct {
 	bool skip_w:1;
 	bool has_pse:1;
 	bool has_nxe:1;
+#if defined(__DragonFly__) && defined(_KERNEL)
+	vm_page_t page;
+#endif
 	/* out */
 	void *leaf_ptep;
 	pte_common_t leaf_pte;
 	nvmm_prot_t leaf_pageprot;
 	void (*pte_setbit)(void *, pte_common_t, pte_common_t);
 } walk_ctx_t;
+
+#if defined(__DragonFly__) && defined(_KERNEL)
+static int x86_map_pagetable(struct nvmm_machine *, walk_ctx_t *, gpaddr_t,
+    uintptr_t *, nvmm_prot_t *);
+#else
+static inline int
+x86_map_pagetable(struct nvmm_machine *mach, walk_ctx_t *ctx __unused,
+    gpaddr_t gpa, uintptr_t *hva, nvmm_prot_t *prot)
+{
+	return nvmm_gpa_to_hva(mach, gpa, hva, prot);
+}
+#endif
 
 typedef enum {
 	WALK_SUCCESS = 0,
@@ -215,6 +236,10 @@ x86_64bit_pte_setbit(void *ptep, pte_common_t pte, pte_common_t bit)
 static inline walk_status_t
 x86_pte_set_a(bool is32bit, void *ptep, pte_common_t pte, nvmm_prot_t pageprot)
 {
+#if defined(__DragonFly__) && defined(_KERNEL)
+	/* Kernel lookups, including speculative instruction fetch, are read-only. */
+	return WALK_SUCCESS;
+#endif
 	/* If PTE_A is already set, nothing to do. */
 	if (__predict_true(pte & PTE_A)) {
 		return WALK_SUCCESS;
@@ -237,6 +262,9 @@ x86_pte_set_a(bool is32bit, void *ptep, pte_common_t pte, nvmm_prot_t pageprot)
 static inline walk_status_t
 x86_pte_set_d(const walk_ctx_t *ctx)
 {
+#if defined(__DragonFly__) && defined(_KERNEL)
+	return WALK_SUCCESS;
+#endif
 	/* If not a write, nothing to do. */
 	if ((ctx->want_prot & NVMM_PROT_WRITE) == 0) {
 		return WALK_SUCCESS;
@@ -302,7 +330,7 @@ x86_gva_to_gpa_32bit(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L2. */
 	L2gpa = (ctx->cr3 & CR3_FRAME_32BIT);
-	if (nvmm_gpa_to_hva(mach, L2gpa, &L2hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L2gpa, &L2hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_32bit_t *)L2hva;
 	ptep = &pdir[pte32_l2idx(gva)];
@@ -321,7 +349,7 @@ x86_gva_to_gpa_32bit(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L1. */
 	L1gpa = (pte & PTE_FRAME);
-	if (nvmm_gpa_to_hva(mach, L1gpa, &L1hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L1gpa, &L1hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_32bit_t *)L1hva;
 	ptep = &pdir[pte32_l1idx(gva)];
@@ -397,7 +425,7 @@ x86_gva_to_gpa_32bit_pae(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L3. */
 	L3gpa = (ctx->cr3 & CR3_FRAME_32BIT_PAE);
-	if (nvmm_gpa_to_hva(mach, L3gpa, &L3hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L3gpa, &L3hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_32bit_pae_t *)L3hva;
 	pte = PTE_READ(&pdir[pte32_pae_l3idx(gva)]);
@@ -408,7 +436,7 @@ x86_gva_to_gpa_32bit_pae(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L2. */
 	L2gpa = (pte & PTE_FRAME);
-	if (nvmm_gpa_to_hva(mach, L2gpa, &L2hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L2gpa, &L2hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_32bit_pae_t *)L2hva;
 	ptep = &pdir[pte32_pae_l2idx(gva)];
@@ -427,7 +455,7 @@ x86_gva_to_gpa_32bit_pae(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L1. */
 	L1gpa = (pte & PTE_FRAME);
-	if (nvmm_gpa_to_hva(mach, L1gpa, &L1hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L1gpa, &L1hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_32bit_pae_t *)L1hva;
 	ptep = &pdir[pte32_pae_l1idx(gva)];
@@ -460,7 +488,12 @@ out:
 #define PTE64_L2_MASK	0x000000003fe00000
 #define PTE64_L1_MASK	0x00000000001ff000
 
+#if defined(__DragonFly__) && defined(_KERNEL)
+/* Large-page frames may use physical address bits above bit 47. */
+#define PTE64_L4_FRAME	(PTE_FRAME & (~0ULL << PTE64_L4_SHIFT))
+#else
 #define PTE64_L4_FRAME	PTE64_L4_MASK
+#endif
 #define PTE64_L3_FRAME	(PTE64_L4_FRAME|PTE64_L3_MASK)
 #define PTE64_L2_FRAME	(PTE64_L3_FRAME|PTE64_L2_MASK)
 #define PTE64_L1_FRAME	(PTE64_L2_FRAME|PTE64_L1_MASK)
@@ -517,7 +550,7 @@ x86_gva_to_gpa_64bit(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L4. */
 	L4gpa = (ctx->cr3 & CR3_FRAME_64BIT);
-	if (nvmm_gpa_to_hva(mach, L4gpa, &L4hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L4gpa, &L4hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_64bit_t *)L4hva;
 	ptep = &pdir[pte64_l4idx(gva)];
@@ -534,7 +567,7 @@ x86_gva_to_gpa_64bit(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L3. */
 	L3gpa = (pte & PTE_FRAME);
-	if (nvmm_gpa_to_hva(mach, L3gpa, &L3hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L3gpa, &L3hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_64bit_t *)L3hva;
 	ptep = &pdir[pte64_l3idx(gva)];
@@ -554,7 +587,7 @@ x86_gva_to_gpa_64bit(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L2. */
 	L2gpa = (pte & PTE_FRAME);
-	if (nvmm_gpa_to_hva(mach, L2gpa, &L2hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L2gpa, &L2hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_64bit_t *)L2hva;
 	ptep = &pdir[pte64_l2idx(gva)];
@@ -573,7 +606,7 @@ x86_gva_to_gpa_64bit(struct nvmm_machine *mach, walk_ctx_t *ctx,
 
 	/* Parse L1. */
 	L1gpa = (pte & PTE_FRAME);
-	if (nvmm_gpa_to_hva(mach, L1gpa, &L1hva, &pageprot) != 0)
+	if (x86_map_pagetable(mach, ctx, L1gpa, &L1hva, &pageprot) != 0)
 		return WALK_ERROR;
 	pdir = (pte_64bit_t *)L1hva;
 	ptep = &pdir[pte64_l1idx(gva)];
@@ -594,6 +627,7 @@ out:
 	return WALK_SUCCESS;
 }
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 static emul_status_t
 handle_pf(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu, gvaddr_t gva,
     nvmm_prot_t want_prot, walk_status_t ws)
@@ -638,6 +672,12 @@ x86_gva_to_gpa(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
     bool handle_faults)
 {
 	struct nvmm_x64_state *state = vcpu->state;
+#else
+static emul_status_t
+x86_gva_to_gpa(struct nvmm_machine *mach, const struct nvmm_x64_state *state,
+    gvaddr_t gva, gpaddr_t *gpa, nvmm_prot_t want_prot, nvmm_prot_t *prot)
+{
+#endif
 	bool is_user, is_pae, is_lng, has_smep, has_smap;
 	walk_ctx_t ctx;
 	walk_status_t ws;
@@ -650,6 +690,11 @@ x86_gva_to_gpa(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 		return EMUL_SUCCESS;
 	}
 
+#if defined(__DragonFly__) && defined(_KERNEL)
+	if (state->crs[NVMM_X64_CR_CR4] & CR4_LA57)
+		goto error;
+	ctx.page = NULL;
+#endif
 	off = (gva & PAGE_MASK);
 	gva &= ~PAGE_MASK;
 
@@ -682,11 +727,17 @@ x86_gva_to_gpa(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 		ws = WALK_ERROR;
 	}
 
+#if defined(__DragonFly__) && defined(_KERNEL)
+	if (ctx.page != NULL)
+		vm_page_unhold(ctx.page);
+#endif
 	if (ws != WALK_SUCCESS) {
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 		if (handle_faults) {
 			return handle_pf(mach, vcpu, gva + off, ctx.want_prot,
 			    ws);
 		}
+#endif
 		goto error;
 	}
 
@@ -718,6 +769,7 @@ error:
 	return EMUL_ERROR;
 }
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 int
 nvmm_gva_to_gpa(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
     gvaddr_t gva, gpaddr_t *gpa, nvmm_prot_t *prot)
@@ -739,6 +791,7 @@ nvmm_gva_to_gpa(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
 
 	return 0;
 }
+#endif
 
 /* -------------------------------------------------------------------------- */
 
@@ -883,6 +936,7 @@ rep_set_cnt(struct nvmm_x64_state *state, size_t adsize, uint64_t cnt)
 	gpr_write_address(state, NVMM_X64_GPR_RCX, adsize, cnt);
 }
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 static void
 memcpy_from_guest(void *dst, void *src, size_t size)
 {
@@ -1238,6 +1292,14 @@ error:
 	return -1;
 }
 
+#else
+/* Kernel memory accessors use the same status protocol as libnvmm. */
+static emul_status_t read_guest_memory(struct nvmm_machine *,
+    struct nvmm_vcpu *, gvaddr_t, uint8_t *, size_t, size_t *, bool);
+static emul_status_t write_guest_memory(struct nvmm_machine *,
+    struct nvmm_vcpu *, gvaddr_t, uint8_t *, size_t, size_t *);
+#endif
+
 /* -------------------------------------------------------------------------- */
 
 struct x86_emul {
@@ -1330,6 +1392,9 @@ struct x86_legpref {
 	bool adr_ovr:1;
 	bool rep:1;
 	bool repn:1;
+#if defined(__DragonFly__) && defined(_KERNEL)
+	bool lock:1;
+#endif
 	int8_t seg;
 };
 
@@ -2964,6 +3029,10 @@ node_legacy_prefix(struct x86_decode_fsm *fsm, struct x86_instr *instr)
 	} else if (byte == LEG_REPN) {
 		instr->legpref.repn = 1;
 	} else if (byte == LEG_LOCK) {
+#if defined(__DragonFly__) && defined(_KERNEL)
+		/* A locked access is never a doorbell store. */
+		instr->legpref.lock = 1;
+#endif
 		/*
 		 * TODO: don't ignore the lock bit, emulate it correctly.
 		 */
@@ -3419,6 +3488,7 @@ gpr_read_address(struct x86_instr *instr, struct nvmm_x64_state *state, int gpr)
 	return val;
 }
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 static size_t
 fetch_instruction_bytes(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu,
     uint8_t *bytes, size_t size)
@@ -3489,6 +3559,7 @@ fetch_segment_outs(struct nvmm_machine *mach, struct nvmm_vcpu *vcpu)
 
 	return seg;
 }
+#endif
 
 static bool
 store_to_gva_movs(struct nvmm_x64_state *state, struct x86_instr *instr,
@@ -3719,6 +3790,7 @@ is_repeated_insn(struct x86_instr *instr)
 	    (instr->opcode->movs || instr->opcode->stos || instr->opcode->lods);
 }
 
+#if !defined(__DragonFly__) || !defined(_KERNEL)
 #ifdef LIBNVMM_DEBUG
 
 static void
@@ -3831,3 +3903,4 @@ error:
 	errno = ENODEV;
 	return -1;
 }
+#endif

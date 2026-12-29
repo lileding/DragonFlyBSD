@@ -31,3 +31,7 @@ MLINKS= \
 	libnvmm.3 nvmm_vcpu_setstate.3
 
 .include <bsd.lib.mk>
+
+.if ${MACHINE_ARCH} == "x86_64"
+libnvmm.o libnvmm.po libnvmm.So: libnvmm_x86.c
+.endif

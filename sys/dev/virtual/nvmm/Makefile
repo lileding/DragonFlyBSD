@@ -6,6 +6,7 @@ SRCS=	nvmm.c nvmm_dragonfly.c
 SRCS+=	nvmm_x86.c
 SRCS+=	vmm_vcpu.c
 SRCS+=	vmm_startup.c
+SRCS+=	vmm_emul.c
 SRCS+=	nvmm_x86_svm.c nvmm_x86_svmfunc.S
 SRCS+=	nvmm_x86_vmx.c nvmm_x86_vmxfunc.S
 
