@@ -3,6 +3,7 @@
 LIB=	nvmm
 MAN=	libnvmm.3
 SRCS=	libnvmm.c
+CFLAGS+=	-I${.CURDIR}/../../sys
 INCS=	nvmm.h
 
 # Use -O2 for significant performance improvement.
@@ -20,6 +21,8 @@ MLINKS= \
 	libnvmm.3 nvmm_hva_unmap.3 \
 	libnvmm.3 nvmm_init.3 \
 	libnvmm.3 nvmm_machine_configure.3 \
+	libnvmm.3 nvmm_machine_set_irq_line.3 \
+	libnvmm.3 nvmm_machine_signal_msi.3 \
 	libnvmm.3 nvmm_machine_create.3 \
 	libnvmm.3 nvmm_machine_destroy.3 \
 	libnvmm.3 nvmm_vcpu_configure.3 \

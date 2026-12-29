@@ -100,6 +100,11 @@ int nvmm_machine_create(struct nvmm_machine *);
 int nvmm_machine_destroy(struct nvmm_machine *);
 int nvmm_machine_configure(struct nvmm_machine *, uint64_t, void *);
 
+#ifdef __DragonFly__
+int nvmm_machine_set_irq_line(struct nvmm_machine *, uint32_t, bool);
+int nvmm_machine_signal_msi(struct nvmm_machine *, uint64_t, uint32_t);
+#endif
+
 int nvmm_vcpu_create(struct nvmm_machine *, nvmm_cpuid_t, struct nvmm_vcpu *);
 int nvmm_vcpu_destroy(struct nvmm_machine *, struct nvmm_vcpu *);
 int nvmm_vcpu_configure(struct nvmm_machine *, struct nvmm_vcpu *, uint64_t,

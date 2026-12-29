@@ -298,6 +298,33 @@ nvmm_machine_configure(struct nvmm_machine *mach, uint64_t op, void *conf)
 	return 0;
 }
 
+#ifdef __DragonFly__
+int
+nvmm_machine_set_irq_line(struct nvmm_machine *mach, uint32_t irq, bool level)
+{
+	struct nvmm_ctl_irq_line line = {
+		.machid = mach->machid,
+		.irq = irq,
+		.level = level,
+	};
+
+	return nvmm_ctl(NVMM_CTL_IRQ_LINE, &line, sizeof(line));
+}
+
+int
+nvmm_machine_signal_msi(struct nvmm_machine *mach, uint64_t address,
+    uint32_t data)
+{
+	struct nvmm_ctl_signal_msi msi = {
+		.machid = mach->machid,
+		.address = address,
+		.data = data,
+	};
+
+	return nvmm_ctl(NVMM_CTL_SIGNAL_MSI, &msi, sizeof(msi));
+}
+#endif
+
 int
 nvmm_vcpu_create(struct nvmm_machine *mach, nvmm_cpuid_t cpuid,
     struct nvmm_vcpu *vcpu)

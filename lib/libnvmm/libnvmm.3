@@ -25,7 +25,7 @@
 .\" OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
 .\" SUCH DAMAGE.
 .\"
-.Dd November 18, 2026
+.Dd December 30, 2026
 .Dt LIBNVMM 3
 .Os
 .Sh NAME
@@ -35,6 +35,8 @@
 .Nm nvmm_machine_create ,
 .Nm nvmm_machine_destroy ,
 .Nm nvmm_machine_configure ,
+.Nm nvmm_machine_set_irq_line ,
+.Nm nvmm_machine_signal_msi ,
 .Nm nvmm_vcpu_create ,
 .Nm nvmm_vcpu_destroy ,
 .Nm nvmm_vcpu_configure ,
@@ -66,6 +68,12 @@
 .Ft int
 .Fn nvmm_machine_configure "struct nvmm_machine *mach" "uint64_t op" \
     "void *conf"
+.Ft int
+.Fn nvmm_machine_set_irq_line "struct nvmm_machine *mach" "uint32_t irq" \
+    "bool level"
+.Ft int
+.Fn nvmm_machine_signal_msi "struct nvmm_machine *mach" "uint64_t address" \
+    "uint32_t data"
 .Ft int
 .Fn nvmm_vcpu_create "struct nvmm_machine *mach" "nvmm_cpuid_t cpuid" \
     "struct nvmm_vcpu *vcpu"
@@ -367,7 +375,31 @@ operations.
 .Ss Machine Configuration
 Emulator software can configure several parameters of a virtual machine by using
 .Fn nvmm_machine_configure .
-Currently, no parameters are implemented.
+On
+.Dx ,
+check
+.Dv NVMM_CAP_ARCH_MACH_CONF_IRQCHIP
+in
+.Va cap.arch.mach_conf_support
+before requesting an in-kernel PIC, IOAPIC and local APICs.
+Use
+.Dv NVMM_MACH_CONF_IRQCHIP
+before creating any VCPU or mapping the APIC pages.
+Use
+.Dv NVMM_MACH_CONF_IRQCHIP_RESET
+to reset the controllers while all VCPUs are stopped.
+Both operations take a
+.Dv NULL
+configuration pointer.
+.Pp
+.Fn nvmm_machine_set_irq_line
+asserts or deasserts a PC interrupt input.
+Input 0 feeds PIC line 0 and IOAPIC pin 2.
+Input 2 is reserved for the PIC cascade.
+.Pp
+.Fn nvmm_machine_signal_msi
+delivers a single MSI or MSI-X message.
+Both functions require an in-kernel interrupt controller.
 .Ss VCPU Configuration
 Emulator software can configure several parameters of a VCPU by using
 .Fn nvmm_vcpu_configure ,
