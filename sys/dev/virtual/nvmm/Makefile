@@ -11,8 +11,9 @@ nvmm_x86_svmfunc.o nvmm_x86_vmxfunc.o:
 	${CC} -c -x assembler-with-cpp -DLOCORE ${CFLAGS:N-flto} ${.IMPSRC}
 
 .if !defined(KERNBUILDDIR)
-SRCS+=	bus_if.h device_if.h  # required by 'genassym.cf'
+SRCS+=	bus_if.h device_if.h opt_nfs.h  # required by 'genassym.cf'
 SRCS+=	assym.h
+assym.h: bus_if.h device_if.h opt_nfs.h
 nvmm_x86_svmfunc.o nvmm_x86_vmxfunc.o: assym.h
 .endif # !KERNBUILDDIR
 .endif
@@ -24,4 +25,13 @@ KCFLAGS+=-g -DINVARIANTS
 
 # Header files are installed by 'include/Makefile'.
 
+CLEANFILES+=	bus_if.h device_if.h opt_nfs.h
+
+# Keep unwind tables out of the kernel module.
+COPTS+=	-fno-asynchronous-unwind-tables -fno-unwind-tables
+
 .include <bsd.kmod.mk>
+
+.if ${MACHINE_ARCH} == "x86_64"
+vmm_emul.o: ${.CURDIR}/../../../../lib/libnvmm/libnvmm_x86.c
+.endif
