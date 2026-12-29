@@ -53,48 +53,48 @@
 #include "vmm_stat.h"
 
 #include "vlapic.h"
-#include "vlapic_priv.h"
+#include "vmm_lapic_priv.h"
 #include "vioapic.h"
 
 #define	PRIO(x)			((x) >> 4)
 
-#define VLAPIC_VERSION		(0x14)
+#define VMM_LAPIC_VERSION		(0x14)
 
 /*
  * The 'vlapic->timer_mtx' is used to provide mutual exclusion between the
- * vlapic_callout_handler() and vcpu accesses to:
+ * vmm_lapic_callout_handler() and vcpu accesses to:
  * - timer_freq_bt, timer_period_bt, timer_fire_bt
  * - timer LVT register
  */
-#define	VLAPIC_TIMER_LOCK(vlapic)	mtx_lock_spin(&((vlapic)->timer_mtx))
-#define	VLAPIC_TIMER_UNLOCK(vlapic)	mtx_unlock_spin(&((vlapic)->timer_mtx))
-#define	VLAPIC_TIMER_LOCKED(vlapic)	mtx_owned(&((vlapic)->timer_mtx))
+#define	VMM_LAPIC_TIMER_LOCK(vlapic)	mtx_lock_spin(&((vlapic)->timer_mtx))
+#define	VMM_LAPIC_TIMER_UNLOCK(vlapic)	mtx_unlock_spin(&((vlapic)->timer_mtx))
+#define	VMM_LAPIC_TIMER_LOCKED(vlapic)	mtx_owned(&((vlapic)->timer_mtx))
 
 /*
  * APIC timer frequency:
  * - arbitrary but chosen to be in the ballpark of contemporary hardware.
  * - power-of-two to avoid loss of precision when converted to a bintime.
  */
-#define VLAPIC_BUS_FREQ		(128 * 1024 * 1024)
+#define VMM_LAPIC_BUS_FREQ		(128 * 1024 * 1024)
 
-static void vlapic_set_error(struct vlapic *, uint32_t, bool);
-static void vlapic_callout_handler(void *arg);
-static void vlapic_reset(struct vlapic *vlapic);
+static void vmm_lapic_set_error(struct vmm_lapic *, uint32_t, bool);
+static void vmm_lapic_callout_handler(void *arg);
+static void vmm_lapic_reset(struct vmm_lapic *vlapic);
 
 static __inline bool
-vlapic_x2mode(const struct vlapic *vlapic)
+vmm_lapic_x2mode(const struct vmm_lapic *vlapic)
 {
 	return ((vlapic->msr_apicbase & APICBASE_X2APIC) != 0);
 }
 
 bool
-vlapic_hw_disabled(const struct vlapic *vlapic)
+vmm_lapic_hw_disabled(const struct vmm_lapic *vlapic)
 {
 	return ((vlapic->msr_apicbase & APICBASE_ENABLED) == 0);
 }
 
 static __inline bool
-vlapic_sw_disabled(const struct vlapic *vlapic)
+vmm_lapic_sw_disabled(const struct vmm_lapic *vlapic)
 {
 	const struct LAPIC *lapic = vlapic->apic_page;
 
@@ -102,40 +102,40 @@ vlapic_sw_disabled(const struct vlapic *vlapic)
 }
 
 static __inline bool
-vlapic_enabled(const struct vlapic *vlapic)
+vmm_lapic_enabled(const struct vmm_lapic *vlapic)
 {
-	return (!vlapic_hw_disabled(vlapic) && !vlapic_sw_disabled(vlapic));
+	return (!vmm_lapic_hw_disabled(vlapic) && !vmm_lapic_sw_disabled(vlapic));
 }
 
 static __inline uint32_t
-vlapic_get_id(struct vlapic *vlapic)
+vmm_lapic_get_id(struct vmm_lapic *vlapic)
 {
 
-	if (vlapic_x2mode(vlapic))
+	if (vmm_lapic_x2mode(vlapic))
 		return (vlapic->vcpuid);
 	else
 		return (vlapic->vcpuid << 24);
 }
 
 static uint32_t
-x2apic_ldr(struct vlapic *vlapic)
+x2apic_ldr(struct vmm_lapic *vlapic)
 {
 	int apicid;
 	uint32_t ldr;
 
-	apicid = vlapic_get_id(vlapic);
+	apicid = vmm_lapic_get_id(vlapic);
 	ldr = 1 << (apicid & 0xf);
 	ldr |= (apicid & 0xffff0) << 12;
 	return (ldr);
 }
 
 void
-vlapic_dfr_write_handler(struct vlapic *vlapic)
+vmm_lapic_dfr_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 
 	lapic = vlapic->apic_page;
-	if (vlapic_x2mode(vlapic)) {
+	if (vmm_lapic_x2mode(vlapic)) {
 		VM_CTR1(vlapic->vm, "ignoring write to DFR in x2apic mode: %#x",
 		    lapic->dfr);
 		lapic->dfr = 0;
@@ -146,33 +146,33 @@ vlapic_dfr_write_handler(struct vlapic *vlapic)
 	lapic->dfr |= APIC_DFR_RESERVED;
 
 	if ((lapic->dfr & APIC_DFR_MODEL_MASK) == APIC_DFR_MODEL_FLAT)
-		VLAPIC_CTR0(vlapic, "vlapic DFR in Flat Model");
+		VMM_LAPIC_CTR0(vlapic, "vlapic DFR in Flat Model");
 	else if ((lapic->dfr & APIC_DFR_MODEL_MASK) == APIC_DFR_MODEL_CLUSTER)
-		VLAPIC_CTR0(vlapic, "vlapic DFR in Cluster Model");
+		VMM_LAPIC_CTR0(vlapic, "vlapic DFR in Cluster Model");
 	else
-		VLAPIC_CTR1(vlapic, "DFR in Unknown Model %#x", lapic->dfr);
+		VMM_LAPIC_CTR1(vlapic, "DFR in Unknown Model %#x", lapic->dfr);
 }
 
 void
-vlapic_ldr_write_handler(struct vlapic *vlapic)
+vmm_lapic_ldr_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 
 	lapic = vlapic->apic_page;
 
 	/* LDR is read-only in x2apic mode */
-	if (vlapic_x2mode(vlapic)) {
-		VLAPIC_CTR1(vlapic, "ignoring write to LDR in x2apic mode: %#x",
+	if (vmm_lapic_x2mode(vlapic)) {
+		VMM_LAPIC_CTR1(vlapic, "ignoring write to LDR in x2apic mode: %#x",
 		    lapic->ldr);
 		lapic->ldr = x2apic_ldr(vlapic);
 	} else {
 		lapic->ldr &= ~APIC_LDR_RESERVED;
-		VLAPIC_CTR1(vlapic, "vlapic LDR set to %#x", lapic->ldr);
+		VMM_LAPIC_CTR1(vlapic, "vlapic LDR set to %#x", lapic->ldr);
 	}
 }
 
 void
-vlapic_id_write_handler(struct vlapic *vlapic)
+vmm_lapic_id_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 
@@ -181,11 +181,11 @@ vlapic_id_write_handler(struct vlapic *vlapic)
 	 * its default value.
 	 */
 	lapic = vlapic->apic_page;
-	lapic->id = vlapic_get_id(vlapic);
+	lapic->id = vmm_lapic_get_id(vlapic);
 }
 
 static int
-vlapic_timer_divisor(uint32_t dcr)
+vmm_lapic_timer_divisor(uint32_t dcr)
 {
 	switch (dcr & 0xB) {
 	case APIC_TDCR_1:
@@ -205,13 +205,13 @@ vlapic_timer_divisor(uint32_t dcr)
 	case APIC_TDCR_128:
 		return (128);
 	default:
-		panic("vlapic_timer_divisor: invalid dcr 0x%08x", dcr);
+		panic("vmm_lapic_timer_divisor: invalid dcr 0x%08x", dcr);
 	}
 }
 
 #if 0
 static inline void
-vlapic_dump_lvt(uint32_t offset, uint32_t *lvt)
+vmm_lapic_dump_lvt(uint32_t offset, uint32_t *lvt)
 {
 	printf("Offset %x: lvt %08x (V:%02x DS:%x M:%x)\n", offset,
 	    *lvt, *lvt & APIC_LVTT_VECTOR, *lvt & APIC_LVTT_DS,
@@ -220,7 +220,7 @@ vlapic_dump_lvt(uint32_t offset, uint32_t *lvt)
 #endif
 
 static uint32_t
-vlapic_get_ccr(struct vlapic *vlapic)
+vmm_lapic_get_ccr(struct vmm_lapic *vlapic)
 {
 	struct bintime bt_now, bt_rem;
 	struct LAPIC *lapic __diagused;
@@ -229,7 +229,7 @@ vlapic_get_ccr(struct vlapic *vlapic)
 	ccr = 0;
 	lapic = vlapic->apic_page;
 
-	VLAPIC_TIMER_LOCK(vlapic);
+	VMM_LAPIC_TIMER_LOCK(vlapic);
 	if (callout_active(&vlapic->callout)) {
 		/*
 		 * If the timer is scheduled to expire in the future then
@@ -243,25 +243,25 @@ vlapic_get_ccr(struct vlapic *vlapic)
 			ccr += bt_rem.frac / vlapic->timer_freq_bt.frac;
 		}
 	}
-	KASSERT(ccr <= lapic->icr_timer, ("vlapic_get_ccr: invalid ccr %#x, "
+	KASSERT(ccr <= lapic->icr_timer, ("vmm_lapic_get_ccr: invalid ccr %#x, "
 	    "icr_timer is %#x", ccr, lapic->icr_timer));
-	VLAPIC_CTR2(vlapic, "vlapic ccr_timer = %#x, icr_timer = %#x",
+	VMM_LAPIC_CTR2(vlapic, "vlapic ccr_timer = %#x, icr_timer = %#x",
 	    ccr, lapic->icr_timer);
-	VLAPIC_TIMER_UNLOCK(vlapic);
+	VMM_LAPIC_TIMER_UNLOCK(vlapic);
 	return (ccr);
 }
 
 void
-vlapic_dcr_write_handler(struct vlapic *vlapic)
+vmm_lapic_dcr_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 	int divisor;
 
 	lapic = vlapic->apic_page;
-	VLAPIC_TIMER_LOCK(vlapic);
+	VMM_LAPIC_TIMER_LOCK(vlapic);
 
-	divisor = vlapic_timer_divisor(lapic->dcr_timer);
-	VLAPIC_CTR2(vlapic, "vlapic dcr_timer=%#x, divisor=%d",
+	divisor = vmm_lapic_timer_divisor(lapic->dcr_timer);
+	VMM_LAPIC_CTR2(vlapic, "vlapic dcr_timer=%#x, divisor=%d",
 	    lapic->dcr_timer, divisor);
 
 	/*
@@ -270,15 +270,15 @@ vlapic_dcr_write_handler(struct vlapic *vlapic)
 	 * XXX changes to the frequency divider will not take effect until
 	 * the timer is reloaded.
 	 */
-	FREQ2BT(VLAPIC_BUS_FREQ / divisor, &vlapic->timer_freq_bt);
+	FREQ2BT(VMM_LAPIC_BUS_FREQ / divisor, &vlapic->timer_freq_bt);
 	vlapic->timer_period_bt = vlapic->timer_freq_bt;
 	bintime_mul(&vlapic->timer_period_bt, lapic->icr_timer);
 
-	VLAPIC_TIMER_UNLOCK(vlapic);
+	VMM_LAPIC_TIMER_UNLOCK(vlapic);
 }
 
 void
-vlapic_esr_write_handler(struct vlapic *vlapic)
+vmm_lapic_esr_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 
@@ -288,7 +288,7 @@ vlapic_esr_write_handler(struct vlapic *vlapic)
 }
 
 int
-vlapic_set_intr_ready(struct vlapic *vlapic, int vector, bool level)
+vmm_lapic_set_intr_ready(struct vmm_lapic *vlapic, int vector, bool level)
 {
 	struct LAPIC *lapic;
 	uint32_t *irrptr, *tmrptr, mask;
@@ -298,15 +298,15 @@ vlapic_set_intr_ready(struct vlapic *vlapic, int vector, bool level)
 
 	lapic = vlapic->apic_page;
 	if (!(lapic->svr & APIC_SVR_ENABLE)) {
-		VLAPIC_CTR1(vlapic, "vlapic is software disabled, ignoring "
+		VMM_LAPIC_CTR1(vlapic, "vlapic is software disabled, ignoring "
 		    "interrupt %d", vector);
 		return (0);
 	}
 
 	if (vector < 16) {
-		vlapic_set_error(vlapic, APIC_ESR_RECEIVE_ILLEGAL_VECTOR,
+		vmm_lapic_set_error(vlapic, APIC_ESR_RECEIVE_ILLEGAL_VECTOR,
 		    false);
-		VLAPIC_CTR1(vlapic, "vlapic ignoring interrupt to vector %d",
+		VMM_LAPIC_CTR1(vlapic, "vlapic ignoring interrupt to vector %d",
 		    vector);
 		return (1);
 	}
@@ -326,17 +326,17 @@ vlapic_set_intr_ready(struct vlapic *vlapic, int vector, bool level)
 	 */
 	tmrptr = &lapic->tmr0;
 	if ((tmrptr[idx] & mask) != (level ? mask : 0)) {
-		VLAPIC_CTR3(vlapic, "vlapic TMR[%d] is 0x%08x but "
+		VMM_LAPIC_CTR3(vlapic, "vlapic TMR[%d] is 0x%08x but "
 		    "interrupt is %s-triggered", idx / 4, tmrptr[idx],
 		    level ? "level" : "edge");
 	}
 
-	VLAPIC_CTR_IRR(vlapic, "vlapic_set_intr_ready");
+	VMM_LAPIC_CTR_IRR(vlapic, "vmm_lapic_set_intr_ready");
 	return (1);
 }
 
 static __inline uint32_t *
-vlapic_get_lvtptr(struct vlapic *vlapic, uint32_t offset)
+vmm_lapic_get_lvtptr(struct vmm_lapic *vlapic, uint32_t offset)
 {
 	struct LAPIC	*lapic = vlapic->apic_page;
 	int 		 i;
@@ -348,7 +348,7 @@ vlapic_get_lvtptr(struct vlapic *vlapic, uint32_t offset)
 		i = (offset - APIC_OFFSET_TIMER_LVT) >> 2;
 		return ((&lapic->lvt_timer) + i);
 	default:
-		panic("vlapic_get_lvt: invalid LVT\n");
+		panic("vmm_lapic_get_lvt: invalid LVT\n");
 	}
 }
 
@@ -383,14 +383,14 @@ lvt_off_to_idx(uint32_t offset)
 		index = -1;
 		break;
 	}
-	KASSERT(index >= 0 && index <= VLAPIC_MAXLVT_INDEX, ("lvt_off_to_idx: "
+	KASSERT(index >= 0 && index <= VMM_LAPIC_MAXLVT_INDEX, ("lvt_off_to_idx: "
 	    "invalid lvt index %d for offset %#x", index, offset));
 
 	return (index);
 }
 
 static __inline uint32_t
-vlapic_get_lvt(struct vlapic *vlapic, uint32_t offset)
+vmm_lapic_get_lvt(struct vmm_lapic *vlapic, uint32_t offset)
 {
 	int idx;
 	uint32_t val;
@@ -401,14 +401,14 @@ vlapic_get_lvt(struct vlapic *vlapic, uint32_t offset)
 }
 
 void
-vlapic_lvt_write_handler(struct vlapic *vlapic, uint32_t offset)
+vmm_lapic_lvt_write_handler(struct vmm_lapic *vlapic, uint32_t offset)
 {
 	uint32_t *lvtptr, mask, val;
 	struct LAPIC *lapic;
 	int idx;
 
 	lapic = vlapic->apic_page;
-	lvtptr = vlapic_get_lvtptr(vlapic, offset);
+	lvtptr = vmm_lapic_get_lvtptr(vlapic, offset);
 	val = *lvtptr;
 	idx = lvt_off_to_idx(offset);
 
@@ -435,34 +435,34 @@ vlapic_lvt_write_handler(struct vlapic *vlapic, uint32_t offset)
 }
 
 static void
-vlapic_mask_lvts(struct vlapic *vlapic)
+vmm_lapic_mask_lvts(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic = vlapic->apic_page;
 
 	lapic->lvt_cmci |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_CMCI_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_CMCI_LVT);
 
 	lapic->lvt_timer |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_TIMER_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_TIMER_LVT);
 
 	lapic->lvt_thermal |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_THERM_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_THERM_LVT);
 
 	lapic->lvt_pcint |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_PERF_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_PERF_LVT);
 
 	lapic->lvt_lint0 |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_LINT0_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_LINT0_LVT);
 
 	lapic->lvt_lint1 |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_LINT1_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_LINT1_LVT);
 
 	lapic->lvt_error |= APIC_LVT_M;
-	vlapic_lvt_write_handler(vlapic, APIC_OFFSET_ERROR_LVT);
+	vmm_lapic_lvt_write_handler(vlapic, APIC_OFFSET_ERROR_LVT);
 }
 
 static int
-vlapic_fire_lvt(struct vlapic *vlapic, u_int lvt)
+vmm_lapic_fire_lvt(struct vmm_lapic *vlapic, u_int lvt)
 {
 	uint32_t mode, reg, vec;
 
@@ -476,11 +476,11 @@ vlapic_fire_lvt(struct vlapic *vlapic, u_int lvt)
 	switch (mode) {
 	case APIC_LVT_DM_FIXED:
 		if (vec < 16) {
-			vlapic_set_error(vlapic, APIC_ESR_SEND_ILLEGAL_VECTOR,
+			vmm_lapic_set_error(vlapic, APIC_ESR_SEND_ILLEGAL_VECTOR,
 			    lvt == APIC_LVT_ERROR);
 			return (0);
 		}
-		if (vlapic_set_intr_ready(vlapic, vec, false))
+		if (vmm_lapic_set_intr_ready(vlapic, vec, false))
 			vcpu_notify_lapic(vlapic->vcpu);
 		break;
 	case APIC_LVT_DM_NMI:
@@ -498,7 +498,7 @@ vlapic_fire_lvt(struct vlapic *vlapic, u_int lvt)
 
 #if 1
 static void
-dump_isrvec_stk(struct vlapic *vlapic)
+dump_isrvec_stk(struct vmm_lapic *vlapic)
 {
 	int i;
 	uint32_t *isrptr;
@@ -517,7 +517,7 @@ dump_isrvec_stk(struct vlapic *vlapic)
  * in Intel Architecture Manual Vol 3a.
  */
 static void
-vlapic_update_ppr(struct vlapic *vlapic)
+vmm_lapic_update_ppr(struct vmm_lapic *vlapic)
 {
 	int isrvec, tpr, ppr;
 
@@ -578,19 +578,19 @@ vlapic_update_ppr(struct vlapic *vlapic)
 		ppr = isrvec & 0xf0;
 
 	vlapic->apic_page->ppr = ppr;
-	VLAPIC_CTR1(vlapic, "vlapic_update_ppr 0x%02x", ppr);
+	VMM_LAPIC_CTR1(vlapic, "vmm_lapic_update_ppr 0x%02x", ppr);
 }
 
 void
-vlapic_sync_tpr(struct vlapic *vlapic)
+vmm_lapic_sync_tpr(struct vmm_lapic *vlapic)
 {
-	vlapic_update_ppr(vlapic);
+	vmm_lapic_update_ppr(vlapic);
 }
 
-static VMM_STAT(VLAPIC_GRATUITOUS_EOI, "EOI without any in-service interrupt");
+static VMM_STAT(VMM_LAPIC_GRATUITOUS_EOI, "EOI without any in-service interrupt");
 
 static void
-vlapic_process_eoi(struct vlapic *vlapic)
+vmm_lapic_process_eoi(struct vmm_lapic *vlapic)
 {
 	struct LAPIC	*lapic = vlapic->apic_page;
 	uint32_t	*isrptr, *tmrptr;
@@ -609,41 +609,41 @@ vlapic_process_eoi(struct vlapic *vlapic)
 			}
 			isrptr[idx] &= ~(1 << bitpos);
 			vector = i * 32 + bitpos;
-			VLAPIC_CTR1(vlapic, "EOI vector %d", vector);
-			VLAPIC_CTR_ISR(vlapic, "vlapic_process_eoi");
+			VMM_LAPIC_CTR1(vlapic, "EOI vector %d", vector);
+			VMM_LAPIC_CTR_ISR(vlapic, "vmm_lapic_process_eoi");
 			vlapic->isrvec_stk_top--;
-			vlapic_update_ppr(vlapic);
+			vmm_lapic_update_ppr(vlapic);
 			if ((tmrptr[idx] & (1 << bitpos)) != 0) {
 				vioapic_process_eoi(vlapic->vm, vector);
 			}
 			return;
 		}
 	}
-	VLAPIC_CTR0(vlapic, "Gratuitous EOI");
-	vmm_stat_incr(vlapic->vcpu, VLAPIC_GRATUITOUS_EOI, 1);
+	VMM_LAPIC_CTR0(vlapic, "Gratuitous EOI");
+	vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_GRATUITOUS_EOI, 1);
 }
 
 static __inline int
-vlapic_get_lvt_field(uint32_t lvt, uint32_t mask)
+vmm_lapic_get_lvt_field(uint32_t lvt, uint32_t mask)
 {
 
 	return (lvt & mask);
 }
 
 static __inline int
-vlapic_periodic_timer(struct vlapic *vlapic)
+vmm_lapic_periodic_timer(struct vmm_lapic *vlapic)
 {
 	uint32_t lvt;
 
-	lvt = vlapic_get_lvt(vlapic, APIC_OFFSET_TIMER_LVT);
+	lvt = vmm_lapic_get_lvt(vlapic, APIC_OFFSET_TIMER_LVT);
 
-	return (vlapic_get_lvt_field(lvt, APIC_LVTT_TM_PERIODIC));
+	return (vmm_lapic_get_lvt_field(lvt, APIC_LVTT_TM_PERIODIC));
 }
 
-static VMM_STAT(VLAPIC_INTR_ERROR, "error interrupts generated by vlapic");
+static VMM_STAT(VMM_LAPIC_INTR_ERROR, "error interrupts generated by vlapic");
 
 static void
-vlapic_set_error(struct vlapic *vlapic, uint32_t mask, bool lvt_error)
+vmm_lapic_set_error(struct vmm_lapic *vlapic, uint32_t mask, bool lvt_error)
 {
 
 	vlapic->esr_pending |= mask;
@@ -655,45 +655,45 @@ vlapic_set_error(struct vlapic *vlapic, uint32_t mask, bool lvt_error)
 	if (lvt_error)
 		return;
 
-	if (vlapic_fire_lvt(vlapic, APIC_LVT_ERROR)) {
-		vmm_stat_incr(vlapic->vcpu, VLAPIC_INTR_ERROR, 1);
+	if (vmm_lapic_fire_lvt(vlapic, APIC_LVT_ERROR)) {
+		vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_INTR_ERROR, 1);
 	}
 }
 
-static VMM_STAT(VLAPIC_INTR_TIMER, "timer interrupts generated by vlapic");
+static VMM_STAT(VMM_LAPIC_INTR_TIMER, "timer interrupts generated by vlapic");
 
 static void
-vlapic_fire_timer(struct vlapic *vlapic)
+vmm_lapic_fire_timer(struct vmm_lapic *vlapic)
 {
 
-	KASSERT(VLAPIC_TIMER_LOCKED(vlapic), ("vlapic_fire_timer not locked"));
+	KASSERT(VMM_LAPIC_TIMER_LOCKED(vlapic), ("vmm_lapic_fire_timer not locked"));
 
-	if (vlapic_fire_lvt(vlapic, APIC_LVT_TIMER)) {
-		VLAPIC_CTR0(vlapic, "vlapic timer fired");
-		vmm_stat_incr(vlapic->vcpu, VLAPIC_INTR_TIMER, 1);
+	if (vmm_lapic_fire_lvt(vlapic, APIC_LVT_TIMER)) {
+		VMM_LAPIC_CTR0(vlapic, "vlapic timer fired");
+		vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_INTR_TIMER, 1);
 	}
 }
 
-static VMM_STAT(VLAPIC_INTR_CMC,
+static VMM_STAT(VMM_LAPIC_INTR_CMC,
     "corrected machine check interrupts generated by vlapic");
 
 void
-vlapic_fire_cmci(struct vlapic *vlapic)
+vmm_lapic_fire_cmci(struct vmm_lapic *vlapic)
 {
 
-	if (vlapic_fire_lvt(vlapic, APIC_LVT_CMCI)) {
-		vmm_stat_incr(vlapic->vcpu, VLAPIC_INTR_CMC, 1);
+	if (vmm_lapic_fire_lvt(vlapic, APIC_LVT_CMCI)) {
+		vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_INTR_CMC, 1);
 	}
 }
 
-static VMM_STAT_ARRAY(LVTS_TRIGGERRED, VLAPIC_MAXLVT_INDEX + 1,
+static VMM_STAT_ARRAY(LVTS_TRIGGERRED, VMM_LAPIC_MAXLVT_INDEX + 1,
     "lvts triggered");
 
 int
-vlapic_trigger_lvt(struct vlapic *vlapic, int vector)
+vmm_lapic_trigger_lvt(struct vmm_lapic *vlapic, int vector)
 {
 
-	if (!vlapic_enabled(vlapic)) {
+	if (!vmm_lapic_enabled(vlapic)) {
 		/*
 		 * When the local APIC is global/hardware disabled,
 		 * LINT[1:0] pins are configured as INTR and NMI pins,
@@ -720,7 +720,7 @@ vlapic_trigger_lvt(struct vlapic *vlapic, int vector)
 	case APIC_LVT_PMC:
 	case APIC_LVT_THERMAL:
 	case APIC_LVT_CMCI:
-		if (vlapic_fire_lvt(vlapic, vector)) {
+		if (vmm_lapic_fire_lvt(vlapic, vector)) {
 			vmm_stat_array_incr(vlapic->vcpu, LVTS_TRIGGERRED,
 			    vector, 1);
 		}
@@ -732,22 +732,22 @@ vlapic_trigger_lvt(struct vlapic *vlapic, int vector)
 }
 
 static void
-vlapic_callout_reset(struct vlapic *vlapic, sbintime_t t)
+vmm_lapic_callout_reset(struct vmm_lapic *vlapic, sbintime_t t)
 {
 	callout_reset_sbt_curcpu(&vlapic->callout, t, 0,
-	    vlapic_callout_handler, vlapic, 0);
+	    vmm_lapic_callout_handler, vlapic, 0);
 }
 
 static void
-vlapic_callout_handler(void *arg)
+vmm_lapic_callout_handler(void *arg)
 {
-	struct vlapic *vlapic;
+	struct vmm_lapic *vlapic;
 	struct bintime bt, btnow;
 	sbintime_t rem_sbt;
 
 	vlapic = arg;
 
-	VLAPIC_TIMER_LOCK(vlapic);
+	VMM_LAPIC_TIMER_LOCK(vlapic);
 	if (callout_pending(&vlapic->callout))	/* callout was reset */
 		goto done;
 
@@ -756,9 +756,9 @@ vlapic_callout_handler(void *arg)
 
 	callout_deactivate(&vlapic->callout);
 
-	vlapic_fire_timer(vlapic);
+	vmm_lapic_fire_timer(vlapic);
 
-	if (vlapic_periodic_timer(vlapic)) {
+	if (vmm_lapic_periodic_timer(vlapic)) {
 		binuptime(&btnow);
 		KASSERT(bintime_cmp(&btnow, &vlapic->timer_fire_bt, >=),
 		    ("vlapic callout at %#lx.%#lx, expected at %#lx.#%lx",
@@ -786,27 +786,27 @@ vlapic_callout_handler(void *arg)
 			 * up.
 			 */
 			vlapic->timer_fire_bt = btnow;
-			VLAPIC_CTR2(vlapic, "vlapic timer lagging by %lu "
+			VMM_LAPIC_CTR2(vlapic, "vlapic timer lagging by %lu "
 			    "usecs, period is %lu usecs - resetting time base",
 			    bttosbt(bt) / SBT_1US,
 			    bttosbt(vlapic->timer_period_bt) / SBT_1US);
 		}
 
 		bintime_add(&vlapic->timer_fire_bt, &vlapic->timer_period_bt);
-		vlapic_callout_reset(vlapic, rem_sbt);
+		vmm_lapic_callout_reset(vlapic, rem_sbt);
 	}
 done:
-	VLAPIC_TIMER_UNLOCK(vlapic);
+	VMM_LAPIC_TIMER_UNLOCK(vlapic);
 }
 
 void
-vlapic_icrtmr_write_handler(struct vlapic *vlapic)
+vmm_lapic_icrtmr_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 	sbintime_t sbt;
 	uint32_t icr_timer;
 
-	VLAPIC_TIMER_LOCK(vlapic);
+	VMM_LAPIC_TIMER_LOCK(vlapic);
 
 	lapic = vlapic->apic_page;
 	icr_timer = lapic->icr_timer;
@@ -819,11 +819,11 @@ vlapic_icrtmr_write_handler(struct vlapic *vlapic)
 		bintime_add(&vlapic->timer_fire_bt, &vlapic->timer_period_bt);
 
 		sbt = bttosbt(vlapic->timer_period_bt);
-		vlapic_callout_reset(vlapic, sbt);
+		vmm_lapic_callout_reset(vlapic, sbt);
 	} else
 		callout_stop(&vlapic->callout);
 
-	VLAPIC_TIMER_UNLOCK(vlapic);
+	VMM_LAPIC_TIMER_UNLOCK(vlapic);
 }
 
 /*
@@ -834,10 +834,10 @@ vlapic_icrtmr_write_handler(struct vlapic *vlapic)
  * or xAPIC (8-bit) destination field.
  */
 static void
-vlapic_calcdest(struct vm *vm, cpuset_t *dmask, uint32_t dest, bool phys,
+vmm_lapic_calcdest(struct vm *vm, cpuset_t *dmask, uint32_t dest, bool phys,
     bool lowprio, bool x2apic_dest)
 {
-	struct vlapic *vlapic;
+	struct vmm_lapic *vlapic;
 	uint32_t dfr, ldr, ldest, cluster;
 	uint32_t mda_flat_ldest, mda_cluster_ldest, mda_ldest, mda_cluster_id;
 	cpuset_t amask;
@@ -898,7 +898,7 @@ vlapic_calcdest(struct vm *vm, cpuset_t *dmask, uint32_t dest, bool phys,
 				mda_ldest = mda_flat_ldest;
 			} else if ((dfr & APIC_DFR_MODEL_MASK) ==
 			    APIC_DFR_MODEL_CLUSTER) {
-				if (vlapic_x2mode(vlapic)) {
+				if (vmm_lapic_x2mode(vlapic)) {
 					cluster = ldr >> 16;
 					ldest = ldr & 0xffff;
 				} else {
@@ -913,7 +913,7 @@ vlapic_calcdest(struct vm *vm, cpuset_t *dmask, uint32_t dest, bool phys,
 				 * Guest has configured a bad logical
 				 * model for this vcpu - skip it.
 				 */
-				VLAPIC_CTR1(vlapic, "vlapic has bad logical "
+				VMM_LAPIC_CTR1(vlapic, "vlapic has bad logical "
 				    "model %x - cannot deliver interrupt", dfr);
 				continue;
 			}
@@ -927,24 +927,24 @@ vlapic_calcdest(struct vm *vm, cpuset_t *dmask, uint32_t dest, bool phys,
 	}
 }
 
-static VMM_STAT(VLAPIC_IPI_SEND, "ipis sent from vcpu");
-static VMM_STAT(VLAPIC_IPI_RECV, "ipis received by vcpu");
+static VMM_STAT(VMM_LAPIC_IPI_SEND, "ipis sent from vcpu");
+static VMM_STAT(VMM_LAPIC_IPI_RECV, "ipis received by vcpu");
 
 static void
-vlapic_set_tpr(struct vlapic *vlapic, uint8_t val)
+vmm_lapic_set_tpr(struct vmm_lapic *vlapic, uint8_t val)
 {
 	struct LAPIC *lapic = vlapic->apic_page;
 
 	if (lapic->tpr != val) {
-		VLAPIC_CTR2(vlapic, "vlapic TPR changed from %#x to %#x",
+		VMM_LAPIC_CTR2(vlapic, "vlapic TPR changed from %#x to %#x",
 		    lapic->tpr, val);
 		lapic->tpr = val;
-		vlapic_update_ppr(vlapic);
+		vmm_lapic_update_ppr(vlapic);
 	}
 }
 
 static uint8_t
-vlapic_get_tpr(struct vlapic *vlapic)
+vmm_lapic_get_tpr(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic = vlapic->apic_page;
 
@@ -952,7 +952,7 @@ vlapic_get_tpr(struct vlapic *vlapic)
 }
 
 void
-vlapic_set_cr8(struct vlapic *vlapic, uint64_t val)
+vmm_lapic_set_cr8(struct vmm_lapic *vlapic, uint64_t val)
 {
 	uint8_t tpr;
 
@@ -962,20 +962,20 @@ vlapic_set_cr8(struct vlapic *vlapic, uint64_t val)
 	}
 
 	tpr = val << 4;
-	vlapic_set_tpr(vlapic, tpr);
+	vmm_lapic_set_tpr(vlapic, tpr);
 }
 
 uint64_t
-vlapic_get_cr8(struct vlapic *vlapic)
+vmm_lapic_get_cr8(struct vmm_lapic *vlapic)
 {
 	uint8_t tpr;
 
-	tpr = vlapic_get_tpr(vlapic);
+	tpr = vmm_lapic_get_tpr(vlapic);
 	return (tpr >> 4);
 }
 
 static bool
-vlapic_is_icr_valid(uint64_t icrval)
+vmm_lapic_is_icr_valid(uint64_t icrval)
 {
 	uint32_t mode = icrval & APIC_DELMODE_MASK;
 	uint32_t level = icrval & APIC_LEVEL_MASK;
@@ -1055,7 +1055,7 @@ vlapic_is_icr_valid(uint64_t icrval)
 }
 
 int
-vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
+vmm_lapic_icrlo_write_handler(struct vmm_lapic *vlapic, bool *retu)
 {
 	int i;
 	bool phys;
@@ -1070,7 +1070,7 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 	lapic->icr_lo &= ~APIC_DELSTAT_PEND;
 	icrval = ((uint64_t)lapic->icr_hi << 32) | lapic->icr_lo;
 
-	if (vlapic_x2mode(vlapic))
+	if (vmm_lapic_x2mode(vlapic))
 		dest = icrval >> 32;
 	else
 		dest = icrval >> (32 + 24);
@@ -1079,12 +1079,12 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 	phys = (icrval & APIC_DESTMODE_LOG) == 0;
 	shorthand = icrval & APIC_DEST_MASK;
 
-	VLAPIC_CTR2(vlapic, "icrlo 0x%016lx triggered ipi %d", icrval, vec);
+	VMM_LAPIC_CTR2(vlapic, "icrlo 0x%016lx triggered ipi %d", icrval, vec);
 
 	switch (shorthand) {
 	case APIC_DEST_DESTFLD:
-		vlapic_calcdest(vlapic->vm, &dmask, dest, phys, false,
-		    vlapic_x2mode(vlapic));
+		vmm_lapic_calcdest(vlapic->vm, &dmask, dest, phys, false,
+		    vmm_lapic_x2mode(vlapic));
 		break;
 	case APIC_DEST_SELF:
 		CPU_SETOF(vlapic->vcpuid, &dmask);
@@ -1103,8 +1103,8 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 	/*
 	 * Ignore invalid combinations of the icr.
 	 */
-	if (!vlapic_is_icr_valid(icrval)) {
-		VLAPIC_CTR1(vlapic, "Ignoring invalid ICR %016lx", icrval);
+	if (!vmm_lapic_is_icr_valid(icrval)) {
+		VMM_LAPIC_CTR1(vlapic, "Ignoring invalid ICR %016lx", icrval);
 		return (0);
 	}
 
@@ -1117,18 +1117,18 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 	switch (mode) {
 	case APIC_DELMODE_FIXED:
 		if (vec < 16) {
-			vlapic_set_error(vlapic, APIC_ESR_SEND_ILLEGAL_VECTOR,
+			vmm_lapic_set_error(vlapic, APIC_ESR_SEND_ILLEGAL_VECTOR,
 			    false);
-			VLAPIC_CTR1(vlapic, "Ignoring invalid IPI %d", vec);
+			VMM_LAPIC_CTR1(vlapic, "Ignoring invalid IPI %d", vec);
 			return (0);
 		}
 
 		CPU_FOREACH_ISSET(i, &dmask) {
 			vcpu = vm_vcpu(vlapic->vm, i);
 			lapic_intr_edge(vcpu, vec);
-			vmm_stat_incr(vlapic->vcpu, VLAPIC_IPI_SEND, 1);
-			vmm_stat_incr(vcpu, VLAPIC_IPI_RECV, 1);
-			VLAPIC_CTR2(vlapic,
+			vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_IPI_SEND, 1);
+			vmm_stat_incr(vcpu, VMM_LAPIC_IPI_RECV, 1);
+			VMM_LAPIC_CTR2(vlapic,
 			    "vlapic sending ipi %d to vcpuid %d", vec, i);
 		}
 
@@ -1137,7 +1137,7 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 		CPU_FOREACH_ISSET(i, &dmask) {
 			vcpu = vm_vcpu(vlapic->vm, i);
 			vm_inject_nmi(vcpu);
-			VLAPIC_CTR1(vlapic,
+			VMM_LAPIC_CTR1(vlapic,
 			    "vlapic sending ipi nmi to vcpuid %d", i);
 		}
 
@@ -1178,17 +1178,17 @@ vlapic_icrlo_write_handler(struct vlapic *vlapic, bool *retu)
 }
 
 static void
-vlapic_handle_init(struct vcpu *vcpu, void *arg)
+vmm_lapic_handle_init(struct vcpu *vcpu, void *arg)
 {
-	struct vlapic *vlapic = vm_lapic(vcpu);
+	struct vmm_lapic *vlapic = vm_lapic(vcpu);
 
-	vlapic_reset(vlapic);
+	vmm_lapic_reset(vlapic);
 }
 
 int
 vm_handle_ipi(struct vcpu *vcpu, struct vm_exit *vme, bool *retu)
 {
-	struct vlapic *vlapic = vm_lapic(vcpu);
+	struct vmm_lapic *vlapic = vm_lapic(vcpu);
 	cpuset_t *dmask = vm_exitinfo_cpuset(vcpu);
 	uint8_t vec = vme->u.ipi.vector;
 
@@ -1200,7 +1200,7 @@ vm_handle_ipi(struct vcpu *vcpu, struct vm_exit *vme, bool *retu)
 		active = vm_active_cpus(vcpu_vm(vcpu));
 		CPU_AND(&reinit, &active, dmask);
 		if (!CPU_EMPTY(&reinit)) {
-			vm_smp_rendezvous(vcpu, reinit, vlapic_handle_init,
+			vm_smp_rendezvous(vcpu, reinit, vmm_lapic_handle_init,
 			    NULL);
 		}
 		vm_await_start(vcpu_vm(vcpu), dmask);
@@ -1240,28 +1240,28 @@ vm_handle_ipi(struct vcpu *vcpu, struct vm_exit *vme, bool *retu)
 }
 
 void
-vlapic_self_ipi_handler(struct vlapic *vlapic, uint64_t val)
+vmm_lapic_self_ipi_handler(struct vmm_lapic *vlapic, uint64_t val)
 {
 	int vec;
 
-	KASSERT(vlapic_x2mode(vlapic),
+	KASSERT(vmm_lapic_x2mode(vlapic),
 	    ("SELF_IPI does not exist in xAPIC mode"));
 
 	vec = val & 0xff;
 	lapic_intr_edge(vlapic->vcpu, vec);
-	vmm_stat_incr(vlapic->vcpu, VLAPIC_IPI_SEND, 1);
-	vmm_stat_incr(vlapic->vcpu, VLAPIC_IPI_RECV, 1);
-	VLAPIC_CTR1(vlapic, "vlapic self-ipi %d", vec);
+	vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_IPI_SEND, 1);
+	vmm_stat_incr(vlapic->vcpu, VMM_LAPIC_IPI_RECV, 1);
+	VMM_LAPIC_CTR1(vlapic, "vlapic self-ipi %d", vec);
 }
 
 int
-vlapic_pending_intr(struct vlapic *vlapic, int *vecptr)
+vmm_lapic_pending_intr(struct vmm_lapic *vlapic, int *vecptr)
 {
 	struct LAPIC	*lapic = vlapic->apic_page;
 	int	  	 idx, i, bitpos, vector;
 	uint32_t	*irrptr, val;
 
-	vlapic_update_ppr(vlapic);
+	vmm_lapic_update_ppr(vlapic);
 
 	if (vlapic->ops.pending_intr)
 		return ((*vlapic->ops.pending_intr)(vlapic, vecptr));
@@ -1275,7 +1275,7 @@ vlapic_pending_intr(struct vlapic *vlapic, int *vecptr)
 		if (bitpos != 0) {
 			vector = i * 32 + (bitpos - 1);
 			if (PRIO(vector) > PRIO(lapic->ppr)) {
-				VLAPIC_CTR1(vlapic, "pending intr %d", vector);
+				VMM_LAPIC_CTR1(vlapic, "pending intr %d", vector);
 				if (vecptr != NULL)
 					*vecptr = vector;
 				return (1);
@@ -1287,7 +1287,7 @@ vlapic_pending_intr(struct vlapic *vlapic, int *vecptr)
 }
 
 void
-vlapic_intr_accepted(struct vlapic *vlapic, int vector)
+vmm_lapic_intr_accepted(struct vmm_lapic *vlapic, int vector)
 {
 	struct LAPIC	*lapic = vlapic->apic_page;
 	uint32_t	*irrptr, *isrptr;
@@ -1304,11 +1304,11 @@ vlapic_intr_accepted(struct vlapic *vlapic, int vector)
 
 	irrptr = &lapic->irr0;
 	atomic_clear_int(&irrptr[idx], 1 << (vector % 32));
-	VLAPIC_CTR_IRR(vlapic, "vlapic_intr_accepted");
+	VMM_LAPIC_CTR_IRR(vlapic, "vmm_lapic_intr_accepted");
 
 	isrptr = &lapic->isr0;
 	isrptr[idx] |= 1 << (vector % 32);
-	VLAPIC_CTR_ISR(vlapic, "vlapic_intr_accepted");
+	VMM_LAPIC_CTR_ISR(vlapic, "vmm_lapic_intr_accepted");
 
 	/*
 	 * Update the PPR
@@ -1323,7 +1323,7 @@ vlapic_intr_accepted(struct vlapic *vlapic, int vector)
 }
 
 void
-vlapic_svr_write_handler(struct vlapic *vlapic)
+vmm_lapic_svr_write_handler(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 	uint32_t old, new, changed;
@@ -1341,25 +1341,25 @@ vlapic_svr_write_handler(struct vlapic *vlapic)
 			 * The apic is now disabled so stop the apic timer
 			 * and mask all the LVT entries.
 			 */
-			VLAPIC_CTR0(vlapic, "vlapic is software-disabled");
-			VLAPIC_TIMER_LOCK(vlapic);
+			VMM_LAPIC_CTR0(vlapic, "vlapic is software-disabled");
+			VMM_LAPIC_TIMER_LOCK(vlapic);
 			callout_stop(&vlapic->callout);
-			VLAPIC_TIMER_UNLOCK(vlapic);
-			vlapic_mask_lvts(vlapic);
+			VMM_LAPIC_TIMER_UNLOCK(vlapic);
+			vmm_lapic_mask_lvts(vlapic);
 		} else {
 			/*
 			 * The apic is now enabled so restart the apic timer
 			 * if it is configured in periodic mode.
 			 */
-			VLAPIC_CTR0(vlapic, "vlapic is software-enabled");
-			if (vlapic_periodic_timer(vlapic))
-				vlapic_icrtmr_write_handler(vlapic);
+			VMM_LAPIC_CTR0(vlapic, "vlapic is software-enabled");
+			if (vmm_lapic_periodic_timer(vlapic))
+				vmm_lapic_icrtmr_write_handler(vlapic);
 		}
 	}
 }
 
 int
-vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
+vmm_lapic_read(struct vmm_lapic *vlapic, int mmio_access, uint64_t offset,
     uint64_t *data, bool *retu)
 {
 	struct LAPIC	*lapic = vlapic->apic_page;
@@ -1367,18 +1367,18 @@ vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 	int		 i;
 
 	/* Ignore MMIO accesses in x2APIC mode */
-	if (vlapic_x2mode(vlapic) && mmio_access) {
-		VLAPIC_CTR1(vlapic, "MMIO read from offset %#lx in x2APIC mode",
+	if (vmm_lapic_x2mode(vlapic) && mmio_access) {
+		VMM_LAPIC_CTR1(vlapic, "MMIO read from offset %#lx in x2APIC mode",
 		    offset);
 		*data = 0;
 		goto done;
 	}
 
-	if (!vlapic_x2mode(vlapic) && !mmio_access) {
+	if (!vmm_lapic_x2mode(vlapic) && !mmio_access) {
 		/*
 		 * XXX Generate GP fault for MSR accesses in xAPIC mode
 		 */
-		VLAPIC_CTR1(vlapic, "x2APIC MSR read from offset %#lx in "
+		VMM_LAPIC_CTR1(vlapic, "x2APIC MSR read from offset %#lx in "
 		    "xAPIC mode", offset);
 		*data = 0;
 		goto done;
@@ -1399,7 +1399,7 @@ vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 			*data = lapic->version;
 			break;
 		case APIC_OFFSET_TPR:
-			*data = vlapic_get_tpr(vlapic);
+			*data = vmm_lapic_get_tpr(vlapic);
 			break;
 		case APIC_OFFSET_APR:
 			*data = lapic->apr;
@@ -1439,7 +1439,7 @@ vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 			break;
 		case APIC_OFFSET_ICR_LOW:
 			*data = lapic->icr_lo;
-			if (vlapic_x2mode(vlapic))
+			if (vmm_lapic_x2mode(vlapic))
 				*data |= (uint64_t)lapic->icr_hi << 32;
 			break;
 		case APIC_OFFSET_ICR_HI:
@@ -1447,9 +1447,9 @@ vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 			break;
 		case APIC_OFFSET_CMCI_LVT:
 		case APIC_OFFSET_TIMER_LVT ... APIC_OFFSET_ERROR_LVT:
-			*data = vlapic_get_lvt(vlapic, offset);
+			*data = vmm_lapic_get_lvt(vlapic, offset);
 #ifdef INVARIANTS
-			reg = vlapic_get_lvtptr(vlapic, offset);
+			reg = vmm_lapic_get_lvtptr(vlapic, offset);
 			KASSERT(*data == *reg, ("inconsistent lvt value at "
 			    "offset %#lx: %#lx/%#x", offset, *data, *reg));
 #endif
@@ -1458,7 +1458,7 @@ vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 			*data = lapic->icr_timer;
 			break;
 		case APIC_OFFSET_TIMER_CCR:
-			*data = vlapic_get_ccr(vlapic);
+			*data = vmm_lapic_get_ccr(vlapic);
 			break;
 		case APIC_OFFSET_TIMER_DCR:
 			*data = lapic->dcr_timer;
@@ -1475,12 +1475,12 @@ vlapic_read(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 			break;
 	}
 done:
-	VLAPIC_CTR2(vlapic, "vlapic read offset %#x, data %#lx", offset, *data);
+	VMM_LAPIC_CTR2(vlapic, "vlapic read offset %#x, data %#lx", offset, *data);
 	return 0;
 }
 
 int
-vlapic_write(struct vlapic *vlapic, int mmio_access, uint64_t offset,
+vmm_lapic_write(struct vmm_lapic *vlapic, int mmio_access, uint64_t offset,
     uint64_t data, bool *retu)
 {
 	struct LAPIC	*lapic = vlapic->apic_page;
@@ -1488,17 +1488,17 @@ vlapic_write(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 	int		retval;
 
 	KASSERT((offset & 0xf) == 0 && offset < PAGE_SIZE,
-	    ("vlapic_write: invalid offset %#lx", offset));
+	    ("vmm_lapic_write: invalid offset %#lx", offset));
 
-	VLAPIC_CTR2(vlapic, "vlapic write offset %#lx, data %#lx",
+	VMM_LAPIC_CTR2(vlapic, "vlapic write offset %#lx, data %#lx",
 	    offset, data);
 
 	if (offset > sizeof(*lapic))
 		return (0);
 
 	/* Ignore MMIO accesses in x2APIC mode */
-	if (vlapic_x2mode(vlapic) && mmio_access) {
-		VLAPIC_CTR2(vlapic, "MMIO write of %#lx to offset %#lx "
+	if (vmm_lapic_x2mode(vlapic) && mmio_access) {
+		VMM_LAPIC_CTR2(vlapic, "MMIO write of %#lx to offset %#lx "
 		    "in x2APIC mode", data, offset);
 		return (0);
 	}
@@ -1506,8 +1506,8 @@ vlapic_write(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 	/*
 	 * XXX Generate GP fault for MSR accesses in xAPIC mode
 	 */
-	if (!vlapic_x2mode(vlapic) && !mmio_access) {
-		VLAPIC_CTR2(vlapic, "x2APIC MSR write of %#lx to offset %#lx "
+	if (!vmm_lapic_x2mode(vlapic) && !mmio_access) {
+		VMM_LAPIC_CTR2(vlapic, "x2APIC MSR write of %#lx to offset %#lx "
 		    "in xAPIC mode", data, offset);
 		return (0);
 	}
@@ -1517,58 +1517,58 @@ vlapic_write(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 	{
 		case APIC_OFFSET_ID:
 			lapic->id = data;
-			vlapic_id_write_handler(vlapic);
+			vmm_lapic_id_write_handler(vlapic);
 			break;
 		case APIC_OFFSET_TPR:
-			vlapic_set_tpr(vlapic, data & 0xff);
+			vmm_lapic_set_tpr(vlapic, data & 0xff);
 			break;
 		case APIC_OFFSET_EOI:
-			vlapic_process_eoi(vlapic);
+			vmm_lapic_process_eoi(vlapic);
 			break;
 		case APIC_OFFSET_LDR:
 			lapic->ldr = data;
-			vlapic_ldr_write_handler(vlapic);
+			vmm_lapic_ldr_write_handler(vlapic);
 			break;
 		case APIC_OFFSET_DFR:
 			lapic->dfr = data;
-			vlapic_dfr_write_handler(vlapic);
+			vmm_lapic_dfr_write_handler(vlapic);
 			break;
 		case APIC_OFFSET_SVR:
 			lapic->svr = data;
-			vlapic_svr_write_handler(vlapic);
+			vmm_lapic_svr_write_handler(vlapic);
 			break;
 		case APIC_OFFSET_ICR_LOW:
 			lapic->icr_lo = data;
-			if (vlapic_x2mode(vlapic))
+			if (vmm_lapic_x2mode(vlapic))
 				lapic->icr_hi = data >> 32;
-			retval = vlapic_icrlo_write_handler(vlapic, retu);
+			retval = vmm_lapic_icrlo_write_handler(vlapic, retu);
 			break;
 		case APIC_OFFSET_ICR_HI:
 			lapic->icr_hi = data;
 			break;
 		case APIC_OFFSET_CMCI_LVT:
 		case APIC_OFFSET_TIMER_LVT ... APIC_OFFSET_ERROR_LVT:
-			regptr = vlapic_get_lvtptr(vlapic, offset);
+			regptr = vmm_lapic_get_lvtptr(vlapic, offset);
 			*regptr = data;
-			vlapic_lvt_write_handler(vlapic, offset);
+			vmm_lapic_lvt_write_handler(vlapic, offset);
 			break;
 		case APIC_OFFSET_TIMER_ICR:
 			lapic->icr_timer = data;
-			vlapic_icrtmr_write_handler(vlapic);
+			vmm_lapic_icrtmr_write_handler(vlapic);
 			break;
 
 		case APIC_OFFSET_TIMER_DCR:
 			lapic->dcr_timer = data;
-			vlapic_dcr_write_handler(vlapic);
+			vmm_lapic_dcr_write_handler(vlapic);
 			break;
 
 		case APIC_OFFSET_ESR:
-			vlapic_esr_write_handler(vlapic);
+			vmm_lapic_esr_write_handler(vlapic);
 			break;
 
 		case APIC_OFFSET_SELF_IPI:
-			if (vlapic_x2mode(vlapic))
-				vlapic_self_ipi_handler(vlapic, data);
+			if (vmm_lapic_x2mode(vlapic))
+				vmm_lapic_self_ipi_handler(vlapic, data);
 			break;
 
 		case APIC_OFFSET_VER:
@@ -1588,35 +1588,35 @@ vlapic_write(struct vlapic *vlapic, int mmio_access, uint64_t offset,
 }
 
 static void
-vlapic_reset(struct vlapic *vlapic)
+vmm_lapic_reset(struct vmm_lapic *vlapic)
 {
 	struct LAPIC *lapic;
 
 	lapic = vlapic->apic_page;
 	bzero(lapic, sizeof(struct LAPIC));
 
-	lapic->id = vlapic_get_id(vlapic);
-	lapic->version = VLAPIC_VERSION;
-	lapic->version |= (VLAPIC_MAXLVT_INDEX << MAXLVTSHIFT);
+	lapic->id = vmm_lapic_get_id(vlapic);
+	lapic->version = VMM_LAPIC_VERSION;
+	lapic->version |= (VMM_LAPIC_MAXLVT_INDEX << MAXLVTSHIFT);
 	lapic->dfr = 0xffffffff;
 	lapic->svr = APIC_SVR_VECTOR;
-	vlapic_mask_lvts(vlapic);
-	vlapic_reset_tmr(vlapic);
+	vmm_lapic_mask_lvts(vlapic);
+	vmm_lapic_reset_tmr(vlapic);
 
 	lapic->dcr_timer = 0;
-	vlapic_dcr_write_handler(vlapic);
+	vmm_lapic_dcr_write_handler(vlapic);
 
 	vlapic->svr_last = lapic->svr;
 }
 
 void
-vlapic_init(struct vlapic *vlapic)
+vmm_lapic_init(struct vmm_lapic *vlapic)
 {
-	KASSERT(vlapic->vm != NULL, ("vlapic_init: vm is not initialized"));
+	KASSERT(vlapic->vm != NULL, ("vmm_lapic_init: vm is not initialized"));
 	KASSERT(vlapic->vcpuid >= 0 &&
 	    vlapic->vcpuid < vm_get_maxcpus(vlapic->vm),
-	    ("vlapic_init: vcpuid is not initialized"));
-	KASSERT(vlapic->apic_page != NULL, ("vlapic_init: apic_page is not "
+	    ("vmm_lapic_init: vcpuid is not initialized"));
+	KASSERT(vlapic->apic_page != NULL, ("vmm_lapic_init: apic_page is not "
 	    "initialized"));
 
 	/*
@@ -1636,11 +1636,11 @@ vlapic_init(struct vlapic *vlapic)
 
 	vlapic->ipi_exit = false;
 
-	vlapic_reset(vlapic);
+	vmm_lapic_reset(vlapic);
 }
 
 void
-vlapic_cleanup(struct vlapic *vlapic)
+vmm_lapic_cleanup(struct vmm_lapic *vlapic)
 {
 
 	callout_drain(&vlapic->callout);
@@ -1648,18 +1648,18 @@ vlapic_cleanup(struct vlapic *vlapic)
 }
 
 uint64_t
-vlapic_get_apicbase(struct vlapic *vlapic)
+vmm_lapic_get_apicbase(struct vmm_lapic *vlapic)
 {
 
 	return (vlapic->msr_apicbase);
 }
 
 int
-vlapic_set_apicbase(struct vlapic *vlapic, uint64_t new)
+vmm_lapic_set_apicbase(struct vmm_lapic *vlapic, uint64_t new)
 {
 
 	if (vlapic->msr_apicbase != new) {
-		VLAPIC_CTR2(vlapic, "Changing APIC_BASE MSR from %#lx to %#lx "
+		VMM_LAPIC_CTR2(vlapic, "Changing APIC_BASE MSR from %#lx to %#lx "
 		    "not supported", vlapic->msr_apicbase, new);
 		return (-1);
 	}
@@ -1668,9 +1668,9 @@ vlapic_set_apicbase(struct vlapic *vlapic, uint64_t new)
 }
 
 void
-vlapic_set_x2apic_state(struct vcpu *vcpu, enum x2apic_state state)
+vmm_lapic_set_x2apic_state(struct vcpu *vcpu, enum x2apic_state state)
 {
-	struct vlapic *vlapic;
+	struct vmm_lapic *vlapic;
 	struct LAPIC *lapic;
 
 	vlapic = vm_lapic(vcpu);
@@ -1687,8 +1687,8 @@ vlapic_set_x2apic_state(struct vcpu *vcpu, enum x2apic_state state)
 	 * initialization time.
 	 */
 	lapic = vlapic->apic_page;
-	lapic->id = vlapic_get_id(vlapic);
-	if (vlapic_x2mode(vlapic)) {
+	lapic->id = vmm_lapic_get_id(vlapic);
+	if (vmm_lapic_x2mode(vlapic)) {
 		lapic->ldr = x2apic_ldr(vlapic);
 		lapic->dfr = 0;
 	} else {
@@ -1703,7 +1703,7 @@ vlapic_set_x2apic_state(struct vcpu *vcpu, enum x2apic_state state)
 }
 
 void
-vlapic_deliver_intr(struct vm *vm, bool level, uint32_t dest, bool phys,
+vmm_lapic_deliver_intr(struct vm *vm, bool level, uint32_t dest, bool phys,
     int delmode, int vec)
 {
 	struct vcpu *vcpu;
@@ -1724,7 +1724,7 @@ vlapic_deliver_intr(struct vm *vm, bool level, uint32_t dest, bool phys,
 	 * all interrupts originating from the ioapic or MSI specify the
 	 * 'dest' in the legacy xAPIC format.
 	 */
-	vlapic_calcdest(vm, &dmask, dest, phys, lowprio, false);
+	vmm_lapic_calcdest(vm, &dmask, dest, phys, lowprio, false);
 
 	CPU_FOREACH_ISSET(vcpuid, &dmask) {
 		vcpu = vm_vcpu(vm, vcpuid);
@@ -1737,7 +1737,7 @@ vlapic_deliver_intr(struct vm *vm, bool level, uint32_t dest, bool phys,
 }
 
 void
-vlapic_post_intr(struct vlapic *vlapic, int hostcpu, int ipinum)
+vmm_lapic_post_intr(struct vmm_lapic *vlapic, int hostcpu, int ipinum)
 {
 	/*
 	 * Post an interrupt to the vcpu currently running on 'hostcpu'.
@@ -1755,7 +1755,7 @@ vlapic_post_intr(struct vlapic *vlapic, int hostcpu, int ipinum)
 }
 
 static void
-vlapic_set_tmr(struct vlapic *vlapic, int vector, bool level)
+vmm_lapic_set_tmr(struct vmm_lapic *vlapic, int vector, bool level)
 {
 	struct LAPIC *lapic;
 	uint32_t *tmrptr, mask;
@@ -1775,12 +1775,12 @@ vlapic_set_tmr(struct vlapic *vlapic, int vector, bool level)
 }
 
 void
-vlapic_reset_tmr(struct vlapic *vlapic)
+vmm_lapic_reset_tmr(struct vmm_lapic *vlapic)
 {
 	uint32_t *tmrptr;
 	int i, vector;
 
-	VLAPIC_CTR0(vlapic, "vlapic resetting all vectors to edge-triggered");
+	VMM_LAPIC_CTR0(vlapic, "vlapic resetting all vectors to edge-triggered");
 
 	if (vlapic->ops.reset_tmr != NULL) {
 		tmrptr = &vlapic->apic_page->tmr0;
@@ -1792,11 +1792,11 @@ vlapic_reset_tmr(struct vlapic *vlapic)
 	}
 
 	for (vector = 0; vector <= 255; vector++)
-		vlapic_set_tmr(vlapic, vector, false);
+		vmm_lapic_set_tmr(vlapic, vector, false);
 }
 
 void
-vlapic_set_tmr_level(struct vlapic *vlapic, uint32_t dest, bool phys,
+vmm_lapic_set_tmr_level(struct vmm_lapic *vlapic, uint32_t dest, bool phys,
     int delmode, int vector)
 {
 	cpuset_t dmask;
@@ -1808,32 +1808,32 @@ vlapic_set_tmr_level(struct vlapic *vlapic, uint32_t dest, bool phys,
 	 * A level trigger is valid only for fixed and lowprio delivery modes.
 	 */
 	if (delmode != APIC_DELMODE_FIXED && delmode != APIC_DELMODE_LOWPRIO) {
-		VLAPIC_CTR1(vlapic, "Ignoring level trigger-mode for "
+		VMM_LAPIC_CTR1(vlapic, "Ignoring level trigger-mode for "
 		    "delivery-mode %d", delmode);
 		return;
 	}
 
 	lowprio = (delmode == APIC_DELMODE_LOWPRIO);
-	vlapic_calcdest(vlapic->vm, &dmask, dest, phys, lowprio, false);
+	vmm_lapic_calcdest(vlapic->vm, &dmask, dest, phys, lowprio, false);
 
 	if (!CPU_ISSET(vlapic->vcpuid, &dmask))
 		return;
 
-	VLAPIC_CTR1(vlapic, "vector %d set to level-triggered", vector);
-	vlapic_set_tmr(vlapic, vector, true);
+	VMM_LAPIC_CTR1(vlapic, "vector %d set to level-triggered", vector);
+	vmm_lapic_set_tmr(vlapic, vector, true);
 }
 
 #ifdef BHYVE_SNAPSHOT
 static void
-vlapic_reset_callout(struct vlapic *vlapic, uint32_t ccr)
+vmm_lapic_reset_callout(struct vmm_lapic *vlapic, uint32_t ccr)
 {
 	/* The implementation is similar to the one in the
-	 * `vlapic_icrtmr_write_handler` function
+	 * `vmm_lapic_icrtmr_write_handler` function
 	 */
 	sbintime_t sbt;
 	struct bintime bt;
 
-	VLAPIC_TIMER_LOCK(vlapic);
+	VMM_LAPIC_TIMER_LOCK(vlapic);
 
 	bt = vlapic->timer_freq_bt;
 	bintime_mul(&bt, ccr);
@@ -1843,29 +1843,29 @@ vlapic_reset_callout(struct vlapic *vlapic, uint32_t ccr)
 		bintime_add(&vlapic->timer_fire_bt, &bt);
 
 		sbt = bttosbt(bt);
-		vlapic_callout_reset(vlapic, sbt);
+		vmm_lapic_callout_reset(vlapic, sbt);
 	} else {
 		/* even if the CCR was 0, periodic timers should be reset */
-		if (vlapic_periodic_timer(vlapic)) {
+		if (vmm_lapic_periodic_timer(vlapic)) {
 			binuptime(&vlapic->timer_fire_bt);
 			bintime_add(&vlapic->timer_fire_bt,
 				    &vlapic->timer_period_bt);
 			sbt = bttosbt(vlapic->timer_period_bt);
 
 			callout_stop(&vlapic->callout);
-			vlapic_callout_reset(vlapic, sbt);
+			vmm_lapic_callout_reset(vlapic, sbt);
 		}
 	}
 
-	VLAPIC_TIMER_UNLOCK(vlapic);
+	VMM_LAPIC_TIMER_UNLOCK(vlapic);
 }
 
 int
-vlapic_snapshot(struct vm *vm, struct vm_snapshot_meta *meta)
+vmm_lapic_snapshot(struct vm *vm, struct vm_snapshot_meta *meta)
 {
 	int ret;
 	struct vcpu *vcpu;
-	struct vlapic *vlapic;
+	struct vmm_lapic *vlapic;
 	struct LAPIC *lapic;
 	uint32_t ccr;
 	uint16_t i, maxcpus;
@@ -1911,19 +1911,19 @@ vlapic_snapshot(struct vm *vm, struct vm_snapshot_meta *meta)
 				      meta, ret, done);
 
 		if (meta->op == VM_SNAPSHOT_SAVE)
-			ccr = vlapic_get_ccr(vlapic);
+			ccr = vmm_lapic_get_ccr(vlapic);
 
 		SNAPSHOT_VAR_OR_LEAVE(ccr, meta, ret, done);
 
 		if (meta->op == VM_SNAPSHOT_RESTORE &&
-		    vlapic_enabled(vlapic) && lapic->icr_timer != 0) {
+		    vmm_lapic_enabled(vlapic) && lapic->icr_timer != 0) {
 			/* Reset the value of the 'timer_fire_bt' and the vlapic
 			 * callout based on the value of the current count
 			 * register saved when the VM snapshot was created.
 			 * If initial count register is 0, timer is not used.
 			 * Look at "10.5.4 APIC Timer" in Software Developer Manual.
 			 */
-			vlapic_reset_callout(vlapic, ccr);
+			vmm_lapic_reset_callout(vlapic, ccr);
 		}
 	}
 
