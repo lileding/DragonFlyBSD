@@ -263,12 +263,17 @@ vmm_vcpu_enter(struct nvmm_cpu *vcpu, struct nvmm_vcpu_exit *exit)
 				return error;
 			continue;
 		}
+		if (error == EINPROGRESS)
+			continue;
+		if (error)
+			return error;
+		error = nvmm_impl->vcpu_run(vcpu->machine, vcpu, exit);
 		if (error != EINPROGRESS)
-			break;
+			return error;
+		/* A deferred IRQ exit completed after restoring host state. */
+		if (atomic_load_acq_int(&vcpu->kick_pending) || os_return_needed())
+			return 0;
 	}
-	if (error)
-		return error;
-	return nvmm_impl->vcpu_run(vcpu->machine, vcpu, exit);
 }
 
 /* Keep HLT state across host returns for both frontends. */

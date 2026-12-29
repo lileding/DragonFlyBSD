@@ -26,6 +26,12 @@ struct vmm_softirq_arch {
 	void (*request_tpr_window)(struct nvmm_cpu *, uint8_t);
 };
 
+enum vmm_irq_exit {
+	VMM_IRQ_UNHANDLED,
+	VMM_IRQ_HANDLED,
+	VMM_IRQ_DEFER
+};
+
 struct vmm_interrupt_ops {
 	int (*machine_create)(struct nvmm_machine *);
 	void (*machine_reset)(struct nvmm_machine *);
@@ -45,9 +51,13 @@ struct vmm_interrupt_ops {
 	int (*vcpu_mmio)(struct nvmm_cpu *, uint64_t, bool, uint32_t *);
 	/* ENOENT leaves the MSR to the CPU backend. */
 	int (*vcpu_msr)(struct nvmm_cpu *, bool, uint32_t, uint64_t *);
-	int (*vcpu_exit)(struct nvmm_cpu *, uint64_t, uint64_t, uint64_t);
+	/* Defer before any side effect if the routing token is busy. */
+	enum vmm_irq_exit (*vcpu_exit)(struct nvmm_cpu *, uint64_t, uint64_t,
+	    uint64_t);
+	bool (*vcpu_exit_locked)(struct nvmm_cpu *, uint64_t, uint64_t, uint64_t);
 };
 
 extern const struct vmm_interrupt_ops vmm_softirq_ops;
+extern const struct vmm_interrupt_ops vmm_vmx_apicv_ops;
 
 #endif /* VMM_INTERRUPT_H */

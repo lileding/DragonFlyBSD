@@ -2241,7 +2241,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 #ifdef __DragonFly__
 			if (mach->irqchip != NULL &&
 			    mach->irqchip->vcpu_exit(vcpu,
-			    VMCB_EXITCODE_IRET, 0, 0))
+			    VMCB_EXITCODE_IRET, 0, 0) == VMM_IRQ_HANDLED)
 				exit->reason = NVMM_VCPU_EXIT_NONE;
 #endif
 			break;

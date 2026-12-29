@@ -29,6 +29,7 @@
 
 /*
  * Adapted from FreeBSD bhyve's sys/amd64/vmm/io/vlapic.c.
+ * APICv PIR handling follows bhyve intel/vmx.c (608e0be18459).
  * DragonFly supplies the timer callouts, guest entry and wakeup paths.
  */
 #include <sys/errno.h>
@@ -39,6 +40,8 @@
 
 #include <vm/pmap.h>
 #include <vm/vm.h>
+#include <vm/vm_page.h>
+#include <vm/vm_page2.h>
 
 #include <machine/clock.h>
 #include <machine/smp.h>
@@ -47,6 +50,7 @@
 #include "vmm_lapic.h"
 #include "vmm_pic.h"
 #include "nvmm_x86_internal.h"
+#include "vmm_vmx.h"
 #include "vmm_startup.h"
 
 static bool
@@ -71,16 +75,30 @@ vmm_lapic_accepts_pic(const struct vmm_lapic *vcpu)
 	    APIC_LVT_DM_EXTINT;
 }
 
-static void
+static bool
 vmm_lapic_set_intr_ready(struct vmm_lapic *vcpu, uint8_t vector)
 {
 	volatile uint32_t *irr;
 	uint32_t offset = (vector / 32) * 0x10;
-	uint32_t bit = 1U << (vector % 32);
+
+	if (vcpu->machine->apic_access_page != NULL) {
+		volatile u_long *word = &vcpu->pir[vector / 64];
+		u_long bit = 1UL << (vector % 64);
+		u_long old;
+
+		/*
+		 * Unlike hardware posting, the target drains whole words.
+		 * Notify on the first request or a higher priority class:
+		 * a halted vCPU may have ignored the previous class.
+		 */
+		old = __atomic_fetch_or(word, bit, __ATOMIC_ACQ_REL);
+		return (old >> ((vector % 64) & ~15U)) == 0;
+	}
 
 	irr = (volatile uint32_t *)((uint8_t *)vcpu->apic_page +
 	    VMM_APIC_IRR_BASE + offset);
-	atomic_set_int(irr, bit);
+	atomic_set_int(irr, 1U << (vector % 32));
+	return true;
 }
 
 static bool
@@ -88,19 +106,11 @@ vmm_lapic_deliver(struct vmm_lapic *vcpu, uint8_t vector)
 {
 	if (vector < 32 || !vmm_lapic_enabled(vcpu))
 		return false;
-	vmm_lapic_set_intr_ready(vcpu, vector);
-	cpu_mfence();
-	vmm_vcpu_interrupt(vcpu->vcpu);
+	if (vmm_lapic_set_intr_ready(vcpu, vector)) {
+		cpu_mfence();
+		vmm_vcpu_interrupt(vcpu->vcpu);
+	}
 	return true;
-}
-
-static void
-vmm_lapic_reassert(struct vmm_lapic_machine *machine,
-    uint8_t vector)
-{
-	lwkt_gettoken(&machine->token);
-	vmm_ioapic_eoi(&machine->ioapic, vector);
-	lwkt_reltoken(&machine->token);
 }
 
 /* The eight 32-bit interrupt words are spaced 16 bytes apart. */
@@ -137,7 +147,8 @@ vmm_lapic_pending_intr(struct vmm_lapic *vcpu)
 	/* Include requests already transferred to IRR but not yet accepted. */
 	vector = vmm_lapic_highest_vector(vcpu, VMM_APIC_IRR_BASE);
 	for (int i = 3; i >= 0; --i) {
-		u_long bits = __atomic_load_n(&vcpu->level[i], __ATOMIC_ACQUIRE);
+		u_long bits = __atomic_load_n(&vcpu->level[i], __ATOMIC_ACQUIRE) |
+		    __atomic_load_n(&vcpu->pir[i], __ATOMIC_ACQUIRE);
 		if (bits != 0) {
 			vector = MAX(vector, i * 64 + flsl(bits) - 1);
 			break;
@@ -181,10 +192,13 @@ vmm_lapic_finish_eoi(struct vmm_lapic *vcpu, uint8_t vector)
 	uint32_t bit = 1U << (vector % 32);
 	uint32_t tmr = vmm_lapic_load(vcpu, reg);
 
+	if (vcpu->machine->apic_access_page != NULL)
+		vcpu->eoi_dirty |= 1U << (vector / 64);
 	if ((tmr & bit) == 0)
 		return;
 	vmm_lapic_store(vcpu, reg, tmr & ~bit);
-	vmm_lapic_reassert(vcpu->machine, vector);
+	ASSERT_LWKT_TOKEN_HELD_EXCL(&vcpu->machine->token);
+	vmm_ioapic_eoi(&vcpu->machine->ioapic, vector);
 }
 
 static void
@@ -451,6 +465,12 @@ vmm_lapic_write_svr(struct vmm_lapic *vcpu, uint32_t value)
 	spin_unlock(&vcpu->timer_lock);
 }
 
+static bool
+vmm_lapic_write_needs_token(struct vmm_lapic *vcpu __unused, uint32_t reg)
+{
+	return reg == VMM_APIC_ICR_LOW || reg == VMM_APIC_EOI;
+}
+
 static int
 vmm_lapic_write(struct vmm_lapic *vcpu, uint32_t reg,
     uint32_t value)
@@ -460,6 +480,12 @@ vmm_lapic_write(struct vmm_lapic *vcpu, uint32_t reg,
 		value |= APIC_LVT_MASKED;
 
 	switch (reg) {
+	case VMM_APIC_ICR_LOW:
+		vmm_lapic_store(vcpu, reg, value);
+		return vmm_lapic_route_icr_locked(vcpu, value,
+		    vmm_lapic_load(vcpu, VMM_APIC_ICR_HIGH)) ? 0 : ENOTSUP;
+	case VMM_APIC_ICR_HIGH:
+		break;
 	case VMM_APIC_TPR:
 		value &= 0xffU;
 		break;
@@ -604,8 +630,8 @@ vmm_lapic_irq_raise_msi(struct nvmm_machine *mach,
 			if (nmi) {
 				atomic_set_int(&target->nmi_pending, 1);
 				vmm_lapic_notify(target);
-			} else if (vmm_lapic_enabled(target)) {
-				vmm_lapic_set_intr_ready(target, vector);
+			} else if (vmm_lapic_enabled(target) &&
+			    vmm_lapic_set_intr_ready(target, vector)) {
 				vmm_lapic_notify(target);
 			}
 			delivered = true;
@@ -680,8 +706,8 @@ vmm_lapic_ioapic_deliver(struct vmm_ioapic *ioapic,
 	return delivered;
 }
 
-static int
-vmm_lapic_route_icr(struct vmm_lapic *source,
+bool
+vmm_lapic_route_icr_locked(struct vmm_lapic *source,
     uint32_t low, uint32_t high)
 {
 	struct vmm_lapic_machine *machine = source->machine;
@@ -696,15 +722,15 @@ vmm_lapic_route_icr(struct vmm_lapic *source,
 	    delivery != APIC_DELMODE_NMI &&
 	    delivery != APIC_DELMODE_INIT &&
 	    delivery != APIC_DELMODE_STARTUP)
-		return 0;
+		return false;
 	/* As in bhyve, INIT deassert does not reset the target CPU. */
 	if (delivery == APIC_DELMODE_INIT &&
 	    (low & APIC_TRIGMOD_MASK) == APIC_TRIGMOD_LEVEL &&
 	    (low & APIC_LEVEL_MASK) == APIC_LEVEL_DEASSERT)
-		return 1;
+		return true;
 	if (delivery == APIC_DELMODE_FIXED && vector < 16)
-		return 1;
-	lwkt_gettoken(&machine->token);
+		return true;
+	ASSERT_LWKT_TOKEN_HELD_EXCL(&machine->token);
 	for (id = 0; id <= VMM_MAX_APIC_ID; ++id) {
 		target = machine->targets[id];
 		if (target == NULL ||
@@ -726,8 +752,27 @@ vmm_lapic_route_icr(struct vmm_lapic *source,
 			break;
 		}
 	}
-	lwkt_reltoken(&machine->token);
-	return 1;
+	return true;
+}
+
+/* Data accesses left to software by APICv, as in bhyve. */
+static bool
+vmm_vmx_apicv_access(uint32_t reg, bool write)
+{
+	if ((reg & 15) != 0)
+		return false;
+	switch (reg) {
+	case VMM_APIC_APR:
+	case VMM_APIC_PPR:
+	case VMM_APIC_RRR:
+	case VMM_APIC_TMCCT:
+		return true;
+	case VMM_APIC_VERSION:
+	case VMM_APIC_ISR_BASE ... VMM_APIC_IRR_BASE + 0x70:
+		return write;
+	default:
+		return false;
+	}
 }
 
 static int
@@ -745,21 +790,23 @@ vmm_lapic_vcpu_mmio(struct nvmm_cpu *ncpu,
 		if ((vcpu->apic_base & VMM_APICBASE_ENABLED) == 0)
 			return ENOENT;
 		reg = address - VMM_LAPIC_BASE;
+		if (machine->apic_access_page != NULL) {
+			if (!vmm_vmx_apicv_access(reg, write))
+				return ENOENT;
+			/* All registers on this path are read-only. */
+			if (write)
+				return 0;
+		}
 		if ((reg & 3) != 0)
 			return ENOENT;
 		if (!write)
 			return vmm_lapic_read(vcpu, reg, value);
-		if (reg == VMM_APIC_ICR_LOW) {
-			vmm_lapic_store(vcpu, reg, *value);
-			return vmm_lapic_route_icr(vcpu, *value,
-			    vmm_lapic_load(vcpu, VMM_APIC_ICR_HIGH)) ?
-			    0 : ENOTSUP;
-		}
-		if (reg == VMM_APIC_ICR_HIGH) {
-			vmm_lapic_store(vcpu, reg, *value);
-			return 0;
-		}
-		return vmm_lapic_write(vcpu, reg, *value);
+		if (!vmm_lapic_write_needs_token(vcpu, reg))
+			return vmm_lapic_write(vcpu, reg, *value);
+		lwkt_gettoken(&machine->token);
+		error = vmm_lapic_write(vcpu, reg, *value);
+		lwkt_reltoken(&machine->token);
+		return error;
 	}
 
 	if (address != DEFAULT_IO_APIC_BASE &&
@@ -808,6 +855,44 @@ vmm_lapic_machine_destroy(struct nvmm_machine *mach)
 	mach->lapic = NULL;
 }
 
+static int
+vmm_lapic_hw_machine_create(struct nvmm_machine *machine)
+{
+	vm_page_t page;
+	int error;
+
+	error = vmm_lapic_machine_create(machine);
+	if (error != 0)
+		return error;
+	/* Reserve the LAPIC GPA for VMX APIC-access virtualization. */
+	page = vm_page_alloc(NULL, (vm_pindex_t)ticks,
+	    VM_ALLOC_NORMAL | VM_ALLOC_SYSTEM | VM_ALLOC_FORCE_ZERO);
+	if (page == NULL) {
+		vmm_lapic_machine_destroy(machine);
+		return ENOMEM;
+	}
+	page->valid = VM_PAGE_BITS_ALL;
+	vm_page_wire(page);
+	vm_page_wakeup(page);
+	pmap_enter(vmspace_pmap(machine->vm), VMM_LAPIC_BASE, page,
+	    VM_PROT_READ | VM_PROT_WRITE, 0, NULL);
+	machine->lapic->apic_access_page = page;
+	return 0;
+}
+
+static void
+vmm_lapic_hw_machine_destroy(struct nvmm_machine *machine)
+{
+	vm_page_t page = machine->lapic->apic_access_page;
+
+	pmap_remove(vmspace_pmap(machine->vm), VMM_LAPIC_BASE,
+	    VMM_LAPIC_BASE + PAGE_SIZE);
+	vm_page_busy_wait(page, FALSE, "vmmvap");
+	vm_page_unwire(page, 0);
+	vm_page_free(page);
+	vmm_lapic_machine_destroy(machine);
+}
+
 static void
 vmm_lapic_reset(struct vmm_lapic *vcpu)
 {
@@ -822,8 +907,11 @@ vmm_lapic_reset(struct vmm_lapic *vcpu)
 	vcpu->timer_deadline_tsc = 0;
 	spin_unlock(&vcpu->timer_lock);
 
-	for (int i = 0; i < 4; ++i)
+	for (int i = 0; i < 4; ++i) {
+		atomic_readandclear_long(&vcpu->pir[i]);
 		atomic_readandclear_long(&vcpu->level[i]);
+	}
+	vcpu->eoi_dirty = 0xf;
 	bzero(vcpu->apic_page, PAGE_SIZE);
 	vmm_lapic_store(vcpu, VMM_APIC_ID, vcpu->apic_id << 24);
 	vmm_lapic_store(vcpu, VMM_APIC_VERSION,
@@ -922,6 +1010,8 @@ vmm_lapic_vcpu_reset(struct nvmm_cpu *ncpu)
 	vmm_lapic_reset(vcpu);
 	spin_unlock(&vcpu->machine->target_lock);
 	lwkt_reltoken(&vcpu->machine->token);
+	/* Both INIT and a full IRQchip reset discard in-flight injection. */
+	nvmm_impl->vcpu_reset_intr(ncpu);
 }
 
 static void
@@ -1053,6 +1143,68 @@ vmm_softirq_vcpu_enter(struct nvmm_cpu *ncpu)
 }
 
 static void
+vmm_vmx_apicv_vcpu_enter(struct nvmm_cpu *ncpu)
+{
+	struct vmm_lapic *vcpu = ncpu->lapic;
+	uint32_t *irr, *tmr, *isr;
+	uint8_t vector = 0;
+	bool ready;
+
+	/*
+	 * PIC and NMI injection may have to wait.  IRR must still reflect
+	 * pending requests with IF clear; VMX gates delivery, not visibility.
+	 */
+	vmm_lapic_prepare_entry(ncpu);
+	ready = vmm_lapic_enabled(vcpu);
+	isr = (uint32_t *)((uint8_t *)vcpu->apic_page + VMM_APIC_ISR_BASE);
+	tmr = (uint32_t *)((uint8_t *)vcpu->apic_page + VMM_APIC_TMR_BASE);
+	/*
+	 * Skip empty words without a locked operation. A concurrent sender
+	 * either joins the exchange or sees an empty word and notifies us.
+	 * Each 64-bit PIR word spans two 16-byte virtual APIC slots.
+	 */
+	irr = (uint32_t *)((uint8_t *)vcpu->apic_page + VMM_APIC_IRR_BASE);
+	for (int i = 0; i < 4; ++i) {
+		u_long bits = 0, blocked = 0;
+
+		if (ready && __atomic_load_n(&vcpu->level[i],
+		    __ATOMIC_ACQUIRE)) {
+			/*
+			 * Trap the old ISR's EOI, but keep its trigger mode.
+			 * Only move the new level to IRR after it retires.
+			 */
+			u_long active = isr[i * 8] | ((u_long)isr[i * 8 + 4] << 32);
+			u_long pending = __atomic_fetch_and(&vcpu->level[i],
+			    active, __ATOMIC_ACQ_REL);
+
+			blocked = pending & active;
+			bits = pending & ~active;
+			tmr[i * 8] |= (uint32_t)bits;
+			tmr[i * 8 + 4] |= bits >> 32;
+			vcpu->eoi_dirty |= 1U << i;
+		}
+		/* Refresh dirty EOI bitmaps even when the LAPIC is disabled. */
+		if (vcpu->eoi_dirty & (1U << i)) {
+			nvmm_vmx_vcpu_set_eoi_exit(i, blocked |
+			    tmr[i * 8] | ((uint64_t)tmr[i * 8 + 4] << 32));
+			vcpu->eoi_dirty &= ~(1U << i);
+		}
+		if (!ready)
+			continue;
+		if (__atomic_load_n(&vcpu->pir[i], __ATOMIC_ACQUIRE))
+			bits |= __atomic_exchange_n(&vcpu->pir[i], 0,
+			    __ATOMIC_ACQ_REL);
+		if (bits == 0)
+			continue;
+		irr[i * 8] |= (uint32_t)bits;
+		irr[i * 8 + 4] |= bits >> 32;
+		vector = i * 64 + flsl(bits) - 1;
+	}
+	if (vector != 0)
+		nvmm_vmx_vcpu_set_rvi(vector);
+}
+
+static void
 vmm_lapic_vcpu_event_result(struct nvmm_cpu *ncpu,
     bool reinjected)
 {
@@ -1063,7 +1215,45 @@ vmm_lapic_vcpu_event_result(struct nvmm_cpu *ncpu,
 	vcpu->delivery_pending = false;
 }
 
-static int
+/* The inner run loop still owns guest registers and may not switch. */
+enum vmm_irq_exit
+vmm_lapic_try_exit(struct nvmm_cpu *vcpu, uint64_t code, uint64_t info1,
+    uint64_t info2)
+{
+	struct nvmm_machine *mach = vcpu->machine;
+	bool handled;
+
+	if (!lwkt_trytoken(&mach->lapic->token))
+		return VMM_IRQ_DEFER;
+	handled = mach->irqchip->vcpu_exit_locked(vcpu, code, info1, info2);
+	lwkt_reltoken(&mach->lapic->token);
+	return handled ? VMM_IRQ_HANDLED : VMM_IRQ_UNHANDLED;
+}
+
+/* Only after host state is restored. Never replay the guest instruction. */
+int
+vmm_lapic_complete_exit(struct nvmm_cpu *vcpu, uint64_t code, uint64_t info1,
+    uint64_t info2, struct nvmm_vcpu_exit *exit)
+{
+	struct nvmm_machine *mach = vcpu->machine;
+	bool handled;
+
+	lwkt_gettoken(&mach->lapic->token);
+	handled = mach->irqchip->vcpu_exit_locked(vcpu, code, info1, info2);
+	lwkt_reltoken(&mach->lapic->token);
+	if (!handled) {
+		/* HLT already advanced RIP and supplied its fallback reason. */
+		if (exit->reason != NVMM_VCPU_EXIT_HALTED) {
+			exit->reason = NVMM_VCPU_EXIT_INVALID;
+			exit->u.inv.hwcode = code;
+		}
+		return 0;
+	}
+	exit->reason = NVMM_VCPU_EXIT_NONE;
+	return EINPROGRESS;
+}
+
+static enum vmm_irq_exit
 vmm_softirq_vcpu_exit(struct nvmm_cpu *ncpu,
     uint64_t exitcode, uint64_t exitinfo1, uint64_t exitinfo2)
 {
@@ -1072,11 +1262,66 @@ vmm_softirq_vcpu_exit(struct nvmm_cpu *ncpu,
 	if (vcpu != NULL && exitcode == vcpu->machine->arch->nmi_window_exitcode &&
 	    vcpu->nmi_delivery_pending) {
 		vcpu->nmi_delivery_pending = false;
-		return 1;
+		return VMM_IRQ_HANDLED;
 	}
 	(void)exitinfo1;
 	(void)exitinfo2;
-	return 0;
+	return VMM_IRQ_UNHANDLED;
+}
+
+static bool
+vmm_vmx_apicv_vcpu_exit_locked(struct nvmm_cpu *ncpu, uint64_t exitcode,
+    uint64_t qualification, uint64_t unused __unused)
+{
+	struct vmm_lapic *vcpu = ncpu->lapic;
+	uint32_t reg = qualification & 0xff0U;
+
+	if (exitcode == VMM_VMX_EXIT_VEOI) {
+		vmm_lapic_finish_eoi(vcpu, qualification & 0xffU);
+		return true;
+	}
+	if (reg == VMM_APIC_ICR_LOW)
+		return vmm_lapic_route_icr_locked(vcpu, vmm_lapic_load(vcpu, reg),
+		    vmm_lapic_load(vcpu, VMM_APIC_ICR_HIGH));
+	return vmm_lapic_write(vcpu, reg, vmm_lapic_load(vcpu, reg)) == 0;
+}
+
+static enum vmm_irq_exit
+vmm_vmx_apicv_vcpu_exit(struct nvmm_cpu *ncpu,
+    uint64_t exitcode, uint64_t exitinfo1, uint64_t exitinfo2)
+{
+	struct vmm_lapic *vcpu = ncpu->lapic;
+	uint32_t reg;
+
+	if (vcpu == NULL)
+		return VMM_IRQ_UNHANDLED;
+	if (exitcode == VMM_VMX_EXIT_APIC_ACCESS) {
+		unsigned int type = (exitinfo1 >> 12) & 0xf;
+
+		return type <= 1 && vmm_vmx_apicv_access(exitinfo1 & 0xfff,
+		    type == 1) ? VMM_IRQ_HANDLED : VMM_IRQ_UNHANDLED;
+	}
+	if (exitcode == VMM_VMX_EXIT_APIC_WRITE) {
+		/* VMX has already written the virtual-APIC page. */
+		reg = exitinfo1 & 0xff0U;
+		if (vmm_lapic_write_needs_token(vcpu, reg))
+			return vmm_lapic_try_exit(ncpu, exitcode, exitinfo1, 0);
+		if (reg == VMM_APIC_ICR_HIGH)
+			return VMM_IRQ_HANDLED;
+		return vmm_lapic_write(vcpu, reg, vmm_lapic_load(vcpu, reg)) == 0 ?
+		    VMM_IRQ_HANDLED : VMM_IRQ_UNHANDLED;
+	}
+	if (exitcode == VMM_VMX_EXIT_VEOI) {
+		uint8_t vector = exitinfo1 & 0xffU;
+
+		/* Hardware removed ISR. Only a level EOI needs the IOAPIC. */
+		reg = VMM_APIC_TMR_BASE + (vector / 32) * 16;
+		if (vmm_lapic_load(vcpu, reg) & (1U << (vector % 32)))
+			return vmm_lapic_try_exit(ncpu, exitcode, exitinfo1, 0);
+		vcpu->eoi_dirty |= 1U << (vector / 64);
+		return VMM_IRQ_HANDLED;
+	}
+	return vmm_softirq_vcpu_exit(ncpu, exitcode, exitinfo1, exitinfo2);
 }
 
 const struct vmm_interrupt_ops vmm_softirq_ops = {
@@ -1095,4 +1340,23 @@ const struct vmm_interrupt_ops vmm_softirq_ops = {
 	.vcpu_mmio = vmm_lapic_vcpu_mmio,
 	.vcpu_msr = vmm_lapic_vcpu_msr,
 	.vcpu_exit = vmm_softirq_vcpu_exit,
+};
+
+const struct vmm_interrupt_ops vmm_vmx_apicv_ops = {
+	.machine_create = vmm_lapic_hw_machine_create,
+	.machine_reset = vmm_lapic_machine_reset,
+	.machine_destroy = vmm_lapic_hw_machine_destroy,
+	.irq_raise_msi = vmm_lapic_irq_raise_msi,
+	.irq_set = vmm_lapic_irq_set,
+	.irq_raise_legacy = vmm_lapic_raise_legacy,
+	.vcpu_create = vmm_lapic_vcpu_create,
+	.vcpu_destroy = vmm_lapic_vcpu_destroy,
+	.vcpu_reset = vmm_lapic_vcpu_reset,
+	.vcpu_runnable = vmm_lapic_vcpu_runnable,
+	.vcpu_enter = vmm_vmx_apicv_vcpu_enter,
+	.vcpu_event_result = vmm_lapic_vcpu_event_result,
+	.vcpu_mmio = vmm_lapic_vcpu_mmio,
+	.vcpu_msr = vmm_lapic_vcpu_msr,
+	.vcpu_exit = vmm_vmx_apicv_vcpu_exit,
+	.vcpu_exit_locked = vmm_vmx_apicv_vcpu_exit_locked,
 };

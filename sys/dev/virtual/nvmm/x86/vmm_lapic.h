@@ -27,7 +27,7 @@
  * SUCH DAMAGE.
  */
 
-/* Private software LAPIC state. */
+/* Private LAPIC state. */
 #ifndef VMM_LAPIC_H
 #define VMM_LAPIC_H
 
@@ -105,6 +105,7 @@ struct vmm_lapic_machine {
 	/* MSI takes only this lock; control paths take the token first. */
 	struct spinlock target_lock;
 	const struct vmm_softirq_arch *arch;
+	vm_page_t apic_access_page;
 	struct vmm_ioapic ioapic;
 	struct vmm_lapic *targets[VMM_MAX_APIC_ID + 1];
 };
@@ -117,6 +118,8 @@ struct vmm_lapic {
 	paddr_t apic_page_pa;
 	uint32_t apic_id;
 	uint64_t apic_base;
+	volatile u_long pir[4];		/* APICv requests drained on entry */
+	unsigned int eoi_dirty;		/* VMCS EOI bitmap words to refresh */
 	volatile u_long level[4];	/* IOAPIC requests awaiting acceptance */
 	bool svr_enabled;		/* Last software enable state */
 	bool delivery_pending;
@@ -192,5 +195,11 @@ vmm_lapic_match_icr(struct vmm_lapic *target,
 		return true;	/* All including self. */
 	}
 }
+
+bool vmm_lapic_route_icr_locked(struct vmm_lapic *, uint32_t, uint32_t);
+enum vmm_irq_exit vmm_lapic_try_exit(struct nvmm_cpu *, uint64_t, uint64_t,
+    uint64_t);
+int vmm_lapic_complete_exit(struct nvmm_cpu *, uint64_t, uint64_t, uint64_t,
+    struct nvmm_vcpu_exit *);
 
 #endif /* VMM_LAPIC_H */

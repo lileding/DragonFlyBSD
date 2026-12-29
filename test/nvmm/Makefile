@@ -1,4 +1,4 @@
-TESTS= irqchip notify ioevent irqfd level nmi cr8 paging
+TESTS= irqchip notify ioevent irqfd level nmi cr8 paging contention
 
 all: /tmp/calc-vm ${TESTS}
 
@@ -6,6 +6,7 @@ all: /tmp/calc-vm ${TESTS}
 	cc -g -std=c99 -Wall -Wextra -o ${.TARGET} ${.ALLSRC} -lnvmm
 
 cr8: cr8_guest.S
+contention: contention_guest.S
 paging: paging.h
 
 .for test in ${TESTS}

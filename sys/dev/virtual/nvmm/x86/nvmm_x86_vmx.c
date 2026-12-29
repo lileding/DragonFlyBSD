@@ -30,6 +30,7 @@
 #include "../nvmm_internal.h"
 #ifdef __DragonFly__
 #include "vmm_lapic.h"
+#include "vmm_vmx.h"
 #include "vmm_startup.h"
 static void nvmm_vmx_vcpu_reset_intr(struct nvmm_cpu *);
 #endif
@@ -2461,6 +2462,10 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	int hcpu, ret;
 	int error = 0;
 	bool launched;
+#ifdef __DragonFly__
+	uint64_t qualification = 0;
+	enum vmm_irq_exit irq_exit = VMM_IRQ_UNHANDLED;
+#endif
 
 	vmx_vmcs_enter(vcpu);
 
@@ -2682,10 +2687,22 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			exit->reason = NVMM_VCPU_EXIT_NMI_READY;
 #ifdef __DragonFly__
 			if (mach->irqchip != NULL &&
-			    mach->irqchip->vcpu_exit(vcpu, exitcode, 0, 0))
+			    mach->irqchip->vcpu_exit(vcpu, exitcode, 0, 0) ==
+			    VMM_IRQ_HANDLED)
 				exit->reason = NVMM_VCPU_EXIT_NONE;
 #endif
 			break;
+#ifdef __DragonFly__
+		case VMCS_EXITCODE_APIC_ACCESS:
+		case VMCS_EXITCODE_VEOI:
+		case VMCS_EXITCODE_APIC_WRITE:
+			qualification = vmx_vmread(VMCS_EXIT_QUALIFICATION);
+			irq_exit = vmm_vmx_exit_apicv(vcpu, exitcode,
+			    qualification, exit);
+			if (irq_exit == VMM_IRQ_DEFER)
+				goto leave;
+			break;
+#endif
 		default:
 			vmx_exit_invalid(exit, exitcode);
 			break;
@@ -2700,6 +2717,9 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 	}
 
+#ifdef __DragonFly__
+leave:
+#endif
 	cpudata->vmcs_launched = launched;
 
 	vmx_vcpu_guest_misc_leave(vcpu);
@@ -2718,7 +2738,11 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->exitstate.evt_pending = cpudata->evt_pending;
 
 	vmx_vmcs_leave(vcpu);
-
+#ifdef __DragonFly__
+	if (irq_exit == VMM_IRQ_DEFER)
+		return vmm_lapic_complete_exit(vcpu, exitcode, qualification, 0,
+		    exit);
+#endif
 	return error;
 }
 
@@ -3282,6 +3306,21 @@ vmx_vcpu_init(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 	vmx_vmwrite(VMCS_PROCBASED_CTLS2, vmx_procbased_ctls2);
 	vmx_vmwrite(VMCS_ENTRY_CTLS, vmx_entry_ctls);
 	vmx_vmwrite(VMCS_EXIT_CTLS, vmx_exit_ctls);
+#ifdef __DragonFly__
+	if (mach->irqchip == &vmm_vmx_apicv_ops) {
+		vmx_vmwrite(VMCS_VIRTUAL_APIC, vcpu->lapic->apic_page_pa);
+		vmx_vmwrite(VMCS_APIC_ACCESS,
+		    VM_PAGE_TO_PHYS(mach->lapic->apic_access_page));
+		vmx_vmwrite(VMCS_TPR_THRESHOLD, 0);
+		vmx_vmwrite(VMCS_PROCBASED_CTLS,
+		    (vmx_procbased_ctls | PROC_CTLS_USE_TPR_SHADOW) &
+		    ~(PROC_CTLS_WCR8_EXITING | PROC_CTLS_RCR8_EXITING));
+		vmx_vmwrite(VMCS_PROCBASED_CTLS2,
+		    vmx_procbased_ctls2 |
+		    PROC_CTLS2_VIRT_APIC_ACCESSES | PROC_CTLS2_APIC_REG_VIRT |
+		    PROC_CTLS2_VIRT_INT_DELIVERY);
+	}
+#endif
 
 	/* Allow direct access to certain MSRs. */
 	memset(cpudata->msrbm, 0xFF, MSRBM_SIZE);
@@ -3541,6 +3580,23 @@ vmx_vcpu_configure(struct nvmm_cpu *vcpu, uint64_t op, void *data)
 	case NVMM_VCPU_CONF_MD(NVMM_VCPU_CONF_CPUID):
 		return vmx_vcpu_configure_cpuid(cpudata, data);
 	case NVMM_VCPU_CONF_MD(NVMM_VCPU_CONF_TPR):
+#ifdef __DragonFly__
+		/* Only an explicit TPR notification needs CR8 write exits. */
+		if (vcpu->machine != NULL &&
+		    vcpu->machine->irqchip == &vmm_vmx_apicv_ops) {
+			const struct nvmm_vcpu_conf_tpr *tpr = data;
+			uint64_t ctls;
+
+			vmx_vmcs_enter(vcpu);
+			ctls = vmx_vmread(VMCS_PROCBASED_CTLS);
+			if (tpr->exit_changed)
+				ctls |= PROC_CTLS_WCR8_EXITING;
+			else
+				ctls &= ~PROC_CTLS_WCR8_EXITING;
+			vmx_vmwrite(VMCS_PROCBASED_CTLS, ctls);
+			vmx_vmcs_leave(vcpu);
+		}
+#endif
 		return vmx_vcpu_configure_tpr(cpudata, data);
 	default:
 		return EINVAL;
@@ -3999,6 +4055,16 @@ vmx_init(void)
 	}
 
 	os_ipi_broadcast(vmx_change_cpu, (void *)true);
+#ifdef __DragonFly__
+	vmm_vmx_init(
+	    vmx_check_ctls(MSR_IA32_VMX_PROCBASED_CTLS,
+		MSR_IA32_VMX_TRUE_PROCBASED_CTLS,
+		PROC_CTLS_USE_TPR_SHADOW | PROC_CTLS_ACTIVATE_CTLS2) == 0 &&
+	    vmx_check_ctls(MSR_IA32_VMX_PROCBASED_CTLS2,
+		MSR_IA32_VMX_PROCBASED_CTLS2,
+		PROC_CTLS2_VIRT_APIC_ACCESSES | PROC_CTLS2_APIC_REG_VIRT |
+		PROC_CTLS2_VIRT_INT_DELIVERY) == 0);
+#endif
 	return 0;
 
 error:
@@ -4120,6 +4186,24 @@ const struct nvmm_impl nvmm_x86_vmx = {
 };
 
 #ifdef __DragonFly__
+/* VMCS 64-bit field encodings advance by two per bitmap word. */
+void
+nvmm_vmx_vcpu_set_eoi_exit(unsigned int word, uint64_t mask)
+{
+	vmx_vmwrite(VMCS_EOI_EXIT0 + 2 * word, mask);
+}
+
+void
+nvmm_vmx_vcpu_set_rvi(uint8_t vector)
+{
+	uint64_t status;
+
+	status = vmx_vmread(VMCS_GUEST_INTR_STATUS);
+	/* Preserve SVI and any higher RVI already pending. */
+	if (vector > (status & 0xff))
+		vmx_vmwrite(VMCS_GUEST_INTR_STATUS, (status & ~0xffULL) | vector);
+}
+
 static void
 nvmm_vmx_vcpu_reset_intr(struct nvmm_cpu *vcpu)
 {
@@ -4129,6 +4213,8 @@ nvmm_vmx_vcpu_reset_intr(struct nvmm_cpu *vcpu)
 	vmx_vmcs_enter(vcpu);
 	vmx_vmwrite(VMCS_ENTRY_INTR_INFO, 0);
 	vmx_vmwrite(VMCS_GUEST_INTERRUPTIBILITY, 0);
+	if (vcpu->machine->irqchip == &vmm_vmx_apicv_ops)
+		vmx_vmwrite(VMCS_GUEST_INTR_STATUS, 0);
 	cpudata->gcr8 = 0;
 	vmx_event_waitexit_disable(vcpu, false);
 	vmx_event_waitexit_disable(vcpu, true);

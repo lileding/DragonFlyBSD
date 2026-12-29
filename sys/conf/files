@@ -3080,6 +3080,7 @@ dev/virtual/nvmm/x86/vmm_ioapic.c		optional nvmm
 dev/virtual/nvmm/x86/vmm_lapic.c		optional nvmm
 dev/virtual/nvmm/vmm_machine.c		optional nvmm
 dev/virtual/nvmm/vmm_notify.c		optional nvmm
+dev/virtual/nvmm/x86/vmm_vmx.c		optional nvmm
 
 #
 # virtio support

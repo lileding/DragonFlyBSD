@@ -17,6 +17,7 @@
 #ifdef __x86_64__
 #include "x86/vmm_interrupt.h"
 #include "x86/vmm_pic.h"
+#include "x86/vmm_vmx.h"
 #endif
 
 #define IOAPIC_GPA	0xfec00000ULL
@@ -56,6 +57,7 @@ vmm_machine_configure_irqchip(struct nvmm_machine *m, uint64_t op)
 {
 	vm_map_t map = &m->vm->vm_map;
 	struct vmm_pic *pic;
+	const struct vmm_interrupt_ops *ops;
 	int error;
 
 	if (op == NVMM_MACH_CONF_IRQCHIP_RESET) {
@@ -67,7 +69,6 @@ vmm_machine_configure_irqchip(struct nvmm_machine *m, uint64_t op)
 			if (!vcpu->present)
 				continue;
 			m->irqchip->vcpu_reset(vcpu);
-			nvmm_impl->vcpu_reset_intr(vcpu);
 			vcpu->init_pending = 0;
 			vcpu->sipi_pending = 0;
 			vcpu->wait_sipi = i != 0;
@@ -93,13 +94,14 @@ vmm_machine_configure_irqchip(struct nvmm_machine *m, uint64_t op)
 	pic = vmm_pic_alloc();
 	if (pic == NULL)
 		return ENOMEM;
-	error = vmm_softirq_ops.machine_create(m);
+	ops = vmm_vmx_default_irqchip();
+	error = ops->machine_create(m);
 	if (error) {
 		vmm_pic_free(pic);
 		return error;
 	}
 	m->pic = pic;
-	m->irqchip = &vmm_softirq_ops;
+	m->irqchip = ops;
 	return 0;
 }
 

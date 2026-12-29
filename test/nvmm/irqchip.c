@@ -265,6 +265,12 @@ main(void)
 	assert(nvmm_machine_destroy(&mach) == 0);
 	assert(nvmm_machine_create(&mach) == 0);
 	assert(nvmm_vcpu_create(&mach, 0, &cpu) == 0);
+	/* Reuse the vCPU slot without an IRQchip. CR8 is CPU state only. */
+	assert(nvmm_vcpu_getstate(&mach, &cpu, NVMM_X64_STATE_CRS) == 0);
+	cpu.state->crs[NVMM_X64_CR_CR8] = 7;
+	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_CRS) == 0);
+	assert(nvmm_vcpu_getstate(&mach, &cpu, NVMM_X64_STATE_CRS) == 0);
+	assert(cpu.state->crs[NVMM_X64_CR_CR8] == 7);
 	assert(nvmm_machine_configure(&mach, NVMM_MACH_CONF_IRQCHIP_RESET,
 	    NULL) == -1 && errno == ENOTSUP);
 	assert(nvmm_machine_destroy(&mach) == 0);
