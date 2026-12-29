@@ -51,9 +51,9 @@
 
 static MALLOC_DEFINE(M_VATPIC, "atpic", "bhyve virtual atpic (8259)");
 
-#define	VATPIC_LOCK(vatpic)		mtx_lock_spin(&((vatpic)->mtx))
-#define	VATPIC_UNLOCK(vatpic)		mtx_unlock_spin(&((vatpic)->mtx))
-#define	VATPIC_LOCKED(vatpic)		mtx_owned(&((vatpic)->mtx))
+#define	VMM_PIC_LOCK(vatpic)		mtx_lock_spin(&((vatpic)->mtx))
+#define	VMM_PIC_UNLOCK(vatpic)		mtx_unlock_spin(&((vatpic)->mtx))
+#define	VMM_PIC_LOCKED(vatpic)		mtx_owned(&((vatpic)->mtx))
 
 enum irqstate {
 	IRQSTATE_ASSERT,
@@ -61,7 +61,7 @@ enum irqstate {
 	IRQSTATE_PULSE
 };
 
-struct atpic {
+struct vmm_atpic {
 	bool		ready;
 	int		icw_num;
 	int		rd_cmd_reg;
@@ -83,26 +83,26 @@ struct atpic {
 	bool		intr_raised;
 };
 
-struct vatpic {
+struct vmm_pic {
 	struct vm	*vm;
 	struct mtx	mtx;
-	struct atpic	atpic[2];
+	struct vmm_atpic	atpic[2];
 	uint8_t		elc[2];
 };
 
-#define	VATPIC_CTR0(vatpic, fmt)					\
+#define	VMM_PIC_CTR0(vatpic, fmt)					\
 	VM_CTR0((vatpic)->vm, fmt)
 
-#define	VATPIC_CTR1(vatpic, fmt, a1)					\
+#define	VMM_PIC_CTR1(vatpic, fmt, a1)					\
 	VM_CTR1((vatpic)->vm, fmt, a1)
 
-#define	VATPIC_CTR2(vatpic, fmt, a1, a2)				\
+#define	VMM_PIC_CTR2(vatpic, fmt, a1, a2)				\
 	VM_CTR2((vatpic)->vm, fmt, a1, a2)
 
-#define	VATPIC_CTR3(vatpic, fmt, a1, a2, a3)				\
+#define	VMM_PIC_CTR3(vatpic, fmt, a1, a2, a3)				\
 	VM_CTR3((vatpic)->vm, fmt, a1, a2, a3)
 
-#define	VATPIC_CTR4(vatpic, fmt, a1, a2, a3, a4)			\
+#define	VMM_PIC_CTR4(vatpic, fmt, a1, a2, a3, a4)			\
 	VM_CTR4((vatpic)->vm, fmt, a1, a2, a3, a4)
 
 /*
@@ -113,10 +113,10 @@ struct vatpic {
 	    tmpvar < 8;							\
 	    tmpvar++, pinvar = (pinvar + 1) & 0x7)
 
-static void vatpic_set_pinstate(struct vatpic *vatpic, int pin, bool newstate);
+static void vmm_pic_set_pinstate(struct vmm_pic *vatpic, int pin, bool newstate);
 
 static __inline bool
-master_atpic(struct vatpic *vatpic, struct atpic *atpic)
+vmm_pic_master(struct vmm_pic *vatpic, struct vmm_atpic *atpic)
 {
 
 	if (atpic == &vatpic->atpic[0])
@@ -126,7 +126,7 @@ master_atpic(struct vatpic *vatpic, struct atpic *atpic)
 }
 
 static __inline int
-vatpic_get_highest_isrpin(struct atpic *atpic)
+vmm_pic_get_highest_isrpin(struct vmm_atpic *atpic)
 {
 	int bit, pin;
 	int i;
@@ -150,7 +150,7 @@ vatpic_get_highest_isrpin(struct atpic *atpic)
 }
 
 static __inline int
-vatpic_get_highest_irrpin(struct atpic *atpic)
+vmm_pic_get_highest_irrpin(struct vmm_atpic *atpic)
 {
 	int serviced;
 	int bit, pin, tmp;
@@ -195,20 +195,20 @@ vatpic_get_highest_irrpin(struct atpic *atpic)
 }
 
 static void
-vatpic_notify_intr(struct vatpic *vatpic)
+vmm_pic_notify_intr(struct vmm_pic *vatpic)
 {
-	struct atpic *atpic;
+	struct vmm_atpic *atpic;
 	int pin;
 
-	KASSERT(VATPIC_LOCKED(vatpic), ("vatpic_notify_intr not locked"));
+	KASSERT(VMM_PIC_LOCKED(vatpic), ("vmm_pic_notify_intr not locked"));
 
 	/*
 	 * First check the slave.
 	 */
 	atpic = &vatpic->atpic[1];
 	if (!atpic->intr_raised &&
-	    (pin = vatpic_get_highest_irrpin(atpic)) != -1) {
-		VATPIC_CTR4(vatpic, "atpic slave notify pin = %d "
+	    (pin = vmm_pic_get_highest_irrpin(atpic)) != -1) {
+		VMM_PIC_CTR4(vatpic, "atpic slave notify pin = %d "
 		    "(imr 0x%x irr 0x%x isr 0x%x)", pin,
 		    atpic->mask, atpic->request, atpic->service);
 
@@ -216,10 +216,10 @@ vatpic_notify_intr(struct vatpic *vatpic)
 		 * Cascade the request from the slave to the master.
 		 */
 		atpic->intr_raised = true;
-		vatpic_set_pinstate(vatpic, 2, true);
-		vatpic_set_pinstate(vatpic, 2, false);
+		vmm_pic_set_pinstate(vatpic, 2, true);
+		vmm_pic_set_pinstate(vatpic, 2, false);
 	} else {
-		VATPIC_CTR3(vatpic, "atpic slave no eligible interrupts "
+		VMM_PIC_CTR3(vatpic, "atpic slave no eligible interrupts "
 		    "(imr 0x%x irr 0x%x isr 0x%x)",
 		    atpic->mask, atpic->request, atpic->service);
 	}
@@ -229,8 +229,8 @@ vatpic_notify_intr(struct vatpic *vatpic)
 	 */
 	atpic = &vatpic->atpic[0];
 	if (!atpic->intr_raised &&
-	    (pin = vatpic_get_highest_irrpin(atpic)) != -1) {
-		VATPIC_CTR4(vatpic, "atpic master notify pin = %d "
+	    (pin = vmm_pic_get_highest_irrpin(atpic)) != -1) {
+		VMM_PIC_CTR4(vatpic, "atpic master notify pin = %d "
 		    "(imr 0x%x irr 0x%x isr 0x%x)", pin,
 		    atpic->mask, atpic->request, atpic->service);
 
@@ -263,16 +263,16 @@ vatpic_notify_intr(struct vatpic *vatpic)
 		lapic_set_local_intr(vatpic->vm, NULL, APIC_LVT_LINT0);
 		vioapic_pulse_irq(vatpic->vm, 0);
 	} else {
-		VATPIC_CTR3(vatpic, "atpic master no eligible interrupts "
+		VMM_PIC_CTR3(vatpic, "atpic master no eligible interrupts "
 		    "(imr 0x%x irr 0x%x isr 0x%x)",
 		    atpic->mask, atpic->request, atpic->service);
 	}
 }
 
 static int
-vatpic_icw1(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_icw1(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic icw1 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic icw1 0x%x", val);
 
 	atpic->ready = false;
 
@@ -285,12 +285,12 @@ vatpic_icw1(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 	atpic->smm = 0;
 
 	if ((val & ICW1_SNGL) != 0) {
-		VATPIC_CTR0(vatpic, "vatpic cascade mode required");
+		VMM_PIC_CTR0(vatpic, "vatpic cascade mode required");
 		return (-1);
 	}
 
 	if ((val & ICW1_IC4) == 0) {
-		VATPIC_CTR0(vatpic, "vatpic icw4 required");
+		VMM_PIC_CTR0(vatpic, "vatpic icw4 required");
 		return (-1);
 	}
 
@@ -300,9 +300,9 @@ vatpic_icw1(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static int
-vatpic_icw2(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_icw2(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic icw2 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic icw2 0x%x", val);
 
 	atpic->irq_base = val & 0xf8;
 
@@ -312,9 +312,9 @@ vatpic_icw2(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static int
-vatpic_icw3(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_icw3(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic icw3 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic icw3 0x%x", val);
 
 	atpic->icw_num++;
 
@@ -322,12 +322,12 @@ vatpic_icw3(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static int
-vatpic_icw4(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_icw4(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic icw4 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic icw4 0x%x", val);
 
 	if ((val & ICW4_8086) == 0) {
-		VATPIC_CTR0(vatpic, "vatpic microprocessor mode required");
+		VMM_PIC_CTR0(vatpic, "vatpic microprocessor mode required");
 		return (-1);
 	}
 
@@ -335,10 +335,10 @@ vatpic_icw4(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 		atpic->aeoi = true;
 
 	if ((val & ICW4_SFNM) != 0) {
-		if (master_atpic(vatpic, atpic)) {
+		if (vmm_pic_master(vatpic, atpic)) {
 			atpic->sfn = true;
 		} else {
-			VATPIC_CTR1(vatpic, "Ignoring special fully nested "
+			VMM_PIC_CTR1(vatpic, "Ignoring special fully nested "
 			    "mode on slave atpic: %#x", val);
 		}
 	}
@@ -350,9 +350,9 @@ vatpic_icw4(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static int
-vatpic_ocw1(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_ocw1(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic ocw1 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic ocw1 0x%x", val);
 
 	atpic->mask = val & 0xff;
 
@@ -360,9 +360,9 @@ vatpic_ocw1(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static int
-vatpic_ocw2(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_ocw2(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic ocw2 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic ocw2 0x%x", val);
 
 	atpic->rotate = ((val & OCW2_R) != 0);
 
@@ -374,7 +374,7 @@ vatpic_ocw2(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 			isr_bit = val & 0x7;
 		} else {
 			/* non-specific EOI */
-			isr_bit = vatpic_get_highest_isrpin(atpic);
+			isr_bit = vmm_pic_get_highest_isrpin(atpic);
 		}
 
 		if (isr_bit != -1) {
@@ -392,14 +392,14 @@ vatpic_ocw2(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static int
-vatpic_ocw3(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
+vmm_pic_ocw3(struct vmm_pic *vatpic, struct vmm_atpic *atpic, uint8_t val)
 {
-	VATPIC_CTR1(vatpic, "atpic ocw3 0x%x", val);
+	VMM_PIC_CTR1(vatpic, "atpic ocw3 0x%x", val);
 
 	if (val & OCW3_ESMM) {
 		atpic->smm = val & OCW3_SMM ? 1 : 0;
-		VATPIC_CTR2(vatpic, "%s atpic special mask mode %s",
-		    master_atpic(vatpic, atpic) ? "master" : "slave",
+		VMM_PIC_CTR2(vatpic, "%s atpic special mask mode %s",
+		    vmm_pic_master(vatpic, atpic) ? "master" : "slave",
 		    atpic->smm ?  "enabled" : "disabled");
 	}
 
@@ -415,16 +415,16 @@ vatpic_ocw3(struct vatpic *vatpic, struct atpic *atpic, uint8_t val)
 }
 
 static void
-vatpic_set_pinstate(struct vatpic *vatpic, int pin, bool newstate)
+vmm_pic_set_pinstate(struct vmm_pic *vatpic, int pin, bool newstate)
 {
-	struct atpic *atpic;
+	struct vmm_atpic *atpic;
 	int oldcnt, newcnt;
 	bool level;
 
 	KASSERT(pin >= 0 && pin < 16,
-	    ("vatpic_set_pinstate: invalid pin number %d", pin));
-	KASSERT(VATPIC_LOCKED(vatpic),
-	    ("vatpic_set_pinstate: vatpic is not locked"));
+	    ("vmm_pic_set_pinstate: invalid pin number %d", pin));
+	KASSERT(VMM_PIC_LOCKED(vatpic),
+	    ("vmm_pic_set_pinstate: vatpic is not locked"));
 
 	atpic = &vatpic->atpic[pin >> 3];
 
@@ -436,33 +436,33 @@ vatpic_set_pinstate(struct vatpic *vatpic, int pin, bool newstate)
 	newcnt = atpic->acnt[pin & 0x7];
 
 	if (newcnt < 0) {
-		VATPIC_CTR2(vatpic, "atpic pin%d: bad acnt %d", pin, newcnt);
+		VMM_PIC_CTR2(vatpic, "atpic pin%d: bad acnt %d", pin, newcnt);
 	}
 
 	level = ((vatpic->elc[pin >> 3] & (1 << (pin & 0x7))) != 0);
 
 	if ((oldcnt == 0 && newcnt == 1) || (newcnt > 0 && level == true)) {
 		/* rising edge or level */
-		VATPIC_CTR1(vatpic, "atpic pin%d: asserted", pin);
+		VMM_PIC_CTR1(vatpic, "atpic pin%d: asserted", pin);
 		atpic->request |= (1 << (pin & 0x7));
 	} else if (oldcnt == 1 && newcnt == 0) {
 		/* falling edge */
-		VATPIC_CTR1(vatpic, "atpic pin%d: deasserted", pin);
+		VMM_PIC_CTR1(vatpic, "atpic pin%d: deasserted", pin);
 		if (level)
 			atpic->request &= ~(1 << (pin & 0x7));
 	} else {
-		VATPIC_CTR3(vatpic, "atpic pin%d: %s, ignored, acnt %d",
+		VMM_PIC_CTR3(vatpic, "atpic pin%d: %s, ignored, acnt %d",
 		    pin, newstate ? "asserted" : "deasserted", newcnt);
 	}
 
-	vatpic_notify_intr(vatpic);
+	vmm_pic_notify_intr(vatpic);
 }
 
 static int
-vatpic_set_irqstate(struct vm *vm, int irq, enum irqstate irqstate)
+vmm_pic_set_irqstate(struct vm *vm, int irq, enum irqstate irqstate)
 {
-	struct vatpic *vatpic;
-	struct atpic *atpic;
+	struct vmm_pic *vatpic;
+	struct vmm_atpic *atpic;
 
 	if (irq < 0 || irq > 15)
 		return (EINVAL);
@@ -473,54 +473,54 @@ vatpic_set_irqstate(struct vm *vm, int irq, enum irqstate irqstate)
 	if (atpic->ready == false)
 		return (0);
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 	switch (irqstate) {
 	case IRQSTATE_ASSERT:
-		vatpic_set_pinstate(vatpic, irq, true);
+		vmm_pic_set_pinstate(vatpic, irq, true);
 		break;
 	case IRQSTATE_DEASSERT:
-		vatpic_set_pinstate(vatpic, irq, false);
+		vmm_pic_set_pinstate(vatpic, irq, false);
 		break;
 	case IRQSTATE_PULSE:
-		vatpic_set_pinstate(vatpic, irq, true);
-		vatpic_set_pinstate(vatpic, irq, false);
+		vmm_pic_set_pinstate(vatpic, irq, true);
+		vmm_pic_set_pinstate(vatpic, irq, false);
 		break;
 	default:
-		panic("vatpic_set_irqstate: invalid irqstate %d", irqstate);
+		panic("vmm_pic_set_irqstate: invalid irqstate %d", irqstate);
 	}
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 
 	return (0);
 }
 
 int
-vatpic_assert_irq(struct vm *vm, int irq)
+vmm_pic_assert_irq(struct vm *vm, int irq)
 {
-	return (vatpic_set_irqstate(vm, irq, IRQSTATE_ASSERT));
+	return (vmm_pic_set_irqstate(vm, irq, IRQSTATE_ASSERT));
 }
 
 int
-vatpic_deassert_irq(struct vm *vm, int irq)
+vmm_pic_deassert_irq(struct vm *vm, int irq)
 {
-	return (vatpic_set_irqstate(vm, irq, IRQSTATE_DEASSERT));
+	return (vmm_pic_set_irqstate(vm, irq, IRQSTATE_DEASSERT));
 }
 
 int
-vatpic_pulse_irq(struct vm *vm, int irq)
+vmm_pic_pulse_irq(struct vm *vm, int irq)
 {
-	return (vatpic_set_irqstate(vm, irq, IRQSTATE_PULSE));
+	return (vmm_pic_set_irqstate(vm, irq, IRQSTATE_PULSE));
 }
 
 int
-vatpic_set_irq_trigger(struct vm *vm, int irq, enum vm_intr_trigger trigger)
+vmm_pic_set_irq_trigger(struct vm *vm, int irq, enum vm_intr_trigger trigger)
 {
-	struct vatpic *vatpic;
+	struct vmm_pic *vatpic;
 
 	if (irq < 0 || irq > 15)
 		return (EINVAL);
 
 	/*
-	 * See comment in vatpic_elc_handler.  These IRQs must be
+	 * See comment in vmm_pic_elc_handler.  These IRQs must be
 	 * edge triggered.
 	 */
 	if (trigger == LEVEL_TRIGGER) {
@@ -536,35 +536,35 @@ vatpic_set_irq_trigger(struct vm *vm, int irq, enum vm_intr_trigger trigger)
 
 	vatpic = vm_atpic(vm);
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 
 	if (trigger == LEVEL_TRIGGER)
 		vatpic->elc[irq >> 3] |=  1 << (irq & 0x7);
 	else
 		vatpic->elc[irq >> 3] &=  ~(1 << (irq & 0x7));
 
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 
 	return (0);
 }
 
 void
-vatpic_pending_intr(struct vm *vm, int *vecptr)
+vmm_pic_pending_intr(struct vm *vm, int *vecptr)
 {
-	struct vatpic *vatpic;
-	struct atpic *atpic;
+	struct vmm_pic *vatpic;
+	struct vmm_atpic *atpic;
 	int pin;
 
 	vatpic = vm_atpic(vm);
 
 	atpic = &vatpic->atpic[0];
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 
-	pin = vatpic_get_highest_irrpin(atpic);
+	pin = vmm_pic_get_highest_irrpin(atpic);
 	if (pin == 2) {
 		atpic = &vatpic->atpic[1];
-		pin = vatpic_get_highest_irrpin(atpic);
+		pin = vmm_pic_get_highest_irrpin(atpic);
 	}
 
 	/*
@@ -577,11 +577,11 @@ vatpic_pending_intr(struct vm *vm, int *vecptr)
 	KASSERT(pin >= 0 && pin <= 7, ("%s: invalid pin %d", __func__, pin));
 	*vecptr = atpic->irq_base + pin;
 
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 }
 
 static void
-vatpic_pin_accepted(struct atpic *atpic, int pin)
+vmm_pic_pin_accepted(struct vmm_atpic *atpic, int pin)
 {
 	atpic->intr_raised = false;
 
@@ -597,46 +597,46 @@ vatpic_pin_accepted(struct atpic *atpic, int pin)
 }
 
 void
-vatpic_intr_accepted(struct vm *vm, int vector)
+vmm_pic_intr_accepted(struct vm *vm, int vector)
 {
-	struct vatpic *vatpic;
+	struct vmm_pic *vatpic;
 	int pin;
 
 	vatpic = vm_atpic(vm);
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 
 	pin = vector & 0x7;
 
 	if ((vector & ~0x7) == vatpic->atpic[1].irq_base) {
-		vatpic_pin_accepted(&vatpic->atpic[1], pin);
+		vmm_pic_pin_accepted(&vatpic->atpic[1], pin);
 		/*
 		 * If this vector originated from the slave,
 		 * accept the cascaded interrupt too.
 		 */
-		vatpic_pin_accepted(&vatpic->atpic[0], 2);
+		vmm_pic_pin_accepted(&vatpic->atpic[0], 2);
 	} else {
-		vatpic_pin_accepted(&vatpic->atpic[0], pin);
+		vmm_pic_pin_accepted(&vatpic->atpic[0], pin);
 	}
 
-	vatpic_notify_intr(vatpic);
+	vmm_pic_notify_intr(vatpic);
 
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 }
 
 static int
-vatpic_read(struct vatpic *vatpic, struct atpic *atpic, bool in, int port,
+vmm_pic_read(struct vmm_pic *vatpic, struct vmm_atpic *atpic, bool in, int port,
 	    int bytes, uint32_t *eax)
 {
 	int pin;
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 
 	if (atpic->poll) {
 		atpic->poll = 0;
-		pin = vatpic_get_highest_irrpin(atpic);
+		pin = vmm_pic_get_highest_irrpin(atpic);
 		if (pin >= 0) {
-			vatpic_pin_accepted(atpic, pin);
+			vmm_pic_pin_accepted(atpic, pin);
 			*eax = 0x80 | pin;
 		} else {
 			*eax = 0;
@@ -656,14 +656,14 @@ vatpic_read(struct vatpic *vatpic, struct atpic *atpic, bool in, int port,
 		}
 	}
 
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 
 	return (0);
 
 }
 
 static int
-vatpic_write(struct vatpic *vatpic, struct atpic *atpic, bool in, int port,
+vmm_pic_write(struct vmm_pic *vatpic, struct vmm_atpic *atpic, bool in, int port,
     int bytes, uint32_t *eax)
 {
 	int error;
@@ -672,49 +672,49 @@ vatpic_write(struct vatpic *vatpic, struct atpic *atpic, bool in, int port,
 	error = 0;
 	val = *eax;
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 
 	if (port & ICU_IMR_OFFSET) {
 		switch (atpic->icw_num) {
 		case 2:
-			error = vatpic_icw2(vatpic, atpic, val);
+			error = vmm_pic_icw2(vatpic, atpic, val);
 			break;
 		case 3:
-			error = vatpic_icw3(vatpic, atpic, val);
+			error = vmm_pic_icw3(vatpic, atpic, val);
 			break;
 		case 4:
-			error = vatpic_icw4(vatpic, atpic, val);
+			error = vmm_pic_icw4(vatpic, atpic, val);
 			break;
 		default:
-			error = vatpic_ocw1(vatpic, atpic, val);
+			error = vmm_pic_ocw1(vatpic, atpic, val);
 			break;
 		}
 	} else {
 		if (val & (1 << 4))
-			error = vatpic_icw1(vatpic, atpic, val);
+			error = vmm_pic_icw1(vatpic, atpic, val);
 
 		if (atpic->ready) {
 			if (val & (1 << 3))
-				error = vatpic_ocw3(vatpic, atpic, val);
+				error = vmm_pic_ocw3(vatpic, atpic, val);
 			else
-				error = vatpic_ocw2(vatpic, atpic, val);
+				error = vmm_pic_ocw2(vatpic, atpic, val);
 		}
 	}
 
 	if (atpic->ready)
-		vatpic_notify_intr(vatpic);
+		vmm_pic_notify_intr(vatpic);
 
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 
 	return (error);
 }
 
 int
-vatpic_master_handler(struct vm *vm, bool in, int port, int bytes,
+vmm_pic_master_handler(struct vm *vm, bool in, int port, int bytes,
     uint32_t *eax)
 {
-	struct vatpic *vatpic;
-	struct atpic *atpic;
+	struct vmm_pic *vatpic;
+	struct vmm_atpic *atpic;
 
 	vatpic = vm_atpic(vm);
 	atpic = &vatpic->atpic[0];
@@ -723,18 +723,18 @@ vatpic_master_handler(struct vm *vm, bool in, int port, int bytes,
 		return (-1);
 
 	if (in) {
-		return (vatpic_read(vatpic, atpic, in, port, bytes, eax));
+		return (vmm_pic_read(vatpic, atpic, in, port, bytes, eax));
 	}
 
-	return (vatpic_write(vatpic, atpic, in, port, bytes, eax));
+	return (vmm_pic_write(vatpic, atpic, in, port, bytes, eax));
 }
 
 int
-vatpic_slave_handler(struct vm *vm, bool in, int port, int bytes,
+vmm_pic_slave_handler(struct vm *vm, bool in, int port, int bytes,
     uint32_t *eax)
 {
-	struct vatpic *vatpic;
-	struct atpic *atpic;
+	struct vmm_pic *vatpic;
+	struct vmm_atpic *atpic;
 
 	vatpic = vm_atpic(vm);
 	atpic = &vatpic->atpic[1];
@@ -743,17 +743,17 @@ vatpic_slave_handler(struct vm *vm, bool in, int port, int bytes,
 		return (-1);
 
 	if (in) {
-		return (vatpic_read(vatpic, atpic, in, port, bytes, eax));
+		return (vmm_pic_read(vatpic, atpic, in, port, bytes, eax));
 	}
 
-	return (vatpic_write(vatpic, atpic, in, port, bytes, eax));
+	return (vmm_pic_write(vatpic, atpic, in, port, bytes, eax));
 }
 
 int
-vatpic_elc_handler(struct vm *vm, bool in, int port, int bytes,
+vmm_pic_elc_handler(struct vm *vm, bool in, int port, int bytes,
     uint32_t *eax)
 {
-	struct vatpic *vatpic;
+	struct vmm_pic *vatpic;
 	bool is_master;
 
 	vatpic = vm_atpic(vm);
@@ -762,7 +762,7 @@ vatpic_elc_handler(struct vm *vm, bool in, int port, int bytes,
 	if (bytes != 1)
 		return (-1);
 
-	VATPIC_LOCK(vatpic);
+	VMM_PIC_LOCK(vatpic);
 
 	if (in) {
 		if (is_master)
@@ -786,17 +786,17 @@ vatpic_elc_handler(struct vm *vm, bool in, int port, int bytes,
 			vatpic->elc[1] = (*eax & 0xde);
 	}
 
-	VATPIC_UNLOCK(vatpic);
+	VMM_PIC_UNLOCK(vatpic);
 
 	return (0);
 }
 
-struct vatpic *
-vatpic_init(struct vm *vm)
+struct vmm_pic *
+vmm_pic_init(struct vm *vm)
 {
-	struct vatpic *vatpic;
+	struct vmm_pic *vatpic;
 
-	vatpic = malloc(sizeof(struct vatpic), M_VATPIC, M_WAITOK | M_ZERO);
+	vatpic = malloc(sizeof(struct vmm_pic), M_VATPIC, M_WAITOK | M_ZERO);
 	vatpic->vm = vm;
 
 	mtx_init(&vatpic->mtx, "vatpic lock", NULL, MTX_SPIN);
@@ -805,7 +805,7 @@ vatpic_init(struct vm *vm)
 }
 
 void
-vatpic_cleanup(struct vatpic *vatpic)
+vmm_pic_cleanup(struct vmm_pic *vatpic)
 {
 	mtx_destroy(&vatpic->mtx);
 	free(vatpic, M_VATPIC);
@@ -813,11 +813,11 @@ vatpic_cleanup(struct vatpic *vatpic)
 
 #ifdef BHYVE_SNAPSHOT
 int
-vatpic_snapshot(struct vatpic *vatpic, struct vm_snapshot_meta *meta)
+vmm_pic_snapshot(struct vmm_pic *vatpic, struct vm_snapshot_meta *meta)
 {
 	int ret;
 	int i;
-	struct atpic *atpic;
+	struct vmm_atpic *atpic;
 
 	for (i = 0; i < nitems(vatpic->atpic); i++) {
 		atpic = &vatpic->atpic[i];
