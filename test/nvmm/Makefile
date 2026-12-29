@@ -1,4 +1,4 @@
-TESTS= irqchip notify level nmi cr8 paging
+TESTS= irqchip notify ioevent level nmi cr8 paging
 
 all: /tmp/calc-vm ${TESTS}
 

@@ -180,6 +180,27 @@ struct nvmm_ctl_signal_msi {
 struct nvmm_ctl_notify {
 	int32_t fd;		/* output */
 };
+
+#define NVMM_CTL_IOEVENT_BIND		0x103
+#define NVMM_CTL_IOEVENT_UNBIND		0x104
+
+/* Match the exact start address.  Width is in bytes, not a range. */
+struct nvmm_ctl_ioevent {
+	nvmm_machid_t machid;
+	int32_t fd;
+	uint64_t address;
+	uint64_t value;
+	uint32_t width;
+	uint32_t flags;
+};
+
+#define NVMM_IOEVENT_PIO		__BIT(0)
+#define NVMM_IOEVENT_DATAMATCH		__BIT(1)
+#define NVMM_IO_WIDTH_ANY		0
+#define NVMM_IO_WIDTH_8			1
+#define NVMM_IO_WIDTH_16		2
+#define NVMM_IO_WIDTH_32		4
+#define NVMM_IO_WIDTH_64		8
 #endif
 
 #endif /* _NVMM_IOCTL_H_ */

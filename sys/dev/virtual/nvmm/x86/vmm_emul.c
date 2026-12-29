@@ -286,3 +286,50 @@ vmm_emul_memory(struct nvmm_cpu *cpu, struct nvmm_vcpu_exit *exit)
 		state->gprs[NVMM_X64_GPR_RIP] += instr.len;
 	return 0;
 }
+
+/* Native NVMM may consume a single MOV store, never a partial emulation. */
+bool
+vmm_decode_store(struct nvmm_machine *mach, struct nvmm_vcpu_state *state,
+    const struct nvmm_vcpu_exit *exit, uint32_t *width, uint64_t *value,
+    uint64_t *nextpc)
+{
+	struct x86_instr instr;
+	uint8_t bytes[sizeof(exit->u.mem.inst_bytes)];
+	size_t len = exit->u.mem.inst_len;
+	uint64_t rip = state->gprs[NVMM_X64_GPR_RIP];
+
+	if (len == 0) {
+		uint64_t base = state->segs[NVMM_X64_SEG_CS].attrib.l ?
+		    0 : state->segs[NVMM_X64_SEG_CS].base;
+
+		if (rip > UINT64_MAX - base)
+			return false;
+		len = vmm_fetch_instruction(mach, state, base + rip,
+		    bytes, sizeof(bytes));
+	} else if (len <= sizeof(bytes)) {
+		memcpy(bytes, exit->u.mem.inst_bytes, len);
+	} else {
+		return false;
+	}
+	if (len == 0 || x86_decode(bytes, len, &instr, state) != 0 ||
+	    instr.emul != &x86_emul_mov || instr.legpref.lock ||
+	    instr.legpref.rep || instr.legpref.repn ||
+	    !(instr.opcode->todmo || (instr.opcode->regtorm &&
+	    instr.regmodrm.mod != 3)))
+		return false;
+	*width = instr.operand_size;
+	if ((exit->u.mem.gpa & PAGE_MASK) > PAGE_SIZE - *width)
+		return false;
+	if (instr.src.type == STORE_REG) {
+		const struct x86_reg *reg = instr.src.u.reg;
+
+		*value = __SHIFTOUT(state->gprs[reg->num], reg->mask);
+	} else if (instr.src.type == STORE_IMM) {
+		/* DATAMATCH compares the store, not the extended immediate. */
+		*value = instr.src.u.imm.data & size_to_mask(*width);
+	} else {
+		return false;
+	}
+	*nextpc = rip + instr.len;
+	return true;
+}

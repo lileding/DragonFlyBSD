@@ -12,6 +12,7 @@
 #include <vm/vm_map.h>
 
 #include "vmm_internal.h"
+#include "vmm_notify.h"
 #ifdef __x86_64__
 #include "x86/vmm_interrupt.h"
 #include "x86/vmm_pic.h"
@@ -81,7 +82,7 @@ vmm_machine_configure_irqchip(struct nvmm_machine *m, uint64_t op)
 	}
 	if (m->irqchip != NULL)
 		return EALREADY;
-	if (m->ncpus != 0 ||
+	if (m->ncpus != 0 || vmm_notify_conflicts(m) ||
 	    vm_map_check_protection(map, IOAPIC_GPA, IOAPIC_GPA + PAGE_SIZE,
 	    VM_PROT_NONE, FALSE) ||
 	    vm_map_check_protection(map, LAPIC_GPA, LAPIC_GPA + PAGE_SIZE,

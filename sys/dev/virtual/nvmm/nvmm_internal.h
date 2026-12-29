@@ -52,6 +52,8 @@ struct nvmm_owner {
 	pid_t pid;
 #ifdef __DragonFly__
 	volatile u_int refs;
+	os_rwl_t lock;
+	LIST_HEAD(, vmm_binding) bindings;
 #endif
 };
 

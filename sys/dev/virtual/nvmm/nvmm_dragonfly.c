@@ -309,6 +309,8 @@ vmm_owner_drop(struct nvmm_owner *owner)
 	if (owner != &nvmm_root_owner) {
 		if (!refcount_release(&owner->refs))
 			return;
+		KKASSERT(LIST_EMPTY(&owner->bindings));
+		os_rwl_destroy(&owner->lock);
 		os_mem_free(owner, sizeof(*owner));
 	}
 	lwkt_gettoken(&owner_token);
@@ -365,6 +367,8 @@ dfbsd_nvmm_open(struct dev_open_args *ap)
 		owner->pid = curthread->td_proc->p_pid;
 #ifdef __DragonFly__
 		refcount_init(&owner->refs, 1);
+		os_rwl_init(&owner->lock);
+		LIST_INIT(&owner->bindings);
 #endif
 	}
 

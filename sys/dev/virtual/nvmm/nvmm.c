@@ -31,6 +31,7 @@
 #include "nvmm_ioctl.h"
 #ifdef __DragonFly__
 #include "vmm_internal.h"
+#include "vmm_notify.h"
 #endif
 
 static struct nvmm_machine machines[NVMM_MAX_MACHINES];
@@ -274,6 +275,9 @@ nvmm_do_machine_destroy(struct nvmm_machine *mach)
 	int error;
 	size_t i;
 
+#ifdef __DragonFly__
+	vmm_notify_clear(mach);
+#endif
 	for (i = 0; i < NVMM_MAX_VCPUS; i++) {
 		error = nvmm_vcpu_get(mach, i, &vcpu);
 		if (error)
@@ -347,7 +351,9 @@ nvmm_machine_configure(struct nvmm_owner *owner,
 		error = nvmm_machine_get(owner, args->machid, &mach, true);
 		if (error)
 			return error;
+		os_rwl_wlock(&owner->lock);
 		error = vmm_machine_configure_irqchip(mach, args->op);
+		os_rwl_unlock(&owner->lock);
 		nvmm_machine_put(mach);
 		return error;
 	}
@@ -590,6 +596,9 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 				return ret;
 			goto handled;
 		}
+		if (exit->reason == NVMM_VCPU_EXIT_IO && !exit->u.io.in &&
+		    vmm_notify_ioevent(mach, vcpu, exit))
+			goto handled;
 #endif
 		/* Process nested page faults. */
 		if (__predict_true(exit->reason != NVMM_VCPU_EXIT_MEMORY)) {
@@ -599,6 +608,11 @@ nvmm_do_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 		if (os_vmspace_fault(vm, exit->u.mem.gpa, exit->u.mem.prot)) {
+#ifdef __DragonFly__
+			if (exit->u.mem.prot == PROT_WRITE &&
+			    vmm_notify_ioevent(mach, vcpu, exit))
+				goto handled;
+#endif
 			break;
 		}
 
@@ -995,6 +1009,7 @@ nvmm_ctl_device(struct nvmm_owner *owner, const struct nvmm_ioc_ctl *args,
 		nvmm_machid_t machid;
 		struct nvmm_ctl_irq_line line;
 		struct nvmm_ctl_signal_msi msi;
+		struct nvmm_ctl_ioevent io;
 	} req;
 	struct nvmm_machine *mach;
 	int error;
@@ -1007,7 +1022,9 @@ nvmm_ctl_device(struct nvmm_owner *owner, const struct nvmm_ioc_ctl *args,
 	error = nvmm_machine_get(owner, req.machid, &mach, false);
 	if (error)
 		return error;
-	if (args->op == NVMM_CTL_IRQ_LINE)
+	if (args->op == NVMM_CTL_IOEVENT_BIND || args->op == NVMM_CTL_IOEVENT_UNBIND)
+		error = vmm_notify_ctl(mach, args->op, &req.io);
+	else if (args->op == NVMM_CTL_IRQ_LINE)
 		error = vmm_machine_pc_irq(mach, req.line.irq, req.line.level);
 	else if ((req.msi.address >> 20) != 0xfee)
 		error = EINVAL;
@@ -1030,6 +1047,10 @@ nvmm_ctl(struct nvmm_owner *owner, struct nvmm_ioc_ctl *args)
 	case NVMM_CTL_SIGNAL_MSI:
 		return nvmm_ctl_device(owner, args,
 		    sizeof(struct nvmm_ctl_signal_msi));
+	case NVMM_CTL_IOEVENT_BIND:
+	case NVMM_CTL_IOEVENT_UNBIND:
+		return nvmm_ctl_device(owner, args,
+		    sizeof(struct nvmm_ctl_ioevent));
 #endif
 	case NVMM_CTL_MACH_INFO:
 		return nvmm_ctl_mach_info(owner, args);

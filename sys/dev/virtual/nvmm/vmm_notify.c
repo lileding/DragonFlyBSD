@@ -26,6 +26,7 @@
 
 #include "vmm_internal.h"
 #include "vmm_notify.h"
+#include "x86/vmm_emul.h"
 
 struct vmm_notify {
 	struct nvmm_owner *owner;
@@ -282,11 +283,227 @@ vmm_notify_filter_read(struct knote *kn, long hint)
 	return ready;
 }
 
+struct vmm_binding {
+	LIST_ENTRY(vmm_binding) link;
+	struct vmm_notify *notify;
+	struct nvmm_machine *machine;
+	struct nvmm_ctl_ioevent match;
+};
+
+/* The owner writer drains dispatchers, including sleeps in KNOTE. */
+static void
+vmm_notify_remove(struct vmm_binding *binding)
+{
+	LIST_REMOVE(binding, link);
+	kfree(binding, M_NVMM);
+}
+
+static bool
+vmm_notify_reserved(const struct nvmm_ctl_ioevent *req)
+{
+	bool pio = (req->flags & NVMM_IOEVENT_PIO) != 0;
+	uint64_t size = req->width ? req->width : (pio ? 4 : 8);
+
+	return vmm_irqchip_reserved(pio, req->address, req->address + size);
+}
+
+/* Check the reverse ordering too: a doorbell registered before IRQchip. */
+bool
+vmm_notify_conflicts(struct nvmm_machine *mach)
+{
+	struct vmm_binding *binding;
+
+	LIST_FOREACH(binding, &mach->owner->bindings, link) {
+		if (binding->machine == mach && vmm_notify_reserved(&binding->match))
+			return true;
+	}
+	return false;
+}
+
+void
+vmm_notify_clear(struct nvmm_machine *mach)
+{
+	struct nvmm_owner *owner = mach->owner;
+	struct vmm_binding *binding, *next;
+
+	if (owner == &nvmm_root_owner)
+		return;
+	os_rwl_wlock(&owner->lock);
+	LIST_FOREACH_MUTABLE(binding, &owner->bindings, link, next) {
+		if (binding->machine == mach)
+			vmm_notify_remove(binding);
+	}
+	os_rwl_unlock(&owner->lock);
+}
+
+static int
+vmm_notify_bind(struct nvmm_machine *mach, struct vmm_notify *notify,
+    const struct nvmm_ctl_ioevent *req)
+{
+	struct vmm_binding *binding;
+	const struct nvmm_ctl_ioevent *match;
+	bool pio = (req->flags & NVMM_IOEVENT_PIO) != 0;
+	bool data = (req->flags & NVMM_IOEVENT_DATAMATCH) != 0;
+	uint32_t width = req->width;
+
+	if (req->flags & ~(NVMM_IOEVENT_PIO | NVMM_IOEVENT_DATAMATCH))
+		return EINVAL;
+	if (width != 0 && width != 1 && width != 2 && width != 4 && width != 8)
+		return EINVAL;
+	if (data && (!width || (width < 8 && req->value >> (8 * width))))
+		return EINVAL;
+	if (pio && (req->address > UINT16_MAX || width > 4 ||
+	    req->address + width > 0x10000))
+		return EINVAL;
+	if (!pio && (req->address >= mach->gpa_end ||
+	    width > mach->gpa_end - req->address))
+		return EINVAL;
+	if (mach->irqchip != NULL && vmm_notify_reserved(req))
+		return EBUSY;
+
+	LIST_FOREACH(binding, &notify->owner->bindings, link) {
+		match = &binding->match;
+		if (binding->machine != mach || match->address != req->address ||
+		    ((match->flags ^ req->flags) & NVMM_IOEVENT_PIO))
+			continue;
+		if (width && match->width && width != match->width)
+			continue;
+		if (data && (match->flags & NVMM_IOEVENT_DATAMATCH) &&
+		    req->value != match->value)
+			continue;
+		return EEXIST;
+	}
+
+	binding = os_mem_alloc(sizeof(*binding));
+	binding->notify = notify;
+	binding->machine = mach;
+	binding->match = *req;
+	LIST_INSERT_HEAD(&notify->owner->bindings, binding, link);
+	return 0;
+}
+
+static int
+vmm_notify_unbind(struct nvmm_machine *mach, struct vmm_notify *notify,
+    const struct nvmm_ctl_ioevent *req)
+{
+	struct vmm_binding *binding;
+	const struct nvmm_ctl_ioevent *match;
+
+	LIST_FOREACH(binding, &notify->owner->bindings, link) {
+		match = &binding->match;
+		if (binding->notify == notify && binding->machine == mach &&
+		    match->address == req->address && match->flags == req->flags &&
+		    match->width == req->width &&
+		    (!(req->flags & NVMM_IOEVENT_DATAMATCH) || match->value == req->value)) {
+			vmm_notify_remove(binding);
+			return 0;
+		}
+	}
+	return ENOENT;
+}
+
+/*
+ * Both backends provide the register state for I/O and memory exits.
+ * Decode only after an address hit. Leave the raw exit and RIP intact
+ * unless a binding consumed the entire instruction.
+ */
+bool
+vmm_notify_ioevent(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
+    const struct nvmm_vcpu_exit *exit)
+{
+	struct nvmm_owner *owner = mach->owner;
+	struct vmm_binding *binding;
+	const struct nvmm_ctl_ioevent *match;
+	bool pio = exit->reason == NVMM_VCPU_EXIT_IO;
+	uint64_t address, value, nextpc;
+	uint32_t width = 0;
+	bool handled = false;
+
+	/* The control fd holds one reference; every notify fd holds another. */
+	if (owner == &nvmm_root_owner || atomic_load_int(&owner->refs) == 1)
+		return false;
+	if (pio) {
+		width = exit->u.io.operand_size;
+		if (exit->u.io.str || exit->u.io.rep ||
+		    (width != 1 && width != 2 && width != 4))
+			return false;
+		address = exit->u.io.port;
+		value = vcpu->comm->state.gprs[NVMM_X64_GPR_RAX] &
+		    ((1ULL << (width * NBBY)) - 1);
+		nextpc = exit->u.io.npc;
+	} else {
+		address = exit->u.mem.gpa;
+	}
+
+	os_rwl_rlock(&owner->lock);
+	LIST_FOREACH(binding, &owner->bindings, link) {
+		match = &binding->match;
+		if (binding->machine != mach || match->address != address ||
+		    ((match->flags & NVMM_IOEVENT_PIO) != 0) != pio)
+			continue;
+		if (!width && !vmm_decode_store(mach, &vcpu->comm->state,
+		    exit, &width, &value, &nextpc))
+			break;
+		if (match->width && match->width != width)
+			continue;
+		if ((match->flags & NVMM_IOEVENT_DATAMATCH) && match->value != value)
+			continue;
+
+		/* A saturated counter already has a wakeup pending. */
+		vmm_notify_add(binding->notify, 1);
+		vcpu->comm->state.gprs[NVMM_X64_GPR_RIP] = nextpc;
+		vmm_vcpu_push_state(vcpu, NVMM_X64_STATE_GPRS);
+		handled = true;
+		break;
+	}
+	os_rwl_unlock(&owner->lock);
+	return handled;
+}
+
+int
+vmm_notify_ctl(struct nvmm_machine *mach, int op,
+    const struct nvmm_ctl_ioevent *req)
+{
+	struct vmm_notify *notify;
+	struct file *fp;
+	int error = EBADF;
+
+	fp = holdfp(curthread, req->fd, -1);
+	if (fp == NULL)
+		return EBADF;
+	if (fp->f_ops != &vmm_notify_fileops)
+		goto out;
+	error = devfs_get_cdevpriv(fp, (void **)&notify);
+	if (error)
+		goto out;
+	if (notify->owner != mach->owner) {
+		error = EPERM;
+		goto out;
+	}
+	os_rwl_wlock(&notify->owner->lock);
+	if (op == NVMM_CTL_IOEVENT_BIND)
+		error = vmm_notify_bind(mach, notify, req);
+	else
+		error = vmm_notify_unbind(mach, notify, req);
+	os_rwl_unlock(&notify->owner->lock);
+out:
+	fdrop(fp);
+	return error;
+}
+
 static void
 vmm_notify_destroy(void *arg)
 {
 	struct vmm_notify *notify = arg;
 	struct nvmm_owner *owner = notify->owner;
+	struct vmm_binding *binding, *next;
+
+	os_rwl_wlock(&owner->lock);
+	LIST_FOREACH_MUTABLE(binding, &owner->bindings, link, next) {
+		if (binding->notify == notify)
+			vmm_notify_remove(binding);
+	}
+	os_rwl_unlock(&owner->lock);
 
 	lwkt_token_uninit(&notify->token);
 	kfree(notify, M_NVMM);
