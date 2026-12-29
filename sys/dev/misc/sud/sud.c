@@ -25,6 +25,8 @@
 #include <sys/sud.h>
 #include <sys/tls.h>
 #include <sys/exec.h>
+#include <sys/signalvar.h>
+#include <sys/unistd.h>
 #include <vm/vm.h>
 #include <machine/pmap.h>
 #include <machine/vmparam.h>
@@ -36,10 +38,21 @@
 
 #define SUD_SV_SIZE	560	/* > SYS_MAXSYSCALL (556) and Linux x86_64 nr */
 
+struct sud_lwp {
+	LIST_ENTRY(sud_lwp)		link;
+	struct lwp			*lwp;
+	struct sud_thread_config	tcfg;
+};
+
+LIST_HEAD(sud_lwp_head, sud_lwp);
+
 struct sud_proc {
 	LIST_ENTRY(sud_proc)	link;
 	struct proc		*proc;
 	struct sysentvec	*orig_sysent;
+	int			has_proc_cfg;
+	int			nlwps;
+	struct sud_lwp_head	lwps;
 	struct sud_config	cfg;
 };
 
@@ -77,6 +90,42 @@ sud_find_locked(struct proc *p)
 	return (NULL);
 }
 
+static struct sud_lwp *
+sud_lwp_find_locked(struct sud_proc *sp, struct lwp *lp)
+{
+	struct sud_lwp *sl;
+
+	LIST_FOREACH(sl, &sp->lwps, link) {
+		if (sl->lwp == lp)
+			return (sl);
+	}
+	return (NULL);
+}
+
+static void
+sud_detach_all_lwps_locked(struct sud_proc *sp, struct sud_lwp_head *out)
+{
+	struct sud_lwp *sl;
+
+	LIST_INIT(out);
+	while ((sl = LIST_FIRST(&sp->lwps)) != NULL) {
+		LIST_REMOVE(sl, link);
+		LIST_INSERT_HEAD(out, sl, link);
+	}
+	sp->nlwps = 0;
+}
+
+static void
+sud_free_lwps(struct sud_lwp_head *head)
+{
+	struct sud_lwp *sl;
+
+	while ((sl = LIST_FIRST(head)) != NULL) {
+		LIST_REMOVE(sl, link);
+		kfree(sl, M_SUD);
+	}
+}
+
 static __inline uintptr_t
 sud_get_gsbase(struct thread *td)
 {
@@ -87,10 +136,13 @@ static void
 sud_cleanup_exec(struct proc *p)
 {
 	struct sud_proc *sp;
+	struct sud_lwp_head dead_lwps;
 
+	LIST_INIT(&dead_lwps);
 	lockmgr(&sud_lock, LK_EXCLUSIVE);
 	sp = sud_find_locked(p);
 	if (sp != NULL) {
+		sud_detach_all_lwps_locked(sp, &dead_lwps);
 		if (p->p_sysent == &sud_sysvec)
 			__atomic_store_n(&p->p_sysent, sp->orig_sysent,
 			    __ATOMIC_RELEASE);
@@ -99,110 +151,73 @@ sud_cleanup_exec(struct proc *p)
 	}
 	lockmgr(&sud_lock, LK_RELEASE);
 
+	sud_free_lwps(&dead_lwps);
 	if (sp != NULL)
 		kfree(sp, M_SUD);
 }
 
 static int
-sud_dispatch_syscall(struct sysmsg *sysmsg, const void *argp __unused)
+sud_remove_lwp(struct proc *p, struct lwp *lp)
 {
-	struct thread *td = curthread;
-	struct proc *p = td->td_proc;
-	struct trapframe *frame = sysmsg->sysmsg_frame;
 	struct sud_proc *sp;
-	struct sud_config cfg;
-	int found = 0;
-	int dispatch = 0;
-	u_int i;
+	struct sud_proc *dead_sp = NULL;
+	struct sud_lwp *sl = NULL;
 
-	lockmgr(&sud_lock, LK_SHARED);
+	lockmgr(&sud_lock, LK_EXCLUSIVE);
 	sp = sud_find_locked(p);
-	if (sp != NULL) {
-		cfg = sp->cfg;
-		found = 1;
+	if (sp != NULL && sp->nlwps > 0) {
+		sl = sud_lwp_find_locked(sp, lp);
+		if (sl != NULL) {
+			LIST_REMOVE(sl, link);
+			sp->nlwps--;
+			if (!sp->has_proc_cfg && sp->nlwps == 0) {
+				if (p->p_sysent == &sud_sysvec)
+					__atomic_store_n(&p->p_sysent,
+					    sp->orig_sysent, __ATOMIC_RELEASE);
+				LIST_REMOVE(sp, link);
+				sud_active_procs--;
+				dead_sp = sp;
+			}
+		}
 	}
 	lockmgr(&sud_lock, LK_RELEASE);
 
-	if (found) {
-		uint64_t rip = (uint64_t)frame->tf_rip;
-		int in_range = 0;
-		for (i = 0; i < cfg.nranges && i < SUD_MAX_RANGES; i++) {
-			if (rip >= cfg.ranges[i].start &&
-			    rip < cfg.ranges[i].end) {
-				in_range = 1;
-				break;
-			}
-		}
-		if (cfg.flags & SUD_FLAG_EXCLUDE_RANGES) {
-			uint64_t sigcode_lo = trunc_page64(
-			    (uint64_t)PS_STRINGS - 65536ULL);
-			if (rip >= sigcode_lo)
-				in_range = 1;
-			dispatch = !in_range;
-		} else {
-			dispatch = in_range;
-		}
-		if (dispatch && (cfg.flags & SUD_FLAG_CHECK_GS_SELECTOR)) {
-			uintptr_t gsbase = sud_get_gsbase(td);
-			if (gsbase != 0) {
-				uint8_t sel = 0;
-				if (copyin((const void *)(uintptr_t)(
-				    (uint64_t)gsbase + cfg.selector_offset),
-				    &sel, sizeof(sel)) == 0 && sel != 0) {
-					dispatch = 0;
-				}
-			}
+	if (sl == NULL)
+		return (ENOENT);
+	kfree(sl, M_SUD);
+	if (dead_sp != NULL)
+		kfree(dead_sp, M_SUD);
+	return (0);
+}
+
+static int
+sud_check_ranges(uint64_t rip, const struct sud_range *ranges,
+    u_int nranges, int exclude)
+{
+	int in_range = 0;
+	u_int i;
+
+	for (i = 0; i < nranges && i < SUD_MAX_RANGES; i++) {
+		if (rip >= ranges[i].start && rip < ranges[i].end) {
+			in_range = 1;
+			break;
 		}
 	}
-
-	if (!dispatch) {
-		u_int code = (u_int)frame->tf_rax;
-		const struct sysent *real_callp;
-		const void *real_argp;
-
-		if (code >= (u_int)SYS_MAXSYSCALL)
-			return (ENOSYS);
-
-		real_callp = &sysent[code];
-		real_argp = (const void *)&frame->tf_rdi;
-
-		if (__predict_false(real_callp->sy_narg > 6)) {
-			register_t *argsdst = (register_t *)&sysmsg->extargs;
-			caddr_t params;
-			int error;
-
-			const register_t *src = (const register_t *)real_argp;
-			for (i = 0; i < 6; i++)
-				argsdst[i] = src[i];
-			params = (caddr_t)frame->tf_rsp + sizeof(register_t);
-			error = copyin(params, &argsdst[6],
-			    (real_callp->sy_narg - 6) * sizeof(register_t));
-			if (error != 0)
-				return (error);
-			real_argp = (const void *)argsdst;
-		}
-		int error = (*real_callp->sy_call)(sysmsg, real_argp);
-		if (found && (code == SYS_execve || code == SYS_fexecve) &&
-		    (error == 0 || error == EJUSTRETURN)) {
-			sud_cleanup_exec(p);
-		}
-		return (error);
+	if (exclude) {
+		uint64_t sigcode_lo = trunc_page64(
+		    (uint64_t)PS_STRINGS - 65536ULL);
+		if (rip >= sigcode_lo)
+			in_range = 1;
+		return (!in_range);
 	}
+	return (in_range);
+}
 
-	/*
-	 * Dispatch guest syscall back to userspace handler on the host stack.
-	 */
-	uint64_t host_rsp = 0;
-	uintptr_t gsbase = sud_get_gsbase(td);
-	if (gsbase != 0) {
-		if (copyin((const void *)(uintptr_t)(
-		    (uint64_t)gsbase + cfg.stack_offset),
-		    &host_rsp, sizeof(host_rsp)) != 0)
-			return (EFAULT);
-	} else {
-		host_rsp = cfg.fallback_stack;
-	}
-
+static int
+sud_dispatch_trampoline(struct trapframe *frame, uint64_t handler_rip,
+    uint64_t host_rsp, int set_gs_selector, uintptr_t gsbase,
+    uint64_t selector_offset)
+{
 	if (host_rsp == 0)
 		return (EFAULT);
 
@@ -229,20 +244,199 @@ sud_dispatch_syscall(struct sysmsg *sysmsg, const void *argp __unused)
 	if (copyout(&uf, (void *)(uintptr_t)dst, sizeof(uf)) != 0)
 		return (EFAULT);
 
-	if ((cfg.flags & SUD_FLAG_CHECK_GS_SELECTOR) && gsbase != 0) {
+	if (set_gs_selector && gsbase != 0) {
 		uint8_t one = 1;
 		if (copyout(&one, (void *)(uintptr_t)(
-		    (uint64_t)gsbase + cfg.selector_offset),
+		    (uint64_t)gsbase + selector_offset),
 		    sizeof(one)) != 0)
 			return (EFAULT);
 	}
 
-	frame->tf_rip = (register_t)cfg.handler_rip;
+	frame->tf_rip = (register_t)handler_rip;
 	frame->tf_rsp = (register_t)dst;
 	frame->tf_rdi = (register_t)dst;
 	frame->tf_rflags &= ~PSL_D;
 
 	return (EJUSTRETURN);
+}
+
+static int
+sud_try_dispatch(struct trapframe *frame, struct thread *td, struct proc *p,
+    int *found_out, int *has_thread_out)
+{
+	struct sud_proc *sp;
+	struct sud_lwp *sl;
+	union {
+		struct sud_config		cfg;
+		struct sud_thread_config	tcfg;
+	} u;
+	int found = 0;
+	int has_proc_cfg = 0;
+	int has_thread_cfg = 0;
+	int dispatch = 0;
+
+	lockmgr(&sud_lock, LK_SHARED);
+	sp = sud_find_locked(p);
+	if (sp != NULL) {
+		found = 1;
+		if (sp->nlwps > 0) {
+			sl = sud_lwp_find_locked(sp, td->td_lwp);
+			if (sl != NULL) {
+				u.tcfg = sl->tcfg;
+				has_thread_cfg = 1;
+			}
+		}
+		if (!has_thread_cfg && sp->has_proc_cfg) {
+			u.cfg = sp->cfg;
+			has_proc_cfg = 1;
+		}
+	}
+	lockmgr(&sud_lock, LK_RELEASE);
+
+	*found_out = found;
+	*has_thread_out = has_thread_cfg;
+
+	if (has_thread_cfg) {
+		uint64_t rip = (uint64_t)frame->tf_rip;
+		int excl = (u.tcfg.flags & SUD_TFLAG_EXCLUDE_RANGES) != 0;
+
+		dispatch = sud_check_ranges(rip, u.tcfg.ranges,
+		    u.tcfg.nranges, excl);
+		if (dispatch && (u.tcfg.flags & SUD_TFLAG_SELECTOR_PTR)) {
+			uint8_t sel = 0;
+			if (copyin((const void *)(uintptr_t)u.tcfg.selector_addr,
+			    &sel, sizeof(sel)) != 0) {
+				sigexit(td->td_lwp, SIGSYS);
+			}
+			if (sel == SUD_SELECTOR_ALLOW) {
+				dispatch = 0;
+			} else if (sel != SUD_SELECTOR_BLOCK) {
+				sigexit(td->td_lwp, SIGSYS);
+			}
+		}
+		if (dispatch) {
+			if (u.tcfg.flags & SUD_TFLAG_DELIVER_SIGSYS) {
+				/*
+				 * Restore hardware syscall register state for
+				 * Wine / Linux-style SIGSYS handlers.
+				 */
+				frame->tf_r10 = frame->tf_rcx;
+				frame->tf_rcx = frame->tf_rip;
+				frame->tf_r11 = frame->tf_rflags;
+				frame->tf_addr = frame->tf_rip;
+				trapsignal(td->td_lwp, SIGSYS,
+				    SUD_SI_USER_DISPATCH);
+				return (EJUSTRETURN);
+			}
+			return (sud_dispatch_trampoline(frame,
+			    u.tcfg.handler_rip, u.tcfg.fallback_stack,
+			    0, 0, 0));
+		}
+	} else if (has_proc_cfg) {
+		uint64_t rip = (uint64_t)frame->tf_rip;
+		int excl = (u.cfg.flags & SUD_FLAG_EXCLUDE_RANGES) != 0;
+
+		dispatch = sud_check_ranges(rip, u.cfg.ranges,
+		    u.cfg.nranges, excl);
+		if (dispatch && (u.cfg.flags & SUD_FLAG_CHECK_GS_SELECTOR)) {
+			uintptr_t gsbase = sud_get_gsbase(td);
+			if (gsbase != 0) {
+				uint8_t sel = 0;
+				if (copyin((const void *)(uintptr_t)(
+				    (uint64_t)gsbase + u.cfg.selector_offset),
+				    &sel, sizeof(sel)) == 0 && sel != 0) {
+					dispatch = 0;
+				}
+			}
+		}
+		if (dispatch) {
+			uint64_t host_rsp = 0;
+			uintptr_t gsbase = sud_get_gsbase(td);
+			if (gsbase != 0) {
+				if (copyin((const void *)(uintptr_t)(
+				    (uint64_t)gsbase + u.cfg.stack_offset),
+				    &host_rsp, sizeof(host_rsp)) != 0)
+					return (EFAULT);
+			} else {
+				host_rsp = u.cfg.fallback_stack;
+			}
+			return (sud_dispatch_trampoline(frame,
+			    u.cfg.handler_rip, host_rsp,
+			    (u.cfg.flags & SUD_FLAG_CHECK_GS_SELECTOR) != 0,
+			    gsbase, u.cfg.selector_offset));
+		}
+	}
+
+	return (0);
+}
+
+static int
+sud_dispatch_syscall(struct sysmsg *sysmsg, const void *argp __unused)
+{
+	struct thread *td = curthread;
+	struct proc *p = td->td_proc;
+	struct trapframe *frame = sysmsg->sysmsg_frame;
+	int found = 0;
+	int has_thread_cfg = 0;
+	int error;
+	u_int i;
+
+	error = sud_try_dispatch(frame, td, p, &found, &has_thread_cfg);
+	if (error != 0)
+		return (error);
+
+	u_int code = (u_int)frame->tf_rax;
+	const struct sysent *real_callp;
+	const void *real_argp;
+	u_int regcnt;
+
+	/*
+	 * Handle indirect syscalls (SYS_syscall / SYS___syscall, used by
+	 * DragonFly libc mmap/lseek/pread/pwrite) directly against sysent[]
+	 * instead of calling sys_xsyscall(), which re-dispatches through
+	 * p->p_sysent->sv_table[] and would recurse infinitely into SUD.
+	 */
+	if (__predict_false(code == SYS_syscall || code == SYS___syscall)) {
+		code = (u_int)frame->tf_rdi;
+		if (code == SYS_syscall || code == SYS___syscall)
+			return (ENOSYS);
+		real_argp = (const void *)(&frame->tf_rdi + 1);
+		regcnt = 5;
+	} else {
+		real_argp = (const void *)&frame->tf_rdi;
+		regcnt = 6;
+	}
+
+	if (code >= (u_int)SYS_MAXSYSCALL)
+		return (ENOSYS);
+
+	if (has_thread_cfg && code == SYS_extexit &&
+	    (((int)*(const register_t *)real_argp) & EXTEXIT_LWP)) {
+		sud_remove_lwp(p, td->td_lwp);
+	}
+
+	real_callp = &sysent[code];
+
+	if (__predict_false(real_callp->sy_narg > (int)regcnt)) {
+		register_t *argsdst = (register_t *)&sysmsg->extargs;
+		caddr_t params;
+
+		const register_t *src = (const register_t *)real_argp;
+		for (i = 0; i < regcnt; i++)
+			argsdst[i] = src[i];
+		params = (caddr_t)frame->tf_rsp + sizeof(register_t);
+		error = copyin(params, &argsdst[regcnt],
+		    (real_callp->sy_narg - (int)regcnt) * sizeof(register_t));
+		if (error != 0)
+			return (error);
+		real_argp = (const void *)argsdst;
+	}
+	error = (*real_callp->sy_call)(sysmsg, real_argp);
+	if (found && (code == SYS_execve || code == SYS_fexecve) &&
+	    (error == 0 || error == EJUSTRETURN)) {
+		sud_cleanup_exec(p);
+	}
+	return (error);
 }
 
 static void
@@ -293,6 +487,7 @@ sud_enable(struct proc *p, const struct sud_config *cfg)
 
 	sp = sud_find_locked(p);
 	if (sp != NULL) {
+		sp->has_proc_cfg = 1;
 		sp->cfg = *cfg;
 		lockmgr(&sud_lock, LK_RELEASE);
 		kfree(new_sp, M_SUD);
@@ -301,6 +496,9 @@ sud_enable(struct proc *p, const struct sud_config *cfg)
 
 	new_sp->proc = p;
 	new_sp->orig_sysent = p->p_sysent;
+	new_sp->has_proc_cfg = 1;
+	new_sp->nlwps = 0;
+	LIST_INIT(&new_sp->lwps);
 	new_sp->cfg = *cfg;
 	LIST_INSERT_HEAD(&sud_proc_list, new_sp, link);
 	sud_active_procs++;
@@ -314,21 +512,92 @@ static int
 sud_disable(struct proc *p)
 {
 	struct sud_proc *sp;
+	struct sud_lwp_head dead_lwps;
 
+	LIST_INIT(&dead_lwps);
 	lockmgr(&sud_lock, LK_EXCLUSIVE);
 	sp = sud_find_locked(p);
 	if (sp == NULL) {
 		lockmgr(&sud_lock, LK_RELEASE);
 		return (ENOENT);
 	}
+	sud_detach_all_lwps_locked(sp, &dead_lwps);
 	if (p->p_sysent == &sud_sysvec)
 		__atomic_store_n(&p->p_sysent, sp->orig_sysent, __ATOMIC_RELEASE);
 	LIST_REMOVE(sp, link);
 	sud_active_procs--;
 	lockmgr(&sud_lock, LK_RELEASE);
 
+	sud_free_lwps(&dead_lwps);
 	kfree(sp, M_SUD);
 	return (0);
+}
+
+static int
+sud_set_thread(struct proc *p, struct lwp *lp,
+    const struct sud_thread_config *tcfg)
+{
+	struct sud_proc *sp, *new_sp;
+	struct sud_lwp *sl, *new_sl;
+	u_int i;
+
+	if ((tcfg->flags & ~SUD_TFLAG_VALID_MASK) != 0 ||
+	    tcfg->nranges > SUD_MAX_RANGES)
+		return (EINVAL);
+	if (!(tcfg->flags & SUD_TFLAG_DELIVER_SIGSYS) &&
+	    (tcfg->handler_rip == 0 || tcfg->fallback_stack == 0))
+		return (EINVAL);
+	if ((tcfg->flags & SUD_TFLAG_SELECTOR_PTR) && tcfg->selector_addr == 0)
+		return (EINVAL);
+	for (i = 0; i < tcfg->nranges; i++) {
+		if (tcfg->ranges[i].start >= tcfg->ranges[i].end)
+			return (EINVAL);
+	}
+
+	new_sp = kmalloc(sizeof(*new_sp), M_SUD, M_WAITOK | M_ZERO);
+	new_sl = kmalloc(sizeof(*new_sl), M_SUD, M_WAITOK | M_ZERO);
+
+	lockmgr(&sud_lock, LK_EXCLUSIVE);
+	if (p->p_sysent != &sud_sysvec)
+		sud_init_sysvec_locked(p->p_sysent);
+
+	sp = sud_find_locked(p);
+	if (sp == NULL) {
+		new_sp->proc = p;
+		new_sp->orig_sysent = p->p_sysent;
+		new_sp->has_proc_cfg = 0;
+		new_sp->nlwps = 0;
+		LIST_INIT(&new_sp->lwps);
+		LIST_INSERT_HEAD(&sud_proc_list, new_sp, link);
+		sud_active_procs++;
+		__atomic_store_n(&p->p_sysent, &sud_sysvec, __ATOMIC_RELEASE);
+		sp = new_sp;
+		new_sp = NULL;
+	}
+
+	sl = sud_lwp_find_locked(sp, lp);
+	if (sl != NULL) {
+		sl->tcfg = *tcfg;
+	} else {
+		new_sl->lwp = lp;
+		new_sl->tcfg = *tcfg;
+		LIST_INSERT_HEAD(&sp->lwps, new_sl, link);
+		sp->nlwps++;
+		new_sl = NULL;
+	}
+	lockmgr(&sud_lock, LK_RELEASE);
+
+	if (new_sp != NULL)
+		kfree(new_sp, M_SUD);
+	if (new_sl != NULL)
+		kfree(new_sl, M_SUD);
+	return (0);
+}
+
+static int
+sud_clear_thread(struct proc *p, struct lwp *lp)
+{
+	return (sud_remove_lwp(p, lp));
 }
 
 static void
@@ -339,10 +608,14 @@ sud_at_fork(struct proc *parent, struct proc *child, int flags __unused)
 	lockmgr(&sud_lock, LK_EXCLUSIVE);
 	psp = sud_find_locked(parent);
 	if (psp != NULL) {
-		if (psp->cfg.flags & SUD_FLAG_INHERIT_FORK) {
+		if (psp->has_proc_cfg &&
+		    (psp->cfg.flags & SUD_FLAG_INHERIT_FORK)) {
 			csp = kmalloc(sizeof(*csp), M_SUD, M_WAITOK | M_ZERO);
 			csp->proc = child;
 			csp->orig_sysent = psp->orig_sysent;
+			csp->has_proc_cfg = 1;
+			csp->nlwps = 0;
+			LIST_INIT(&csp->lwps);
 			csp->cfg = psp->cfg;
 			LIST_INSERT_HEAD(&sud_proc_list, csp, link);
 			sud_active_procs++;
@@ -361,13 +634,16 @@ sud_at_exit(struct thread *td)
 {
 	struct proc *p = td->td_proc;
 	struct sud_proc *sp;
+	struct sud_lwp_head dead_lwps;
 
 	if (p == NULL)
 		return;
 
+	LIST_INIT(&dead_lwps);
 	lockmgr(&sud_lock, LK_EXCLUSIVE);
 	sp = sud_find_locked(p);
 	if (sp != NULL) {
+		sud_detach_all_lwps_locked(sp, &dead_lwps);
 		if (p->p_sysent == &sud_sysvec)
 			__atomic_store_n(&p->p_sysent, sp->orig_sysent,
 			    __ATOMIC_RELEASE);
@@ -376,6 +652,7 @@ sud_at_exit(struct thread *td)
 	}
 	lockmgr(&sud_lock, LK_RELEASE);
 
+	sud_free_lwps(&dead_lwps);
 	if (sp != NULL)
 		kfree(sp, M_SUD);
 }
@@ -405,6 +682,11 @@ sud_ioctl(struct dev_ioctl_args *ap)
 		return (sud_enable(p, (const struct sud_config *)ap->a_data));
 	case SUD_IOC_DISABLE:
 		return (sud_disable(p));
+	case SUD_IOC_SET_THREAD:
+		return (sud_set_thread(p, curthread->td_lwp,
+		    (const struct sud_thread_config *)ap->a_data));
+	case SUD_IOC_CLEAR_THREAD:
+		return (sud_clear_thread(p, curthread->td_lwp));
 	default:
 		return (ENOTTY);
 	}

@@ -11,7 +11,7 @@
 #include <sys/types.h>
 #include <sys/ioccom.h>
 
-#define SUD_VERSION		1
+#define SUD_VERSION		2
 #define SUD_MAX_RANGES		16
 
 #define SUD_FLAG_CHECK_GS_SELECTOR	(1U << 0)
@@ -58,5 +58,35 @@ struct sud_config {
 #define SUD_IOC_GET_VERSION	_IOR('S', 1, uint32_t)
 #define SUD_IOC_ENABLE		_IOW('S', 2, struct sud_config)
 #define SUD_IOC_DISABLE		_IO('S', 3)
+
+/*
+ * v2 per-thread (LWP) Syscall User Dispatch API (Wine-compatible).
+ * Allows arbitrary userspace selector pointers independent of %gs and
+ * SIGSYS delivery with full ucontext_t/FPU state.
+ */
+#define SUD_SI_USER_DISPATCH		2	/* matches Linux SYS_USER_DISPATCH */
+
+#define SUD_SELECTOR_ALLOW		0
+#define SUD_SELECTOR_BLOCK		1
+
+/* Per-thread configuration flags (struct sud_thread_config.flags) */
+#define SUD_TFLAG_DELIVER_SIGSYS	(1U << 0)
+#define SUD_TFLAG_EXCLUDE_RANGES	(1U << 1)
+#define SUD_TFLAG_SELECTOR_PTR		(1U << 2)
+#define SUD_TFLAG_VALID_MASK		(SUD_TFLAG_DELIVER_SIGSYS | \
+					 SUD_TFLAG_EXCLUDE_RANGES | \
+					 SUD_TFLAG_SELECTOR_PTR)
+
+struct sud_thread_config {
+	uint64_t handler_rip;		/* trampoline (unused if DELIVER_SIGSYS) */
+	uint64_t fallback_stack;	/* stack (unused if DELIVER_SIGSYS) */
+	uint64_t selector_addr;		/* userspace uint8_t * (independent of %gs) */
+	uint32_t flags;
+	uint32_t nranges;		/* 0..SUD_MAX_RANGES */
+	struct sud_range ranges[SUD_MAX_RANGES];
+};
+
+#define SUD_IOC_SET_THREAD		_IOW('S', 4, struct sud_thread_config)
+#define SUD_IOC_CLEAR_THREAD		_IO('S', 5)
 
 #endif /* !_SYS_SUD_H_ */
