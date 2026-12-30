@@ -2357,7 +2357,7 @@ static int psp_securedisplay_initialize(struct psp_context *psp)
 		return 0;
 	}
 
-#ifdef __OpenBSD__
+#if defined(__OpenBSD__) || defined(__DragonFly__)
 	/*
 	 * with 20230117 or later firmware or later on renoir:
 	 *
