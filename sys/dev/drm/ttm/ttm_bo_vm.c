@@ -141,7 +141,12 @@ retry:
 			goto unlock;
 		}
 	}
-	if (ttm_bo_wait_ctx(bo, &ctx) ||
+	/*
+	 * Wait for kernel moves and clears before mapping the page.
+	 * Userspace rendering may itself depend on this fault completing.
+	 */
+	if (dma_resv_wait_timeout(bo->base.resv, DMA_RESV_USAGE_KERNEL,
+	    ctx.interruptible, 15 * HZ) <= 0 ||
 	    ttm_mem_io_reserve(bo->bdev, bo->resource))
 		goto unlock;
 	if (!bo->resource->bus.is_iomem && ttm_bo_populate(bo, &ctx))
