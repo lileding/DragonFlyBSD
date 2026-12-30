@@ -37,6 +37,9 @@
 #include "nvmm.h"
 #include "nvmm_os.h"
 #include "nvmm_internal.h"
+#ifdef __DragonFly__
+#include "vmm_internal.h"
+#endif
 
 MALLOC_DEFINE(M_NVMM, "nvmm", "NVMM data");
 
@@ -383,8 +386,13 @@ nvmm_attach(void)
 static int
 nvmm_detach(void)
 {
+#ifdef __DragonFly__
+	if (vmm_drain() != 0)
+		return EBUSY;
+#else
 	if (os_atomic_load_uint(&nvmm_nmachines) > 0)
 		return EBUSY;
+#endif
 
 	nvmm_fini();
 	return 0;

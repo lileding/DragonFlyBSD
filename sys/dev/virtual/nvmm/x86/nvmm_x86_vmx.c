@@ -29,7 +29,7 @@
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
 #ifdef __DragonFly__
-#include "vmm_interrupt.h"
+#include "vmm_lapic.h"
 #include "vmm_startup.h"
 static void nvmm_vmx_vcpu_reset_intr(struct nvmm_cpu *);
 #endif
@@ -1858,6 +1858,18 @@ vmx_inkernel_handle_cr4(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	return 0;
 }
 
+#ifdef __DragonFly__
+/* CR8 aliases TPR[7:4], including changes made through xAPIC MMIO. */
+static inline void
+vmx_sync_cr8(struct nvmm_cpu *vcpu)
+{
+	struct vmx_cpudata *cpudata = vcpu->cpudata;
+
+	if (vcpu->lapic != NULL)
+		cpudata->gcr8 = vmm_lapic_load(vcpu->lapic, VMM_APIC_TPR) >> 4;
+}
+#endif
+
 static int
 vmx_inkernel_handle_cr8(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
     uint64_t qual, struct nvmm_vcpu_exit *exit)
@@ -1878,12 +1890,22 @@ vmx_inkernel_handle_cr8(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	gpr = __SHIFTOUT(qual, VMX_QUAL_CR_GPR);
 	OS_ASSERT(gpr < 16);
 
+#ifdef __DragonFly__
+	vmx_sync_cr8(vcpu);
+#endif
 	if (write) {
 		if (gpr == NVMM_X64_GPR_RSP) {
 			newval = vmx_vmread(VMCS_GUEST_RSP);
 		} else {
 			newval = cpudata->gprs[gpr];
 		}
+#ifdef __DragonFly__
+		if (vcpu->lapic != NULL) {
+			if (newval > 15)
+				return -1;
+			vmm_lapic_store(vcpu->lapic, VMM_APIC_TPR, newval << 4);
+		}
+#endif
 		if (cpudata->tpr.exit_changed && (newval < cpudata->gcr8)) {
 			exit->reason = NVMM_VCPU_EXIT_TPR_CHANGED;
 		}
@@ -2099,7 +2121,7 @@ vmx_exit_rdmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.rdmsr.msr = (cpudata->gprs[NVMM_X64_GPR_RCX] & 0xFFFFFFFF);
 
 #ifdef __DragonFly__
-	if (vcpu->machine != NULL) {
+	if (mach->irqchip != NULL) {
 		uint64_t val = 0;
 		int err = mach->irqchip->vcpu_msr(vcpu, false,
 		    exit->u.rdmsr.msr, &val);
@@ -2145,7 +2167,7 @@ vmx_exit_wrmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.wrmsr.val = (rdx << 32) | (rax & 0xFFFFFFFF);
 
 #ifdef __DragonFly__
-	if (vcpu->machine != NULL) {
+	if (mach->irqchip != NULL) {
 		uint64_t val = exit->u.wrmsr.val;
 		int err = mach->irqchip->vcpu_msr(vcpu, true,
 		    exit->u.wrmsr.msr, &val);
@@ -2515,15 +2537,31 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 
-		if (mach->irqchip != NULL)
+#ifdef __DragonFly__	/* Keep VMM separable from the native entry path. */
+		if (vcpu->machine != NULL) {
+			/* Publish before checking for a kick or an AP reset. */
 			atomic_swap_int(&vcpu->running_cpu, hcpu);
+			if (atomic_load_acq_int(&vcpu->kick_pending) ||
+			    (vcpu->cpuid != 0 &&
+			    atomic_load_acq_int(&vcpu->init_pending))) {
+				atomic_store_rel_int(&vcpu->running_cpu, -1);
+				vmx_htlb_flush_ack(cpudata, machgen);
+				vmx_sti();
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				break;
+			}
+		}
+#endif
 
 		/*
 		 * Only commit event requests when we are absolutely
 		 * sure that we can issue the vmlaunch/vmresume.
 		 */
 		if (__predict_false(vmx_vcpu_event_commit(vcpu) != 0)) {
-			atomic_store_rel_int(&vcpu->running_cpu, -1);
+#ifdef __DragonFly__
+			if (vcpu->machine != NULL)
+				atomic_store_rel_int(&vcpu->running_cpu, -1);
+#endif
 			/* INVEPT executed, so ack hTLB flush. */
 			vmx_htlb_flush_ack(cpudata, machgen);
 			vmx_sti();
@@ -2532,9 +2570,11 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 
+#ifdef __DragonFly__
 		/* No blocking operations here: the VMCS is CPU-local. */
 		if (mach->irqchip != NULL)
 			mach->irqchip->vcpu_enter(vcpu);
+#endif
 #endif
 
 		vmx_vcpu_guest_fpu_enter(vcpu);
@@ -2545,7 +2585,8 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			ret = vmx_vmlaunch(cpudata->gprs);
 		}
 #ifdef __DragonFly__
-		atomic_store_rel_int(&vcpu->running_cpu, -1);
+		if (vcpu->machine != NULL)
+			atomic_store_rel_int(&vcpu->running_cpu, -1);
 #endif
 		cpudata->gcr2 = x86_get_cr2();
 		vmx_htlb_flush_ack(cpudata, machgen);
@@ -2665,6 +2706,9 @@ vmx_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	vmx_vcpu_guest_dbregs_leave(vcpu);
 
 	exit->exitstate.rflags = vmx_vmread(VMCS_GUEST_RFLAGS);
+#ifdef __DragonFly__
+	vmx_sync_cr8(vcpu);
+#endif
 	exit->exitstate.cr8 = cpudata->gcr8;
 	intstate = vmx_vmread(VMCS_GUEST_INTERRUPTIBILITY);
 	exit->exitstate.int_shadow =
@@ -2813,7 +2857,8 @@ vmx_vcpu_setstate(struct nvmm_cpu *vcpu)
 	flags = comm->state_wanted;
 #ifdef __DragonFly__
 	/* The in-kernel IRQchip owns pending events and interrupt windows. */
-	if (vcpu->machine != NULL && (flags & NVMM_X64_STATE_INTR)) {
+	if (vcpu->machine != NULL && vcpu->machine->irqchip != NULL &&
+	    (flags & NVMM_X64_STATE_INTR)) {
 		comm->state.intr.evt_pending = cpudata->evt_pending;
 		comm->state.intr.int_window_exiting = cpudata->int_window_exit;
 		comm->state.intr.nmi_window_exiting = cpudata->nmi_window_exit;
@@ -2867,6 +2912,11 @@ vmx_vcpu_setstate(struct nvmm_cpu *vcpu)
 		    CR4_VMXE);
 
 		cpudata->gcr8 = state->crs[NVMM_X64_CR_CR8];
+#ifdef __DragonFly__
+		if (vcpu->lapic != NULL)
+			vmm_lapic_store(vcpu->lapic, VMM_APIC_TPR,
+			    (cpudata->gcr8 & 0xf) << 4);
+#endif
 
 		if (nvmm_x86_xcr0_mask != 0) {
 			/* Clear illegal XCR0 bits, set mandatory X87 bit. */
@@ -3014,6 +3064,9 @@ vmx_vcpu_getstate(struct nvmm_cpu *vcpu)
 		state->crs[NVMM_X64_CR_CR2] = cpudata->gcr2;
 		state->crs[NVMM_X64_CR_CR3] = vmx_vmread(VMCS_GUEST_CR3);
 		state->crs[NVMM_X64_CR_CR4] = vmx_vmread(VMCS_GUEST_CR4);
+#ifdef __DragonFly__
+		vmx_sync_cr8(vcpu);
+#endif
 		state->crs[NVMM_X64_CR_CR8] = cpudata->gcr8;
 		state->crs[NVMM_X64_CR_XCR0] = cpudata->gxcr0;
 

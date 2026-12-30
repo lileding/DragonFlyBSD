@@ -114,39 +114,35 @@ int
 vmm_machine_send_msi(struct nvmm_machine *machine, uint64_t address,
     uint32_t data)
 {
-	int error;
 
-	lwkt_gettoken(&machine->token);
-	if (machine->irqchip == NULL) {
-		lwkt_reltoken(&machine->token);
+	if (machine == NULL)
+		return EINVAL;
+	if (machine->irqchip == NULL)
 		return ENOTSUP;
-	}
-	error = machine->irqchip->irq_raise_msi(machine, address, data);
-	lwkt_reltoken(&machine->token);
-	return error;
+	return machine->irqchip->irq_raise_msi(machine, address, data);
 }
 
-int
-vmm_machine_pc_irq(struct nvmm_machine *machine, uint32_t irq, uint32_t level)
+static int
+vmm_machine_route_irq(vmm_machine_t machine, uint32_t gsi, uint32_t pin,
+    bool level)
 {
-	uint32_t pin;
 	int error;
 
-	/* PC timer: input 0 on the PIC, pin 2 on the IOAPIC. */
-	if (irq == 2 || irq >= 24 || level > 1)
+	if (machine == NULL || pin >= 24)
 		return EINVAL;
-	pin = irq == 0 ? 2 : irq;
+
 	lwkt_gettoken(&machine->token);
 	if (machine->irqchip == NULL) {
 		lwkt_reltoken(&machine->token);
 		return ENOTSUP;
 	}
 	error = machine->irqchip->irq_set(machine, pin, level);
-	if (error == 0 && irq < 16) {
+	/* Master IRQ2 is driven only by the slave PIC. */
+	if (error == 0 && gsi < 16 && gsi != 2) {
 		int vector;
 
 		/* ISA lines feed both IOAPIC and 8259 PIC, like a physical PC. */
-		error = vmm_pic_set_irq_machine_locked(machine, irq, level,
+		error = vmm_pic_set_irq_machine_locked(machine, gsi, level,
 		    &vector);
 		if (error == 0 && vector >= 0)
 			error = machine->irqchip->irq_raise_legacy(machine,
@@ -154,4 +150,95 @@ vmm_machine_pc_irq(struct nvmm_machine *machine, uint32_t irq, uint32_t level)
 	}
 	lwkt_reltoken(&machine->token);
 	return error;
+}
+
+int
+vmm_machine_set_irq_line(vmm_machine_t machine, uint32_t gsi, bool asserted)
+{
+	return vmm_machine_route_irq(machine, gsi, gsi, asserted);
+}
+
+int
+vmm_machine_pc_irq(struct nvmm_machine *machine, uint32_t irq, uint32_t level)
+{
+	/* PC timer: input 0 on the PIC, pin 2 on the IOAPIC. */
+	if (irq == 2 || irq >= 24 || level > 1)
+		return EINVAL;
+	return vmm_machine_route_irq(machine, irq, irq == 0 ? 2 : irq, level);
+}
+
+/* Include in-progress kernel creates in the module's existing count. */
+static struct lwkt_token vmm_token = LWKT_TOKEN_INITIALIZER(vmm);
+static bool vmm_draining;
+
+int
+vmm_drain(void)
+{
+	lwkt_gettoken(&vmm_token);
+	if (os_atomic_load_uint(&nvmm_nmachines) != 0) {
+		lwkt_reltoken(&vmm_token);
+		return EBUSY;
+	}
+	vmm_draining = true;
+	lwkt_reltoken(&vmm_token);
+	return 0;
+}
+
+int
+vmm_machine_create(struct vmspace *vm, vmm_machine_t *result)
+{
+	struct nvmm_machine *m;
+	int error;
+
+	if (result == NULL || vm == NULL)
+		return EINVAL;
+	*result = NULL;
+	lwkt_gettoken(&vmm_token);
+	if (vmm_draining || nvmm_impl == NULL) {
+		lwkt_reltoken(&vmm_token);
+		return EBUSY;
+	}
+	os_atomic_inc_uint(&nvmm_nmachines);
+	lwkt_reltoken(&vmm_token);
+
+	m = os_mem_zalloc(sizeof(*m));
+	if (m == NULL) {
+		os_atomic_dec_uint(&nvmm_nmachines);
+		return ENOMEM;
+	}
+	m->vm = vm;
+	m->gpa_end = NVMM_MAX_RAM;
+	lwkt_token_init(&m->token, "vmmmach");
+	for (unsigned i = 0; i < NVMM_MAX_VCPUS; i++)
+		m->cpus[i].cpuid = i;
+	pmap_maybethreaded(&vm->vm_pmap);
+	error = nvmm_impl->machine_create(m);
+	if (!error) {
+		error = vmm_machine_configure_irqchip(m, NVMM_MACH_CONF_IRQCHIP);
+		if (error)
+			nvmm_impl->machine_destroy(m);
+	}
+	if (error) {
+		os_mem_free(m, sizeof(*m));
+		os_atomic_dec_uint(&nvmm_nmachines);
+		return error;
+	}
+	*result = m;
+	return 0;
+}
+
+int
+vmm_machine_destroy(vmm_machine_t m)
+{
+	if (m == NULL)
+		return EINVAL;
+	if (m->ncpus != 0)
+		return EBUSY;
+	vmm_machine_destroy_irqchip(m);
+	nvmm_impl->machine_destroy(m);
+	/* No vCPU or IRQchip mapping can use this guest pmap now. */
+	pmap_del_all_cpus(m->vm);
+	os_mem_free(m, sizeof(*m));
+	os_atomic_dec_uint(&nvmm_nmachines);
+	return 0;
 }

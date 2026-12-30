@@ -5,6 +5,8 @@
 #include <err.h>
 #include <errno.h>
 #include <nvmm.h>
+#include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -37,6 +39,48 @@ write_lapic(struct nvmm_machine *mach, struct nvmm_vcpu *cpu, uint32_t reg,
 	cpu->state->gprs[NVMM_X64_GPR_RAX] = value;
 	assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_GPRS) == 0);
 	expect_port(mach, cpu, 0x87);
+}
+
+struct startup {
+	struct nvmm_machine *mach;
+	struct nvmm_vcpu *ap;
+};
+
+static void *
+run_ap(void *arg)
+{
+	struct startup *s = arg;
+
+	expect_port(s->mach, s->ap, 0x8a);
+	return NULL;
+}
+
+static void
+check_init(struct nvmm_machine *mach, struct nvmm_vcpu *bsp,
+    struct nvmm_vcpu *ap, uintptr_t mem)
+{
+	/* Each SIPI starts once, increments a byte, then spins until stopped. */
+	static const uint8_t loop[] = {
+		0xfe, 0x06, 0, 9,	/* INC byte [0x900] */
+		0x80, 0x3e, 1, 9, 0,	/* CMP byte [0x901], 0 */
+		0x74, 0xf9,		/* JE -7 */
+		0xe6, 0x8a
+	};
+	struct startup startup = { mach, ap };
+	uint8_t *count = (uint8_t *)(mem + 0x900);
+	pthread_t thread;
+
+	memcpy((void *)mem, loop, sizeof(loop));
+	assert(pthread_create(&thread, NULL, run_ap, &startup) == 0);
+	for (int i = 1; i <= 1000; ++i) {
+		write_lapic(mach, bsp, 0x300, 0xcc500);
+		write_lapic(mach, bsp, 0x300, 0xc0600);
+		while (__atomic_load_n(count, __ATOMIC_ACQUIRE) != (uint8_t)i)
+			sched_yield();
+	}
+	__atomic_store_n(count + 1, 1, __ATOMIC_RELEASE);
+	assert(pthread_join(thread, NULL) == 0);
+	puts("1000 concurrent INIT/SIPI: PASS");
 }
 
 static uint32_t
@@ -88,6 +132,43 @@ check_svr(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 	assert(read_lapic(mach, cpu, 0x390) != 0);
 	write_lapic(mach, cpu, 0x380, 0);
 	puts("SVR/LVT/timer: PASS");
+}
+
+static void
+create_bsp(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
+{
+	assert(nvmm_vcpu_create(mach, 0, cpu) == 0);
+	assert(nvmm_vcpu_getstate(mach, cpu,
+	    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_SEGS) == 0);
+	cpu->state->segs[NVMM_X64_SEG_CS].selector = 0;
+	cpu->state->segs[NVMM_X64_SEG_CS].base = 0;
+	cpu->state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
+	cpu->state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
+	cpu->state->segs[NVMM_X64_SEG_ES] = cpu->state->segs[NVMM_X64_SEG_DS];
+	assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_SEGS) == 0);
+}
+
+static void
+check_timer_reset(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
+{
+	/* Keep IF clear while a periodic timer races reset and slot reuse. */
+	for (int i = 0; i < 100; ++i) {
+		write_lapic(mach, cpu, 0xf0, 0x1ff);
+		write_lapic(mach, cpu, 0x320, 0x20051);
+		write_lapic(mach, cpu, 0x380, 1000);
+		usleep(1000);
+		if ((i & 1) == 0) {
+			assert(nvmm_machine_configure(mach,
+			    NVMM_MACH_CONF_IRQCHIP_RESET, NULL) == 0);
+		} else {
+			assert(nvmm_vcpu_destroy(mach, cpu) == 0);
+			create_bsp(mach, cpu);
+		}
+		write_lapic(mach, cpu, 0xf0, 0x1ff);
+		assert(read_lapic(mach, cpu, 0x390) == 0);
+		assert(read_lapic(mach, cpu, 0x220) == 0);
+	}
+	puts("timer reset and reuse: PASS");
 }
 
 int
@@ -142,18 +223,10 @@ main(void)
 	assert(nvmm_hva_map(&mach, mem, PAGE_SIZE) == 0);
 	assert(nvmm_gpa_map(&mach, mem, 0, PAGE_SIZE, prot) == 0);
 	memcpy((void *)mem, code, sizeof(code));
-	assert(nvmm_vcpu_create(&mach, 0, &cpu) == 0);
-	assert(nvmm_vcpu_getstate(&mach, &cpu,
-	    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_SEGS) == 0);
-	cpu.state->segs[NVMM_X64_SEG_CS].selector = 0;
-	cpu.state->segs[NVMM_X64_SEG_CS].base = 0;
-	cpu.state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
-	cpu.state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
-	cpu.state->segs[NVMM_X64_SEG_ES] = cpu.state->segs[NVMM_X64_SEG_DS];
+	create_bsp(&mach, &cpu);
 	cpu.state->gprs[NVMM_X64_GPR_RIP] = 0x400;
 	cpu.state->gprs[NVMM_X64_GPR_RSP] = 0xf00;
-	assert(nvmm_vcpu_setstate(&mach, &cpu,
-	    NVMM_X64_STATE_GPRS | NVMM_X64_STATE_SEGS) == 0);
+	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_GPRS) == 0);
 
 	expect_port(&mach, &cpu, 0x80);
 	assert(nvmm_machine_set_irq_line(&mach, 17, 1) == 0);
@@ -185,9 +258,29 @@ main(void)
 		write_lapic(&mach, &cpu, 0x300, 0xc0600);
 		expect_port(&mach, &ap, i == 1 ? 0x89 : 0x88);
 	}
+	/* An AP INIT must drain the old periodic timer before SIPI. */
+	for (int i = 0; i < 100; ++i) {
+		assert(nvmm_vcpu_getstate(&mach, &ap, NVMM_X64_STATE_SEGS) == 0);
+		ap.state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
+		ap.state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
+		assert(nvmm_vcpu_setstate(&mach, &ap, NVMM_X64_STATE_SEGS) == 0);
+		write_lapic(&mach, &ap, 0xf0, 0x1ff);
+		assert(read_lapic(&mach, &ap, 0x390) == 0);
+		assert(read_lapic(&mach, &ap, 0x220) == 0);
+		write_lapic(&mach, &ap, 0x320, 0x20051);
+		write_lapic(&mach, &ap, 0x380, 1000);
+		usleep(1000);
+		write_lapic(&mach, &cpu, 0x300, 0xcc500);
+		write_lapic(&mach, &cpu, 0x300, 0xc0600);
+		expect_port(&mach, &ap, 0x88);
+	}
+	puts("AP timer INIT: PASS");
+	check_init(&mach, &cpu, &ap, mem);
 	assert(nvmm_vcpu_destroy(&mach, &ap) == 0);
 	puts("INIT deassert: PASS");
 	check_svr(&mach, &cpu);
+	cpu.state->gprs[NVMM_X64_GPR_RFLAGS] = 2;
+	check_timer_reset(&mach, &cpu);
 	assert(nvmm_vcpu_destroy(&mach, &cpu) == 0);
 	assert(nvmm_gpa_unmap(&mach, mem, 0, PAGE_SIZE) == 0);
 	assert(nvmm_hva_unmap(&mach, mem, PAGE_SIZE) == 0);

@@ -98,6 +98,9 @@ vmm_vcpu_prepare(struct nvmm_cpu *vcpu)
 		if (atomic_load_acq_int(&vcpu->init_pending) == 0 &&
 		    atomic_load_acq_int(&vcpu->sipi_pending) == 0)
 			return EAGAIN;
+		crit_enter();
+		tsleep_remove(curthread);
+		crit_exit();
 	}
 	return 0;
 }

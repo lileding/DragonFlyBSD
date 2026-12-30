@@ -31,6 +31,7 @@
 #ifndef VMM_LAPIC_H
 #define VMM_LAPIC_H
 
+#include <sys/taskqueue.h>
 #include <machine_base/apic/apicreg.h>
 #include "vmm_interrupt.h"
 #include "vmm_ioapic.h"
@@ -101,6 +102,8 @@
 
 struct vmm_lapic_machine {
 	struct lwkt_token token;
+	/* MSI takes only this lock; control paths take the token first. */
+	struct spinlock target_lock;
 	const struct vmm_softirq_arch *arch;
 	struct vmm_ioapic ioapic;
 	struct vmm_lapic *targets[VMM_MAX_APIC_ID + 1];
@@ -109,6 +112,7 @@ struct vmm_lapic_machine {
 struct vmm_lapic {
 	struct vmm_lapic_machine *machine;
 	struct nvmm_cpu *vcpu;
+	struct task wake_task;
 	void *apic_page;
 	paddr_t apic_page_pa;
 	uint32_t apic_id;

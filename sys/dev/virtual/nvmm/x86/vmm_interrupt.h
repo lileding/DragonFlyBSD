@@ -23,6 +23,7 @@ struct vmm_softirq_arch {
 	int (*inject_interrupt)(struct nvmm_cpu *, uint8_t);
 	bool (*interrupt_allowed)(struct nvmm_cpu *);
 	void (*request_interrupt_window)(struct nvmm_cpu *);
+	void (*request_tpr_window)(struct nvmm_cpu *, uint8_t);
 };
 
 struct vmm_interrupt_ops {

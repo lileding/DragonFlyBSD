@@ -71,6 +71,10 @@ struct nvmm_cpu {
 	struct nvmm_machine *machine;
 	volatile int running_cpu;
 	volatile int wake_pending;
+	volatile int kick_pending;
+	struct nvmm_vcpu_exit exit;
+	bool running;
+	bool destroying;
 #ifdef __x86_64__
 	volatile u_int init_pending;
 	volatile u_int sipi_pending;

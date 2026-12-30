@@ -41,6 +41,7 @@
 #include <vm/vm.h>
 
 #include <machine/clock.h>
+#include <machine/smp.h>
 #include <machine/segments.h>
 #include "../vmm_internal.h"
 #include "vmm_lapic.h"
@@ -142,9 +143,11 @@ vmm_lapic_pending_intr(struct vmm_lapic *vcpu)
 			break;
 		}
 	}
-	if (vector != 0 && (vector >> 4) > (vmm_lapic_ppr(vcpu) >> 4))
-		return vector;
-	return 0;
+	/* Only EOI can unblock an in-service class. Check TPR separately. */
+	if (vector != 0 && (vector >> 4) <=
+	    (vmm_lapic_highest_vector(vcpu, VMM_APIC_ISR_BASE) >> 4))
+		return 0;
+	return vector;
 }
 
 static void
@@ -412,7 +415,9 @@ vmm_lapic_vcpu_msr(struct nvmm_cpu *ncpu, bool write,
 	if ((*value & ~VMM_APICBASE_VALID) != 0 ||
 	    (*value & VMM_APICBASE_ADDRESS) != VMM_LAPIC_BASE)
 		return EINVAL;
+	spin_lock(&vcpu->machine->target_lock);
 	vcpu->apic_base = *value;
+	spin_unlock(&vcpu->machine->target_lock);
 	return 0;
 }
 
@@ -423,7 +428,9 @@ vmm_lapic_write_svr(struct vmm_lapic *vcpu, uint32_t value)
 	uint32_t reg;
 
 	/* Hardware may have already written SVR on the virtual APIC page. */
+	spin_lock(&vcpu->machine->target_lock);
 	vmm_lapic_store(vcpu, VMM_APIC_SVR, value & VMM_APIC_SVR_VALID);
+	spin_unlock(&vcpu->machine->target_lock);
 	if (vcpu->svr_enabled == enabled)
 		return;
 
@@ -510,8 +517,50 @@ vmm_lapic_write(struct vmm_lapic *vcpu, uint32_t reg,
 	default:
 		return ENOENT;
 	}
-	vmm_lapic_store(vcpu, reg, value);
+	if (reg == VMM_APIC_LDR || reg == VMM_APIC_DFR) {
+		spin_lock(&vcpu->machine->target_lock);
+		vmm_lapic_store(vcpu, reg, value);
+		spin_unlock(&vcpu->machine->target_lock);
+	} else {
+		vmm_lapic_store(vcpu, reg, value);
+	}
 	return 0;
+}
+
+static void
+vmm_lapic_wakeup(void *arg, int pending __unused)
+{
+	struct vmm_lapic *target = arg;
+
+	wakeup(target->vcpu);
+}
+
+/* No IPIQ payload: the pending interrupt is already in the LAPIC. */
+static void
+vmm_lapic_ipi(int cpu)
+{
+	register_t flags;
+
+	flags = intr_disable();
+	cpu_send_ipiq(cpu);
+	intr_restore(flags);
+}
+
+static void
+vmm_lapic_notify(struct vmm_lapic *target)
+{
+	struct nvmm_cpu *vcpu = target->vcpu;
+	int cpu, error;
+
+	/* Publish before sampling the entry / sleep handshake. */
+	atomic_swap_int(&vcpu->wake_pending, 1);
+	cpu = atomic_load_acq_int(&vcpu->running_cpu);
+	if (cpu == VMM_VCPU_SLEEPING) {
+		error = taskqueue_enqueue(taskqueue_swi_mp, &target->wake_task);
+		KKASSERT(error == 0);
+	} else if (cpu >= 0 && cpu != os_curcpu_number()) {
+		vmm_lapic_ipi(cpu);
+	}
 }
 
 static int
@@ -543,7 +592,7 @@ vmm_lapic_irq_raise_msi(struct nvmm_machine *mach,
 	destination = (address & VMM_MSI_ADDRESS_DEST_MASK) >> 12;
 	logical = (address & VMM_MSI_ADDRESS_DEST_LOGICAL) != 0;
 	delivered = false;
-	lwkt_gettoken(&machine->token);
+	spin_lock(&machine->target_lock);
 	id = 0;
 	last = VMM_MAX_APIC_ID;
 	if (!logical && destination != VMM_APIC_ICR_DEST_BROADCAST)
@@ -554,14 +603,15 @@ vmm_lapic_irq_raise_msi(struct nvmm_machine *mach,
 		    vmm_lapic_match_dest(target, destination, logical)) {
 			if (nmi) {
 				atomic_set_int(&target->nmi_pending, 1);
-				vmm_vcpu_interrupt(target->vcpu);
-			} else {
-				vmm_lapic_deliver(target, vector);
+				vmm_lapic_notify(target);
+			} else if (vmm_lapic_enabled(target)) {
+				vmm_lapic_set_intr_ready(target, vector);
+				vmm_lapic_notify(target);
 			}
 			delivered = true;
 		}
 	}
-	lwkt_reltoken(&machine->token);
+	spin_unlock(&machine->target_lock);
 	return delivered ? 0 : ENOENT;
 }
 
@@ -738,6 +788,7 @@ vmm_lapic_machine_create(struct nvmm_machine *machine)
 	if (lapic == NULL)
 		return ENOMEM;
 	lwkt_token_init(&lapic->token, "vmmirq");
+	spin_init(&lapic->target_lock, "vmmtarget");
 	lapic->arch = nvmm_impl->softirq_arch;
 	lapic->ioapic.deliver = vmm_lapic_ioapic_deliver;
 	machine->lapic = lapic;
@@ -750,8 +801,10 @@ vmm_lapic_machine_destroy(struct nvmm_machine *mach)
 {
 	struct vmm_lapic_machine *machine = mach->lapic;
 
-	if (machine != NULL)
+	if (machine != NULL) {
+		spin_uninit(&machine->target_lock);
 		os_mem_free(machine, sizeof(*machine));
+	}
 	mach->lapic = NULL;
 }
 
@@ -760,7 +813,6 @@ vmm_lapic_reset(struct vmm_lapic *vcpu)
 {
 
 	spin_lock(&vcpu->timer_lock);
-	callout_stop_async(&vcpu->timer_callout);
 	vcpu->svr_enabled = false;
 	vcpu->timer_lvtt = APIC_LVT_MASKED;
 	vcpu->timer_tmict = 0;
@@ -768,8 +820,6 @@ vmm_lapic_reset(struct vmm_lapic *vcpu)
 	vcpu->timer_divisor = 2;
 	vcpu->timer_interval_tsc = 0;
 	vcpu->timer_deadline_tsc = 0;
-	vcpu->timer_active = false;
-	vcpu->timer_expired = false;
 	spin_unlock(&vcpu->timer_lock);
 
 	for (int i = 0; i < 4; ++i)
@@ -810,6 +860,7 @@ vmm_lapic_vcpu_create(struct nvmm_cpu *vcpu)
 	callout_init_mp(&lapic->timer_callout);
 	lapic->machine = machine;
 	lapic->vcpu = vcpu;
+	TASK_INIT(&lapic->wake_task, 0, vmm_lapic_wakeup, lapic);
 	lapic->apic_id = vcpu->cpuid;
 	lapic->apic_base = VMM_LAPIC_BASE |
 	    VMM_APICBASE_ENABLED;
@@ -822,6 +873,9 @@ vmm_lapic_vcpu_create(struct nvmm_cpu *vcpu)
 		return ENOMEM;
 	}
 	vmm_lapic_reset(lapic);
+	/* First reset allocates storage. Cancel while the timer is inactive. */
+	callout_reset(&lapic->timer_callout, hz, vmm_lapic_timer_timeout, lapic);
+	callout_drain(&lapic->timer_callout);
 	lwkt_gettoken(&machine->token);
 	if (machine->targets[lapic->apic_id] != NULL) {
 		lwkt_reltoken(&machine->token);
@@ -831,9 +885,23 @@ vmm_lapic_vcpu_create(struct nvmm_cpu *vcpu)
 		return EEXIST;
 	}
 	vcpu->lapic = lapic;
+	spin_lock(&machine->target_lock);
 	machine->targets[lapic->apic_id] = lapic;
+	spin_unlock(&machine->target_lock);
 	lwkt_reltoken(&machine->token);
 	return 0;
+}
+
+/* A timer can post to IRR after dropping timer_lock. Drain before reset. */
+static void
+vmm_lapic_timer_drain(struct vmm_lapic *vcpu)
+{
+	spin_lock(&vcpu->timer_lock);
+	vcpu->timer_active = false;
+	vcpu->timer_expired = false;
+	callout_stop_async(&vcpu->timer_callout);
+	spin_unlock(&vcpu->timer_lock);
+	callout_drain(&vcpu->timer_callout);
 }
 
 static void
@@ -841,6 +909,9 @@ vmm_lapic_vcpu_reset(struct nvmm_cpu *ncpu)
 {
 	struct vmm_lapic *vcpu = ncpu->lapic;
 
+	vmm_lapic_timer_drain(vcpu);
+	lwkt_gettoken(&vcpu->machine->token);
+	spin_lock(&vcpu->machine->target_lock);
 	vcpu->apic_base = VMM_LAPIC_BASE |
 	    VMM_APICBASE_ENABLED;
 	if (ncpu->cpuid == 0)
@@ -848,10 +919,9 @@ vmm_lapic_vcpu_reset(struct nvmm_cpu *ncpu)
 	vcpu->delivery_pending = false;
 	atomic_clear_int(&vcpu->nmi_pending, 1);
 	vcpu->nmi_delivery_pending = false;
-	lwkt_gettoken(&vcpu->machine->token);
 	vmm_lapic_reset(vcpu);
+	spin_unlock(&vcpu->machine->target_lock);
 	lwkt_reltoken(&vcpu->machine->token);
-	callout_drain(&vcpu->timer_callout);
 }
 
 static void
@@ -862,14 +932,12 @@ vmm_lapic_vcpu_destroy(struct nvmm_cpu *ncpu)
 	if (vcpu == NULL)
 		return;
 	lwkt_gettoken(&vcpu->machine->token);
+	spin_lock(&vcpu->machine->target_lock);
 	vcpu->machine->targets[vcpu->apic_id] = NULL;
+	spin_unlock(&vcpu->machine->target_lock);
 	lwkt_reltoken(&vcpu->machine->token);
-	spin_lock(&vcpu->timer_lock);
-	vcpu->timer_active = false;
-	vcpu->timer_expired = false;
-	callout_stop_async(&vcpu->timer_callout);
-	spin_unlock(&vcpu->timer_lock);
-	callout_drain(&vcpu->timer_callout);
+	taskqueue_drain(taskqueue_swi_mp, &vcpu->wake_task);
+	vmm_lapic_timer_drain(vcpu);
 	callout_terminate(&vcpu->timer_callout);
 	os_contigpa_free(vcpu->apic_page_pa, (vaddr_t)vcpu->apic_page, 1);
 	os_mem_free(vcpu, sizeof(*vcpu));
@@ -901,7 +969,8 @@ vmm_lapic_vcpu_runnable(struct nvmm_cpu *ncpu)
 	if (!vmm_lapic_enabled(vcpu))
 		return false;
 	vmm_lapic_timer_check(vcpu);
-	return vmm_lapic_pending_intr(vcpu) != 0;
+	vector = vmm_lapic_pending_intr(vcpu);
+	return (vector >> 4) > (vmm_lapic_load(vcpu, VMM_APIC_TPR) >> 4);
 }
 
 static bool
@@ -957,7 +1026,7 @@ vmm_softirq_vcpu_enter(struct nvmm_cpu *ncpu)
 	struct vmm_lapic *vcpu = ncpu->lapic;
 	const struct vmm_softirq_arch *arch;
 	uint8_t vector;
-	bool level;
+	bool level, masked;
 
 	if (!vmm_lapic_prepare_entry(ncpu))
 		return;
@@ -965,8 +1034,13 @@ vmm_softirq_vcpu_enter(struct nvmm_cpu *ncpu)
 	if (vector == 0)
 		return;
 	arch = vcpu->machine->arch;
-	if (!arch->interrupt_allowed(ncpu)) {
-		arch->request_interrupt_window(ncpu);
+	masked = (vector >> 4) <= (vmm_lapic_load(vcpu, VMM_APIC_TPR) >> 4);
+	if (masked || !arch->interrupt_allowed(ncpu)) {
+		/* CR8 can change while IF is clear or in an interrupt shadow. */
+		if (arch->request_tpr_window != NULL)
+			arch->request_tpr_window(ncpu, vector >> 4);
+		else if (!masked)
+			arch->request_interrupt_window(ncpu);
 		return;
 	}
 	/* Do not consume a level arriving during an edge injection. */

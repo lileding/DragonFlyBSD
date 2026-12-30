@@ -29,7 +29,7 @@
 #include "../nvmm.h"
 #include "../nvmm_internal.h"
 #ifdef __DragonFly__
-#include "vmm_interrupt.h"
+#include "vmm_lapic.h"
 #include "vmm_startup.h"
 static void nvmm_svm_vcpu_reset_intr(struct nvmm_cpu *);
 #endif
@@ -1708,7 +1708,7 @@ svm_exit_rdmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.rdmsr.npc = cpudata->vmcb->ctrl.nrip;
 
 #ifdef __DragonFly__
-	if (vcpu->machine != NULL) {
+	if (mach->irqchip != NULL) {
 		uint64_t val = 0;
 		int err = mach->irqchip->vcpu_msr(vcpu, false,
 		    exit->u.rdmsr.msr, &val);
@@ -1751,7 +1751,7 @@ svm_exit_wrmsr(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->u.wrmsr.npc = cpudata->vmcb->ctrl.nrip;
 
 #ifdef __DragonFly__
-	if (vcpu->machine != NULL) {
+	if (mach->irqchip != NULL) {
 		uint64_t val = exit->u.wrmsr.val;
 		int err = mach->irqchip->vcpu_msr(vcpu, true,
 		    exit->u.wrmsr.msr, &val);
@@ -2047,14 +2047,24 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	struct vmcb *vmcb = cpudata->vmcb;
 	uint64_t machgen;
 	void *hgdt;
-#ifdef __DragonFly__
-	bool host_intr = false;
-#endif
 	int hcpu;
 	int error = 0;
 
 	svm_vcpu_state_commit(vcpu);
 	comm->state_cached = 0;
+
+#ifdef __DragonFly__
+	/* MMIO writes update the software LAPIC outside the VMRUN loop. */
+	if (mach->irqchip == &vmm_softirq_ops) {
+		uint32_t cr8 = vmm_lapic_load(vcpu->lapic, VMM_APIC_TPR) >> 4;
+
+		if (cr8 != __SHIFTOUT(vmcb->ctrl.v, VMCB_CTRL_V_TPR)) {
+			vmcb->ctrl.v &= ~VMCB_CTRL_V_TPR;
+			vmcb->ctrl.v |= __SHIFTIN(cr8, VMCB_CTRL_V_TPR);
+			svm_vmcb_cache_flush(vmcb, VMCB_CTRL_VMCB_CLEAN_TPR);
+		}
+	}
+#endif
 
 #ifndef __DragonFly__
 	if (__predict_false(svm_vcpu_event_commit(vcpu) != 0)) {
@@ -2125,8 +2135,20 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		}
 
-		if (mach->irqchip != NULL)
+#ifdef __DragonFly__	/* Keep VMM separable from the native entry path. */
+		if (vcpu->machine != NULL) {
+			/* Publish before checking for a kick or an AP reset. */
 			atomic_swap_int(&vcpu->running_cpu, hcpu);
+			if (atomic_load_acq_int(&vcpu->kick_pending) ||
+			    (vcpu->cpuid != 0 &&
+			    atomic_load_acq_int(&vcpu->init_pending))) {
+				atomic_store_rel_int(&vcpu->running_cpu, -1);
+				svm_stgi();
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+				break;
+			}
+		}
+#endif
 
 		/*
 		 * Don't try to inject an event until we are absolutely
@@ -2134,7 +2156,10 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		 * might overwrite/miss an event.
 		 */
 		if (__predict_false(svm_vcpu_event_commit(vcpu) != 0)) {
-			atomic_store_rel_int(&vcpu->running_cpu, -1);
+#ifdef __DragonFly__
+			if (vcpu->machine != NULL)
+				atomic_store_rel_int(&vcpu->running_cpu, -1);
+#endif
 			/* No hTLB flush ack, because it's not executed. */
 			svm_stgi();
 			exit->reason = NVMM_VCPU_EXIT_NONE;
@@ -2148,25 +2173,14 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			mach->irqchip->vcpu_enter(vcpu);
 #endif
 		svm_vcpu_guest_fpu_enter(vcpu);
-#ifdef __DragonFly__
-		if (vcpu->machine != NULL) {
-			host_intr = (read_rflags() & RFLAGS_IF) != 0;
-			cpu_enable_intr();
-		}
-#endif
 		svm_vmrun(cpudata->vmcb_pa, cpudata->gprs, hgdt);
 #ifdef __DragonFly__
-		if (mach->irqchip != NULL)
-			cpu_disable_intr();
-		atomic_store_rel_int(&vcpu->running_cpu, -1);
+		if (vcpu->machine != NULL)
+			atomic_store_rel_int(&vcpu->running_cpu, -1);
 #endif
 		svm_htlb_flush_ack(cpudata, machgen);
 		svm_vcpu_guest_fpu_leave(vcpu);
 		svm_stgi();
-#ifdef __DragonFly__
-		if (mach->irqchip != NULL && host_intr)
-			cpu_enable_intr();
-#endif
 
 		svm_vmcb_cache_default(vmcb);
 
@@ -2177,6 +2191,18 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 		svm_exit_evt(cpudata, vmcb);
 #ifdef __DragonFly__
+		/* A guest MOV to CR8 changes V_TPR without an MMIO exit. */
+		if (mach->irqchip == &vmm_softirq_ops) {
+			uint32_t cr8 = __SHIFTOUT(vmcb->ctrl.v, VMCB_CTRL_V_TPR);
+
+			/* Recheck PIC and LAPIC requests on each softirq entry. */
+			if (cpudata->int_window_exit &&
+			    vmcb->ctrl.exitcode != VMCB_EXITCODE_VINTR)
+				svm_event_waitexit_disable(vcpu, false);
+			if (cr8 != vmm_lapic_load(vcpu->lapic, VMM_APIC_TPR) >> 4)
+				vmm_lapic_store(vcpu->lapic, VMM_APIC_TPR,
+				    cr8 << 4);
+		}
 		if (mach->irqchip != NULL)
 			vmm_vcpu_event_result(vcpu, cpudata->evt_pending);
 #endif
@@ -2192,7 +2218,7 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCB_EXITCODE_VINTR:
 #ifdef __DragonFly__
 			/* Only native NVMM shares VINTR with the TPR trap. */
-			if (vcpu->machine != NULL) {
+			if (mach->irqchip != NULL) {
 				svm_event_waitexit_disable(vcpu, false);
 				exit->reason = NVMM_VCPU_EXIT_NONE;
 				break;
@@ -2419,7 +2445,8 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 	flags = comm->state_wanted;
 #ifdef __DragonFly__
 	/* The in-kernel IRQchip owns pending events and interrupt windows. */
-	if (vcpu->machine != NULL && (flags & NVMM_X64_STATE_INTR)) {
+	if (vcpu->machine != NULL && vcpu->machine->irqchip != NULL &&
+	    (flags & NVMM_X64_STATE_INTR)) {
 		comm->state.intr.evt_pending = cpudata->evt_pending;
 		comm->state.intr.int_window_exiting = cpudata->int_window_exit;
 		comm->state.intr.nmi_window_exiting = cpudata->nmi_window_exit;
@@ -2480,6 +2507,11 @@ svm_vcpu_setstate(struct nvmm_cpu *vcpu)
 		vmcb->ctrl.v &= ~VMCB_CTRL_V_TPR;
 		vmcb->ctrl.v |= __SHIFTIN(state->crs[NVMM_X64_CR_CR8],
 		    VMCB_CTRL_V_TPR);
+#ifdef __DragonFly__
+		if (vcpu->lapic != NULL)
+			vmm_lapic_store(vcpu->lapic, VMM_APIC_TPR,
+			    __SHIFTOUT(vmcb->ctrl.v, VMCB_CTRL_V_TPR) << 4);
+#endif
 
 		if (nvmm_x86_xcr0_mask != 0) {
 			/* Clear illegal XCR0 bits, set mandatory X87 bit. */
@@ -2633,6 +2665,12 @@ svm_vcpu_getstate(struct nvmm_cpu *vcpu)
 		state->crs[NVMM_X64_CR_CR4] = vmcb->state.cr4;
 		state->crs[NVMM_X64_CR_CR8] = __SHIFTOUT(vmcb->ctrl.v,
 		    VMCB_CTRL_V_TPR);
+#ifdef __DragonFly__
+		/* A host request can end a run immediately after emulated MMIO. */
+		if (vcpu->lapic != NULL)
+			state->crs[NVMM_X64_CR_CR8] =
+			    vmm_lapic_load(vcpu->lapic, VMM_APIC_TPR) >> 4;
+#endif
 		state->crs[NVMM_X64_CR_XCR0] = cpudata->gxcr0;
 	}
 
@@ -3472,11 +3510,24 @@ vmm_svm_vcpu_request_interrupt_window(struct nvmm_cpu *vcpu)
 	svm_event_waitexit_enable(vcpu, false);
 }
 
+static void
+vmm_svm_vcpu_request_tpr_window(struct nvmm_cpu *vcpu, uint8_t priority)
+{
+	struct svm_cpudata *cpudata = vcpu->cpudata;
+	struct vmcb *vmcb = cpudata->vmcb;
+
+	/* Wait for this interrupt class, not just any decrease in CR8. */
+	svm_event_waitexit_enable(vcpu, false);
+	vmcb->ctrl.v &= ~(VMCB_CTRL_V_IGN_TPR | VMCB_CTRL_V_INTR_PRIO);
+	vmcb->ctrl.v |= __SHIFTIN(priority, VMCB_CTRL_V_INTR_PRIO);
+}
+
 static const struct vmm_softirq_arch vmm_svm_softirq_arch = {
 	.nmi_window_exitcode = VMCB_EXITCODE_IRET,
 	.inject_interrupt = nvmm_svm_vcpu_inject_intr,
 	.interrupt_allowed = nvmm_svm_vcpu_interrupt_allowed,
 	.request_interrupt_window = vmm_svm_vcpu_request_interrupt_window,
+	.request_tpr_window = vmm_svm_vcpu_request_tpr_window,
 };
 #endif
 
