@@ -171,12 +171,58 @@ check_timer_reset(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 	puts("timer reset and reuse: PASS");
 }
 
+static void
+check_overlap(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
+{
+	/* Two MSIs coalesce while the previous level ISR is still active. */
+	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
+	expect_port(mach, cpu, 0x90);
+	assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+	for (int i = 0; i < 2; ++i)
+		assert(nvmm_machine_signal_msi(mach, 0xfee00000, 0x41) == 0);
+	expect_port(mach, cpu, 0x91);
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 2);
+	expect_port(mach, cpu, 0x90);
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
+	expect_port(mach, cpu, 0x91);
+	expect_port(mach, cpu, 0x8e);
+
+	/* Now queue a level request while servicing an MSI. */
+	assert(nvmm_machine_signal_msi(mach, 0xfee00000, 0x41) == 0);
+	expect_port(mach, cpu, 0x90);
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
+	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
+	expect_port(mach, cpu, 0x91);
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
+	expect_port(mach, cpu, 0x90);
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 2);
+	assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+	expect_port(mach, cpu, 0x91);
+	expect_port(mach, cpu, 0x8f);
+	/* A held level and repeated edges may coalesce, but must not stall. */
+	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
+	for (int i = 0; i < 8; ++i) {
+		expect_port(mach, cpu, 0x90);
+		assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 2);
+		assert(nvmm_machine_signal_msi(mach, 0xfee00000, 0x41) == 0);
+		expect_port(mach, cpu, 0x91);
+		assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 2);
+	}
+	assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+	expect_port(mach, cpu, 0x90);
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
+	expect_port(mach, cpu, 0x91);
+	expect_port(mach, cpu, 0x93);
+	puts("overlapping level/MSI: PASS");
+}
+
 int
 main(void)
 {
 	static const uint8_t code[] = {
 		/* SIPI vector zero: distinguish startup from resuming the AP. */
 		0xe6, 0x88, 0xe6, 0x89,
+		[4 * 0x31] = 0, 8, 0, 0,
 		[4 * 0x41] = 0, 5, 0, 0,	/* IVT: vector 0x41 -> 0000:0500 */
 		[0x400] = 0xfa,			/* CLI */
 		0x66, 0xb8, 0xff, 1, 0, 0,
@@ -187,9 +233,12 @@ main(void)
 		0x66, 0x67, 0xa3, 0, 0, 0xc0, 0xfe, /* Select pin 17 */
 		0x66, 0xb8, 0x41, 0x80, 0, 0,
 		0x66, 0x67, 0xa3, 0x10, 0, 0xc0, 0xfe, /* Level, vector 0x41 */
+		0x66, 0x67, 0xa1, 0x90, 3, 0xe0, 0xfe, /* Read stopped timer */
 		0xe6, 0x80,			/* Ready for assertion */
 		0xfb, 0x90,			/* STI; NOP */
 		0xe6, 0x82,			/* Resumed after IRET */
+		0xe6, 0x85,			/* Resumed after MSI */
+		0xe6, 0x8d, 0xe6, 0x8e, 0xe6, 0x8f, 0xe6, 0x93,
 		/* Copy a dword from RAM to IOREGSEL, then back to RAM. */
 		0x66, 0xbe, 0, 6, 0, 0,
 		0x66, 0xbf, 0, 0, 0xc0, 0xfe,
@@ -199,10 +248,24 @@ main(void)
 		0x66, 0x67, 0xa5,
 		0xe6, 0x87,
 		0x66, 0x67, 0xa5,		/* Invalid source: IOREGSEL + 4 */
-		[0x500] = 0xe6, 0x81,		/* In the interrupt handler */
+		/* Vector 0x41 is bit 1 of TMR[95:64]. Sample it before EOI. */
+		[0x500] = 0x66, 0x67, 0xa1, 0xa0, 1, 0xe0, 0xfe,
+		0xe6, 0x81,
 		0x66, 0x31, 0xc0,
 		0x66, 0x67, 0xa3, 0xb0, 0, 0xe0, 0xfe, /* EOI */
 		0xcf,				/* IRET */
+		[0x800] = 0xe6, 0x8b, 0xfb, 0x90, /* OUT; STI; NOP */
+		0x66, 0x67, 0xa1, 0x10, 1, 0xe0, 0xfe, /* ISR[63:32] */
+		0xe6, 0x8c,
+		0x66, 0x31, 0xc0,
+		0x66, 0x67, 0xa3, 0xb0, 0, 0xe0, 0xfe, 0xcf,
+		/* Sample TMR on entry and once more before EOI. */
+		[0xa00] = 0x66, 0x67, 0xa1, 0xa0, 1, 0xe0, 0xfe,
+		0xe6, 0x90,
+		0x66, 0x67, 0xa1, 0xa0, 1, 0xe0, 0xfe,
+		0xe6, 0x91,
+		0x66, 0x31, 0xc0,
+		0x66, 0x67, 0xa3, 0xb0, 0, 0xe0, 0xfe, 0xcf,
 		[0x600] = 0x12,
 		/* MOV [EBX], EAX or MOV EAX, [EBX]; OUT */
 		[0x700] = 0x66, 0x67, 0x89, 0x03, 0xe6, 0x87,
@@ -229,12 +292,34 @@ main(void)
 	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_GPRS) == 0);
 
 	expect_port(&mach, &cpu, 0x80);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 0);
 	assert(nvmm_machine_set_irq_line(&mach, 17, 1) == 0);
 	expect_port(&mach, &cpu, 0x81);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 2);
 	/* A held line must fire again after EOI, then stop on deassert. */
 	expect_port(&mach, &cpu, 0x81);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 2);
 	assert(nvmm_machine_set_irq_line(&mach, 17, 0) == 0);
 	expect_port(&mach, &cpu, 0x82);
+
+	/* Reuse the vector for an edge: TMR must not retain the level bit. */
+	assert(nvmm_machine_signal_msi(&mach, 0xfee00000, 0x41) == 0);
+	expect_port(&mach, &cpu, 0x81);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 0);
+	expect_port(&mach, &cpu, 0x85);
+	/* Nest the level vector above a lower priority MSI. */
+	assert(nvmm_machine_signal_msi(&mach, 0xfee00000, 0x31) == 0);
+	expect_port(&mach, &cpu, 0x8b);
+	assert(nvmm_machine_set_irq_line(&mach, 17, 1) == 0);
+	expect_port(&mach, &cpu, 0x81);
+	assert(nvmm_machine_set_irq_line(&mach, 17, 0) == 0);
+	expect_port(&mach, &cpu, 0x8c);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == (1U << 17));
+	expect_port(&mach, &cpu, 0x8d);
+	puts("nested level EOI: PASS");
+	*(uint16_t *)(mem + 4 * 0x41) = 0xa00;
+	check_overlap(&mach, &cpu);
+
 	expect_port(&mach, &cpu, 0x87);
 	assert(cpu.state->gprs[NVMM_X64_GPR_RSI] == 0xfec00004);
 	assert(cpu.state->gprs[NVMM_X64_GPR_RDI] == 0x608);
