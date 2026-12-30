@@ -13,6 +13,7 @@ SRCS+=	vmm_lapic.c
 SRCS+=	vmm_machine.c
 SRCS+=	vmm_notify.c
 SRCS+=	vmm_vmx.c
+SRCS+=	vmm_svm_avic.c
 SRCS+=	nvmm_x86_svm.c nvmm_x86_svmfunc.S
 SRCS+=	nvmm_x86_vmx.c nvmm_x86_vmxfunc.S
 

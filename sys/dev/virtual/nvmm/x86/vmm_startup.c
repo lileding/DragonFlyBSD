@@ -102,5 +102,7 @@ vmm_vcpu_prepare(struct nvmm_cpu *vcpu)
 		tsleep_remove(curthread);
 		crit_exit();
 	}
+	if (vcpu->machine->irqchip->vcpu_prepare != NULL)
+		vcpu->machine->irqchip->vcpu_prepare(vcpu);
 	return 0;
 }

@@ -45,7 +45,10 @@ struct vmm_interrupt_ops {
 	void (*vcpu_reset)(struct nvmm_cpu *);
 	/* Optional, non-blocking check after arming the HLT wait. */
 	bool (*vcpu_runnable)(struct nvmm_cpu *);
+	/* Prepare may take the LAPIC token; enter and leave may not sleep. */
+	void (*vcpu_prepare)(struct nvmm_cpu *);
 	void (*vcpu_enter)(struct nvmm_cpu *);
+	void (*vcpu_leave)(struct nvmm_cpu *);
 	void (*vcpu_event_result)(struct nvmm_cpu *, bool);
 
 	int (*vcpu_mmio)(struct nvmm_cpu *, uint64_t, bool, uint32_t *);
@@ -59,5 +62,9 @@ struct vmm_interrupt_ops {
 
 extern const struct vmm_interrupt_ops vmm_softirq_ops;
 extern const struct vmm_interrupt_ops vmm_vmx_apicv_ops;
+extern const struct vmm_interrupt_ops vmm_svm_avic_ops;
+
+void vmm_vmx_init(bool);
+void vmm_svm_init(bool);
 
 #endif /* VMM_INTERRUPT_H */

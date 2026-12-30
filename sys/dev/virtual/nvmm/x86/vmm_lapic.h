@@ -27,7 +27,7 @@
  * SUCH DAMAGE.
  */
 
-/* Private LAPIC state. */
+/* Private LAPIC state shared by the software and hardware backends. */
 #ifndef VMM_LAPIC_H
 #define VMM_LAPIC_H
 
@@ -106,6 +106,17 @@ struct vmm_lapic_machine {
 	struct spinlock target_lock;
 	const struct vmm_softirq_arch *arch;
 	vm_page_t apic_access_page;
+	/* Only AVIC uses the hardware tables and per-pin EOI snapshots. */
+	/* Other VMRUNs can still hold an old physical-table entry. */
+	struct {
+		void *page;
+		paddr_t pa;
+	} backing[NVMM_MAX_VCPUS];
+	uint64_t *physical_table;
+	paddr_t physical_table_pa;
+	uint32_t *logical_table;
+	paddr_t logical_table_pa;
+	uint64_t remote_targets[VMM_IOAPIC_PINS][(NVMM_MAX_VCPUS + 63) / 64];
 	struct vmm_ioapic ioapic;
 	struct vmm_lapic *targets[VMM_MAX_APIC_ID + 1];
 };
@@ -118,6 +129,7 @@ struct vmm_lapic {
 	paddr_t apic_page_pa;
 	uint32_t apic_id;
 	uint64_t apic_base;
+	int table_cpu;			/* Last AVIC physical table owner */
 	volatile u_long pir[4];		/* APICv requests drained on entry */
 	unsigned int eoi_dirty;		/* VMCS EOI bitmap words to refresh */
 	volatile u_long level[4];	/* IOAPIC requests awaiting acceptance */
@@ -196,10 +208,31 @@ vmm_lapic_match_icr(struct vmm_lapic *target,
 	}
 }
 
+bool vmm_lapic_prepare_entry(struct nvmm_cpu *);
+void vmm_lapic_timer_sync(struct vmm_lapic *);
+bool vmm_lapic_write_needs_token(struct vmm_lapic *, uint32_t);
+int vmm_lapic_write(struct vmm_lapic *, uint32_t, uint32_t);
 bool vmm_lapic_route_icr_locked(struct vmm_lapic *, uint32_t, uint32_t);
 enum vmm_irq_exit vmm_lapic_try_exit(struct nvmm_cpu *, uint64_t, uint64_t,
     uint64_t);
 int vmm_lapic_complete_exit(struct nvmm_cpu *, uint64_t, uint64_t, uint64_t,
     struct nvmm_vcpu_exit *);
+
+bool vmm_svm_avic_available(void);
+int vmm_svm_avic_init(struct vmm_lapic_machine *);
+void vmm_svm_avic_fini(struct vmm_lapic_machine *);
+void vmm_svm_avic_attach(struct vmm_lapic *);
+void vmm_svm_avic_detach(struct vmm_lapic *);
+void vmm_svm_avic_logical_update_locked(struct vmm_lapic *);
+void vmm_svm_avic_doorbell(int);
+void vmm_svm_avic_notify_posted(struct vmm_lapic *);
+void vmm_svm_avic_vcpu_prepare(struct nvmm_cpu *);
+void vmm_svm_avic_vcpu_enter(struct nvmm_cpu *);
+void vmm_svm_avic_vcpu_leave(struct nvmm_cpu *);
+bool vmm_svm_ioapic_scan_eoi_locked(struct vmm_lapic_machine *);
+enum vmm_irq_exit vmm_svm_avic_vcpu_exit(struct nvmm_cpu *, uint64_t, uint64_t,
+    uint64_t);
+bool vmm_svm_avic_vcpu_exit_locked(struct nvmm_cpu *, uint64_t, uint64_t,
+    uint64_t);
 
 #endif /* VMM_LAPIC_H */

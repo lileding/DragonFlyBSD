@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 #include <sys/param.h>
 #include <sys/mman.h>
+#include <sys/sysctl.h>
 #include <assert.h>
 #include <err.h>
 #include <errno.h>
@@ -31,14 +32,32 @@ expect_port(struct nvmm_machine *mach, struct nvmm_vcpu *cpu, uint16_t port)
 }
 
 static void
-write_lapic(struct nvmm_machine *mach, struct nvmm_vcpu *cpu, uint32_t reg,
+write_reg(struct nvmm_machine *mach, struct nvmm_vcpu *cpu, uint32_t reg,
     uint32_t value)
 {
 	cpu->state->gprs[NVMM_X64_GPR_RIP] = 0x700;
-	cpu->state->gprs[NVMM_X64_GPR_RBX] = 0xfee00000 + reg;
+	cpu->state->gprs[NVMM_X64_GPR_RBX] = reg < PAGE_SIZE ? 0xfee00000 + reg : reg;
 	cpu->state->gprs[NVMM_X64_GPR_RAX] = value;
 	assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_GPRS) == 0);
 	expect_port(mach, cpu, 0x87);
+}
+
+/* Contend for the routing token without injecting an extra guest interrupt. */
+struct irq_load {
+	struct nvmm_machine *mach;
+	int stop;
+};
+
+static void *
+toggle_masked_irq(void *arg)
+{
+	struct irq_load *load = arg;
+
+	do {
+		assert(nvmm_machine_set_irq_line(load->mach, 23, 1) == 0);
+		assert(nvmm_machine_set_irq_line(load->mach, 23, 0) == 0);
+	} while (!__atomic_load_n(&load->stop, __ATOMIC_ACQUIRE));
+	return NULL;
 }
 
 struct startup {
@@ -73,8 +92,8 @@ check_init(struct nvmm_machine *mach, struct nvmm_vcpu *bsp,
 	memcpy((void *)mem, loop, sizeof(loop));
 	assert(pthread_create(&thread, NULL, run_ap, &startup) == 0);
 	for (int i = 1; i <= 1000; ++i) {
-		write_lapic(mach, bsp, 0x300, 0xcc500);
-		write_lapic(mach, bsp, 0x300, 0xc0600);
+		write_reg(mach, bsp, 0x300, 0xcc500);
+		write_reg(mach, bsp, 0x300, 0xc0600);
 		while (__atomic_load_n(count, __ATOMIC_ACQUIRE) != (uint8_t)i)
 			sched_yield();
 	}
@@ -84,10 +103,10 @@ check_init(struct nvmm_machine *mach, struct nvmm_vcpu *bsp,
 }
 
 static uint32_t
-read_lapic(struct nvmm_machine *mach, struct nvmm_vcpu *cpu, uint32_t reg)
+read_reg(struct nvmm_machine *mach, struct nvmm_vcpu *cpu, uint32_t reg)
 {
 	cpu->state->gprs[NVMM_X64_GPR_RIP] = 0x710;
-	cpu->state->gprs[NVMM_X64_GPR_RBX] = 0xfee00000 + reg;
+	cpu->state->gprs[NVMM_X64_GPR_RBX] = reg < PAGE_SIZE ? 0xfee00000 + reg : reg;
 	assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_GPRS) == 0);
 	expect_port(mach, cpu, 0x87);
 	return cpu->state->gprs[NVMM_X64_GPR_RAX];
@@ -101,36 +120,36 @@ check_svr(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 	};
 
 	/* MaxLVT is the highest supported index, not the entry count. */
-	assert(((read_lapic(mach, cpu, 0x30) >> 16) & 0xff) == nitems(lvt) - 1);
+	assert(((read_reg(mach, cpu, 0x30) >> 16) & 0xff) == nitems(lvt) - 1);
 	for (unsigned int i = 0; i < nitems(lvt); ++i)
-		write_lapic(mach, cpu, lvt[i], 0x51);
-	write_lapic(mach, cpu, 0x380, 50000000);
-	assert(read_lapic(mach, cpu, 0x390) != 0);
-	write_lapic(mach, cpu, 0xf0, 0xff);
-	assert(read_lapic(mach, cpu, 0x390) == 0);
+		write_reg(mach, cpu, lvt[i], 0x51);
+	write_reg(mach, cpu, 0x380, 50000000);
+	assert(read_reg(mach, cpu, 0x390) != 0);
+	write_reg(mach, cpu, 0xf0, 0xff);
+	assert(read_reg(mach, cpu, 0x390) == 0);
 	for (unsigned int i = 0; i < nitems(lvt); ++i) {
-		assert(read_lapic(mach, cpu, lvt[i]) == 0x10051);
-		write_lapic(mach, cpu, lvt[i], 0x52);
-		assert(read_lapic(mach, cpu, lvt[i]) == 0x10052);
+		assert(read_reg(mach, cpu, lvt[i]) == 0x10051);
+		write_reg(mach, cpu, lvt[i], 0x52);
+		assert(read_reg(mach, cpu, lvt[i]) == 0x10052);
 	}
 	/* Re-enable must restart only periodic timers, leaving them masked. */
-	write_lapic(mach, cpu, 0xf0, 0x1ff);
+	write_reg(mach, cpu, 0xf0, 0x1ff);
 	for (unsigned int i = 0; i < nitems(lvt); ++i)
-		assert(read_lapic(mach, cpu, lvt[i]) == 0x10052);
-	assert(read_lapic(mach, cpu, 0x390) == 0);
-	write_lapic(mach, cpu, 0x320, 0x52);
-	assert(read_lapic(mach, cpu, 0x390) == 0);
-	write_lapic(mach, cpu, 0x3e0, 1);
-	assert(read_lapic(mach, cpu, 0x390) == 0);
-	write_lapic(mach, cpu, 0x320, 0x20051);
-	write_lapic(mach, cpu, 0x380, 50000000);
-	write_lapic(mach, cpu, 0xf0, 0xff);
-	assert(read_lapic(mach, cpu, 0x390) == 0);
-	assert(read_lapic(mach, cpu, 0x380) == 50000000);
-	write_lapic(mach, cpu, 0xf0, 0x1ff);
-	assert(read_lapic(mach, cpu, 0x320) == 0x30051);
-	assert(read_lapic(mach, cpu, 0x390) != 0);
-	write_lapic(mach, cpu, 0x380, 0);
+		assert(read_reg(mach, cpu, lvt[i]) == 0x10052);
+	assert(read_reg(mach, cpu, 0x390) == 0);
+	write_reg(mach, cpu, 0x320, 0x52);
+	assert(read_reg(mach, cpu, 0x390) == 0);
+	write_reg(mach, cpu, 0x3e0, 1);
+	assert(read_reg(mach, cpu, 0x390) == 0);
+	write_reg(mach, cpu, 0x320, 0x20051);
+	write_reg(mach, cpu, 0x380, 50000000);
+	write_reg(mach, cpu, 0xf0, 0xff);
+	assert(read_reg(mach, cpu, 0x390) == 0);
+	assert(read_reg(mach, cpu, 0x380) == 50000000);
+	write_reg(mach, cpu, 0xf0, 0x1ff);
+	assert(read_reg(mach, cpu, 0x320) == 0x30051);
+	assert(read_reg(mach, cpu, 0x390) != 0);
+	write_reg(mach, cpu, 0x380, 0);
 	puts("SVR/LVT/timer: PASS");
 }
 
@@ -153,9 +172,9 @@ check_timer_reset(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 {
 	/* Keep IF clear while a periodic timer races reset and slot reuse. */
 	for (int i = 0; i < 100; ++i) {
-		write_lapic(mach, cpu, 0xf0, 0x1ff);
-		write_lapic(mach, cpu, 0x320, 0x20051);
-		write_lapic(mach, cpu, 0x380, 1000);
+		write_reg(mach, cpu, 0xf0, 0x1ff);
+		write_reg(mach, cpu, 0x320, 0x20051);
+		write_reg(mach, cpu, 0x380, 1000);
 		usleep(1000);
 		if ((i & 1) == 0) {
 			assert(nvmm_machine_configure(mach,
@@ -164,9 +183,9 @@ check_timer_reset(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 			assert(nvmm_vcpu_destroy(mach, cpu) == 0);
 			create_bsp(mach, cpu);
 		}
-		write_lapic(mach, cpu, 0xf0, 0x1ff);
-		assert(read_lapic(mach, cpu, 0x390) == 0);
-		assert(read_lapic(mach, cpu, 0x220) == 0);
+		write_reg(mach, cpu, 0xf0, 0x1ff);
+		assert(read_reg(mach, cpu, 0x390) == 0);
+		assert(read_reg(mach, cpu, 0x220) == 0);
 	}
 	puts("timer reset and reuse: PASS");
 }
@@ -174,6 +193,11 @@ check_timer_reset(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 static void
 check_overlap(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 {
+	int avic_enabled;
+	size_t len = sizeof(avic_enabled);
+
+	assert(sysctlbyname("hw.vmm.avic_enable", &avic_enabled, &len,
+	    NULL, 0) == 0);
 	/* Two MSIs coalesce while the previous level ISR is still active. */
 	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
 	expect_port(mach, cpu, 0x90);
@@ -193,7 +217,8 @@ check_overlap(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
 	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
 	expect_port(mach, cpu, 0x91);
-	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
+	/* AVIC exposes TMR immediately; APICv completes it at vCPU entry. */
+	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == (avic_enabled ? 2 : 0));
 	expect_port(mach, cpu, 0x90);
 	assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 2);
 	assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
@@ -216,6 +241,134 @@ check_overlap(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
 	puts("overlapping level/MSI: PASS");
 }
 
+/* A nested IRET must not strand a level behind a same-vector MSI. */
+static void
+check_nested_iret(struct nvmm_machine *mach, struct nvmm_vcpu *cpu,
+    uintptr_t mem)
+{
+	uint8_t *nested = (uint8_t *)(mem + 0x610);
+	uint64_t resume;
+
+	*(uint16_t *)(mem + 4 * 0x41) = 0xb00;
+	for (int early = 0; early < 2; ++early) {
+		*nested = 0;
+		assert(nvmm_machine_signal_msi(mach, 0xfee00000, 0x41) == 0);
+		expect_port(mach, cpu, 0x94);
+		assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 0);
+		assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
+		if (early)
+			assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+
+		/* No OUT between the nested IRET and the outer EOI/IRET. */
+		expect_port(mach, cpu, 0x94);
+		assert(*nested == 1);
+		assert(cpu->state->gprs[NVMM_X64_GPR_RAX] == 2);
+		if (!early)
+			assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+		resume = cpu->state->gprs[NVMM_X64_GPR_RIP];
+		assert(read_reg(mach, cpu, 0xfec00010) & 0x4000);
+		cpu->state->gprs[NVMM_X64_GPR_RIP] = resume;
+		assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_GPRS) == 0);
+		expect_port(mach, cpu, 0x95);
+		assert(*nested == 2);
+		resume = cpu->state->gprs[NVMM_X64_GPR_RIP];
+		assert((read_reg(mach, cpu, 0xfec00010) & 0x4000) == 0);
+		assert(read_reg(mach, cpu, 0x1a0) == 0);
+		cpu->state->gprs[NVMM_X64_GPR_RIP] = resume;
+		assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_GPRS) == 0);
+		puts(early ? "nested IRET, withdrawn level: PASS" :
+		    "nested IRET, held level: PASS");
+	}
+}
+
+static void
+check_recipients(struct nvmm_machine *mach, struct nvmm_vcpu *bsp,
+    struct nvmm_vcpu *ap, uintptr_t mem)
+{
+	const uint32_t select = 0xfec00000, window = 0xfec00010;
+	int enabled;
+	size_t len = sizeof(enabled);
+
+	/* Only AVIC takes a per-pin snapshot of the logical recipients. */
+	if (sysctlbyname("hw.vmm.avic_enable", &enabled, &len, NULL, 0) ||
+	    !enabled)
+		return;
+	assert(nvmm_vcpu_create(mach, 1, ap) == 0);
+	write_reg(mach, bsp, 0x300, 0xcc500);
+	write_reg(mach, bsp, 0x300, 0xc0600);
+	expect_port(mach, ap, 0x8a);
+	assert(nvmm_vcpu_getstate(mach, ap, NVMM_X64_STATE_SEGS) == 0);
+	ap->state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
+	ap->state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
+	assert(nvmm_vcpu_setstate(mach, ap, NVMM_X64_STATE_SEGS) == 0);
+	write_reg(mach, bsp, 0xd0, 1U << 24);
+	write_reg(mach, ap, 0xf0, 0x1ff);
+	write_reg(mach, ap, 0xd0, 2U << 24);
+	write_reg(mach, bsp, select, 0x33);
+	write_reg(mach, bsp, window, 3U << 24);
+	write_reg(mach, bsp, select, 0x32);
+	write_reg(mach, bsp, window, 0x8841);
+	*(uint16_t *)(mem + 4 * 0x41) = 0x500;
+	bsp->state->gprs[NVMM_X64_GPR_RSP] = 0xf00;
+	ap->state->gprs[NVMM_X64_GPR_RSP] = 0xe00;
+	bsp->state->gprs[NVMM_X64_GPR_RIP] = 0x720;
+	ap->state->gprs[NVMM_X64_GPR_RIP] = 0x720;
+	assert(nvmm_vcpu_setstate(mach, bsp, NVMM_X64_STATE_GPRS) == 0);
+	assert(nvmm_vcpu_setstate(mach, ap, NVMM_X64_STATE_GPRS) == 0);
+	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
+	expect_port(mach, bsp, 0x81);
+	expect_port(mach, ap, 0x81);
+	expect_port(mach, bsp, 0x92);
+	assert(read_reg(mach, bsp, window) & 0x4000);
+	bsp->state->gprs[NVMM_X64_GPR_RIP] = 0x726;
+	assert(nvmm_vcpu_setstate(mach, bsp, NVMM_X64_STATE_GPRS) == 0);
+	/* The last EOI must reassert the held pin on both targets. */
+	expect_port(mach, ap, 0x81);
+	expect_port(mach, bsp, 0x81);
+	assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+	expect_port(mach, ap, 0x92);
+	expect_port(mach, bsp, 0x87);
+	assert((read_reg(mach, bsp, window) & 0x4000) == 0);
+
+	/* Reuse the vector for two independent pins on different CPUs. */
+	write_reg(mach, bsp, select, 0x33);
+	write_reg(mach, bsp, window, 1U << 24);
+	write_reg(mach, bsp, select, 0x35);
+	write_reg(mach, bsp, window, 2U << 24);
+	write_reg(mach, bsp, select, 0x34);
+	write_reg(mach, bsp, window, 0x8841);
+	assert(nvmm_machine_set_irq_line(mach, 17, 1) == 0);
+	bsp->state->gprs[NVMM_X64_GPR_RIP] = 0x726;
+	assert(nvmm_vcpu_setstate(mach, bsp, NVMM_X64_STATE_GPRS) == 0);
+	assert(nvmm_machine_set_irq_line(mach, 18, 1) == 0);
+	expect_port(mach, bsp, 0x81);
+	expect_port(mach, ap, 0x81);
+	assert(nvmm_machine_set_irq_line(mach, 17, 0) == 0);
+	assert(nvmm_machine_set_irq_line(mach, 18, 0) == 0);
+	expect_port(mach, bsp, 0x87);
+	assert(read_reg(mach, bsp, window) & 0x4000);
+	write_reg(mach, bsp, select, 0x32);
+	assert((read_reg(mach, bsp, window) & 0x4000) == 0);
+
+	/* The AP still owes an EOI. Scanning it must not consume BSP HLT. */
+	bsp->state->gprs[NVMM_X64_GPR_RIP] = 0x730;
+	assert(nvmm_vcpu_setstate(mach, bsp, NVMM_X64_STATE_GPRS) == 0);
+	do {
+		assert(nvmm_vcpu_run(mach, bsp) == 0);
+		assert(bsp->exit->reason == NVMM_VCPU_EXIT_NONE);
+		assert(nvmm_vcpu_getstate(mach, bsp, NVMM_X64_STATE_GPRS) == 0);
+	} while (bsp->state->gprs[NVMM_X64_GPR_RIP] != 0x732);
+	assert(nvmm_machine_signal_msi(mach, 0xfee00000, 0x41) == 0);
+	expect_port(mach, bsp, 0x81);
+	expect_port(mach, bsp, 0x87);
+	puts("HLT with outstanding EOI: PASS");
+	expect_port(mach, ap, 0x92);
+	write_reg(mach, bsp, select, 0x34);
+	assert((read_reg(mach, bsp, window) & 0x4000) == 0);
+	assert(nvmm_vcpu_destroy(mach, ap) == 0);
+	puts("AVIC logical recipients and shared vector: PASS");
+}
+
 int
 main(void)
 {
@@ -224,6 +377,7 @@ main(void)
 		0xe6, 0x88, 0xe6, 0x89,
 		[4 * 0x31] = 0, 8, 0, 0,
 		[4 * 0x41] = 0, 5, 0, 0,	/* IVT: vector 0x41 -> 0000:0500 */
+		[4 * 0x60] = 0, 0xc, 0, 0,
 		[0x400] = 0xfa,			/* CLI */
 		0x66, 0xb8, 0xff, 1, 0, 0,
 		0x66, 0x67, 0xa3, 0xf0, 0, 0xe0, 0xfe, /* Enable LAPIC */
@@ -238,7 +392,15 @@ main(void)
 		0xfb, 0x90,			/* STI; NOP */
 		0xe6, 0x82,			/* Resumed after IRET */
 		0xe6, 0x85,			/* Resumed after MSI */
+		0x66, 0xb8, 0x51, 0, 0, 0,
+		0x66, 0x67, 0xa3, 0x80, 0, 0xe0, 0xfe, /* Write TPR */
+		0xe6, 0x83,
+		0x66, 0x67, 0xa1, 0x80, 0, 0xe0, 0xfe, /* Read back TPR */
+		0xe6, 0x86,
+		0x66, 0x67, 0xa1, 0x80, 0, 0xe0, 0xfe, /* Read TPR */
+		0xe6, 0x84,
 		0xe6, 0x8d, 0xe6, 0x8e, 0xe6, 0x8f, 0xe6, 0x93,
+		0xe6, 0x95, 0xe6, 0x95,
 		/* Copy a dword from RAM to IOREGSEL, then back to RAM. */
 		0x66, 0xbe, 0, 6, 0, 0,
 		0x66, 0xbf, 0, 0, 0xc0, 0xfe,
@@ -266,13 +428,23 @@ main(void)
 		0xe6, 0x91,
 		0x66, 0x31, 0xc0,
 		0x66, 0x67, 0xa3, 0xb0, 0, 0xe0, 0xfe, 0xcf,
+		/* Read TMR, OUT, INT 0x60, EOI, IRET. */
+		[0xb00] = 0x66, 0x67, 0xa1, 0xa0, 1, 0xe0, 0xfe,
+		0xe6, 0x94, 0xcd, 0x60, 0x66, 0x31, 0xc0,
+		0x66, 0x67, 0xa3, 0xb0, 0, 0xe0, 0xfe, 0xcf,
+		[0xc00] = 0xfe, 0x06, 0x10, 6, 0xcf, /* INC byte [0x610]; IRET */
 		[0x600] = 0x12,
 		/* MOV [EBX], EAX or MOV EAX, [EBX]; OUT */
 		[0x700] = 0x66, 0x67, 0x89, 0x03, 0xe6, 0x87,
-		[0x710] = 0x66, 0x67, 0x8b, 0x03, 0xe6, 0x87
+		[0x710] = 0x66, 0x67, 0x8b, 0x03, 0xe6, 0x87,
+		[0x720] = 0xfb, 0x90, 0xe6, 0x92, 0xe6, 0x92,
+			0xe6, 0x87,
+		[0x730] = 0xfb, 0xf4, 0xe6, 0x87	/* STI; HLT; OUT */
 	};
 	struct nvmm_machine mach;
 	struct nvmm_vcpu cpu, ap;
+	struct irq_load load = { .mach = &mach };
+	pthread_t irq_thread;
 	uintptr_t mem;
 	int prot = PROT_READ | PROT_WRITE | PROT_EXEC;
 
@@ -287,6 +459,7 @@ main(void)
 	assert(nvmm_gpa_map(&mach, mem, 0, PAGE_SIZE, prot) == 0);
 	memcpy((void *)mem, code, sizeof(code));
 	create_bsp(&mach, &cpu);
+	assert(pthread_create(&irq_thread, NULL, toggle_masked_irq, &load) == 0);
 	cpu.state->gprs[NVMM_X64_GPR_RIP] = 0x400;
 	cpu.state->gprs[NVMM_X64_GPR_RSP] = 0xf00;
 	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_GPRS) == 0);
@@ -307,6 +480,21 @@ main(void)
 	expect_port(&mach, &cpu, 0x81);
 	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 0);
 	expect_port(&mach, &cpu, 0x85);
+
+	/* CR8 aliases the priority class of the LAPIC TPR. */
+	expect_port(&mach, &cpu, 0x83);
+	assert(cpu.exit->exitstate.cr8 == 5);
+	assert(nvmm_vcpu_getstate(&mach, &cpu, NVMM_X64_STATE_CRS) == 0);
+	assert(cpu.state->crs[NVMM_X64_CR_CR8] == 5);
+	expect_port(&mach, &cpu, 0x86);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 0x51);
+	cpu.state->crs[NVMM_X64_CR_CR8] = 3;
+	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_CRS) == 0);
+	expect_port(&mach, &cpu, 0x84);
+	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 0x30);
+	puts("CR8/TPR: PASS");
+	cpu.state->crs[NVMM_X64_CR_CR8] = 0;
+	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_CRS) == 0);
 	/* Nest the level vector above a lower priority MSI. */
 	assert(nvmm_machine_signal_msi(&mach, 0xfee00000, 0x31) == 0);
 	expect_port(&mach, &cpu, 0x8b);
@@ -319,7 +507,7 @@ main(void)
 	puts("nested level EOI: PASS");
 	*(uint16_t *)(mem + 4 * 0x41) = 0xa00;
 	check_overlap(&mach, &cpu);
-
+	check_nested_iret(&mach, &cpu, mem);
 	expect_port(&mach, &cpu, 0x87);
 	assert(cpu.state->gprs[NVMM_X64_GPR_RSI] == 0xfec00004);
 	assert(cpu.state->gprs[NVMM_X64_GPR_RDI] == 0x608);
@@ -339,8 +527,8 @@ main(void)
 	assert(nvmm_vcpu_create(&mach, 1, &ap) == 0);
 	for (int i = 0; i < 3; ++i) {
 		/* Send level INIT and SIPI to all but self. */
-		write_lapic(&mach, &cpu, 0x300, i == 1 ? 0xc8500 : 0xcc500);
-		write_lapic(&mach, &cpu, 0x300, 0xc0600);
+		write_reg(&mach, &cpu, 0x300, i == 1 ? 0xc8500 : 0xcc500);
+		write_reg(&mach, &cpu, 0x300, 0xc0600);
 		expect_port(&mach, &ap, i == 1 ? 0x89 : 0x88);
 	}
 	/* An AP INIT must drain the old periodic timer before SIPI. */
@@ -349,23 +537,26 @@ main(void)
 		ap.state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
 		ap.state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
 		assert(nvmm_vcpu_setstate(&mach, &ap, NVMM_X64_STATE_SEGS) == 0);
-		write_lapic(&mach, &ap, 0xf0, 0x1ff);
-		assert(read_lapic(&mach, &ap, 0x390) == 0);
-		assert(read_lapic(&mach, &ap, 0x220) == 0);
-		write_lapic(&mach, &ap, 0x320, 0x20051);
-		write_lapic(&mach, &ap, 0x380, 1000);
+		write_reg(&mach, &ap, 0xf0, 0x1ff);
+		assert(read_reg(&mach, &ap, 0x390) == 0);
+		assert(read_reg(&mach, &ap, 0x220) == 0);
+		write_reg(&mach, &ap, 0x320, 0x20051);
+		write_reg(&mach, &ap, 0x380, 1000);
 		usleep(1000);
-		write_lapic(&mach, &cpu, 0x300, 0xcc500);
-		write_lapic(&mach, &cpu, 0x300, 0xc0600);
+		write_reg(&mach, &cpu, 0x300, 0xcc500);
+		write_reg(&mach, &cpu, 0x300, 0xc0600);
 		expect_port(&mach, &ap, 0x88);
 	}
 	puts("AP timer INIT: PASS");
 	check_init(&mach, &cpu, &ap, mem);
+	__atomic_store_n(&load.stop, 1, __ATOMIC_RELEASE);
+	assert(pthread_join(irq_thread, NULL) == 0);
 	assert(nvmm_vcpu_destroy(&mach, &ap) == 0);
 	puts("INIT deassert: PASS");
 	check_svr(&mach, &cpu);
 	cpu.state->gprs[NVMM_X64_GPR_RFLAGS] = 2;
 	check_timer_reset(&mach, &cpu);
+	check_recipients(&mach, &cpu, &ap, mem);
 	assert(nvmm_vcpu_destroy(&mach, &cpu) == 0);
 	assert(nvmm_gpa_unmap(&mach, mem, 0, PAGE_SIZE) == 0);
 	assert(nvmm_hva_unmap(&mach, mem, PAGE_SIZE) == 0);

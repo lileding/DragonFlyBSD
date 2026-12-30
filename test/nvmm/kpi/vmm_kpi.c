@@ -20,6 +20,7 @@
 #include <dev/virtual/nvmm/vmm.h>
 #include <dev/virtual/nvmm/vmm_internal.h>
 #include <dev/virtual/nvmm/x86/vmm_emul.h>
+#include <dev/virtual/nvmm/x86/vmm_lapic.h>
 #include "../paging.h"
 
 static int
@@ -360,7 +361,15 @@ exercise(vmm_machine_t m, vmm_vcpu_t cpu, vmm_vcpu_t ap)
 	CHECK(vmm_machine_set_irq_line(m, 17, true));
 	CHECK(expect(cpu, 0x81));
 	CHECK(vmm_machine_set_irq_line(m, 17, false));
+	/*
+	 * Model a hardware edge EOI that retired without an exit.
+	 * The level on vector 0x41 is now in service, not queued.
+	 */
+	if (cpu->lapic->machine->physical_table != NULL)
+		cpu->lapic->level[1] |= 2;
 	CHECK(expect(cpu, 0x82));
+	if (vmm_lapic_load(cpu->lapic, VMM_APIC_TMR_BASE + 0x20) & 2)
+		return EIO;
 	CHECK(vmm_machine_send_msi(m, 0xfee00000, 0x41));
 	CHECK(expect(cpu, 0x81));
 	CHECK(expect(cpu, 0x85));

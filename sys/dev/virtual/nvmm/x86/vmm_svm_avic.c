@@ -15,13 +15,12 @@
 #include <machine/segments.h>
 
 #include "../vmm_internal.h"
-#include "vmm_svm.h"
+#include "nvmm_x86_internal.h"
 #include "vmm_lapic.h"
 
 #define VMM_SVM_AVIC_PHYS_VALID	__BIT(63)
 #define VMM_SVM_AVIC_PHYS_RUNNING	__BIT(62)
 #define VMM_SVM_AVIC_HOST_APIC_ID_MASK	0xfffU
-#define VMM_SVM_AVIC_MAX_PHYS_ID	0xfeU
 #define VMM_SVM_AVIC_LOGICAL_VALID	__BIT(31)
 #define VMM_SVM_AVIC_LOGICAL_APIC_ID	__BITS(7, 0)
 #define VMM_SVM_AVIC_DOORBELL_MSR	0xc001011bU
@@ -63,9 +62,7 @@ vmm_svm_avic_available(void)
 	 * wakeup.  Keep AVIC posted interrupts, but clear IsRunning to force
 	 * guest IPIs through incomplete-IPI exits on the affected families.
 	 *
-	 * No Zen3+ machine is available for local validation.  Direct IPI
-	 * virtualization intentionally remains enabled there until a
-	 * family-specific defect is demonstrated.
+	 * Keep direct IPI virtualization on newer families.
 	 */
 	vmm_svm_avic_ipi_enabled = family != 0x17U && family != 0x18U;
 	if (!vmm_svm_avic_ipi_enabled) {
@@ -97,6 +94,11 @@ vmm_svm_avic_init(struct vmm_lapic_machine *machine)
 void
 vmm_svm_avic_fini(struct vmm_lapic_machine *machine)
 {
+	for (unsigned int i = 0; i < NVMM_MAX_VCPUS; ++i) {
+		if (machine->backing[i].page != NULL)
+			os_contigpa_free(machine->backing[i].pa,
+			    (vaddr_t)machine->backing[i].page, 1);
+	}
 	os_contigpa_free(machine->logical_table_pa,
 	    (vaddr_t)machine->logical_table, 1);
 	os_contigpa_free(machine->physical_table_pa,
@@ -105,8 +107,7 @@ vmm_svm_avic_fini(struct vmm_lapic_machine *machine)
 
 /* Publish and withdraw hardware entries under the LAPIC machine token. */
 void
-vmm_svm_avic_attach(struct vmm_lapic *avic,
-    union vmm_interrupt_config *config)
+vmm_svm_avic_attach(struct vmm_lapic *avic)
 {
 	struct vmm_lapic_machine *machine = avic->machine;
 
@@ -115,13 +116,6 @@ vmm_svm_avic_attach(struct vmm_lapic *avic,
 	    VMM_SVM_AVIC_PHYS_VALID;
 	vmm_svm_avic_logical_update_locked(avic);
 	cpu_mfence();
-
-	config->avic.enabled = true;
-	config->avic.apic_base = VMM_LAPIC_BASE;
-	config->avic.apic_backing_page = avic->apic_page_pa;
-	config->avic.logical_table = machine->logical_table_pa;
-	config->avic.physical_table = machine->physical_table_pa;
-	config->avic.physical_max_index = VMM_SVM_AVIC_MAX_PHYS_ID;
 }
 
 void
@@ -195,11 +189,16 @@ vmm_svm_avic_eoi_pending(struct vmm_lapic_machine *machine, unsigned int pin)
 				targets[i] &= ~(1ULL << (id % 64));
 				continue;
 			}
-			/* Check IRR before ISR across hardware acceptance. */
+			/*
+			 * A level request accepted by AVIC remains associated with
+			 * this pin while its TMR bit and IRR/ISR state are live.
+			 */
 			if ((vmm_lapic_load(target,
+			    VMM_APIC_TMR_BASE + offset) & bit) &&
+			    ((vmm_lapic_load(target,
 			    VMM_APIC_IRR_BASE + offset) & bit) ||
 			    (vmm_lapic_load(target,
-			    VMM_APIC_ISR_BASE + offset) & bit)) {
+			    VMM_APIC_ISR_BASE + offset) & bit))) {
 				pending = true;
 			} else {
 				targets[i] &= ~(1ULL << (id % 64));
@@ -210,7 +209,7 @@ vmm_svm_avic_eoi_pending(struct vmm_lapic_machine *machine, unsigned int pin)
 }
 
 /* Hardware may retire an interrupt without an EOI exit. Hold machine->token. */
-static bool
+bool
 vmm_svm_ioapic_scan_eoi_locked(struct vmm_lapic_machine *machine)
 {
 	struct vmm_ioapic *ioapic = &machine->ioapic;
@@ -284,6 +283,12 @@ vmm_svm_avic_vcpu_leave(struct nvmm_cpu *ncpu)
 }
 
 void
+vmm_svm_avic_doorbell(int cpu)
+{
+	wrmsr(VMM_SVM_AVIC_DOORBELL_MSR, CPUID_TO_APICID(cpu));
+}
+
+void
 vmm_svm_avic_notify_posted(struct vmm_lapic *avic)
 {
 	int cpu;
@@ -294,97 +299,105 @@ vmm_svm_avic_notify_posted(struct vmm_lapic *avic)
 	 * the next VMRUN processes the pending interrupt on the new CPU.
 	 */
 	cpu = atomic_load_acq_int(&avic->vcpu->running_cpu);
-	if (cpu < 0)
-		vmm_vcpu_wakeup(avic->vcpu);
-	else if (cpu != os_curcpu_number())
-		wrmsr(VMM_SVM_AVIC_DOORBELL_MSR, CPUID_TO_APICID(cpu));
+	if (cpu < 0) {
+		atomic_store_rel_int(&avic->vcpu->wake_pending, 1);
+		wakeup(avic->vcpu);
+	} else if (cpu != os_curcpu_number()) {
+		vmm_svm_avic_doorbell(cpu);
+	}
 }
 
-int
+enum vmm_irq_exit
 vmm_svm_avic_vcpu_exit(struct nvmm_cpu *ncpu,
     uint64_t exitcode, uint64_t exitinfo1, uint64_t exitinfo2)
 {
 	struct vmm_lapic *avic = ncpu->lapic;
-	struct vmm_lapic_machine *machine;
-	struct vmm_lapic *target;
-	uint32_t cause;
-	uint32_t delivery;
 	uint32_t offset;
-	uint32_t value;
-	uint32_t id;
-	bool redelivered;
 
 	if (avic == NULL)
-		return 0;
+		return VMM_IRQ_UNHANDLED;
 	if (exitcode == VMM_SVM_EXIT_IRET && avic->nmi_delivery_pending) {
 		avic->nmi_delivery_pending = false;
-		return 1;
+		return VMM_IRQ_HANDLED;
 	}
 	if (exitcode == VMM_SVM_EXIT_HLT) {
-		machine = avic->machine;
-		if (atomic_load_acq_int(&machine->ioapic.pending_eoi) == 0)
-			return 0;
-		lwkt_gettoken(&machine->token);
-		redelivered = vmm_svm_ioapic_scan_eoi_locked(machine);
-		lwkt_reltoken(&machine->token);
-		return redelivered;
+		if (atomic_load_acq_int(&avic->machine->ioapic.pending_eoi) == 0)
+			return VMM_IRQ_UNHANDLED;
+	} else if (exitcode == VMM_SVM_EXIT_AVIC_NOACCEL) {
+		if (((exitinfo1 >> 32) & VMM_SVM_AVIC_NOACCEL_WRITE) == 0 ||
+		    (avic->apic_base & VMM_APICBASE_ENABLED) == 0)
+			return VMM_IRQ_UNHANDLED;
+		offset = exitinfo1 & VMM_SVM_AVIC_NOACCEL_OFFSET;
+		if (!vmm_lapic_write_needs_token(avic, offset))
+			return vmm_lapic_write(avic, offset,
+			    vmm_lapic_load(avic, offset)) == 0 ?
+			    VMM_IRQ_HANDLED : VMM_IRQ_UNHANDLED;
+	} else if (exitcode != VMM_SVM_EXIT_AVIC_INCOMPLETE_IPI) {
+		return VMM_IRQ_UNHANDLED;
 	}
-	if (exitcode == VMM_SVM_EXIT_AVIC_INCOMPLETE_IPI) {
-		cause = (uint32_t)(exitinfo2 >> 32);
-		switch (cause) {
-		case VMM_SVM_AVIC_IPI_TARGET_NOT_RUNNING:
-			delivery = (uint32_t)exitinfo1 &
-			    VMM_APIC_ICR_DELIVERY_MASK;
-			/*
-			 * AVIC can retain a fixed IPI in IRR, but INIT, SIPI and NMI
-			 * require software state transitions even when the target is
-			 * currently parked.  In particular, INIT/SIPI must update the
-			 * target's reset and startup-vector state before it is woken.
-			 */
-			if (delivery == VMM_APIC_ICR_INIT ||
-			    delivery == VMM_APIC_ICR_SIPI ||
-			    delivery == VMM_APIC_ICR_NMI) {
-				return vmm_lapic_route_icr(avic, (uint32_t)exitinfo1,
-				    (uint32_t)(exitinfo1 >> 32));
-			}
-			/*
-			 * AVIC has already set IRR for every valid target.  IsRunning
-			 * was clear.  Do not route or re-deliver this IPI: notify the
-			 * selected targets exactly as Linux KVM does for an already-posted
-			 * interrupt.  Active targets receive an AVIC doorbell; a blocked
-			 * target consumes the wakeup from vmm_vcpu_wait().
-			 */
-			machine = avic->machine;
-			lwkt_gettoken(&machine->token);
-			for (id = 0; id < NVMM_MAX_VCPUS; ++id) {
-				target = machine->targets[id];
-				if (target == NULL ||
-				    !vmm_lapic_match_icr(target, avic,
-				    (uint32_t)exitinfo1, exitinfo1 >> 32))
-					continue;
-				vmm_svm_avic_notify_posted(target);
-			}
-			lwkt_reltoken(&machine->token);
-			return 1;
-		case VMM_SVM_AVIC_IPI_INVALID_INT_TYPE:
-		case VMM_SVM_AVIC_IPI_INVALID_TARGET:
-			return vmm_lapic_route_icr(avic,
-			    (uint32_t)exitinfo1, (uint32_t)(exitinfo1 >> 32));
-		case VMM_SVM_AVIC_IPI_INVALID_VECTOR:
-			return 1;
-		case VMM_SVM_AVIC_IPI_INVALID_BACKING_PAGE:
-			kprintf("vmm: AVIC incomplete IPI invalid backing page\n");
-			return 0;
-		default:
-			kprintf("vmm: AVIC incomplete IPI unknown cause %#x\n", cause);
-			return 0;
+	return vmm_lapic_try_exit(ncpu, exitcode, exitinfo1, exitinfo2);
+}
+
+bool
+vmm_svm_avic_vcpu_exit_locked(struct nvmm_cpu *ncpu,
+    uint64_t exitcode, uint64_t exitinfo1, uint64_t exitinfo2)
+{
+	struct vmm_lapic *avic = ncpu->lapic;
+	struct vmm_lapic_machine *machine = avic->machine;
+	struct vmm_lapic *target;
+	uint32_t cause, delivery, offset, id;
+
+	if (exitcode == VMM_SVM_EXIT_HLT)
+		return vmm_svm_ioapic_scan_eoi_locked(machine);
+	if (exitcode == VMM_SVM_EXIT_AVIC_NOACCEL) {
+		offset = exitinfo1 & VMM_SVM_AVIC_NOACCEL_OFFSET;
+		return vmm_lapic_write(avic, offset,
+		    vmm_lapic_load(avic, offset)) == 0;
+	}
+	cause = (uint32_t)(exitinfo2 >> 32);
+	switch (cause) {
+	case VMM_SVM_AVIC_IPI_TARGET_NOT_RUNNING:
+		delivery = (uint32_t)exitinfo1 &
+		    APIC_DELMODE_MASK;
+		/*
+		 * AVIC can retain a fixed IPI in IRR, but INIT, SIPI and NMI
+		 * require software state transitions even when the target is
+		 * currently parked.  In particular, INIT/SIPI must update the
+		 * target's reset and startup-vector state before it is woken.
+		 */
+		if (delivery == APIC_DELMODE_INIT ||
+		    delivery == APIC_DELMODE_STARTUP ||
+		    delivery == APIC_DELMODE_NMI) {
+			return vmm_lapic_route_icr_locked(avic, (uint32_t)exitinfo1,
+			    (uint32_t)(exitinfo1 >> 32));
 		}
+		/*
+		 * AVIC has already set IRR for every valid target.  IsRunning
+		 * was clear.  Do not route or re-deliver this IPI: notify the
+		 * selected targets exactly as Linux KVM does for an already-posted
+		 * interrupt.  Active targets receive an AVIC doorbell; a blocked
+		 * target consumes the wakeup from vmm_vcpu_wait_halted().
+		 */
+		for (id = 0; id < NVMM_MAX_VCPUS; ++id) {
+			target = machine->targets[id];
+			if (target == NULL ||
+			    !vmm_lapic_match_icr(target, avic,
+			    (uint32_t)exitinfo1, exitinfo1 >> 32))
+				continue;
+			vmm_svm_avic_notify_posted(target);
+		}
+		return true;
+	case VMM_SVM_AVIC_IPI_INVALID_INT_TYPE:
+	case VMM_SVM_AVIC_IPI_INVALID_TARGET:
+		return vmm_lapic_route_icr_locked(avic,
+		    (uint32_t)exitinfo1, (uint32_t)(exitinfo1 >> 32));
+	case VMM_SVM_AVIC_IPI_INVALID_VECTOR:
+		return true;
+	case VMM_SVM_AVIC_IPI_INVALID_BACKING_PAGE:
+		kprintf("vmm: AVIC incomplete IPI invalid backing page\n");
+		return false;
+	default:
+		kprintf("vmm: AVIC incomplete IPI unknown cause %#x\n", cause);
+		return false;
 	}
-	if (exitcode != VMM_SVM_EXIT_AVIC_NOACCEL ||
-	    ((exitinfo1 >> 32) & VMM_SVM_AVIC_NOACCEL_WRITE) == 0)
-		return 0;
-	offset = exitinfo1 & VMM_SVM_AVIC_NOACCEL_OFFSET;
-	value = vmm_lapic_load(avic, offset);
-	return vmm_svm_avic_ops.vcpu_mmio(ncpu, VMM_LAPIC_BASE + offset,
-	    true, &value) == 0;
 }

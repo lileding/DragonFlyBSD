@@ -9,8 +9,6 @@
 struct nvmm_cpu;
 struct nvmm_vcpu_exit;
 
-void vmm_vmx_init(bool);
-const struct vmm_interrupt_ops *vmm_vmx_default_irqchip(void);
 enum vmm_irq_exit vmm_vmx_exit_apicv(struct nvmm_cpu *, uint64_t exitcode,
     uint64_t qualification, struct nvmm_vcpu_exit *);
 

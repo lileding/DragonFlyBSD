@@ -2047,6 +2047,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	struct vmcb *vmcb = cpudata->vmcb;
 	uint64_t machgen;
 	void *hgdt;
+#ifdef __DragonFly__
+	enum vmm_irq_exit irq_exit = VMM_IRQ_UNHANDLED;
+#endif
 	int hcpu;
 	int error = 0;
 
@@ -2177,6 +2180,8 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 #ifdef __DragonFly__
 		if (vcpu->machine != NULL)
 			atomic_store_rel_int(&vcpu->running_cpu, -1);
+		if (mach->irqchip != NULL && mach->irqchip->vcpu_leave != NULL)
+			mach->irqchip->vcpu_leave(vcpu);
 #endif
 		svm_htlb_flush_ack(cpudata, machgen);
 		svm_vcpu_guest_fpu_leave(vcpu);
@@ -2254,6 +2259,10 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 			break;
 		case VMCB_EXITCODE_HLT:
 			svm_exit_hlt(mach, vcpu, exit);
+#ifdef __DragonFly__
+			if (mach->irqchip == &vmm_svm_avic_ops)
+				goto avic_exit;
+#endif
 			break;
 		case VMCB_EXITCODE_IOIO:
 			svm_exit_io(mach, vcpu, exit);
@@ -2295,6 +2304,35 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		case VMCB_EXITCODE_NPF:
 			svm_exit_npf(mach, vcpu, exit);
 			break;
+#ifdef __DragonFly__
+		case VMCB_EXITCODE_AVIC_INCOMP_IPI:
+		case VMCB_EXITCODE_AVIC_NOACCEL:
+			if (mach->irqchip != &vmm_svm_avic_ops) {
+				svm_exit_invalid(exit, vmcb->ctrl.exitcode);
+				break;
+			}
+avic_exit:
+			irq_exit = mach->irqchip->vcpu_exit(vcpu, vmcb->ctrl.exitcode,
+			    vmcb->ctrl.exitinfo1, vmcb->ctrl.exitinfo2);
+			if (irq_exit == VMM_IRQ_DEFER)
+				goto leave;
+			if (irq_exit == VMM_IRQ_HANDLED) {
+				exit->reason = NVMM_VCPU_EXIT_NONE;
+			} else if (vmcb->ctrl.exitcode == VMCB_EXITCODE_HLT) {
+				break;
+			} else if (vmcb->ctrl.exitcode == VMCB_EXITCODE_AVIC_NOACCEL &&
+			    !(vmcb->ctrl.exitinfo1 & __BIT(32))) {
+				/* Reads still need decoding; writes already retired. */
+				exit->reason = NVMM_VCPU_EXIT_MEMORY;
+				exit->u.mem.gpa = VMM_LAPIC_BASE +
+				    (vmcb->ctrl.exitinfo1 & 0xff0);
+				exit->u.mem.prot = PROT_READ;
+				exit->u.mem.inst_len = 0;
+			} else {
+				svm_exit_invalid(exit, vmcb->ctrl.exitcode);
+			}
+			break;
+#endif
 		case VMCB_EXITCODE_FERR_FREEZE: /* ? */
 		default:
 			svm_exit_invalid(exit, vmcb->ctrl.exitcode);
@@ -2310,6 +2348,9 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 		}
 	}
 
+#ifdef __DragonFly__
+leave:
+#endif
 	svm_vcpu_guest_misc_leave(vcpu);
 	svm_vcpu_guest_dbregs_leave(vcpu);
 
@@ -2322,7 +2363,11 @@ svm_vcpu_run(struct nvmm_machine *mach, struct nvmm_cpu *vcpu,
 	exit->exitstate.int_window_exiting = cpudata->int_window_exit;
 	exit->exitstate.nmi_window_exiting = cpudata->nmi_window_exit;
 	exit->exitstate.evt_pending = cpudata->evt_pending;
-
+#ifdef __DragonFly__
+	if (irq_exit == VMM_IRQ_DEFER)
+		return vmm_lapic_complete_exit(vcpu, vmcb->ctrl.exitcode,
+		    vmcb->ctrl.exitinfo1, vmcb->ctrl.exitinfo2, exit);
+#endif
 	return error;
 }
 
@@ -2982,6 +3027,16 @@ svm_vcpu_init(struct nvmm_machine *mach, struct nvmm_cpu *vcpu)
 
 	/* Virtual TPR. */
 	vmcb->ctrl.v = VMCB_CTRL_V_INTR_MASKING;
+#ifdef __DragonFly__
+	if (mach->irqchip == &vmm_svm_avic_ops) {
+		vmcb->ctrl.v |= VMCB_CTRL_V_AVIC_EN;
+		vmcb->ctrl.avic = VMM_LAPIC_BASE;
+		vmcb->ctrl.avic_abpp = vcpu->lapic->apic_page_pa;
+		vmcb->ctrl.avic_ltp = mach->lapic->logical_table_pa;
+		vmcb->ctrl.avic_phys = mach->lapic->physical_table_pa |
+		    VMM_MAX_APIC_ID;
+	}
+#endif
 
 	/* Enable Nested Paging. */
 	vmcb->ctrl.enable1 = VMCB_CTRL_ENABLE_NP;
@@ -3431,6 +3486,9 @@ svm_init(void)
 	}
 
 	os_ipi_broadcast(svm_change_cpu, (void *)true);
+#ifdef __DragonFly__
+	vmm_svm_init(vmm_svm_avic_available());
+#endif
 	return 0;
 
 error:

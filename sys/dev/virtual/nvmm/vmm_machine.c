@@ -7,6 +7,7 @@
 #include <sys/kernel.h>
 #include <sys/malloc.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
@@ -17,11 +18,62 @@
 #ifdef __x86_64__
 #include "x86/vmm_interrupt.h"
 #include "x86/vmm_pic.h"
-#include "x86/vmm_vmx.h"
 #endif
 
 #define IOAPIC_GPA	0xfec00000ULL
 #define LAPIC_GPA	0xfee00000ULL
+
+SYSCTL_NODE(_hw, OID_AUTO, vmm, CTLFLAG_RW, 0, "VMM configuration");
+
+struct vmm_accel {
+	int available;
+	int enabled;
+};
+
+static struct vmm_accel avic, apicv;
+
+static int
+vmm_sysctl_accel(SYSCTL_HANDLER_ARGS)
+{
+	struct vmm_accel *accel = arg1;
+	int enable, error;
+
+	enable = atomic_load_acq_int(&accel->enabled);
+	error = sysctl_handle_int(oidp, &enable, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return error;
+	if (enable != 0 && enable != 1)
+		return EINVAL;
+	if (os_atomic_load_uint(&nvmm_nmachines) != 0)
+		return EBUSY;
+	if (enable && !accel->available)
+		return ENOTSUP;
+	atomic_store_rel_int(&accel->enabled, enable);
+	return 0;
+}
+
+SYSCTL_PROC(_hw_vmm, OID_AUTO, apicv_enable, CTLTYPE_INT | CTLFLAG_RW,
+	&apicv, 0, vmm_sysctl_accel, "I", "Use Intel APICv for new IRQchips");
+SYSCTL_INT(_hw_vmm, OID_AUTO, apicv_available, CTLFLAG_RD,
+	&apicv.available, 0, "Intel APICv hardware is available");
+SYSCTL_PROC(_hw_vmm, OID_AUTO, avic_enable, CTLTYPE_INT | CTLFLAG_RW,
+	&avic, 0, vmm_sysctl_accel, "I", "Use AMD AVIC for new IRQchips");
+SYSCTL_INT(_hw_vmm, OID_AUTO, avic_available, CTLFLAG_RD,
+	&avic.available, 0, "AMD AVIC hardware is available");
+
+void
+vmm_vmx_init(bool supported)
+{
+	apicv.available = supported;
+	atomic_store_rel_int(&apicv.enabled, supported);
+}
+
+void
+vmm_svm_init(bool supported)
+{
+	avic.available = supported;
+	atomic_store_rel_int(&avic.enabled, supported);
+}
 
 bool
 vmm_irqchip_reserved(bool pio, uint64_t start, uint64_t end)
@@ -94,7 +146,13 @@ vmm_machine_configure_irqchip(struct nvmm_machine *m, uint64_t op)
 	pic = vmm_pic_alloc();
 	if (pic == NULL)
 		return ENOMEM;
-	ops = vmm_vmx_default_irqchip();
+	/* Only the active backend initializes its hardware capability. */
+	if (atomic_load_acq_int(&avic.enabled))
+		ops = &vmm_svm_avic_ops;
+	else if (atomic_load_acq_int(&apicv.enabled))
+		ops = &vmm_vmx_apicv_ops;
+	else
+		ops = &vmm_softirq_ops;
 	error = ops->machine_create(m);
 	if (error) {
 		vmm_pic_free(pic);

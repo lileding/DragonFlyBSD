@@ -28,6 +28,8 @@ void vmm_ioapic_reset(struct vmm_ioapic *);
 int vmm_ioapic_set_irq(struct vmm_ioapic *, uint32_t pin, bool level);
 int vmm_ioapic_mmio(struct vmm_ioapic *, uint64_t gpa, bool write,
     uint32_t *value);
+/* Acknowledge one observed EOI. True if the pin was redelivered. */
+bool vmm_ioapic_eoi_pin(struct vmm_ioapic *, unsigned int pin);
 void vmm_ioapic_eoi(struct vmm_ioapic *, uint8_t vector);
 
 #endif /* VMM_IOAPIC_H */

@@ -184,6 +184,18 @@ vmm_ioapic_mmio(struct vmm_ioapic *ioapic, uint64_t gpa, bool write,
 	return 0;
 }
 
+bool
+vmm_ioapic_eoi_pin(struct vmm_ioapic *ioapic, unsigned int pin)
+{
+	if (pin >= VMM_IOAPIC_PINS ||
+	    (ioapic->rtbl[pin].reg & IOART_REM_IRR) == 0)
+		return false;
+	vmm_ioapic_clear_irr(ioapic, pin);
+	if (ioapic->rtbl[pin].asserted)
+		vmm_ioapic_send_intr(ioapic, pin);
+	return (ioapic->rtbl[pin].reg & IOART_REM_IRR) != 0;
+}
+
 void
 vmm_ioapic_eoi(struct vmm_ioapic *ioapic, uint8_t vector)
 {
@@ -193,11 +205,8 @@ vmm_ioapic_eoi(struct vmm_ioapic *ioapic, uint8_t vector)
 	/* Do not revisit pins reasserted during this EOI. */
 	for (pins = ioapic->pending_eoi; pins; pins &= pins - 1) {
 		pin = __builtin_ctz(pins);
-		if (ioapic->rtbl[pin].remote_vector != vector)
-			continue;
-		vmm_ioapic_clear_irr(ioapic, pin);
-		if (ioapic->rtbl[pin].asserted)
-			vmm_ioapic_send_intr(ioapic, pin);
+		if (ioapic->rtbl[pin].remote_vector == vector)
+			vmm_ioapic_eoi_pin(ioapic, pin);
 	}
 }
 
