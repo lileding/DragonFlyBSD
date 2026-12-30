@@ -1763,6 +1763,97 @@ pci_disable_msix(device_t dev)
 	    msix->msix_ctrl, 2);
 }
 
+/*
+ * Allocate up to *count MSI-X vectors at RIDs 1 through *count.  The
+ * table and PBA BARs must already be mapped.  Return the actual count
+ * on success, leaving MSI-X disabled until the driver enables it.
+ * A NULL map or a CPU of -1 selects round-robin placement.
+ */
+int
+pci_alloc_msix_cpumap(device_t dev, int *count, const int *cpumap)
+{
+	struct pci_devinfo *dinfo = device_get_ivars(dev);
+	int cpu, error, i, n, rid;
+
+	if (*count <= 0)
+		return (EINVAL);
+	n = min(*count, pci_msix_count(dev));
+	if (n == 0)
+		return (ENODEV);
+	if (dinfo->cfg.msix.msix_table_res != NULL)
+		return (EBUSY);
+	if (cpumap != NULL) {
+		for (i = 0; i < n; ++i) {
+			if (cpumap[i] < -1 || cpumap[i] >= ncpus)
+				return (EINVAL);
+		}
+	}
+
+	error = pci_setup_msix(dev);
+	if (error)
+		return (error);
+	for (i = 0; i < n; ++i) {
+		cpu = cpumap == NULL ? -1 : cpumap[i];
+		if (cpu == -1)
+			cpu = (imax(device_get_unit(dev), 0) + i) % ncpus;
+		error = pci_alloc_msix_vector(dev, i, &rid, cpu);
+		if (error)
+			break;
+	}
+	if (i == 0) {
+		pci_teardown_msix(dev);
+		return (error);
+	}
+	*count = i;
+	return (0);
+}
+
+/* Like FreeBSD, enable MSI-X with the allocated entries still masked. */
+int
+pci_alloc_msix(device_t dev, int *count)
+{
+	int error;
+
+	error = pci_alloc_msix_cpumap(dev, count, NULL);
+	if (error == 0)
+		pci_enable_msix(dev);
+	return (error);
+}
+
+/*
+ * Release the entire allocation.  Drivers must first tear down their
+ * handlers and release the IRQ resources, keeping both BARs mapped.
+ */
+int
+pci_release_msix(device_t dev)
+{
+	struct pci_devinfo *dinfo = device_get_ivars(dev);
+	struct pcicfg_msix *msix = &dinfo->cfg.msix;
+	struct msix_vector *mv;
+	struct resource_list_entry *rle;
+	int error;
+
+	if (msix->msix_alloc == 0)
+		return (ENODEV);
+
+	/* Check the whole set before releasing any vector. */
+	TAILQ_FOREACH(mv, &msix->msix_vectors, mv_link) {
+		rle = resource_list_find(&dinfo->resources, SYS_RES_IRQ,
+		    mv->mv_rid);
+		if (mv->mv_address != 0 || rle->res != NULL)
+			return (EBUSY);
+	}
+
+	pci_disable_msix(dev);
+	while ((mv = TAILQ_FIRST(&msix->msix_vectors)) != NULL) {
+		error = pci_release_msix_vector(dev, mv->mv_rid);
+		if (error)
+			return (error);
+	}
+	pci_teardown_msix(dev);
+	return (0);
+}
+
 static void
 pci_mask_msix_allvectors(device_t dev)
 {
