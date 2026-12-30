@@ -45,6 +45,16 @@ check_device_ctl(nvmm_machid_t machid)
 	assert(info.pid == getpid() && info.nvcpus == 0);
 }
 
+/* Extend DS so real-mode code can address both APIC pages. */
+static void
+setup_ds(struct nvmm_machine *mach, struct nvmm_vcpu *cpu)
+{
+	assert(nvmm_vcpu_getstate(mach, cpu, NVMM_X64_STATE_SEGS) == 0);
+	cpu->state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
+	cpu->state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
+	assert(nvmm_vcpu_setstate(mach, cpu, NVMM_X64_STATE_SEGS) == 0);
+}
+
 int
 main(void)
 {
@@ -160,11 +170,7 @@ main(void)
 		    NVMM_MACH_CONF_IRQCHIP_RESET, NULL) == 0);
 		assert(!mach.pages[0]->event_commit);
 	}
-	/* Extend DS so real-mode code can address both APIC pages. */
-	assert(nvmm_vcpu_getstate(&mach, &cpu, NVMM_X64_STATE_SEGS) == 0);
-	cpu.state->segs[NVMM_X64_SEG_DS].limit = UINT32_MAX;
-	cpu.state->segs[NVMM_X64_SEG_DS].attrib.g = 1;
-	assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_SEGS) == 0);
+	setup_ds(&mach, &cpu);
 	for (i = 0; i < nitems(ioapic); ++i) {
 		assert(nvmm_vcpu_getstate(&mach, &cpu, NVMM_X64_STATE_GPRS) == 0);
 		cpu.state->gprs[NVMM_X64_GPR_RIP] = 32;
@@ -209,13 +215,18 @@ main(void)
 	assert(cpu.state->gprs[NVMM_X64_GPR_RIP] == 112);
 	assert(cpu.state->gprs[NVMM_X64_GPR_RAX] == 0xabcd);
 
-	/* Vector 0x41 sets bit 1. Reset must clear the pending request. */
-	for (i = 0; i < 3; ++i) {
-		if (i == 1)
+	/* Neither reset nor slot reuse may preserve a pending vector. */
+	for (i = 0; i < 4; ++i) {
+		if (i == 1 || i == 3)
 			assert(nvmm_machine_signal_msi(&mach, 0xfee00000, 0x41) == 0);
 		if (i == 2)
 			assert(nvmm_machine_configure(&mach,
 			    NVMM_MACH_CONF_IRQCHIP_RESET, NULL) == 0);
+		if (i == 3) {
+			assert(nvmm_vcpu_destroy(&mach, &cpu) == 0);
+			assert(nvmm_vcpu_create(&mach, 0, &cpu) == 0);
+			setup_ds(&mach, &cpu);
+		}
 		assert(nvmm_vcpu_getstate(&mach, &cpu, NVMM_X64_STATE_GPRS) == 0);
 		cpu.state->gprs[NVMM_X64_GPR_RIP] = i == 1 ? 78 : 64;
 		assert(nvmm_vcpu_setstate(&mach, &cpu, NVMM_X64_STATE_GPRS) == 0);
