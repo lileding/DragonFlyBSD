@@ -61,6 +61,12 @@ install_code(struct vmspace *vm)
 		0xfb, 0xf4, 0xe6, 0x90,	/* STI; HLT; OUT */
 		[0x570] = 0xeb, 0xfe,		/* JMP . */
 		[0x550] = 0x0f, 0x32, 0xe6, 0x83,	/* RDMSR; OUT */
+		[0x580] = 0xe4, 0x91, 0xe6, 0x92,	/* IN; OUT */
+		0xa3, 2, 0x30, 0xa1, 4, 0x30,		/* MOV word */
+		0x66, 0xa3, 8, 0x30, 0x66, 0xa1, 12, 0x30,
+		0xe6, 0x93, [0x594] = 0xe4, 0x91,		/* Exit; IN after untrap */
+		[0x5b0] = 0x87, 0x06, 4, 0x30, /* XCHG is not scalar I/O. */
+		[0x5a0] = 0xa1, 4, 0x30,	/* Unhandled MMIO */
 	};
 	vm_offset_t addr = 0;
 	vm_object_t obj;
@@ -174,6 +180,101 @@ interrupt_run(vmm_vcpu_t cpu)
 	}								\
 } while (0)
 
+static int
+read_device(vmm_vcpu_t cpu, void *arg, struct vmm_io_read *io)
+{
+	unsigned *steps = arg;
+
+	if (io->address == 0x91 && io->width == VMM_IO_WIDTH_8 && *steps == 0)
+		io->value = 0x5a;
+	else if (io->address == 0x3004 && io->width == VMM_IO_WIDTH_16 &&
+	    *steps == 3)
+		io->value = 0xface;
+	else if (io->address == 0x300c && io->width == VMM_IO_WIDTH_32 &&
+	    *steps == 5)
+		io->value = 0xdeadbeef;
+	else
+		return EIO;
+	++*steps;
+	return 0;
+}
+
+static int
+write_device(vmm_vcpu_t cpu, void *arg, const struct vmm_io_write *io)
+{
+	unsigned *steps = arg;
+
+	if ((io->address == 0x92 && io->width == VMM_IO_WIDTH_8 &&
+	    io->value == 0x5a && *steps == 1) ||
+	    (io->address == 0x3002 && io->width == VMM_IO_WIDTH_16 &&
+	    io->value == 0x5a && *steps == 2) ||
+	    (io->address == 0x3008 && io->width == VMM_IO_WIDTH_32 &&
+	    io->value == 0xface && *steps == 4)) {
+		++*steps;
+		return 0;
+	}
+	return EIO;
+}
+
+static int
+unhandled(vmm_vcpu_t cpu, uint64_t rip)
+{
+	struct nvmm_vcpu_exit *exit;
+	int error, deadline = ticks + hz;
+
+	start(cpu, rip);
+	do {
+		error = vmm_vcpu_run(cpu, &exit);
+		if (error == ERESTART) {
+			lwpkthreaddeferred();
+			tsleep(cpu, 0, "kpiyield", 1);
+			continue;
+		}
+		if (error)
+			return error;
+		if (exit->reason == NVMM_VCPU_EXIT_NONE)
+			continue;
+		vmm_vcpu_pull_state(cpu, NVMM_X64_STATE_GPRS);
+		if (vmm_vcpu_state(cpu)->gprs[NVMM_X64_GPR_RIP] != rip)
+			return EIO;
+		if (rip == 0x594)
+			return exit->reason == NVMM_VCPU_EXIT_IO &&
+			    exit->u.io.in && exit->u.io.port == 0x91 ? 0 : EIO;
+		return exit->reason == NVMM_VCPU_EXIT_MEMORY &&
+		    exit->u.mem.gpa == 0x3004 ? 0 : EIO;
+	} while ((int)(ticks - deadline) < 0);
+	return ETIMEDOUT;
+}
+
+static int
+check_io(vmm_machine_t m, vmm_vcpu_t cpu)
+{
+	vmm_io_t io[4];
+	unsigned steps = 0;
+
+	CHECK(vmm_machine_trap_pio_read(m, 0x90, 4,
+	    read_device, &steps, &io[0]));
+	CHECK(vmm_machine_trap_pio_write(m, 0x90, 3,
+	    write_device, &steps, &io[1]));
+	CHECK(vmm_machine_trap_mmio_read(m, 0x3000, 16,
+	    read_device, &steps, &io[2]));
+	CHECK(vmm_machine_trap_mmio_write(m, 0x3000, 16,
+	    write_device, &steps, &io[3]));
+	start(cpu, 0x580);
+	vmm_vcpu_state(cpu)->gprs[NVMM_X64_GPR_RAX] = 0;
+	vmm_vcpu_push_state(cpu, NVMM_X64_STATE_GPRS);
+	CHECK(expect(cpu, 0x93));
+	if (steps != 6 ||
+	    vmm_vcpu_state(cpu)->gprs[NVMM_X64_GPR_RAX] != 0xdeadbeef)
+		return EIO;
+	CHECK(unhandled(cpu, 0x5b0));
+	for (unsigned i = 0; i < nitems(io); i++)
+		CHECK(vmm_machine_untrap(m, io[i]));
+	CHECK(unhandled(cpu, 0x594));
+	CHECK(unhandled(cpu, 0x5a0));
+	return 0;
+}
+
 struct msi_request {
 	struct spinlock lock;
 	vmm_machine_t machine;
@@ -264,6 +365,7 @@ exercise(vmm_machine_t m, vmm_vcpu_t cpu, vmm_vcpu_t ap)
 	CHECK(expect(cpu, 0x81));
 	CHECK(expect(cpu, 0x85));
 	CHECK(check_msi(m, cpu));
+	CHECK(check_io(m, cpu));
 	start(cpu, 0x570);
 	CHECK(interrupt_run(cpu));
 	/* A kick stops the host run, not the guest's CLI; HLT. */

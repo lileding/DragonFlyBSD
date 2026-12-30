@@ -16,10 +16,19 @@
 struct vmspace;
 struct nvmm_machine;
 struct nvmm_cpu;
+struct vmm_io;
 
 /* Opaque runtime handles created and destroyed only through this API. */
 typedef struct nvmm_machine *vmm_machine_t;
 typedef struct nvmm_cpu *vmm_vcpu_t;
+typedef struct vmm_io *vmm_io_t;
+
+enum vmm_io_width {
+	VMM_IO_WIDTH_8 = 1,
+	VMM_IO_WIDTH_16 = 2,
+	VMM_IO_WIDTH_32 = 4,
+	VMM_IO_WIDTH_64 = 8,
+};
 
 /*
  * Create a machine with an in-kernel IRQchip, accelerated when available.
@@ -45,6 +54,77 @@ int vmm_machine_send_msi(vmm_machine_t machine, uint64_t address,
  * May sleep.  Do not call while holding a spin lock.
  */
 int vmm_machine_set_irq_line(vmm_machine_t machine, uint32_t gsi, bool asserted);
+
+struct vmm_io_write {
+	uint64_t address;
+	enum vmm_io_width width;
+	uint64_t value;
+};
+
+struct vmm_io_read {
+	uint64_t address;
+	enum vmm_io_width width;
+	uint64_t value;
+};
+
+/*
+ * IRQchip ranges are reserved. MMIO needs an unbacked guest address.
+ * A trap handler consumes one scalar guest access by returning zero.
+ * A read handler must set read->value before returning.  Returning ENOENT
+ * declines this registration; if no registration consumes the access, VMM
+ * leaves the VM exit visible to the vCPU caller.  Handlers run synchronously
+ * under the machine token.  They may send MSI but must not block or
+ * change the machine topology or traps.
+ */
+typedef int (*vmm_io_read_handler_t)(vmm_vcpu_t, void *,
+	struct vmm_io_read *);
+
+typedef int (*vmm_io_write_handler_t)(vmm_vcpu_t, void *,
+	const struct vmm_io_write *);
+
+/*
+ * Traps scalar PIO reads fully contained in [base, base + size).  PIO accepts
+ * only 8-, 16-, and 32-bit accesses.  size may describe the entire 64 KiB PIO
+ * space.  A successful handler supplies the result and resumes the guest at
+ * the next instruction.
+ */
+int vmm_machine_trap_pio_read(vmm_machine_t machine, uint16_t base,
+	uint32_t size, vmm_io_read_handler_t handler, void *argument,
+	vmm_io_t *io);
+
+/*
+ * Traps scalar PIO writes fully contained in [base, base + size).  A
+ * successful handler avoids a caller round trip and resumes the guest at the
+ * next instruction.
+ */
+int vmm_machine_trap_pio_write(vmm_machine_t machine, uint16_t base,
+	uint32_t size, vmm_io_write_handler_t handler, void *argument,
+	vmm_io_t *io);
+
+/*
+ * Traps scalar MOV reads fully contained in [base, base + size).  A
+ * successful handler supplies the result while VMM completes the decoded
+ * scalar instruction.
+ */
+int vmm_machine_trap_mmio_read(vmm_machine_t machine, uint64_t base,
+	uint64_t size, vmm_io_read_handler_t handler, void *argument,
+	vmm_io_t *io);
+
+/*
+ * Traps scalar MOV writes fully contained in [base, base + size).  VMM
+ * completes registered writes in kernel; unsupported memory instructions
+ * remain visible to the vCPU caller.
+ */
+int vmm_machine_trap_mmio_write(vmm_machine_t machine, uint64_t base,
+	uint64_t size, vmm_io_write_handler_t handler, void *argument,
+	vmm_io_t *io);
+
+/*
+ * Removes one I/O read or write trap.  The caller must stop using io; an
+ * in-flight handler is serialized by the owner machine token.  If machine
+ * does not own io, EINVAL is returned without detaching it.
+ */
+int vmm_machine_untrap(vmm_machine_t machine, vmm_io_t io);
 
 /*
  * Serialize topology changes and quiesce users before destruction.
@@ -103,7 +183,7 @@ int vmm_vcpu_destroy(vmm_vcpu_t vcpu);
 
 /*
  * Destroys a machine after every vCPU has been destroyed.  The caller
- * must quiesce all callbacks. Clears the pmap CPU
+ * must quiesce all callbacks. Releases traps and clears the pmap CPU
  * mask after the IRQchip and backend have been torn down.
  * Returns EBUSY while a vCPU exists or is running.
  */

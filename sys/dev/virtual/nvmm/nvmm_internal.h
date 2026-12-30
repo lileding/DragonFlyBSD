@@ -126,6 +126,7 @@ struct nvmm_machine {
 
 #ifdef __DragonFly__
 	struct lwkt_token token;
+	TAILQ_HEAD(, vmm_io) io_list;
 #ifdef __x86_64__
 	struct vmm_pic *pic;
 	const struct vmm_interrupt_ops *irqchip;

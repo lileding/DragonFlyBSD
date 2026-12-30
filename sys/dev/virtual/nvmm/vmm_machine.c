@@ -13,6 +13,7 @@
 
 #include "vmm_internal.h"
 #include "vmm_notify.h"
+#include "vmm_io.h"
 #ifdef __x86_64__
 #include "x86/vmm_interrupt.h"
 #include "x86/vmm_pic.h"
@@ -82,7 +83,7 @@ vmm_machine_configure_irqchip(struct nvmm_machine *m, uint64_t op)
 	}
 	if (m->irqchip != NULL)
 		return EALREADY;
-	if (m->ncpus != 0 || vmm_notify_conflicts(m) ||
+	if (m->ncpus != 0 || (m->owner != NULL && vmm_notify_conflicts(m)) ||
 	    vm_map_check_protection(map, IOAPIC_GPA, IOAPIC_GPA + PAGE_SIZE,
 	    VM_PROT_NONE, FALSE) ||
 	    vm_map_check_protection(map, LAPIC_GPA, LAPIC_GPA + PAGE_SIZE,
@@ -207,6 +208,7 @@ vmm_machine_create(struct vmspace *vm, vmm_machine_t *result)
 		os_atomic_dec_uint(&nvmm_nmachines);
 		return ENOMEM;
 	}
+	TAILQ_INIT(&m->io_list);
 	m->vm = vm;
 	m->gpa_end = NVMM_MAX_RAM;
 	lwkt_token_init(&m->token, "vmmmach");
@@ -235,6 +237,8 @@ vmm_machine_destroy(vmm_machine_t m)
 		return EINVAL;
 	if (m->ncpus != 0)
 		return EBUSY;
+	while (!TAILQ_EMPTY(&m->io_list))
+		vmm_machine_untrap(m, TAILQ_FIRST(&m->io_list));
 	vmm_machine_destroy_irqchip(m);
 	nvmm_impl->machine_destroy(m);
 	/* No vCPU or IRQchip mapping can use this guest pmap now. */

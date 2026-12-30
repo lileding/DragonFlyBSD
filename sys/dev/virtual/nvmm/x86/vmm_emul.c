@@ -44,6 +44,7 @@
 #include <vm/vm_page.h>
 
 #include "../vmm_internal.h"
+#include "../vmm_io.h"
 #include "vmm_emul.h"
 #include "vmm_interrupt.h"
 
@@ -145,6 +146,27 @@ vmm_emul_mmio(struct nvmm_mem *mem)
 {
 	struct nvmm_vcpu *vcpu = mem->vcpu;
 	uint32_t value = 0;
+
+	if (!vcpu->error && mem->mach->owner == NULL &&
+	    (mem->mach->irqchip == NULL ||
+	    !vmm_irqchip_reserved(false, mem->gpa, mem->gpa + 1))) {
+		if (mem->size > sizeof(uint64_t)) {
+			vcpu->error = EOPNOTSUPP;
+		} else if (mem->write) {
+			struct vmm_io_write io = { mem->gpa, mem->size, 0 };
+
+			memcpy(&io.value, mem->data, mem->size);
+			vcpu->error = vmm_io_dispatch_write(mem->mach, vcpu->cpu,
+			    VMM_IO_MMIO, &io);
+		} else {
+			struct vmm_io_read io = { mem->gpa, mem->size, 0 };
+
+			vcpu->error = vmm_io_dispatch_read(vcpu->cpu, VMM_IO_MMIO,
+			    &io);
+			memcpy(mem->data, &io.value, mem->size);
+		}
+		return;
+	}
 
 	/* The shared executor finishes the operation even on read failure. */
 	if (vcpu->error || mem->size != sizeof(value)) {
@@ -260,6 +282,14 @@ vmm_emul_memory(struct nvmm_cpu *cpu, struct nvmm_vcpu_exit *exit)
 	    exit->u.mem.inst_len > sizeof(exit->u.mem.inst_bytes) ||
 	    x86_decode(exit->u.mem.inst_bytes, exit->u.mem.inst_len,
 	    &instr, state) != 0)
+		return EOPNOTSUPP;
+
+	/* Never replay a device side effect after a partial instruction. */
+	if (cpu->machine->owner == NULL && (cpu->machine->irqchip == NULL ||
+	    !vmm_irqchip_handles(exit)) &&
+	    (instr.emul != &x86_emul_mov || instr.opcode->movs ||
+	    instr.legpref.lock ||
+	    (exit->u.mem.gpa & PAGE_MASK) > PAGE_SIZE - instr.operand_size))
 		return EOPNOTSUPP;
 
 	/* Execute at most one iteration before checking for host work. */

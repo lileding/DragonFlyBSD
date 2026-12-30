@@ -8,6 +8,7 @@
 #include <vm/vm.h>
 #include <vm/vm_map.h>
 #include "vmm_internal.h"
+#include "vmm_io.h"
 #include "x86/vmm_emul.h"
 #include "x86/vmm_interrupt.h"
 #include "x86/vmm_startup.h"
@@ -342,12 +343,28 @@ vmm_vcpu_run(vmm_vcpu_t vc, struct nvmm_vcpu_exit **reason)
 			error = vmm_vcpu_irqchip_io(vc, exit);
 			if (error)
 				break;
-		} else if (exit->reason == NVMM_VCPU_EXIT_MEMORY &&
-		    exit->u.mem.gpa < m->gpa_end) {
-			if (os_vmspace_fault(m->vm, exit->u.mem.gpa,
-			    exit->u.mem.prot) != 0)
+		} else if (exit->reason == NVMM_VCPU_EXIT_IO) {
+			vmm_vcpu_pull_state(vc, NVMM_X64_STATE_GPRS);
+			error = vmm_io_handle_pio(m, vc, exit);
+			if (!error)
+				vmm_vcpu_push_state(vc, NVMM_X64_STATE_GPRS);
+		} else if (exit->reason == NVMM_VCPU_EXIT_MEMORY) {
+			if (exit->u.mem.gpa >= m->gpa_end)
 				break;
+			if (os_vmspace_fault(m->vm, exit->u.mem.gpa,
+			    exit->u.mem.prot) != 0) {
+				if (exit->u.mem.prot & VM_PROT_EXECUTE)
+					break;
+				error = vmm_vcpu_emulate(vc, exit);
+				if (!error)
+					vmm_vcpu_push_state(vc, NVMM_X64_STATE_GPRS);
+			}
 		} else {
+			break;
+		}
+		if (error) {
+			if (error == ENOENT || error == EOPNOTSUPP)
+				error = 0;
 			break;
 		}
 		exit->reason = NVMM_VCPU_EXIT_NONE;
