@@ -63,14 +63,12 @@ INCLUDES+= -I${.OBJDIR} -I$S/${OSACPI_MI_DIR} -I$S/${ACPICA_DIR}/include
 # ... and the same for Atheros HAL
 INCLUDES+= -I$S/dev/netif/ath/ath_hal -I$S/contrib/dev/ath/ath_hal
 
-# Same thing for drm includes
-INCLUDES+= -I$S/dev/drm/include
-INCLUDES+= -I$S/dev/drm/compat-openbsd/include
-INCLUDES+= -I$S/dev/drm/compat-linux/include
-INCLUDES+= -I$S/contrib/drm/include
-INCLUDES+= -I$S/contrib/drm/include/drm
-INCLUDES+= -I$S/contrib/drm/include/uapi
-INCLUDES+= -I$S/contrib/drm/amd/include
+# Only VGA switcheroo needs DRM headers.  kernel-depend runs mkdep in bulk.
+DRM_INCLUDES_vga_switcheroo.o= -I$S/dev/drm/include \
+	-I$S/dev/drm/compat-openbsd/include -I$S/dev/drm/compat-linux/include \
+	-I$S/contrib/drm/include -I$S/contrib/drm/include/uapi
+DRM_INCLUDES_kernel-depend= ${DRM_INCLUDES_${OBJS:Mvga_switcheroo.o}}
+INCLUDES+= ${DRM_INCLUDES_${.TARGET}}
 
 CFLAGS+=	${DEBUG} ${IDENT}
 CFLAGS+=	${INCLUDES}
