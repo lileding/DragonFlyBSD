@@ -2472,10 +2472,8 @@ static int kv_parse_power_table(struct radeon_device *rdev)
 		if (!rdev->pm.power_state[i].clock_info)
 			return -EINVAL;
 		ps = kzalloc(sizeof(struct kv_ps), GFP_KERNEL);
-		if (ps == NULL) {
-			kfree(rdev->pm.dpm.ps);
+		if (ps == NULL)
 			return -ENOMEM;
-		}
 		rdev->pm.dpm.ps[i].ps_priv = ps;
 		k = 0;
 		idx = (u8 *)&power_state->v2.clockInfoIndex[0];
@@ -2497,8 +2495,8 @@ static int kv_parse_power_table(struct radeon_device *rdev)
 					      non_clock_info,
 					      non_clock_info_array->ucEntrySize);
 		power_state_offset += 2 + power_state->v2.ucNumDPMLevels;
+		rdev->pm.dpm.num_ps = i + 1;
 	}
-	rdev->pm.dpm.num_ps = state_array->ucNumEntries;
 
 	/* fill in the vce power states */
 	for (i = 0; i < RADEON_MAX_VCE_LEVELS; i++) {
@@ -2527,11 +2525,11 @@ int kv_dpm_init(struct radeon_device *rdev)
 
 	ret = r600_get_platform_caps(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	ret = r600_parse_extended_power_table(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	for (i = 0; i < SUMO_MAX_HARDWARE_POWERLEVELS; i++)
 		pi->at[i] = TRINITY_AT_DFLT;
@@ -2580,18 +2578,22 @@ int kv_dpm_init(struct radeon_device *rdev)
 
 	ret = kv_parse_sys_info_table(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	kv_patch_voltage_values(rdev);
 	kv_construct_boot_state(rdev);
 
 	ret = kv_parse_power_table(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	pi->enable_dpm = true;
 
 	return 0;
+
+fail:
+	kv_dpm_fini(rdev);
+	return ret;
 }
 
 void kv_dpm_debugfs_print_current_performance_level(struct radeon_device *rdev,
@@ -2661,13 +2663,9 @@ void kv_dpm_print_power_state(struct radeon_device *rdev,
 
 void kv_dpm_fini(struct radeon_device *rdev)
 {
-	int i;
-
-	for (i = 0; i < rdev->pm.dpm.num_ps; i++) {
-		kfree(rdev->pm.dpm.ps[i].ps_priv);
-	}
-	kfree(rdev->pm.dpm.ps);
+	r600_free_power_states(rdev);
 	kfree(rdev->pm.dpm.priv);
+	rdev->pm.dpm.priv = NULL;
 	r600_free_extended_power_table(rdev);
 }
 

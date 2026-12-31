@@ -1290,6 +1290,22 @@ int r600_parse_extended_power_table(struct radeon_device *rdev)
 	return 0;
 }
 
+void r600_free_power_states(struct radeon_device *rdev)
+{
+	struct radeon_dpm *dpm = &rdev->pm.dpm;
+	int i;
+
+	for (i = 0; i < dpm->num_ps; i++)
+		kfree(dpm->ps[i].ps_priv);
+	kfree(dpm->ps);
+	dpm->ps = NULL;
+	dpm->num_ps = 0;
+	dpm->boot_ps = NULL;
+	dpm->uvd_ps = NULL;
+	dpm->current_ps = NULL;
+	dpm->requested_ps = NULL;
+}
+
 void r600_free_extended_power_table(struct radeon_device *rdev)
 {
 	struct radeon_dpm_dynamic_state *dyn_state = &rdev->pm.dpm.dyn_state;

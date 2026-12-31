@@ -1272,6 +1272,9 @@ static void radeon_pm_suspend_old(struct radeon_device *rdev)
 
 static void radeon_pm_suspend_dpm(struct radeon_device *rdev)
 {
+	if (!rdev->pm.dpm_initialized)
+		return;
+
 	mutex_lock(&rdev->pm.mutex);
 	/* disable dpm */
 	radeon_dpm_disable(rdev);
@@ -1329,6 +1332,9 @@ static void radeon_pm_resume_old(struct radeon_device *rdev)
 static void radeon_pm_resume_dpm(struct radeon_device *rdev)
 {
 	int ret;
+
+	if (!rdev->pm.dpm_initialized)
+		return;
 
 	/* asic init will reset to the boot state */
 	mutex_lock(&rdev->pm.mutex);
@@ -1457,7 +1463,12 @@ static int radeon_pm_init_dpm(struct radeon_device *rdev)
 
 	INIT_WORK(&rdev->pm.dpm.thermal.work, radeon_dpm_thermal_work_handler);
 	mutex_lock(&rdev->pm.mutex);
-	radeon_dpm_init(rdev);
+	ret = radeon_dpm_init(rdev);
+	if (ret) {
+		mutex_unlock(&rdev->pm.mutex);
+		goto dpm_failed;
+	}
+	rdev->pm.dpm_initialized = true;
 	rdev->pm.dpm.current_ps = rdev->pm.dpm.requested_ps = rdev->pm.dpm.boot_ps;
 	if (radeon_dpm == 1)
 		radeon_dpm_print_power_states(rdev);
@@ -1688,7 +1699,7 @@ static void radeon_pm_fini_old(struct radeon_device *rdev)
 
 static void radeon_pm_fini_dpm(struct radeon_device *rdev)
 {
-	if (rdev->pm.num_power_states > 1) {
+	if (rdev->pm.dpm_initialized && rdev->pm.num_power_states > 1) {
 		mutex_lock(&rdev->pm.mutex);
 		radeon_dpm_disable(rdev);
 		mutex_unlock(&rdev->pm.mutex);
@@ -1701,7 +1712,11 @@ static void radeon_pm_fini_dpm(struct radeon_device *rdev)
 		device_remove_file(rdev->dev, &dev_attr_power_method);
 #endif
 	}
-	radeon_dpm_fini(rdev);
+	/* Some ASICs release their private state on init failure. */
+	if (rdev->pm.dpm.priv)
+		radeon_dpm_fini(rdev);
+	rdev->pm.dpm_enabled = false;
+	rdev->pm.dpm_initialized = false;
 
 	radeon_hwmon_fini(rdev);
 	kfree(rdev->pm.power_state);

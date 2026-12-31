@@ -6795,10 +6795,8 @@ static int si_parse_power_table(struct radeon_device *rdev)
 		if (!rdev->pm.power_state[i].clock_info)
 			return -EINVAL;
 		ps = kzalloc(sizeof(struct ni_ps), GFP_KERNEL);
-		if (ps == NULL) {
-			kfree(rdev->pm.dpm.ps);
+		if (ps == NULL)
 			return -ENOMEM;
-		}
 		rdev->pm.dpm.ps[i].ps_priv = ps;
 		si_parse_pplib_non_clock_info(rdev, &rdev->pm.dpm.ps[i],
 					      non_clock_info,
@@ -6820,8 +6818,8 @@ static int si_parse_power_table(struct radeon_device *rdev)
 			k++;
 		}
 		power_state_offset += 2 + power_state->v2.ucNumDPMLevels;
+		rdev->pm.dpm.num_ps = i + 1;
 	}
-	rdev->pm.dpm.num_ps = state_array->ucNumEntries;
 
 	/* fill in the vce power states */
 	for (i = 0; i < RADEON_MAX_VCE_LEVELS; i++) {
@@ -6890,23 +6888,23 @@ int si_dpm_init(struct radeon_device *rdev)
 
 	ret = r600_get_platform_caps(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	ret = r600_parse_extended_power_table(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	ret = si_parse_power_table(rdev);
 	if (ret)
-		return ret;
+		goto fail;
 
 	rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries =
 		kcalloc(4,
 			sizeof(struct radeon_clock_voltage_dependency_entry),
 			GFP_KERNEL);
 	if (!rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries) {
-		r600_free_extended_power_table(rdev);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto fail;
 	}
 	rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.count = 4;
 	rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries[0].clk = 0;
@@ -7017,18 +7015,19 @@ int si_dpm_init(struct radeon_device *rdev)
 	si_pi->fan_ctrl_is_in_default_mode = true;
 
 	return 0;
+
+fail:
+	si_dpm_fini(rdev);
+	return ret;
 }
 
 void si_dpm_fini(struct radeon_device *rdev)
 {
-	int i;
-
-	for (i = 0; i < rdev->pm.dpm.num_ps; i++) {
-		kfree(rdev->pm.dpm.ps[i].ps_priv);
-	}
-	kfree(rdev->pm.dpm.ps);
+	r600_free_power_states(rdev);
 	kfree(rdev->pm.dpm.priv);
+	rdev->pm.dpm.priv = NULL;
 	kfree(rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries);
+	rdev->pm.dpm.dyn_state.vddc_dependency_on_dispclk.entries = NULL;
 	r600_free_extended_power_table(rdev);
 }
 
