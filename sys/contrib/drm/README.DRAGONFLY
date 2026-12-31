@@ -34,3 +34,22 @@ DragonFly changes and both README files off the vendor branch.
 
 Merge vendor/DRM into the target branch, resolve any local changes and
 update README.DRAGONFLY and README.DELETED there after the merge.
+
+DRM module configuration
+------------------------
+
+Despite its name, generated/autoconf.h is checked into the OpenBSD
+source tree.  The DragonFly build does not generate it.  We maintain a
+copy in compat-linux.  When sys/dev/drm/kconfig.h includes it, the
+include order in sys/dev/drm/drm.mk selects that copy before the import.
+
+After each import, compare the two headers from the source tree root:
+
+    diff -u sys/contrib/drm/include/generated/autoconf.h \
+        sys/dev/drm/compat-linux/include/generated/autoconf.h
+
+Carry upstream changes into the compat-linux copy and review the local
+settings before rebuilding the modules.  DragonFly defines CONFIG_PCI
+and CONFIG_ACPI directly instead of reading OpenBSD's generated device
+counts from pci.h, acpi.h and agp.h.  CONFIG_AGP and
+CONFIG_BACKLIGHT_CLASS_DEVICE are left unset.
