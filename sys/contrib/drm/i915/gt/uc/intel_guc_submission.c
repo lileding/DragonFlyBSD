@@ -3482,6 +3482,11 @@ static void __guc_context_destroy(struct intel_context *ce)
 		   ce->guc_state.prio_count[GUC_CLIENT_PRIORITY_KMD_NORMAL] ||
 		   ce->guc_state.prio_count[GUC_CLIENT_PRIORITY_NORMAL]);
 
+#ifdef __DragonFly__
+	/* The disable worker can drop the last reference.  Do not join it. */
+	if (test_bit(CONTEXT_GUC_INIT, &ce->flags))
+		destroy_delayed_work_on_stack(&ce->guc_state.sched_disable_delay_work);
+#endif
 	lrc_fini(ce);
 	intel_context_fini(ce);
 

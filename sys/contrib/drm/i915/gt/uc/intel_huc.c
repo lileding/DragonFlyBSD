@@ -256,7 +256,12 @@ static void delayed_huc_load_fini(struct intel_huc *huc)
 	 * the fence is initialized in init_early, so we need to clean it up
 	 * even if HuC loading is off.
 	 */
+#ifdef __DragonFly__
+	timer_shutdown_sync(&huc->delayed_load.timer);
+	__delayed_huc_load_complete(huc);
+#else
 	delayed_huc_load_complete(huc);
+#endif
 	i915_sw_fence_fini(&huc->delayed_load.fence);
 }
 

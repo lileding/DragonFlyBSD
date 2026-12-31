@@ -235,6 +235,9 @@ static void gt_sanitize(struct intel_gt *gt, bool force)
 
 void intel_gt_pm_fini(struct intel_gt *gt)
 {
+#ifdef __DragonFly__
+	timer_shutdown_sync(&gt->rps.timer);
+#endif
 	intel_rc6_fini(&gt->rc6);
 }
 

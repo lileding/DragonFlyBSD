@@ -2170,7 +2170,11 @@ static void fw_domain_fini(struct intel_uncore *uncore,
 
 	uncore->fw_domains &= ~BIT(domain_id);
 	drm_WARN_ON(&uncore->i915->drm, d->wake_count);
+#ifdef __DragonFly__
+	drm_WARN_ON(&uncore->i915->drm, timer_shutdown_sync(&d->timer));
+#else
 	drm_WARN_ON(&uncore->i915->drm, hrtimer_cancel(&d->timer));
+#endif
 	kfree(d);
 }
 

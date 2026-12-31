@@ -703,6 +703,9 @@ void intel_engines_release(struct intel_gt *gt)
 
 		intel_wakeref_wait_for_idle(&engine->wakeref);
 		GEM_BUG_ON(intel_engine_pm_is_awake(engine));
+#ifdef __DragonFly__
+		cancel_delayed_work_sync(&engine->heartbeat.work);
+#endif
 
 		engine->release(engine);
 		engine->release = NULL;

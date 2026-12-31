@@ -3379,8 +3379,13 @@ static void execlists_set_default_submission(struct intel_engine_cs *engine)
 static void execlists_shutdown(struct intel_engine_cs *engine)
 {
 	/* Synchronise with residual timers and any softirq they raise */
+#ifdef __DragonFly__
+	timer_shutdown_sync(&engine->execlists.timer);
+	timer_shutdown_sync(&engine->execlists.preempt);
+#else
 	timer_delete_sync(&engine->execlists.timer);
 	timer_delete_sync(&engine->execlists.preempt);
+#endif
 	tasklet_kill(&engine->sched_engine->tasklet);
 }
 
