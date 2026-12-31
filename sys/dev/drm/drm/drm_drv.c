@@ -34,6 +34,7 @@
 #include <sys/module.h>
 #include <sys/spinlock2.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/vnode.h>
 
 #include <sys/bus.h>
@@ -89,6 +90,62 @@ static struct idr drm_minor_ids;
 #define DRM_MINORS_PER_TYPE 64
 static struct spinlock drm_access_lock = SPINLOCK_INITIALIZER(drm_access_lock, "drmaccess");
 static unsigned int drm_active[DRM_MINORS_PER_TYPE];
+
+#ifdef __DragonFly__
+struct drm_sysctl_info {
+	struct sysctl_ctx_list ctx;
+	char busid[32];
+};
+
+SYSCTL_NODE(_hw, OID_AUTO, dri, CTLFLAG_RD, NULL, "DRI Graphics");
+
+static int
+drm_sysctl_register(struct drm_device *dev)
+{
+	struct drm_sysctl_info *info;
+	struct sysctl_oid *top;
+	char name[8];
+
+	if (dev->primary == NULL || dev->pdev == NULL ||
+	    dev->pdev->bus == NULL || dev->pdev->dev.bsddev == NULL)
+		return 0;
+
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (info == NULL)
+		return -ENOMEM;
+	if (sysctl_ctx_init(&info->ctx) != 0) {
+		kfree(info);
+		return -ENOMEM;
+	}
+	ksnprintf(info->busid, sizeof(info->busid), "pci:%04x:%02x:%02x.%d",
+	    pci_get_domain(dev->pdev->dev.bsddev), dev->pdev->bus->number,
+	    PCI_SLOT(dev->pdev->devfn), PCI_FUNC(dev->pdev->devfn));
+	ksnprintf(name, sizeof(name), "%d", dev->primary->index);
+	top = SYSCTL_ADD_NODE(&info->ctx, &SYSCTL_NODE_CHILDREN(_hw, dri),
+	    OID_AUTO, name, CTLFLAG_RD, NULL, NULL);
+	if (top == NULL ||
+	    SYSCTL_ADD_STRING(&info->ctx, SYSCTL_CHILDREN(top), OID_AUTO,
+	    "busid", CTLFLAG_RD, info->busid, 0, NULL) == NULL) {
+		sysctl_ctx_free(&info->ctx);
+		kfree(info);
+		return -ENOMEM;
+	}
+	dev->sysctl = info;
+	return 0;
+}
+
+static void
+drm_sysctl_unregister(struct drm_device *dev)
+{
+	struct drm_sysctl_info *info = dev->sysctl;
+
+	if (info == NULL)
+		return;
+	dev->sysctl = NULL;
+	sysctl_ctx_free(&info->ctx);
+	kfree(info);
+}
+#endif
 
 
 /*
@@ -943,6 +1000,9 @@ static void drm_dev_release(struct kref *ref)
 
 	/* Just in case register/unregister was never called */
 	drm_debugfs_dev_fini(dev);
+#ifdef __DragonFly__
+	drm_sysctl_unregister(dev);
+#endif
 
 	if (dev->driver->release)
 		dev->driver->release(dev);
@@ -1056,6 +1116,13 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 	else
 		drm_debugfs_dev_register(dev);
 
+#ifdef __DragonFly__
+	/* libudev-devd needs the bus ID as soon as devfs announces a node. */
+	ret = drm_sysctl_register(dev);
+	if (ret)
+		goto err_minors;
+#endif
+
 	ret = drm_minor_register(dev, DRM_MINOR_RENDER);
 	if (ret)
 		goto err_minors;
@@ -1067,7 +1134,6 @@ int drm_dev_register(struct drm_device *dev, unsigned long flags)
 	ret = drm_minor_register(dev, DRM_MINOR_ACCEL);
 	if (ret)
 		goto err_minors;
-
 
 	dev->registered = true;
 	dev->unplugged = false;
@@ -1107,6 +1173,9 @@ err_minors:
 	drm_minor_unregister(dev, DRM_MINOR_ACCEL);
 	drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
 	drm_minor_unregister(dev, DRM_MINOR_RENDER);
+#ifdef __DragonFly__
+	drm_sysctl_unregister(dev);
+#endif
 out_unlock:
 	mutex_unlock(&drm_global_mutex);
 	return ret;
@@ -1147,6 +1216,9 @@ void drm_dev_unregister(struct drm_device *dev)
 	drm_minor_unregister(dev, DRM_MINOR_ACCEL);
 	drm_minor_unregister(dev, DRM_MINOR_PRIMARY);
 	drm_minor_unregister(dev, DRM_MINOR_RENDER);
+#ifdef __DragonFly__
+	drm_sysctl_unregister(dev);
+#endif
 	drm_debugfs_dev_fini(dev);
 }
 EXPORT_SYMBOL(drm_dev_unregister);

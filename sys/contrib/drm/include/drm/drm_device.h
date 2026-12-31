@@ -31,6 +31,9 @@ struct inode;
 
 struct pci_dev;
 struct pci_controller;
+#ifdef __DragonFly__
+struct drm_sysctl_info;
+#endif
 
 /*
  * Recovery methods for wedged device in order of less to more side-effects.
@@ -165,6 +168,7 @@ struct drm_device {
 #ifdef __DragonFly__ /* Use lockmgr for device quiescence. */
 	struct lock	quiesce_mtx;
 	volatile u_int	commit_refs;	/* Nonblocking helper commits through cleanup. */
+	struct drm_sysctl_info *sysctl;
 #else
 	struct mutex	quiesce_mtx;
 #endif
