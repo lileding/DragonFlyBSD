@@ -294,7 +294,7 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 	struct amdgpu_device *adev = drm_to_adev(crtc->dev);
 	struct dm_crtc_state *acrtc_state = to_dm_crtc_state(crtc->state);
 	struct amdgpu_display_manager *dm = &adev->dm;
-	struct vblank_control_work *work;
+	struct vblank_control_work *work = NULL, *disable_work = NULL;
 	int irq_type;
 	int rc = 0;
 
@@ -306,6 +306,22 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 	}
 
 	irq_type = amdgpu_display_crtc_idx_to_irq_type(adev, acrtc->crtc_id);
+
+	/*
+	 * The disable callback cannot report allocation failure.  Reserve its
+	 * work before taking IRQ references.  DRM serializes both callbacks
+	 * under vbl_lock.  A reset may skip a disable and keep the reservation.
+	 */
+	if (enable && dm->vblank_control_workqueue && !acrtc->vblank_disable_work) {
+		work = kzalloc(sizeof(*work), GFP_ATOMIC);
+		if (!work)
+			return -ENOMEM;
+		disable_work = kzalloc(sizeof(*disable_work), GFP_ATOMIC);
+		if (!disable_work) {
+			rc = -ENOMEM;
+			goto out_free;
+		}
+	}
 
 	if (enable && acrtc_state->stream) {
 		struct dc *dc = adev->dm.dc;
@@ -356,7 +372,7 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 	}
 
 	if (rc)
-		return rc;
+		goto out_free;
 
 	/*
 	 * VLINE0 (crtc_irq) and GRPH_PFLIP (pageflip_irq) are only used on
@@ -374,7 +390,7 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 		}
 
 		if (rc)
-			return rc;
+			goto out_free;
 
 		/*
 		 * hubp surface flip interrupt
@@ -393,7 +409,7 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 		}
 
 		if (rc)
-			return rc;
+			goto out_free;
 	}
 
 #if defined(CONFIG_DRM_AMD_SECURE_DISPLAY)
@@ -408,18 +424,21 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 		}
 
 		if (rc)
-			return rc;
+			goto out_free;
 	}
 #endif
 
-	if (amdgpu_in_reset(adev))
-		return 0;
+	if (amdgpu_in_reset(adev) || !dm->vblank_control_workqueue)
+		goto out_free;
 
-	if (dm->vblank_control_workqueue) {
-		work = kzalloc(sizeof(*work), GFP_ATOMIC);
-		if (!work)
-			return -ENOMEM;
+	if (disable_work) {
+		acrtc->vblank_disable_work = disable_work;
+	} else if (!enable) {
+		work = acrtc->vblank_disable_work;
+		acrtc->vblank_disable_work = NULL;
+	}
 
+	if (work) {
 		INIT_WORK(&work->work, amdgpu_dm_crtc_vblank_control_worker);
 		work->dm = dm;
 		work->acrtc = acrtc;
@@ -434,6 +453,11 @@ static inline int amdgpu_dm_crtc_set_vblank(struct drm_crtc *crtc, bool enable)
 	}
 
 	return 0;
+
+out_free:
+	kfree(disable_work);
+	kfree(work);
+	return rc;
 }
 
 int amdgpu_dm_crtc_enable_vblank(struct drm_crtc *crtc)
@@ -501,6 +525,7 @@ static struct drm_crtc_state *amdgpu_dm_crtc_duplicate_state(struct drm_crtc *cr
 static void amdgpu_dm_crtc_destroy(struct drm_crtc *crtc)
 {
 	drm_crtc_cleanup(crtc);
+	kfree(to_amdgpu_crtc(crtc)->vblank_disable_work);
 	kfree(crtc);
 }
 

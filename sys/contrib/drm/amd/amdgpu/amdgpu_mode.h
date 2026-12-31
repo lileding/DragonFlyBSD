@@ -484,6 +484,7 @@ struct amdgpu_crtc {
 	int deferred_flip_completion;
 	/* parameters access from DM IRQ handler */
 	struct dm_irq_params dm_irq_params;
+	struct vblank_control_work *vblank_disable_work;
 	/* pll sharing */
 	struct amdgpu_atom_ss ss;
 	bool ss_enabled;
