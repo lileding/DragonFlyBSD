@@ -380,7 +380,13 @@ int amdgpu_gfx_kiq_init(struct amdgpu_device *adev,
 int amdgpu_gfx_mqd_sw_init(struct amdgpu_device *adev,
 			   unsigned int mqd_size, int xcc_id)
 {
-	int r, i, j;
+	int r, j;
+	unsigned int i;
+	bool kiq_new = false, kiq_backup_new = false;
+	bool gfx_new[AMDGPU_MAX_GFX_QUEUES] = {};
+	bool gfx_backup_new[AMDGPU_MAX_GFX_QUEUES] = {};
+	bool compute_new[AMDGPU_MAX_COMPUTE_QUEUES] = {};
+	bool compute_backup_new[AMDGPU_MAX_COMPUTE_QUEUES] = {};
 	struct amdgpu_kiq *kiq = &adev->gfx.kiq[xcc_id];
 	struct amdgpu_ring *ring = &kiq->ring;
 	u32 domain = AMDGPU_GEM_DOMAIN_GTT;
@@ -406,16 +412,18 @@ int amdgpu_gfx_mqd_sw_init(struct amdgpu_device *adev,
 					    &ring->mqd_ptr);
 		if (r) {
 			dev_warn(adev->dev, "failed to create ring mqd ob (%d)", r);
-			return r;
+			goto err;
 		}
+		kiq_new = true;
 
 		/* prepare MQD backup */
 		kiq->mqd_backup = kzalloc(mqd_size, GFP_KERNEL);
 		if (!kiq->mqd_backup) {
 			dev_warn(adev->dev,
 				 "no memory to create MQD backup for ring %s\n", ring->name);
-			return -ENOMEM;
+			goto err;
 		}
+		kiq_backup_new = true;
 	}
 
 	if (adev->asic_type >= CHIP_NAVI10 && amdgpu_async_gfx_ring) {
@@ -428,16 +436,18 @@ int amdgpu_gfx_mqd_sw_init(struct amdgpu_device *adev,
 							    &ring->mqd_gpu_addr, &ring->mqd_ptr);
 				if (r) {
 					dev_warn(adev->dev, "failed to create ring mqd bo (%d)", r);
-					return r;
+					goto err;
 				}
+				gfx_new[i] = true;
 
 				ring->mqd_size = mqd_size;
 				/* prepare MQD backup */
 				adev->gfx.me.mqd_backup[i] = kzalloc(mqd_size, GFP_KERNEL);
 				if (!adev->gfx.me.mqd_backup[i]) {
 					dev_warn(adev->dev, "no memory to create MQD backup for ring %s\n", ring->name);
-					return -ENOMEM;
+					goto err;
 				}
+				gfx_backup_new[i] = true;
 			}
 		}
 	}
@@ -452,20 +462,47 @@ int amdgpu_gfx_mqd_sw_init(struct amdgpu_device *adev,
 						    &ring->mqd_gpu_addr, &ring->mqd_ptr);
 			if (r) {
 				dev_warn(adev->dev, "failed to create ring mqd bo (%d)", r);
-				return r;
+				goto err;
 			}
+			compute_new[j] = true;
 
 			ring->mqd_size = mqd_size;
 			/* prepare MQD backup */
 			adev->gfx.mec.mqd_backup[j] = kzalloc(mqd_size, GFP_KERNEL);
 			if (!adev->gfx.mec.mqd_backup[j]) {
 				dev_warn(adev->dev, "no memory to create MQD backup for ring %s\n", ring->name);
-				return -ENOMEM;
+				goto err;
 			}
+			compute_backup_new[j] = true;
 		}
 	}
 
 	return 0;
+
+err:
+	for (i = 0; i < adev->gfx.num_compute_rings; i++) {
+		j = i + xcc_id * adev->gfx.num_compute_rings;
+		if (compute_backup_new[j])
+			kfree(adev->gfx.mec.mqd_backup[j]);
+		if (compute_new[j])
+			amdgpu_bo_free_kernel(&adev->gfx.compute_ring[j].mqd_obj,
+			    &adev->gfx.compute_ring[j].mqd_gpu_addr,
+			    &adev->gfx.compute_ring[j].mqd_ptr);
+	}
+	for (i = 0; i < adev->gfx.num_gfx_rings; i++) {
+		if (gfx_backup_new[i])
+			kfree(adev->gfx.me.mqd_backup[i]);
+		if (gfx_new[i])
+			amdgpu_bo_free_kernel(&adev->gfx.gfx_ring[i].mqd_obj,
+			    &adev->gfx.gfx_ring[i].mqd_gpu_addr,
+			    &adev->gfx.gfx_ring[i].mqd_ptr);
+	}
+	if (kiq_backup_new)
+		kfree(kiq->mqd_backup);
+	if (kiq_new)
+		amdgpu_bo_free_kernel(&kiq->ring.mqd_obj,
+		    &kiq->ring.mqd_gpu_addr, &kiq->ring.mqd_ptr);
+	return r ? r : -ENOMEM;
 }
 
 void amdgpu_gfx_mqd_sw_fini(struct amdgpu_device *adev, int xcc_id)
