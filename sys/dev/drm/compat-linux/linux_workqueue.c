@@ -381,6 +381,18 @@ flush_work(struct work_struct *work)
 	return wait;
 }
 
+/*
+ * A synchronous cancel or flush may be the owner's last use of dw,
+ * even if the timer has already fired.  Drop the allocation under
+ * dw_lock.  Reinitialization is lazy and allows a later requeue.
+ */
+static void
+reset_delayed_timer(struct delayed_work *dw)
+{
+	callout_terminate(&dw->timer);
+	callout_init_lk(&dw->timer, &dw->dw_lock);
+}
+
 static bool
 cancel_item(struct work_struct *work, struct delayed_work *dw, bool sync)
 {
@@ -394,14 +406,10 @@ cancel_item(struct work_struct *work, struct delayed_work *dw, bool sync)
 		lockmgr(&dw->dw_lock, LK_EXCLUSIVE);
 		canceled = dw->pending;
 		dw->pending = false;
-		if (sync) {
-			/* Drop the callout allocation before the owner can free dw.
-			 * Reinitialization is lazy and permits subsequent requeue. */
-			callout_terminate(&dw->timer);
-			callout_init_lk(&dw->timer, &dw->dw_lock);
-		} else {
+		if (sync)
+			reset_delayed_timer(dw);
+		else
 			callout_cancel(&dw->timer);
-		}
 	}
 	spin_lock(&work_lock);
 	c = lookup(work->last);
@@ -562,10 +570,8 @@ flush_delayed_work(struct delayed_work *dw)
 
 	lockmgr(&dw->dw_lock, LK_EXCLUSIVE);
 	armed = dw->pending;
-	if (armed) {
-		dw->pending = false;
-		callout_cancel(&dw->timer);
-	}
+	dw->pending = false;
+	reset_delayed_timer(dw);
 	spin_lock(&work_lock);
 	if (armed && admit(dw->wq))
 		enqueue(dw->wq, &dw->work, &next);
