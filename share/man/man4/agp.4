@@ -38,22 +38,22 @@
 .\" $NetBSD: agp.4,v 1.10 2003/05/14 07:59:00 wiz Exp $
 .\" $DragonFly: src/share/man/man4/agp.4,v 1.5 2007/09/12 09:26:32 hasso Exp $
 .\"
-.Dd September 12, 2007
+.Dd December 31, 2026
 .Dt AGP 4
 .Os
 .Sh NAME
 .Nm agp
 .Nd accelerated graphics port driver
 .Sh SYNOPSIS
-To compile this driver into the kernel,
-place the following lines in your
-kernel configuration file:
-.Bd -ragged -offset indent
-.Cd "device agp"
-.Ed
+The
+.Nm
+driver is available only as a kernel module.
+Loading
+.Pa i915.ko
+automatically loads
+.Pa agp.ko .
 .Pp
-Alternatively, to load the driver as a
-module at boot time, place the following line in
+To load the module independently at boot time, place the following line in
 .Xr loader.conf 5 :
 .Bd -literal -offset indent
 agp_load="YES"
@@ -62,14 +62,15 @@ agp_load="YES"
 The
 .Nm
 driver provides machine-independent support for the accelerated
-graphics port (AGP) found on many PC-based and PCI systems.  The AGP
-specification was designed by Intel.
+graphics port (AGP) found on many PC-based and PCI systems.
+The AGP specification was designed by Intel.
 .Pp
 The AGP chipset is positioned between the PCI-Host bridge and the
 graphics accelerator to provide a high-performance dedicated graphics
 bus for moving large amounts of data directly from host memory to the
-graphics accelerator.  The specification currently supports a peak
-bandwidth of 528 MB/s.  AGP uses a Graphics Address Remapping Table
+graphics accelerator.
+The specification currently supports a peak bandwidth of 528 MB/s.
+AGP uses a Graphics Address Remapping Table
 (GART) to provide a physically-contiguous view of scattered pages in
 host memory for DMA transfers.
 .Pp
@@ -109,8 +110,8 @@ PT880, XM266 and XN266 host to PCI bridges
 The
 .Nm
 driver also provides an interface to user processes for use by X
-servers.  A user process communicates to the device initially by means
-of
+servers.
+A user process communicates to the device initially by means of
 .Xr ioctl 2
 calls performed on
 .Pa /dev/agpgart .

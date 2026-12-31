@@ -1905,12 +1905,6 @@ bus/pccard/pccard.c		optional pccard
 bus/pccard/pccard_cis.c		optional pccard
 bus/pccard/pccard_cis_quirks.c	optional pccard
 bus/pccard/power_if.m		standard
-dev/agp/agp.c			optional agp
-dev/agp/agp_via.c		optional agp
-dev/agp/agp_sis.c		optional agp
-dev/agp/agp_amd64.c		optional agp
-dev/agp/agp_if.m		optional agp
-dev/agp/intel-gtt.c		optional agp
 dev/disk/amd/amd.c		optional amd
 dev/video/bktr/bktr_audio.c	optional bktr pci
 dev/video/bktr/bktr_card.c	optional bktr pci
@@ -2808,4 +2802,8 @@ OBSOLETE				optional cryptodev	\
 OBSOLETE				optional aesni		\
 	no-obj							\
 	warning "device aesni was removed"
+
+OBSOLETE				optional agp		\
+	no-obj							\
+	warning "device agp is obsolete, use agp.ko instead"
 

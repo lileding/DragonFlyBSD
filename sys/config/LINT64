@@ -1257,14 +1257,8 @@ options 	ADW_ALLOW_MEMIO
 
 device		pci
 
-# AGP GART support
-#
-device		agp
-
-#
-# AGP debugging.
-#
-options                AGP_DEBUG
+# Enable debugging in the agp(4) module.
+options		AGP_DEBUG
 
 # The `amd' device provides support for the AMD 53C974 SCSI host
 # adapter chip as found on devices such as the Tekram DC-390(T).

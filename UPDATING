@@ -12,6 +12,13 @@
 +         UPGRADING DRAGONFLY FROM 6.4 TO LATER VERSIONS                +
 +-----------------------------------------------------------------------+
 
+AGP DRIVER NOW MODULE ONLY
+--------------------------
+
+Remove "device agp" from custom kernel configurations.  The i915 module
+loads agp.ko automatically.  To load agp.ko independently at boot, add
+agp_load="YES" to /boot/loader.conf.
+
 AESNI DRIVER REMOVED
 --------------------
 
