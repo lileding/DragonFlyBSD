@@ -234,6 +234,9 @@ void radeon_uvd_fini(struct radeon_device *rdev)
 	if (rdev->uvd.vcpu_bo == NULL)
 		return;
 
+#ifdef __DragonFly__
+	cancel_delayed_work_sync(&rdev->uvd.idle_work);
+#endif
 	r = radeon_bo_reserve(rdev->uvd.vcpu_bo, false);
 	if (!r) {
 		radeon_bo_kunmap(rdev->uvd.vcpu_bo);

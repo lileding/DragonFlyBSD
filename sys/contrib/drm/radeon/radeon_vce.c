@@ -228,6 +228,9 @@ void radeon_vce_fini(struct radeon_device *rdev)
 	if (rdev->vce.vcpu_bo == NULL)
 		return;
 
+#ifdef __DragonFly__
+	cancel_delayed_work_sync(&rdev->vce.idle_work);
+#endif
 	radeon_bo_unref(&rdev->vce.vcpu_bo);
 
 	release_firmware(rdev->vce_fw);
