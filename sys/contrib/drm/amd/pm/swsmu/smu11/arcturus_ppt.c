@@ -275,10 +275,8 @@ static int arcturus_tables_init(struct smu_context *smu)
 
 	smu_table->gpu_metrics_table_size = sizeof(struct gpu_metrics_v1_3);
 	smu_table->gpu_metrics_table = kzalloc(smu_table->gpu_metrics_table_size, GFP_KERNEL);
-	if (!smu_table->gpu_metrics_table) {
-		kfree(smu_table->metrics_table);
+	if (!smu_table->gpu_metrics_table)
 		return -ENOMEM;
-	}
 
 	return 0;
 }
@@ -335,14 +333,13 @@ static int arcturus_init_smc_tables(struct smu_context *smu)
 	int ret = 0;
 
 	ret = arcturus_tables_init(smu);
+	if (!ret)
+		ret = arcturus_allocate_dpm_context(smu);
+	if (!ret)
+		ret = smu_v11_0_init_smc_tables(smu);
 	if (ret)
-		return ret;
-
-	ret = arcturus_allocate_dpm_context(smu);
-	if (ret)
-		return ret;
-
-	return smu_v11_0_init_smc_tables(smu);
+		smu_v11_0_fini_smc_tables(smu);
+	return ret;
 }
 
 static int

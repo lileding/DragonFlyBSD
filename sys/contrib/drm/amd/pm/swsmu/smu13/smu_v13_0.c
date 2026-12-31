@@ -490,14 +490,19 @@ int smu_v13_0_init_smc_tables(struct smu_context *smu)
 
 err5_out:
 	kfree(smu_table->user_overdrive_table);
+	smu_table->user_overdrive_table = NULL;
 err4_out:
 	kfree(smu_table->boot_overdrive_table);
+	smu_table->boot_overdrive_table = NULL;
 err3_out:
 	kfree(smu_table->overdrive_table);
+	smu_table->overdrive_table = NULL;
 err2_out:
 	kfree(smu_table->max_sustainable_clocks);
+	smu_table->max_sustainable_clocks = NULL;
 err1_out:
 	kfree(smu_table->driver_pptable);
+	smu_table->driver_pptable = NULL;
 err0_out:
 	return ret;
 }

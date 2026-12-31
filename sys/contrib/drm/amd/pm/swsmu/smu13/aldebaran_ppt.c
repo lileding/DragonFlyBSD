@@ -251,17 +251,12 @@ static int aldebaran_tables_init(struct smu_context *smu)
 
 	smu_table->gpu_metrics_table_size = sizeof(struct gpu_metrics_v1_3);
 	smu_table->gpu_metrics_table = kzalloc(smu_table->gpu_metrics_table_size, GFP_KERNEL);
-	if (!smu_table->gpu_metrics_table) {
-		kfree(smu_table->metrics_table);
+	if (!smu_table->gpu_metrics_table)
 		return -ENOMEM;
-	}
 
 	smu_table->ecc_table = kzalloc(tables[SMU_TABLE_ECCINFO].size, GFP_KERNEL);
-	if (!smu_table->ecc_table) {
-		kfree(smu_table->metrics_table);
-		kfree(smu_table->gpu_metrics_table);
+	if (!smu_table->ecc_table)
 		return -ENOMEM;
-	}
 
 	return 0;
 }
@@ -320,14 +315,13 @@ static int aldebaran_init_smc_tables(struct smu_context *smu)
 	int ret = 0;
 
 	ret = aldebaran_tables_init(smu);
+	if (!ret)
+		ret = aldebaran_allocate_dpm_context(smu);
+	if (!ret)
+		ret = smu_v13_0_init_smc_tables(smu);
 	if (ret)
-		return ret;
-
-	ret = aldebaran_allocate_dpm_context(smu);
-	if (ret)
-		return ret;
-
-	return smu_v13_0_init_smc_tables(smu);
+		smu_v13_0_fini_smc_tables(smu);
+	return ret;
 }
 
 static int aldebaran_get_allowed_feature_mask(struct smu_context *smu,
