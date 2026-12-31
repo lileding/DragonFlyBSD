@@ -1583,6 +1583,15 @@ static int vega10_pp_tables_uninitialize(struct pp_hwmgr *hwmgr)
 	kfree(pp_table_info->vdd_dep_on_mclk);
 	pp_table_info->vdd_dep_on_mclk = NULL;
 
+	kfree(pp_table_info->vdd_dep_on_socclk);
+	kfree(pp_table_info->vdd_dep_on_dcefclk);
+	kfree(pp_table_info->vdd_dep_on_pixclk);
+	kfree(pp_table_info->vdd_dep_on_phyclk);
+	kfree(pp_table_info->vdd_dep_on_dispclk);
+	kfree(pp_table_info->valid_socclk_values);
+	kfree(pp_table_info->valid_dcefclk_values);
+	kfree(pp_table_info->pcie_table);
+
 	kfree(pp_table_info->valid_mclk_values);
 	pp_table_info->valid_mclk_values = NULL;
 

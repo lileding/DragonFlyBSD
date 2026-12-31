@@ -244,8 +244,12 @@ int hwmgr_hw_init(struct pp_hwmgr *hwmgr)
 	}
 
 	ret = hwmgr->pptable_func->pptable_init(hwmgr);
-	if (ret)
-		goto err;
+	if (ret) {
+		/* A partially populated table still owns its subtables. */
+		if (!hwmgr->pptable)
+			return ret;
+		goto err1;
+	}
 
 	((struct amdgpu_device *)hwmgr->adev)->pm.no_fan =
 				hwmgr->thermal_controller.fanInfo.bNoFan;
@@ -284,7 +288,6 @@ err2:
 err1:
 	if (hwmgr->pptable_func->pptable_fini)
 		hwmgr->pptable_func->pptable_fini(hwmgr);
-err:
 	return ret;
 }
 
