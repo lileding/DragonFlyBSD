@@ -520,7 +520,11 @@ static void drm_vblank_init_release(struct drm_device *dev, void *ptr)
 		hrtimer_cancel(&vblank->vblank_timer.timer);
 
 	drm_vblank_destroy_worker(vblank);
+#ifdef __DragonFly__
+	timer_shutdown_sync(&vblank->disable_timer);
+#else
 	timer_delete_sync(&vblank->disable_timer);
+#endif
 }
 
 /**
