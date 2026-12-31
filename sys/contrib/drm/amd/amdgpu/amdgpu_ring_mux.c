@@ -186,6 +186,10 @@ void amdgpu_ring_mux_fini(struct amdgpu_ring_mux *mux)
 	struct amdgpu_mux_chunk *chunk, *chunk2;
 	int i;
 
+#ifdef __DragonFly__
+	if (mux->ring_entry)
+		timer_shutdown_sync(&mux->resubmit_timer);
+#endif
 	for (i = 0; i < mux->num_ring_entries; i++) {
 		e = &mux->ring_entry[i];
 		list_for_each_entry_safe(chunk, chunk2, &e->list, entry) {

@@ -175,6 +175,9 @@ static void amdgpu_display_unpin_work_func(struct work_struct *__work)
 		container_of(__work, struct amdgpu_flip_work, unpin_work);
 	int r;
 
+#ifdef __DragonFly__
+	cancel_delayed_work_sync(&work->flip_work);
+#endif
 	/* unpin of the old buffer */
 	r = amdgpu_bo_reserve(work->old_abo, true);
 	if (likely(r == 0)) {

@@ -635,6 +635,10 @@ void amdgpu_fence_driver_sw_fini(struct amdgpu_device *adev)
 		if (ring->sched.ops)
 			drm_sched_fini(&ring->sched);
 
+#ifdef __DragonFly__
+		/* hw_fini also runs on suspend, when this timer is reused. */
+		timer_shutdown_sync(&ring->fence_drv.fallback_timer);
+#endif
 		for (j = 0; j <= ring->fence_drv.num_fences_mask; ++j)
 			dma_fence_put(ring->fence_drv.fences[j]);
 		kfree(ring->fence_drv.fences);
